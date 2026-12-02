@@ -159,6 +159,21 @@ checkBool(
 console.log('\n=== arena_studio.html picker ===');
 checkBool('no dev manifest source', !/FW_DEV_MANIFEST|manifest-dev\.json/.test(studio));
 checkBool('published manifest is the source', /FW_PAGES_BASE \+ '\/manifest\.json'/.test(studio));
+
+// #301: reiserlab.github.io answers every request with a 301 that carries no CORS
+// header, so a browser fetch() of the firmware site through it is blocked.
+console.log('\n=== firmware site host ===');
+const FW_SITE = "'https://reiserlab.org/LED-Display_G6_Firmware_Panel'";
+checkBool('flasher fetches from reiserlab.org', flasherJs.includes(`const FW_BASE = ${FW_SITE};`));
+checkBool(
+    'studio fetches from reiserlab.org',
+    studio.includes(`const FW_PAGES_BASE = ${FW_SITE};`)
+);
+checkBool(
+    'no fetch base on the redirecting github.io host',
+    !/'https?:\/\/reiserlab\.github\.io/.test(flasherJs) &&
+        !/FW_\w+ = 'https?:\/\/reiserlab\.github\.io/.test(studio)
+);
 checkBool(
     'legacy list comes from the shared manifest, not a hard-coded array',
     /FW_LEGACY_MANIFEST = 'flasher\/firmware\/legacy-manifest\.json'/.test(studio) &&
