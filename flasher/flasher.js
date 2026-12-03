@@ -16,11 +16,15 @@
 const RP_VID = 0x2e8a;
 // Firmware is served from the firmware repo's GitHub Pages, NOT its GitHub
 // Release. Release-asset downloads (release-assets.githubusercontent.com) send
-// no CORS header, so a browser fetch() of them is blocked. This Pages site and
-// the flasher both live on reiserlab.github.io, so fetching here is SAME-ORIGIN
-// — no CORS at all. (The g6-flash CLI still uses the Release; non-browser
-// clients don't enforce CORS.) Published by the firmware repo's release.yml.
-const FW_BASE = 'https://reiserlab.github.io/LED-Display_G6_Firmware_Panel';
+// no CORS header, so a browser fetch() of them is blocked. The firmware site and
+// the flasher are both served from reiserlab.org, so the fetch is SAME-ORIGIN on
+// the deployed site; from localhost it is cross-origin and works because the
+// firmware site answers with Access-Control-Allow-Origin: *. Never point this at
+// reiserlab.github.io: that host only answers with a 301 that carries no CORS
+// header, which browsers block (#301). (The g6-flash CLI still uses the Release;
+// non-browser clients don't enforce CORS.) Published by the firmware repo's
+// release.yml.
+const FW_BASE = 'https://reiserlab.org/LED-Display_G6_Firmware_Panel';
 const FLASH_XIP_BASE = 0x10000000;
 const SECTOR = 4096; // RP2350 flash erase granularity
 const WRITE_CHUNK = 256; // PICOBOOT WRITE granularity (UF2 payloads are 256B)
