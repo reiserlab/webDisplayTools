@@ -1521,7 +1521,7 @@
                 </div>
                 <div id="log"></div>
             </div>
-            <footer id="footer">Arena Console v11 | 2026-10-13 11:51 ET</footer>
+            <footer id="footer">Arena Console v12 | 2026-12-03 12:38 ET</footer>
         </div>
 
         <!-- Paste-a-frame modal -->
@@ -3952,7 +3952,7 @@
                     ['arena id', String(info.arenaId)],
                     ['observer id', String(info.observerId)],
                     ['file size', (info.fileSize / 1024).toFixed(1) + ' KB'],
-                    ['stretch', String(info.stretch)]
+                    ['duty cycle', String(info.dutyCycle ?? info.stretch)]
                 ];
                 for (const [k, v] of rows) {
                     const tr = document.createElement('tr');

@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "name": "2026-12-03",
+  "kind": "candidate",
+  "rc": 1,
+  "created_at": "2026-12-03T17:38:10Z",
+  "created_at_et": "2026-12-03 12:38 ET",
+  "main_sha": "af8d4e9a89ea53f90deda849352efb3551477c8c",
+  "headline": "Firmware fetch from reiserlab.org + wire module fixes",
+  "prs": [
+    {
+      "number": 302,
+      "title": "fix: fetch firmware from reiserlab.org to avoid CORS-blocked redirect (#301)",
+      "head_sha": "a5baa2c635dbbbe9833687f7bc11fac3b4341590",
+      "head_ref": "fix/301-firmware-fetch-reiserlab-org-3d261f",
+      "url": "https://github.com/reiserlab/webDisplayTools/pull/302"
+    },
+    {
+      "number": 299,
+      "title": "wire: align comments, names and the telemetry request size with the firmware (LAB-360)",
+      "head_sha": "640be34c10a7d9eb2cb218407948a3478fa88c89",
+      "head_ref": "fix/wire-review-arena-interface",
+      "url": "https://github.com/reiserlab/webDisplayTools/pull/299"
+    }
+  ],
+  "versions": {
+    "console": {
+      "from": "v11",
+      "to": "v12"
+    },
+    "studio": {
+      "from": "v0.101",
+      "to": "v0.102"
+    }
+  },
+  "hotfix_reason": null,
+  "bridge_changed": false
+}

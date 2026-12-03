@@ -4,6 +4,11 @@ The Studio's footer used to carry the full changelog inline; it now shows one li
 history lives here. Newest first. (Per-session engineering detail stays in
 `arena-studio-handover.md` and the design docs — this file is the user-facing what-changed list.)
 
+## v0.102 (2026-12-03) · Firmware fetch from reiserlab.org + wire module fixes
+
+<!-- #302 -->
+- Flasher and Arena Studio: the published firmware list and firmware downloads work again after the site moved to reiserlab.org.
+
 ## v0.101 (2026-10-29) · Experiments move to the private repo; pixi run qc on rig PCs; rig-nodes 0.4.0; Studio overwrite-guard fix
 
 <!-- #288 -->

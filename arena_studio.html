@@ -3426,7 +3426,7 @@
 </div>
 
 <footer id="footer">
-  <span class="foot-left">Arena Studio v0.101 | 2026-10-29 16:45 ET · <a href="https://github.com/reiserlab/webDisplayTools" target="_blank" rel="noopener" title="webDisplayTools on GitHub: source, issues, and release notes (docs/development/arena-studio-release-notes.md)">GitHub</a></span>
+  <span class="foot-left">Arena Studio v0.102 | 2026-12-03 12:38 ET · <a href="https://github.com/reiserlab/webDisplayTools" target="_blank" rel="noopener" title="webDisplayTools on GitHub: source, issues, and release notes (docs/development/arena-studio-release-notes.md)">GitHub</a></span>
   <!-- Course-repo quick-links: open protocols / logs / patterns in a new tab.
        Hrefs built from the configured repo + bench id (updateGhQuickLinks). -->
   <span id="ghQuickLinks" title="Open the course repo on GitHub (new tab)">
@@ -7203,7 +7203,7 @@ function studioMarkerCurrent(stored, current) {
         const gsLabel = info ? (info.gsVal === 1 ? 'GS2' : info.gsVal === 2 ? 'GS16' : 'GS?') : '';
         el.textContent = info
             ? info.frameCount + ' fr · ' + gsLabel + ' · ' + info.cols + '×' + info.rows +
-              ' panels · ' + (info.fileSize / 1024).toFixed(1) + ' KB · duty cycle ' + info.stretch
+              ' panels · ' + (info.fileSize / 1024).toFixed(1) + ' KB · duty cycle ' + (info.dutyCycle ?? info.stretch)
             : 'no reply for pat idx ' + idx;
     }
     Studio.refreshPatternInfo = () => refreshPatInfo(true); // module block: on dropdown pick
@@ -7428,7 +7428,9 @@ function studioMarkerCurrent(stored, current) {
     // a default; drop an entry once no arena runs it. (The former dev manifest
     // and its pre-release images are gone: one of them, flashed by default from
     // the flasher page, put the PE03 frame-drop bug on ten new panels.)
-    const FW_PAGES_BASE = 'https://reiserlab.github.io/LED-Display_G6_Firmware_Panel';
+    // Keep this on reiserlab.org: the old reiserlab.github.io host answers with a
+    // 301 that carries no CORS header, which browsers block (#301).
+    const FW_PAGES_BASE = 'https://reiserlab.org/LED-Display_G6_Firmware_Panel';
     // flasher/firmware/legacy-manifest.json — same schema, `default` always false,
     // sha256 + fingerprint per artifact; shared with the flasher page.
     const FW_LEGACY_MANIFEST = 'flasher/firmware/legacy-manifest.json';
