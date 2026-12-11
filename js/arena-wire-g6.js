@@ -81,6 +81,8 @@ const ArenaWireG6 = (function () {
         GET_DIGITAL_OUT: 0xab, // [01 AB] returns current state of DO1 and DO2 as two bytes
         SET_DIO_ROLE: 0xac, // [03 AC port role] "Digital IO 1/2 (5V)" role (io_ext fw)
         GET_DIO_ROLE: 0xad, // [01 AD] returns [role1, level1, role2, level2] (io_ext fw)
+        SET_DIO34: 0xae, // [03 AE mode edges] "Digital IO 3/4 (5V)" pair: mode 0 inputs / 1 outputs; edges bits 1:0 port 3, 3:2 port 4 (gate on 0xCB flags bit 7)
+        GET_DIO34: 0xaf, // [01 AF] returns [flags, mode, edges, level3, level4, overflow_episodes u16 LE] (gate on 0xCB flags bit 7)
         SET_FRAME_POSITION: 0x70, // Mode 3: host-commanded frame index
         GET_FRAME_POSITION: 0x72, // [01 72] returns cur_frame_index + frame_count, both uint16 LE
         // Panel firmware / ISP (g6_03-controller.md § Panel firmware update).
@@ -620,10 +622,14 @@ const ArenaWireG6 = (function () {
     // set-digital-out (0xAA) — drive a "Digital IO n (5V)" BNC HIGH/LOW as a TTL output.
     // channel: 1 = "Digital IO 1 (5V)" (J3, D37), 2 = "Digital IO 2 (5V)" (J4, D35) —
     // channel number == board silkscreen number == rig io: port number.
+    // channel 3 | 4 = "Digital IO 3/4 (5V)" (arena_10-14, arena_10-10 v2): accepted by
+    // the firmware only while the pair is in output mode (SET_DIO34 mode 1, no
+    // auto-promote) and only on firmware that advertises 0xCB flags bit 7 (`dio34`) —
+    // older firmware rejects the channel with an error glyph, so callers gate on it.
     // state: true/1 = HIGH, false/0 = LOW
     function encodeSetDigitalOut(channel, state) {
-        if (channel !== 1 && channel !== 2)
-            throw new RangeError('channel must be 1 or 2, got ' + channel);
+        if (channel !== 1 && channel !== 2 && channel !== 3 && channel !== 4)
+            throw new RangeError('channel must be 1..4, got ' + channel);
         return frame(OPCODES.SET_DIGITAL_OUT, [channel, state ? 1 : 0]); // 03 AA ch state
     }
 
@@ -657,6 +663,72 @@ const ArenaWireG6 = (function () {
     // level, through the translator, when the port is in an input role).
     function encodeGetDioRole() {
         return frame(OPCODES.GET_DIO_ROLE); // 01 AD
+    }
+
+    // ── "Digital IO 3 (5V)" / "Digital IO 4 (5V)" pair (fw src/DioPair.h) ───────────
+    // The two ports share ONE direction line: both inputs (mode 0, boot default) or
+    // both programmable outputs (mode 1, driven with SET_DIGITAL_OUT channel 3 | 4).
+    // Input edge logging is per port: off | rising | falling | both. Each selected
+    // edge becomes a telemetry STATE record of kind 15 (js/arena-telemetry.js).
+    // GATE every 0xAE / 0xAF send on decodeFirmwareVersion().dio34 (0xCB flags bit 7):
+    // older firmware answers an unknown opcode with an error glyph on the arena.
+    const DIO34_MODE_CODES = { inputs: 0, outputs: 1 };
+    const DIO34_MODE_NAMES = ['inputs', 'outputs'];
+    const DIO34_EDGE_CODES = { off: 0, rising: 1, falling: 2, both: 3 };
+    const DIO34_EDGE_NAMES = ['off', 'rising', 'falling', 'both'];
+    const DIO34_FLAG_PRESENT = 0x01; // this firmware BUILD drives the ports (a v1 arena_10-10 board still reports it)
+    const DIO34_FLAG_RECORDING = 0x02; // telemetry events are on, so selected edges are recorded
+    function _dio34Edge(v, label) {
+        const code = typeof v === 'string' ? DIO34_EDGE_CODES[v] : v == null ? 0 : v;
+        if (code !== 0 && code !== 1 && code !== 2 && code !== 3)
+            throw new RangeError(
+                label + ' must be 0..3 or one of ' + DIO34_EDGE_NAMES.join('/') + ', got ' + v
+            );
+        return code;
+    }
+    /** Pack the per-port edge choices into the wire `edges` byte (bits 1:0 port 3, 3:2 port 4). */
+    function packDio34Edges(edge3, edge4) {
+        return _dio34Edge(edge3, 'port 3 edges') | (_dio34Edge(edge4, 'port 4 edges') << 2);
+    }
+    // set-dio34 (0xAE). mode: 'inputs' | 'outputs' or 0 | 1. edge3 / edge4: an edge
+    // name or code, inputs only — the firmware refuses outputs with edges != 0, and so
+    // does this encoder (bits 7:4 of the byte are reserved for trigger actions).
+    function encodeSetDio34(mode, edge3, edge4) {
+        const m = typeof mode === 'string' ? DIO34_MODE_CODES[mode] : mode;
+        if (m !== 0 && m !== 1)
+            throw new RangeError('mode must be 0|1 or inputs/outputs, got ' + mode);
+        const edges = packDio34Edges(edge3, edge4);
+        if (m === 1 && edges !== 0)
+            throw new RangeError('edge logging needs input mode (outputs take edges off/off)');
+        return frame(OPCODES.SET_DIO34, [m, edges]); // 03 AE mode edges
+    }
+    function encodeGetDio34() {
+        return frame(OPCODES.GET_DIO34); // 01 AF
+    }
+    // get-dio34 (0xAF) reply, 7 B: flags · mode · edges · level3 · level4 ·
+    // overflow_episodes u16 LE. `present` = the firmware build drives the ports (the
+    // rig configuration decides whether the BNCs exist on an arena_10-10 board);
+    // `recording` = selected edges are being written to the telemetry ring.
+    const DIO34_PAYLOAD_BYTES = 7;
+    function decodeDio34(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < DIO34_PAYLOAD_BYTES) return null;
+        const p = r.payload;
+        const edges = p[2];
+        return {
+            flags: p[0],
+            present: !!(p[0] & DIO34_FLAG_PRESENT),
+            recording: !!(p[0] & DIO34_FLAG_RECORDING),
+            modeCode: p[1],
+            mode: DIO34_MODE_NAMES[p[1]] || 'mode' + p[1],
+            edges: edges,
+            edge3: DIO34_EDGE_NAMES[edges & 0x03],
+            edge4: DIO34_EDGE_NAMES[(edges >> 2) & 0x03],
+            reservedEdgeBits: edges >> 4, // trigger actions (not implemented): 0 today
+            level3: p[3] ? 1 : 0,
+            level4: p[4] ? 1 : 0,
+            overflowEpisodes: p[5] | (p[6] << 8)
+        };
     }
 
     // set-ao-mode (0xA3) — 0/'programmable' (0xA0 levels + 0xA2 LUT) or
@@ -1112,6 +1184,7 @@ const ArenaWireG6 = (function () {
             freeRunningTimer: !!(m[3] & 0x10), // fw eca07f6+: SET_FRAME_POSITION never disarms/re-arms the refresh timer
             sdFastPath: !!(m[3] & 0x20), // fw 200fada+: O(1) seeks, same-index skip, 26 B FRAME (ring v2), GET_SD_INFO 0xCD — the ONLY gate for 0xCD
             sdDiag: !!(m[3] & 0x40), // fw 2c83f45+: SET_SD_DIAG 0xCE + STATE kind 14 — the ONLY gate for 0xCE
+            dio34: !!(m[3] & 0x80), // SET_DIO34 0xAE / GET_DIO34 0xAF + 0xAA channel 3|4 + STATE kind 15 — the ONLY gate for them
             sha: ascii(4, 8),
             date: ascii(12, 10),
             branch: ascii(22, 24)
@@ -1590,6 +1663,16 @@ const ArenaWireG6 = (function () {
         DIO_ROLE_NAMES,
         encodeSetDioRole,
         encodeGetDioRole,
+        DIO34_MODE_CODES,
+        DIO34_MODE_NAMES,
+        DIO34_EDGE_CODES,
+        DIO34_EDGE_NAMES,
+        DIO34_FLAG_PRESENT,
+        DIO34_FLAG_RECORDING,
+        DIO34_PAYLOAD_BYTES,
+        packDio34Edges,
+        encodeSetDio34,
+        encodeGetDio34,
         encodeSetAoMode,
         encodeGetAnalogIn,
         encodeGetI2cScan,
@@ -1627,6 +1710,7 @@ const ArenaWireG6 = (function () {
         decodeAoVoltage,
         decodeDigitalOut,
         decodeDioRole,
+        decodeDio34,
         decodeAnalogIn,
         decodeSetFirmwareFileResponse,
         decodeFirmwareInfo,

@@ -135,7 +135,10 @@
                 }
                 lastSeq = r.seq;
                 fedRecords++;
-                if (current && typeof r.tUs === 'number') current.lastTUs = r.tUs;
+                // dio_edge (kind 15) carries the time of the EDGE, which can be earlier than
+                // the record before it: never let it move the trial's clock backwards.
+                const isDioEdge = r.kind === 'state' && r.stateKind === 15;
+                if (current && typeof r.tUs === 'number' && !isDioEdge) current.lastTUs = r.tUs;
 
                 if (r.kind === 'state') {
                     switch (r.stateKind) {

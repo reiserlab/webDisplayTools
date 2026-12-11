@@ -166,10 +166,35 @@ Not recorded by the firmware: 0xA9 itself, 0x32 stream frames, 0x85/0xE0 bulk he
 | 12 | `sd_slow_ctx` | SdFat sticky `errorCode()` | USDHC `IRQSTAT` bits 16–31 | immediately after every `sd_slow` |
 | 13 | `sd_reads` | shift | reads for that open = `arg << code` | pattern close / re-open |
 | 14 | `sd_reads_ckpt` | shift | cumulative so far = `arg << code` (lower bound if the run dies) | every 30 k reads while open (fw flag bit 6) |
+| 15 | `dio_edge` | bits 2:0 port (3 \| 4) · bit 7 level **after** the edge · bit 6 = overflow marker (port and level 0) | that port's accepted-edge count since boot, low 16 bits; on a marker: overflow episodes since boot | one selected edge on "Digital IO 3/4 (5V)" (fw flag bit 7; § 2.5.1) |
 
 Source: fw `src/Telemetry.h:169–214` (`StateKind`, `kSdSlow*`, `kFrameFlag*`, `kSdSlowThresholdUs`),
 `CommandProcessor.cpp:2151–2178`; names mirrored in `js/arena-telemetry.js:45` `STATE_KINDS` and written into every
 file's `stream_schema` (a log from fw `3c71953` lists kinds 1–13; `488d5b9` lists 1–14).
+
+#### 2.5.1 Digital IO 3/4 edges — kind 15 (`dio_edge`)
+
+`["cs",1796997101937,4999960,101,15,131,41]` = Digital IO 3 went HIGH at controller time 4 999 960 µs; it was that
+port's 41st logged edge (`code` 131 = `0x83`). `["cs",…,15,3,42]` = Digital IO 3 went LOW. `["cs",…,15,64,2]` =
+overflow marker, second episode.
+
+- **`t_us` is the time of the edge**, taken in the pin interrupt, on the same clock as the `cf` frame rows. It is
+  not the time the record was written, so it can be slightly **earlier** than the row before it. Never assume
+  `t_us` is monotonic across `cs` kinds; sort edges by `t_us`, not by `seq`, when comparing them with frames.
+- A pulse width or a period is the difference of two `t_us` values; no host clock is involved. `rx` only says when
+  the Studio collected the row (⚙ Settings → Run logging → Controller events: every 10 / 25 / 50 / 100 / 500 ms,
+  default 50).
+- `arg` counts **accepted** edges per port. Consecutive values mean no logged edge was lost on the way to the
+  file; a jump means records left the controller's ring before they were collected. Edges that arrive during an
+  overflow gap are not counted at all.
+- **Overflow:** more than 32 edges in 10 ms (both ports together), or a full interrupt queue, pauses logging on
+  **both** ports for at least 10 ms and writes one marker. This is event logging, not waveform capture.
+- Which edges are logged (off, rising, falling, both; per port) is set with SET_DIO34 0xAE and recorded as a
+  `dio34_config` event (§ 3) and in the run-start controller snapshot (`dio34`).
+- Nothing is recorded while telemetry events are off, and the Studio collects rows only while a log is being
+  written; the Console says so next to the controls.
+- Readers: `ArenaTelemetry.dioEdges(block)` (JS), `stimulus_core.decode_dio_edge(code, arg)` (rig Python),
+  `scripts/dio34-bench/dio34_bench.py` `dio_events` (bench).
 
 **Ordering inside one dispatch:** STATE records are appended *during* a handler, the CMD record *after* it — so a
 trial's `sd_open`/`sd_layout` (`seq` 427764/765) precede the TRIAL_PARAMS `cc` (427767) while carrying a **later**
@@ -194,6 +219,7 @@ Studio v0.79 (`arena_studio.html`) or the named module; the bridge only adds the
 | `trial_quality` | `arena_studio.html:8264` ← `js/trial-quality.js:246` `summary()` | **once, at run end, before export** (v0.78) | `threshold_us`, `target_us`, `trials[]`, `counts {pass, fail, unknown, open}`, `worst_gap_us`, `flagged_trials[]`, `unknown_trials[]`, `duplicates_dropped`, `records`. Per trial: `trial`, `pattern`, `status` (`pass`\|`fail`\|`unknown`), `duration_s`, `cmds70`, `index_changes`, `reads`, `frames`, `slow_reads`, `stalls`, `max_read_ms`, `age_gaps`, `max_age_ms`, `over_target`, `superseded`, `coverage[]` |
 | `display_gap` | `js/trial-quality.js:101` `gapEvent` → `arena_studio.html:8479` | one per gap > threshold, as it happens | `trial`, `pattern`, `seq`, `t_us`, `ms`, `kind` ∈ `sd_slow` (+ `phase`, `read_error`) · `frame_read` (+ `idx`; a slow read seen only in the FRAME record) · `frame_age` (+ `idx`; `req_age_us` > threshold). Absent from a clean run |
 | `soak` | `arena_studio.html:8317` `logSoak` | soak driver phases | `phase` ∈ `start` · `iteration-start` · `iteration-end` · `paused` · `end`; `iteration-end` carries `iteration`, `outcome`, `fault`, `stop_acked`, `postmortem`, `applied_0x70`, `duration_s`, `telemetry` (drainer stats: `ackSeq`, `lastSeq`, `records`, `blocks`, `bytes`, `gaps`, `dropped`, `droppedSession`, `errors`, `notStored`, …). **`dropped` is the controller's lifetime evicted-record counter from the block header** (1157 with `gaps: 0` in the sample = eviction before the drainer started, not in-run loss); `droppedSession` (2026-10-29) is its growth since the drainer's first block of the ring incarnation, the in-session loss, and what the Studio's once-a-minute stats line leads with ("evicted this session N (controller lifetime M)") |
+| `dio34_config` | `js/studio-dio34.js` `configEvent` ← the Console's Digital IO 3/4 controls and the rig `io:` apply | each time the pair is configured while a log is open | `source` (`console` \| `rig`), `mode` (`inputs` \| `outputs`), `edges_3`, `edges_4` (`off` \| `rising` \| `falling` \| `both`), `level_3`, `level_4`, `recording` (GET_DIO34 flags bit 1), `overflow_episodes` |
 | `sd_diag` | `arena_studio.html:8543` | `Studio.setSdDiag()` and the v0.79 connect banner | `flags`, `in_force` (GET_SD_INFO byte 29), `label` |
 | `probe` | `js/studio-postmortem.js:112` | post-mortem after a controller fault | `name`, `phase`, `cmd`, `req`, `sd`, then `dt`, `resp`, `status`, `ok`, `decoded` — or `error`, or `skipped: "capability X absent"`. The health read appears here as `name:"health"` with `decoded` |
 | `telemetry_dump` | `arena_studio.html:8580` | post-mortem | `summary {tag, records, blocks, survivedReboot, bootCount, dropped, droppedSession, gaps, heapCollision, tail[]}`, `raw_blocks[]` (hex) |
@@ -220,6 +246,8 @@ Not log lines: `hello_ack`, `log_control_ack` (socket replies). Not implemented:
 | 0xCC | `GET_CRASHREPORT` | bit 3 | 128 B raw | Watchdog | `decodeCrashReport` `:881` |
 | 0xCD | `GET_SD_INFO` | bit 5 | 30 B (CID, FAT type, cluster size, `sd_status_maint`, byte 29 = diag readback) | SD card identity | `decodeSdInfo` `:1026` → `run_metadata.sd_card` |
 | 0xCE | `SET_SD_DIAG` `[02 CE flags]` | bit 6 | echo | A/B switches | `Studio.setSdDiag` |
+| 0xAE | `SET_DIO34` `[03 AE mode edges]` — mode 0 inputs / 1 outputs; edges bits 1:0 port 3, 3:2 port 4 (0 off, 1 rising, 2 falling, 3 both), bits 7:4 reserved 0 | 0xCB **bit 7** | echo | fw `src/DioPair.h` | `encodeSetDio34` |
+| 0xAF | `GET_DIO34` | 0xCB **bit 7** | 7 B `{flags (bit0 build drives the ports, bit1 edges are recorded), mode, edges, level3, level4, overflow_episodes u16}` | fw `src/DioPair.h` | `decodeDio34` → controller snapshot `dio34` |
 
 **Gating rule:** every ring-era feature is gated on a **0xCB flag bit, never on the 0xC2 capability byte** (it is full;
 its bit 7 is `health`). An ungated opcode gets `CE_UNKNOWN_CMD` and an error glyph on the arena.

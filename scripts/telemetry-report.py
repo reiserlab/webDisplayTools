@@ -49,7 +49,7 @@ from collections import Counter, defaultdict
 
 STATE_KINDS = {1: "boot", 2: "state_change", 3: "error_glyph", 4: "sd_slow", 5: "ring_overrun", 6: "telemetry",
                7: "sd_open", 8: "wdog_context", 9: "prev_isr_count", 10: "timer_fail", 11: "sd_layout",
-               12: "sd_slow_ctx", 13: "sd_reads", 14: "sd_reads_ckpt"}
+               12: "sd_slow_ctx", 13: "sd_reads", 14: "sd_reads_ckpt", 15: "dio_edge"}
 SD_SLOW_PHASES = ["unknown", "seek", "body", "tail"]
 CLUSTER_GAP_S = 5.0
 STEP_CLASSES = ("+1", "-1", "+2..9", "-2..-9", "jump>=10", "first-after-open", "other")

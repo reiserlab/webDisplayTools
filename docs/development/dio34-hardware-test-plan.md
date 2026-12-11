@@ -1,0 +1,246 @@
+# Digital IO 3/4 and input edge logging: hardware test plan
+
+Status 2026-12-11: written with the feature, **not run yet**. Neither the firmware branch nor the
+Studio controls have been on hardware.
+
+This plan covers the whole feature:
+
+- **Firmware:** `LED-Display_G6_Firmware_Arena`, branch `feat/dio34-edge-events` (contract:
+  `src/DioPair.h`; commands SET_DIO34 0xAE, GET_DIO34 0xAF, 0xAA channel 3 | 4; telemetry STATE
+  kind 15).
+- **Studio:** the Console I/O panel's Digital IO 3/4 controls, ⚙ Settings → Run logging →
+  Controller events (drain interval), and the `cs` rows in the run log (format:
+  `telemetry-logging-reference.md` § 2.5.1).
+
+## What runs without a bench
+
+| Check | Command | State |
+|---|---|---|
+| Wire encoders / decoder, capability bit | `pixi run test -- arena-wire` | passes |
+| Record decoding, edge events, drain interval, Worker timer chain | `pixi run test -- arena-telemetry` | passes |
+| Show / hide rules, rig plan, "not recorded" wording, readout, page wiring | `pixi run test -- studio-dio34` | passes |
+| Rig `io:` schema for ports 3/4 | `pixi run test -- roundtrip-v3` (suite N12io34) | passes |
+| Rig Python path (`stimulus_core`) | `cd rig && pixi run test-stimulus` | passes |
+| Bench script's own decoder | `pixi run test -- dio34-bench` | passes |
+| Page layout, themes, contrast, replay freeze | `pixi run studio-smoke` | passes |
+| Firmware codec | firmware repo: `pixi run pytest tests/test_telemetry_codec.py` | passes (firmware session) |
+
+Everything below needs a controller.
+
+## Equipment
+
+- One arena_10-14 controller flashed with `feat/dio34-edge-events` (USB serial, for example
+  `/dev/cu.usbmodem216096301`). Panels are not needed except for the running-pattern checks.
+- An SD card with at least one multi-frame pattern, for the running-pattern checks. Note its
+  slot number (1-based).
+- 1 BNC tee and 3 BNC cables (loopback stage).
+- Digilent Analog Discovery 3 with the BNC adapter or 2 BNC-to-clip leads (scope and generator
+  stages). Close the WaveForms app first; it holds the device.
+- Two 330 Ω resistors for the generator leads (recommended, not required).
+- For the last section: a controller with firmware **without** the capability bit (any current
+  `main` build), and, if one is at hand, an arena_10-10 **v1** board.
+
+On this Mac the AD3 needs Homebrew Python: `/opt/homebrew/bin/python3.14` with `pyserial`
+installed (`/opt/homebrew/bin/python3.14 -m pip install pyserial`).
+
+**Never run the firmware repo's `pixi run test-serial`: the whole suite formats the SD card.**
+Run single files only.
+
+## Safety rule for the cables
+
+The two ports can be outputs. An output wired to another output (Digital IO 1, a generator)
+fights it. So:
+
+1. Plug a signal source in **only when the script asks**. It puts the pair in input mode first.
+2. The stages that drive the ports as outputs (`nocable`, `scope`) must have no source connected.
+3. In the Studio, switching to Outputs asks for confirmation for the same reason.
+
+## Part A: firmware over serial (scripted)
+
+Script: `scripts/dio34-bench/dio34_bench.py`. It talks to the controller directly (no Studio, no
+bridge), prints PASS / FAIL per check, and writes a JSON report. It drains and frees the
+controller's telemetry ring, and it never writes to the SD card.
+
+```bash
+/opt/homebrew/bin/python3.14 scripts/dio34-bench/dio34_bench.py --port /dev/cu.usbmodem216096301 --stage nocable --report dio34-nocable.json
+```
+
+Run the stages in this order. Stop at the first stage that fails and report it.
+
+### A0. Firmware repo's own tests (no cables)
+
+In the firmware worktree:
+
+```bash
+pixi run pytest tests/test_dio34.py --transport=serial --port /dev/cu.usbmodem216096301
+```
+
+With the loopback cable of stage A3 in place (Digital IO 1 → Digital IO 3):
+
+```bash
+DIO34_LOOPBACK=1 pixi run pytest tests/test_dio34.py --transport=serial --port /dev/cu.usbmodem216096301
+```
+
+### A1. `--stage nocable` — nothing connected to Digital IO 3/4
+
+| ID | Check | Pass |
+|---|---|---|
+| T1a | State after "inputs, logging off" | mode 0, edges 0 |
+| T1b | Pair mode and edge selection round trip (5 combinations, inputs ↔ outputs ↔ inputs) | every GET equals the SET |
+| T1c | Open inputs read a level | reported, not judged |
+| T3a–d | Refusals: mode 2, reserved bits 7:4, outputs with edges, short command | each refused |
+| T3e–f | 0xAA channel 3 and 4 while inputs | refused; the text names SET_DIO34 |
+| T3g | A refused command changes nothing | mode and edges unchanged |
+| T4a–c | Recording flag follows SET_TELEMETRY | set, clear, set |
+| T2 | Output drive on 3 and 4 reads back (1, 0, 1 on each) | level equals the command |
+| T2b | A new output session after a HIGH one starts LOW | both 0 |
+| T2c | Driving outputs logs no edges | 0 events |
+
+### A2. `--stage scope` — AD3 scope only
+
+**Cables:** AD3 scope **1+** on the center pin of Digital IO 3, scope **2+** on the center pin
+of Digital IO 4, **1−**, **2−** and AD3 **GND** on a BNC shell. W1 and W2 **not** connected.
+
+| ID | Check | Pass |
+|---|---|---|
+| T2d | Output levels on each port | HIGH ≥ 4.0 V, LOW ≤ 0.4 V |
+| T2e | Glitch check: HIGH session → inputs → outputs, 10 times, 1 MS/s for 32.8 ms around each switch | both ports stay below 0.8 V |
+
+Limit: 1 MS/s cannot see a glitch shorter than about 1 µs. If T2e passes and a faster look is
+wanted, repeat by hand on a bench scope with a rising-edge trigger at 1 V on Digital IO 3 while
+running `--stage nocable`.
+
+### A3. `--stage loopback` — self-generated edges, exact counts
+
+**Cables:** BNC cable from **Digital IO 1** to a **BNC tee**; the tee's other two ends to
+**Digital IO 3** and **Digital IO 4**. The script sets Digital IO 1 to a programmable output
+and pulses it over USB, so the edge count is exact.
+
+```bash
+/opt/homebrew/bin/python3.14 scripts/dio34-bench/dio34_bench.py --port /dev/cu.usbmodem216096301 --stage loopback --pattern-id 1 --report dio34-loopback.json
+```
+
+| ID | Check | Pass |
+|---|---|---|
+| T5 | Each port × each choice (rising, falling, both, off), 10 pulses | exact count, right polarity, counts consecutive, the other port silent (8 checks) |
+| T6a | Both ports logging both edges | 20 edges on each, counts consecutive per port |
+| T6b | The same physical edge on both ports | timestamps within 100 µs |
+| T9 | Reconfigure during capture: both → rising → off → falling, 5 pulses each, no drain between | exactly `[1,0]×5, 1×5, (none), 0×5` |
+| T11 | Delivery lag with a poll every 10, 25, 50, 100, 500 ms | every edge arrives within the interval + 20 ms; median and max are recorded |
+| T10a | 50 pulses while pattern `--pattern-id` plays at 100 fps | 100 edges per port, none lost, no overflow |
+
+T11 here measures the controller and USB side: the age of each edge (controller clock) when the
+reply that carries it is built. Part B repeats it through the Studio.
+
+### A4. `--stage ad3gen` — known pulse trains
+
+**Cables, step 1 (the script checks the generator before the controller is connected):** W1 to
+scope 1+, W2 to scope 2+, 1− and 2− to AD3 GND.
+**Step 2, when the script asks:** add W1 (with 1+) to the center pin of **Digital IO 3** and W2
+(with 2+) to the center pin of **Digital IO 4**, AD3 GND to a BNC shell; a 330 Ω resistor in
+series with each signal lead is recommended.
+
+```bash
+/opt/homebrew/bin/python3.14 scripts/dio34-bench/dio34_bench.py --port /dev/cu.usbmodem216096301 --stage ad3gen --pattern-id 1 --report dio34-ad3gen.json
+```
+
+| ID | Check | Pass |
+|---|---|---|
+| T0 | Generator levels before connecting | 0 to 5 V (min ≥ −0.4 V, max 4.0 to 5.4 V) |
+| T7a | Timestamp accuracy at 100 Hz and 1 kHz, 2 s each: mean period | within 200 ppm of the generator (two crystals) |
+| T7b | Every rising edge against the fitted line | within 50 µs |
+| T7c | High time | reported |
+| T7d | Accepted-edge counts | consecutive |
+| T6d | Both ports at once, 100 Hz and 70 Hz, rising | about 200 and 140 edges in 2 s, no overflow |
+| T8a | 1.5 kHz, both edges = 3000 edges/s (budget 3200/s) | no overflow, counts consecutive |
+| T8b | 5 kHz, both edges = 10 000 edges/s | overflow markers are written |
+| T8c | Accepted edges in any 10 ms window | never more than 32 |
+| T8d | GET_DIO34 overflow count | equals the last marker's episode number |
+| T8e | Marker episode numbers | increase by one |
+| T8f | Controller after the burst | answers within 100 ms |
+| T8g | Recovery: 100 Hz afterwards | about 200 edges, no new overflow |
+| T10b | 200 Hz for 5 s while pattern `--pattern-id` plays (SD reads) | about 1000 edges, none lost, no overflow |
+| T10c | Period during SD reads | within 100 µs of 5000 µs |
+
+The 50 µs and 100 µs limits are first guesses: `DioPair.h` says the timestamp is late by the
+interrupt latency, "normally about 1 µs, more while another interrupt runs". Record the measured
+maxima; if they are well inside the limits, tighten them, and if not, report the numbers to the
+firmware session before changing anything.
+
+### A5. Not covered by the script
+
+- **Crash-history interaction.** Edge records share the 64 KiB ring. After stage A4, read
+  GET_HEALTH / the ring `dropped` counter in the Studio and note whether the burst evicted
+  older records (expected: yes, at 10 000 edges/s the cap still writes 3200 records/s).
+- **Edges lost at a reset.** Not tested; documented limit.
+
+## Part B: Arena Studio (manual, about 20 minutes)
+
+Serve this branch (`pixi run serve`, open `http://127.0.0.1:8000/arena_studio.html`), start the
+bridge (`pixi run bridge`), use the rig **g6_3x10of14** (it lists ports 3 and 4), unlock advanced
+mode, and connect. Keep the loopback cabling of stage A3 for B3 to B6.
+
+| ID | Step | Expect |
+|---|---|---|
+| B1 | Connect; open Console → I/O | A "digital io 3/4" block with Inputs selected; both levels shown; the log has no error line and the arena shows no error glyph |
+| B2 | Read | One log line: mode, edges, levels, overflows |
+| B3 | With **no** bridge logging: set Digital IO 3 "log edges" to both | The note turns amber: "Edges are NOT reaching a log …"; SET_DIO34 appears in the log with status ok |
+| B4 | Start Console logging (FicTrac panel → log on). In Controller ▾ set Digital IO 1 to out_programmable, Apply. Toggle Digital IO 1 HIGH / LOW a few times | The note reads "Recording edges … collected every 50 ms"; each toggle adds a line to "recent edges" with the right arrow and a plausible interval; the Digital IO 3 level follows |
+| B5 | Set Digital IO 4 to rising; toggle again | Lines for both ports; port 4 only on LOW→HIGH |
+| B6 | ⚙ Settings → Run logging → Controller events: step through 10, 25, 50, 100, 500 ms, toggling Digital IO 1 about 20 times at each (Clear between) | "delivery lag" max stays below the interval + about 20 ms at each setting; the log says "collecting controller events every N ms" |
+| B7 | Hidden window: at 50 ms, run the AD3 at 10 Hz into Digital IO 3 and 4 (command below, stage A4 cabling; log rising edges) with Console logging on, then cover the Studio window completely with another window for 60 s | The connect-time log line names the timer ("… worker timer"). In the downloaded log the kind-15 rows keep arriving in batches about 50 ms apart (`rx` column) for the whole minute, not once per second |
+| B8 | Record a short run (any protocol) with edge logging on while the AD3 runs at 10 Hz | The run log has `cs` rows of kind 15 for the whole run; trial quality verdicts are unchanged by them |
+| B9 | Stop logging; download the log | the `stream_schema` event lists `cs` kind `15: dio_edge`; a `dio34_config` event per configuration; `run_metadata` controller snapshot has `dio34` |
+| B10 | **Unplug the loopback cables.** Click Outputs, confirm | The input rows are replaced by two LOW / HIGH toggles; note says "Outputs: no edge logging" |
+| B11 | With the scope leads of stage A2: toggle each output | The BNC follows (≥ 4.0 V / ≤ 0.4 V); the pressed button matches the level |
+| B12 | Click Inputs | Back to inputs, edge logging off on both |
+| B13 | Switch the rig to one that does not list ports 3/4 (for example `cshl_g6_2x10`), reconnect | Controls hidden; one dim line: "Digital IO 3/4: not listed in this rig's file …" |
+| B14 | Debug ▾ → telemetry off; rig back to g6_3x10of14; select edges | Amber note: "Edges are NOT being recorded: the controller's event recording is off" |
+| B15 | Edit a copy of the rig file: port 3 `role: in`, `edges: rising`; port 4 `role: in`, `edges: both`; reconnect | Log line "rig io defaults applied … Digital IO 3/4→inputs (edges rising / both)"; the selects show it |
+| B16 | Rig file with port 3 `in` and port 4 `out_programmable`; then with only port 4 `out_programmable` | Warning "… not applied" each time; nothing sent; the pair stays inputs |
+| B16b | Rig file with ports 3 and 4 both `out_programmable` (port 4 `default: 1`), **nothing plugged into the connectors**; reconnect | The same "Make Digital IO 3 and 4 both OUTPUTS?" question appears; Cancel leaves inputs and logs "left as inputs"; OK gives outputs with Digital IO 4 HIGH and the log line "Digital IO 3/4→outputs (LOW, HIGH)" |
+| B16c | In input mode, change the two "log edges" selectors quickly one after the other | Both selectors end on what the controller reads back (Read agrees) |
+| B17 | Replay a run log (Protocol ▾ → Replay) | ⚙ Settings → Controller events is greyed out with the other logging rows |
+
+For B7 and B8 the signal comes from the AD3 alone (the Studio holds the serial port); the script
+checks the levels, then asks for the cables:
+
+```bash
+/opt/homebrew/bin/python3.14 scripts/dio34-bench/dio34_bench.py --gen 10
+```
+
+To check B8 offline:
+
+```bash
+gzip -dc run.jsonl.gz | grep -c '"cs",[0-9]*,[0-9]*,[0-9]*,15,'
+```
+
+## Part C: firmware without the feature, and a v1 arena_10-10 board
+
+| ID | Setup | Step | Expect |
+|---|---|---|---|
+| C1 | Controller with a firmware build without 0xCB bit 7 | `dio34_bench.py --port … --stage absent` | T12a passes; the script sends nothing else; no error glyph on the arena |
+| C2 | Same controller, Studio, rig g6_3x10of14 (lists the ports) | Connect, open Console → I/O | No Digital IO 3/4 controls, no hint line, no error glyph, no failed command in the log; "rig io: Digital IO 3/4 not applied — this controller firmware does not have them" appears only if the rig asks for a mode |
+| C3 | Same | Connect a controller with the new firmware, disconnect, then connect the old-firmware controller in the same page | Controls disappear and stay hidden (the gate needs a firmware read from the current connection) |
+| C4 | arena_10-10 **v1** board with the new firmware, rig that does **not** list ports 3/4 | Connect | Hint line only; nothing is sent beyond GET_DIO34 |
+| C5 | Same board, rig that lists the ports (wrong on purpose) | Connect, select edges | Controls show, levels read LOW, no edges ever arrive, nothing breaks |
+| C6 | arena_10-10 **v2** board, rig that lists the ports | Repeat A1 and A3 | As on the arena_10-14 |
+
+## Results
+
+Fill in after each session (date, firmware label from the script's first line, who).
+
+| Date | Firmware | Stage | Result | Notes |
+|---|---|---|---|---|
+| | | | | |
+
+## Proposed additions to the firmware repo's `tests/test_dio34.py`
+
+Not applied (the firmware repo belongs to another session). The bench script already covers
+these; moving them into the firmware suite would let them run with its transport and markers:
+
+1. Loopback, every edge choice on port 3 and, with a tee, port 4 (T5), and "other port silent".
+2. Reconfigure during capture (T9).
+3. An `ad3`-marked test for the rate cap (T8b to T8g) using the suite's `debugad3` environment.
+4. A check that an edge record's `t_us` may precede the previous record's, so no host decoder
+   in that repo sorts or validates by `t_us`.

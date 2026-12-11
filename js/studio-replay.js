@@ -1088,6 +1088,7 @@
             '#settingsMenu .rigsel',
             '#ghBlock',
             '#fmLogRow',
+            '#fmPollRow',
             '#sessionRigLock',
             '.run-log-strip .acts'
         ];

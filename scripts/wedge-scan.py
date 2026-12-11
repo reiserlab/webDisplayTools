@@ -89,6 +89,7 @@ CTL_STATE_KINDS = {
     12: "sd_slow_ctx",  # follows sd_slow: code = SdFat card errorCode(), arg = errorData() & 0xFFFF
     13: "sd_reads",  # at STOP / next trial start: arg = readFrame calls while that pattern was open
     14: "sd_reads_ckpt",  # every 30k reads while open: cumulative so far = arg << code
+    15: "dio_edge",  # Digital IO 3/4 edge: code bits 2:0 port, bit 7 level, bit 6 overflow marker; arg = accepted-edge count / overflow episodes
 }
 ISR_NAMES = ["none", "refresh_timer", "spi_dma", "watchdog", "usb", "sdhc", "lpspi", "pit"]
 

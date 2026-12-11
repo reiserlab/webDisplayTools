@@ -708,6 +708,23 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   connect-time setup never arms it. (4) Bench quirks are load-bearing (SHT4x two-leg read; LIR +
   INT_CLR_ON_READ + INT1 routing; PCA9685 ALLCALL shadow at 0x70 decided from MODE1, cleared by
   configure). The rig fetch (`fetchRigSections`) parses `io:` and `peripherals:` from one read.
+- **Digital IO 3/4 (fw `src/DioPair.h`) — a PAIR with input edge logging.** "Digital IO 3 (5V)" / "Digital IO 4
+  (5V)" (arena_10-14, arena_10-10 v2) share one direction line: both inputs or both outputs (`SET_DIO34` 0xAE,
+  `GET_DIO34` 0xAF, 0xAA channel 3|4 only in output mode). THE gate is `decodeFirmwareVersion().dio34` (0xCB flags
+  bit 7) read on THIS connection (`d34.fwFresh`): never send 0xAE/0xAF blind. The controls show only when the
+  firmware has the bit, GET_DIO34 says `present`, AND the session rig lists port 3 or 4 under `io: dio:` (an
+  arena_10-10 build cannot tell a v1 board from a v2; `parseRigIo().dio34.declared`). Rig roles for these ports are
+  `off | in | out_programmable` + `edges: off|rising|falling|both`; in + out is a conflict and is not applied.
+  Edges are telemetry STATE kind 15: `t_us` is the time of the EDGE and can precede the record before it, so no
+  consumer may treat `t_us` as monotonic across kinds (`trial-quality.js` skips kind 15 for its trial clock).
+  They reach the log as ordinary `cs` rows, so they follow the ack-means-stored rule: no bridge logging → not
+  collected, and the Console says so (`StudioDio34.recordingState`). Pure logic lives in `js/studio-dio34.js`;
+  never switch the pair to outputs without the confirm (`d34ConfirmOutputs`, rig files included; a signal source on the BNC would fight the driver), and a rig file makes them outputs only when it lists BOTH ports as `out_programmable`. Every configuration goes through `d34Configure` (checks each reply, reads back, queues the latest request). A
+  later per-port "trigger" action sits BESIDE edge logging (edges-byte bits 7:4, rig key `trigger:`, both reserved).
+- **Telemetry drain interval** = ⚙ Settings → Run logging → Controller events (`studio_telemetry_poll_ms`,
+  `ArenaTelemetry.POLL_PRESETS_MS` 10/25/50/100/500, default 50; `Studio.telemetryPollMs()`). Start the poller
+  with that value, never a literal. The poller ticks on the runner's Worker-backed `sleepTimer()` (a page
+  `setInterval` is clamped to 1 s in a hidden or covered window); `#fmPollRow` is in `FREEZE_SELECTORS`.
 - **Test display streams at the CONTROLLER's frame geometry** (0xCB rows × cols = fw
   `panel_count_per_frame`), not a fixed 20 panels. The mapping lives in `js/studio-stream-geometry.js`
   (Node-tested): figures are drawn on the rig's FULL arena grid (`activeArenaGeom()` = num_rows ×

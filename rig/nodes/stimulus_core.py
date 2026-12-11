@@ -19,7 +19,12 @@ docs/development/telemetry-logging-reference.md):
                                                         patternId u16 · frameRate i16 · initPos u16),
                                                         cmd 0 = allOff
       ["cf", rx, t_us, seq, idx, pattern, sd_load_us, spi_us(, req_age_us, superseded, flags)]
-      ["cs", rx, t_us, seq, kind, code, arg]           kind 3 = error glyph, 4 = slow SD read
+      ["cs", rx, t_us, seq, kind, code, arg]           kind 3 = error glyph, 4 = slow SD read,
+                                                        15 = an edge on "Digital IO 3/4 (5V)": t_us is
+                                                        the time of the EDGE on the controller clock
+                                                        (code bits 2:0 port, bit 7 level after the edge,
+                                                        bit 6 overflow marker; arg = that port's accepted
+                                                        edge count, or the overflow episodes on a marker)
 
 The controller rows are the ground truth. Each displayed frame (`cf`) carries the controller's
 own microsecond clock, and so does the trialParams command that started the trial (`cc` cmd 8).
@@ -70,8 +75,22 @@ CMD_SET_FRAME_POSITION = 0x70
 DISPLAY_CMDS = (CMD_ALL_OFF, CMD_TRIAL_PARAMS, CMD_SET_FRAME_POSITION)
 CS_ERROR_GLYPH = 3
 CS_SD_SLOW = 4
+CS_DIO_EDGE = 15  # firmware src/DioPair.h; mirrored in js/arena-telemetry.js (STATE kind 15)
+DIO_EDGE_LEVEL = 0x80
+DIO_EDGE_OVERFLOW = 0x40
 
 U32 = 1 << 32
+
+
+def decode_dio_edge(code, arg) -> dict | None:
+    """A `cs` kind-15 row's (code, arg) → {"port", "level", "count"} for an edge, or
+    {"overflow": True, "episodes"} for an overflow marker (edges were lost on both ports for at
+    least 10 ms). None when the fields are not integers."""
+    if not isinstance(code, int) or not isinstance(arg, int):
+        return None
+    if code & DIO_EDGE_OVERFLOW:
+        return {"overflow": True, "episodes": arg & 0xFFFF}
+    return {"port": code & 0x07, "level": 1 if code & DIO_EDGE_LEVEL else 0, "count": arg & 0xFFFF}
 
 
 def wrap_diff(d: int, n: int) -> int:
@@ -217,6 +236,9 @@ class StimulusTracker:
         self.last_cf_ms = None
         self.errors: list[tuple[float, str]] = []
         self.warnings: list[tuple[float, str]] = []
+        self.dio_edges: deque = deque(maxlen=512)   # (t_us unwrapped, port, level, count) — Digital IO 3/4 edges
+        self.dio_edge_counts: dict[int, int] = {3: 0, 4: 0}
+        self.dio_overflows = 0                      # overflow markers seen (edges lost on both ports)
         self.flagged = 0
         self.trials_judged = 0
         self.last_quality = None
@@ -330,6 +352,23 @@ class StimulusTracker:
         self._t_last_raw = t
         return self._t_base + t
 
+    def _unwrap_late(self, t_us) -> int | None:
+        """Unwrapped time of a record whose `t_us` is an EVENT time that can precede the records
+        before it (Digital IO 3/4 edges). It is placed in the wrap epoch nearest the cursor and
+        never moves the cursor: a late edge must not look like a clock wrap or a reboot."""
+        if not isinstance(t_us, (int, float)):
+            return None
+        t = int(t_us)
+        last = self._t_last_raw
+        if last is None:
+            return self._unwrap(t)
+        d = t - last
+        if d > U32 // 2:  # stamped before the wrap the cursor has already passed
+            return self._t_base - U32 + t
+        if d < -(U32 // 2):  # stamped after a wrap the cursor has not reached yet
+            return self._t_base + U32 + t
+        return self._t_base + t
+
     def _rows(self, rows: list, rx_ms: float) -> None:
         self.last_rows_ms = rx_ms
         batch_min = None
@@ -337,7 +376,8 @@ class StimulusTracker:
             if not isinstance(r, list) or len(r) < 7 or not isinstance(r[0], str):
                 continue
             tag = r[0]
-            t = self._unwrap(r[2])
+            late = tag == "cs" and len(r) > 4 and r[4] == CS_DIO_EDGE
+            t = self._unwrap_late(r[2]) if late else self._unwrap(r[2])
             if t is None:
                 continue
             self.rows += 1
@@ -380,6 +420,17 @@ class StimulusTracker:
                 elif kind == CS_SD_SLOW:
                     us = r[6] * 100 if isinstance(r[6], int) else None
                     self.warnings.append((rx_ms, f"slow SD read: {us / 1000:.1f} ms" if us is not None else "slow SD read"))
+                elif kind == CS_DIO_EDGE:
+                    e = decode_dio_edge(r[5], r[6])
+                    if e is None:
+                        pass
+                    elif e.get("overflow"):
+                        self.dio_overflows += 1
+                        self.warnings.append((rx_ms, f"Digital IO 3/4 edge logging overflowed (episode {e['episodes']}): edges were lost"))
+                    else:
+                        self.dio_edges.append((t, e["port"], e["level"], e["count"]))
+                        if e["port"] in self.dio_edge_counts:
+                            self.dio_edge_counts[e["port"]] += 1
         if batch_min is not None:
             self._offsets.append((rx_ms, batch_min))
             while self._offsets and self._offsets[0][0] < rx_ms - 30_000:
@@ -478,6 +529,7 @@ class StimulusTracker:
             "expected_rate_hz": expected_rate, "display_rate_hz": self.rate_hz, "lag_frames": self.lag,
             "observed_idx": self.observed_index(), "telemetry_rows": self.rows,
             "telemetry_age_s": None if age_s is None else round(age_s, 2),
+            "dio3_edges": self.dio_edge_counts[3], "dio4_edges": self.dio_edge_counts[4], "dio_edge_overflows": self.dio_overflows,
             "other_cmds_refused": self.refused_other, "trials_flagged": self.flagged, "trials_judged": self.trials_judged,
             "clock_offset_ms": None if self.clock_offset_us() is None else round(self.clock_offset_us() / 1000.0, 1),
         }

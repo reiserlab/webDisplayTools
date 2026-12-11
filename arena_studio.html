@@ -492,7 +492,7 @@
   body.replay-active #modeSeg,body.replay-active #connectBtn,body.replay-active #openProtoBtn,body.replay-active #fileMenu{opacity:.4}
   /* During replay ⚙ Settings stays open-able (Display is cosmetic — Night is useful in a dark room);
      only its bench/repo/logging parts are frozen (js/studio-replay.js FREEZE_SELECTORS). */
-  body.replay-active #settingsMenu .rigsel,body.replay-active #ghBlock,body.replay-active #fmLogRow{opacity:.4}
+  body.replay-active #settingsMenu .rigsel,body.replay-active #ghBlock,body.replay-active #fmLogRow,body.replay-active #fmPollRow{opacity:.4}
   .rpd-box{width:min(780px,94vw);max-width:none;max-height:86vh}
   .rpd-head{display:flex;align-items:center;gap:10px;padding:11px 14px;border-bottom:1px solid var(--border)}
   .rpd-head .picker-title{border:0;padding:0}
@@ -2240,6 +2240,13 @@
   .console-view .ai-bar .mid{position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--dim);opacity:.7}
   .console-view .ai-bar .fill{position:absolute;top:0;bottom:0;background:var(--accent);opacity:.85}
   .console-view .ai-range{font-size:10px;color:var(--dim);min-width:130px}
+  /* Digital IO 3/4 pair (I/O panel): live level dot, recent-edges readout */
+  .console-view .dio-lvl{display:inline-block;min-width:44px;text-align:center;border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:10.5px;color:var(--dim)}
+  .console-view .dio-lvl.hi{border-color:var(--accent);color:var(--accent);font-weight:700}
+  .console-view .dio-edges{margin:0;flex:1 1 100%;min-height:2.6em;max-height:11em;overflow:auto;background:var(--surface2);border:1px solid var(--border);border-radius:4px;padding:6px 8px;font-family:var(--mono);font-size:10.5px;color:var(--text);white-space:pre}
+  .console-view .dio-note.warn{color:var(--warn)}
+  .console-view #cDio34Hint[hidden]{display:none}
+  .console-view #cDio34{border-top:1px solid var(--border);margin-top:9px;padding-top:9px}
   .console-view #cAiChart{display:block;width:100%;max-width:460px;height:90px;border:1px solid var(--border);border-radius:4px;background:var(--chart-bg)}
   .console-view .ai-table{font-size:10.5px;border-collapse:collapse}
   /* Qwiic panel (LAB-214): scan table, one-device readout grid, AS7343 spectrum bars */
@@ -2487,6 +2494,14 @@
           <option value="behavior_v2">behavior_v2 (compact — default)</option>
           <option value="behavior_v1">behavior_v1 (legacy)</option>
           <option value="full">full 25-column (debug)</option>
+        </select></div>
+      <div class="gh-row set-log" id="fmPollRow"><label for="fmPollMs">Controller events</label>
+        <select id="fmPollMs" title="How often the Studio collects the controller's event records (displayed frames, commands, Digital IO 3/4 edges) while a log is being written. The timestamps are the controller's own and do not depend on this; it only sets how soon an event reaches the Studio and the log — at most about one interval late. Shorter = sooner, with more traffic on the USB link the run also uses. Remembered on this computer.">
+          <option value="10">every 10 ms (fastest)</option>
+          <option value="25">every 25 ms</option>
+          <option value="50">every 50 ms (default)</option>
+          <option value="100">every 100 ms</option>
+          <option value="500">every 500 ms (lightest)</option>
         </select></div>
       <div class="menu-head">Display</div>
       <div class="gh-row set-log" id="uiThemeRow"><label for="uiTheme">Appearance</label>
@@ -3236,6 +3251,31 @@
             <span class="seg2"><button id="cDoLow" class="on" data-cmd="cdolow">LOW</button><button id="cDoHigh" data-cmd="cdohigh">HIGH</button></span>
             <button class="pill" data-cmd="cdoset" title="SET_DIGITAL_OUT 0xAA">Set</button>
             <button class="pill" data-cmd="cdoget" title="GET_DIGITAL_OUT 0xAB">Get</button></div>
+          <div class="crow dim" id="cDio34Hint" hidden style="margin:9px 0 0;font-size:10.5px" title="The controller firmware drives 'Digital IO 3 (5V)' and 'Digital IO 4 (5V)', but it cannot tell whether this board has those connectors. The rig file says so: list ports 3 and 4 under io: → dio: (role: in | out_programmable).">Digital IO 3/4: not listed in this rig’s file — add ports 3 and 4 to its io: block if the board has those connectors.</div>
+          <div id="cDio34" hidden>
+            <div class="crow"><span class="lbl" title="The BNCs silkscreened 'Digital IO 3 (5V)' / 'Digital IO 4 (5V)'. The two connectors share one direction line, so they are always both inputs or both outputs (SET_DIO34 0xAE / GET_DIO34 0xAF).">digital io 3/4</span>
+              <span class="seg2"><button id="cDio34In" class="on" data-cmd="cd34in" aria-pressed="true" title="Make Digital IO 3 and 4 both inputs (the power-on state). Each input can log its edges.">Inputs</button><button id="cDio34Out" data-cmd="cd34out" aria-pressed="false" title="Make Digital IO 3 and 4 both outputs, starting LOW. Unplug anything that drives these connectors first: two outputs wired together fight each other.">Outputs</button></span>
+              <button class="pill" data-cmd="cd34get" title="GET_DIO34 0xAF — read the pair's mode, edge logging, live levels and overflow count">Read</button>
+              <span class="dim dio-note" id="cDio34Note" title="Whether selected edges are being recorded by the controller and collected into a log"></span></div>
+            <div id="cDio34InRows">
+              <div class="crow"><span class="lbl" title="BNC 'Digital IO 3 (5V)' as an input">digital io 3</span>
+                <span class="dio-lvl" id="cDio34Lvl3" title="Live level on Digital IO 3 (read about 4 times a second; pauses during a run)">—</span>
+                <label title="Which edges on Digital IO 3 to log. Each logged edge gets the controller's timestamp (microseconds, the same clock as the displayed frames) and goes into the run log.">log edges <select id="cDio34Edge3" title="Edge logging on Digital IO 3: off, rising (LOW→HIGH), falling (HIGH→LOW) or both"><option value="off">off</option><option value="rising">rising</option><option value="falling">falling</option><option value="both">both</option></select></label></div>
+              <div class="crow"><span class="lbl" title="BNC 'Digital IO 4 (5V)' as an input">digital io 4</span>
+                <span class="dio-lvl" id="cDio34Lvl4" title="Live level on Digital IO 4 (read about 4 times a second; pauses during a run)">—</span>
+                <label title="Which edges on Digital IO 4 to log. Each logged edge gets the controller's timestamp (microseconds, the same clock as the displayed frames) and goes into the run log.">log edges <select id="cDio34Edge4" title="Edge logging on Digital IO 4: off, rising (LOW→HIGH), falling (HIGH→LOW) or both"><option value="off">off</option><option value="rising">rising</option><option value="falling">falling</option><option value="both">both</option></select></label></div>
+              <div class="crow"><span class="lbl" title="The most recent logged edges, newest last: port, direction, the controller's time of the edge, and the time since the previous edge on the same port">recent edges</span>
+                <button class="pill" data-cmd="cd34clear" title="Clear this readout and its counts (nothing in the run log changes)">Clear</button>
+                <span class="dim" id="cDio34Stats" title="Edges seen per port, overflow episodes (more than 32 edges in 10 ms pauses logging on both ports for 10 ms and those edges are lost), and how long edges took to reach the Studio"></span>
+                <pre class="dio-edges" id="cDio34Edges" title="Recent logged edges (newest last). Times are the controller's clock.">no edges yet</pre></div>
+            </div>
+            <div id="cDio34OutRows" hidden>
+              <div class="crow"><span class="lbl" title="BNC 'Digital IO 3 (5V)' as a TTL output (SET_DIGITAL_OUT 0xAA channel 3)">digital io 3</span>
+                <span class="seg2"><button id="cDio34O3Low" class="on" data-cmd="cd34o3low" title="Drive Digital IO 3 LOW">LOW</button><button id="cDio34O3High" data-cmd="cd34o3high" title="Drive Digital IO 3 HIGH (5 V)">HIGH</button></span></div>
+              <div class="crow" style="margin-bottom:0"><span class="lbl" title="BNC 'Digital IO 4 (5V)' as a TTL output (SET_DIGITAL_OUT 0xAA channel 4)">digital io 4</span>
+                <span class="seg2"><button id="cDio34O4Low" class="on" data-cmd="cd34o4low" title="Drive Digital IO 4 LOW">LOW</button><button id="cDio34O4High" data-cmd="cd34o4high" title="Drive Digital IO 4 HIGH (5 V)">HIGH</button></span></div>
+            </div>
+          </div>
           </div>
         </section>
 
@@ -3441,12 +3481,13 @@
 <!-- ============================================================ -->
 <!-- (1) CLASSIC SUBSTRATE — window globals, dodges ES-import gotcha -->
 <!-- ============================================================ -->
-<script src="js/arena-wire-g6.js?v=20261012-qwiic"></script> <!-- ?v=: the Qwiic panel needs the 0xB0/0xB1 encoders -->
+<script src="js/arena-wire-g6.js?v=20261211-dio34"></script> <!-- ?v=: the Digital IO 3/4 controls need the 0xAE/0xAF encoders (and the Qwiic panel 0xB0/0xB1) -->
 <script src="js/controller-settings.js"></script>
 <script src="js/studio-analog-in.js"></script>
 <script src="js/studio-panel-inventory.js"></script>
 <script src="js/qwiic-drivers.js"></script>
 <script src="js/studio-qwiic.js"></script>
+<script src="js/studio-dio34.js"></script> <!-- Digital IO 3/4 pair: availability, edge readout (pure helpers) -->
 <script src="js/studio-stream-geometry.js"></script>
 <script src="js/panel-color.js"></script> <!-- color-bank test figure (PanelColor.bankAt) -->
 <script src="js/arena-link.js"></script>
@@ -3475,7 +3516,7 @@ function studioMarkerCurrent(stored, current) {
 <script src="js/studio-runlog-adapter.js?v=20261015-bridge-lost"></script>
 <script src="js/studio-preview-sources.js?v=20261015-s2"></script> <!-- pattern-preview byte sources, layered (builtin < shared < colocated < uploaded) -->
 <script src="js/studio-postmortem.js"></script>
-<script src="js/arena-telemetry.js"></script>
+<script src="js/arena-telemetry.js?v=20261211-dio34"></script> <!-- ?v=: dio_edge records + the drain-interval presets -->
 <script src="js/trial-quality.js"></script>
 <script src="js/kinematics.js"></script> <!-- shared scope/dashboard kinematic derivations -->
 <script src="js/studio-github.js?v=20260924-replay"></script>
@@ -4349,6 +4390,7 @@ function studioMarkerCurrent(stored, current) {
         if (!caps.includes('health') || !Wire.encodeGetFirmwareVersion) {
             Studio.firmwareVersion = null;
             if ($('pvFw')) $('pvFw').textContent = Studio.firmware || '—';
+            if (Studio.dio34) Studio.dio34.onFirmware(false).catch(() => {}); // no build record → no Digital IO 3/4
             return null;
         }
         try {
@@ -4376,11 +4418,13 @@ function studioMarkerCurrent(stored, current) {
                         }
                     } catch (e) { rawLine('sd info: ' + (e && e.message ? e.message : e), 'warn'); }
                 }
+                if (Studio.dio34) Studio.dio34.onFirmware().catch(() => {}); // Digital IO 3/4 gate: this connection's build is known
                 return v;
             }
         } catch (e) {
             rawLine('firmware version: ' + (e && e.message ? e.message : e), 'warn');
         }
+        if (Studio.dio34) Studio.dio34.onFirmware(false).catch(() => {}); // no usable reply: keep the Digital IO 3/4 gate shut
         return null;
     };
 
@@ -5623,6 +5667,39 @@ function studioMarkerCurrent(stored, current) {
         setDockView(v);
     })();
 
+    // ---- Controller-event drain interval (⚙ Settings → Run logging → Controller events) ----
+    // How often the telemetry ring is drained (js/arena-telemetry.js POLL_PRESETS_MS:
+    // 10 / 25 / 50 / 100 / 500 ms, default 50). It sets the delivery lag of controller
+    // events (Digital IO 3/4 edges, frame records) to the Studio and the run log, NOT
+    // their timestamps, which are the controller's own. Per browser (localStorage).
+    Studio.telemetryPollMs = function () {
+        const AT = window.ArenaTelemetry;
+        let v = null;
+        try { v = localStorage.getItem('studio_telemetry_poll_ms'); } catch (_) { /* private mode */ }
+        return AT && AT.normalizePollMs ? AT.normalizePollMs(v) : 100;
+    };
+    Studio.setTelemetryPollMs = function (ms) {
+        const AT = window.ArenaTelemetry;
+        const v = AT && AT.normalizePollMs ? AT.normalizePollMs(ms) : 100;
+        try { localStorage.setItem('studio_telemetry_poll_ms', String(v)); } catch (_) { /* private mode */ }
+        const sel = $('fmPollMs'); if (sel && sel.value !== String(v)) sel.value = String(v);
+        // A running poller restarts at the new interval; a stopped one (post-mortem,
+        // telemetry off, disconnected) picks it up at its next start.
+        const t = Studio.telemetry;
+        if (t && t.poller && t.poller.intervalMs && t.poller.intervalMs !== v) {
+            t.poller.start(v);
+            Studio.rawLog('telemetry ring: collecting controller events every ' + v + ' ms', 'info');
+        }
+        if (Studio.dio34 && Studio.dio34.render) Studio.dio34.render();
+        return v;
+    };
+    (function () {
+        const sel = $('fmPollMs');
+        if (!sel) return;
+        sel.value = String(Studio.telemetryPollMs());
+        sel.addEventListener('change', () => Studio.setTelemetryPollMs(sel.value));
+    })();
+
     // ---- Run logging level (runtime setting; ⚙ Settings → Run logging) ------------
     // Run-log format for recorded runs AND ad-hoc Console logging. A SESSION
     // setting (localStorage), NOT per-protocol: `behavior_v2` (compact arena
@@ -6166,6 +6243,291 @@ function studioMarkerCurrent(stored, current) {
         const rateSel = $('cAiRate');
         if (rateSel) rateSel.addEventListener('change', aiStartTicker);
     }
+    // ---- Digital IO 3/4 pair (I/O panel) -----------------------------------------
+    // "Digital IO 3 (5V)" / "Digital IO 4 (5V)" share one direction line: both inputs
+    // (boot default) or both outputs. Inputs can log edges; each edge is stamped on the
+    // controller clock and arrives with the telemetry ring drain (STATE kind 15), so it
+    // is written to the run log as a `cs` row like every other controller record.
+    // Pure logic: js/studio-dio34.js. Gates: 0xCB flags bit 7 (never send 0xAE/0xAF
+    // blind: older firmware shows an error glyph), GET_DIO34 `present`, and the session
+    // rig listing ports 3/4 (an arena_10-10 build cannot tell a v1 board from a v2).
+    // A later "trigger" action on an input will sit beside edge logging, per port.
+    const D34 = window.StudioDio34;
+    const d34 = {
+        status: null, // last decodeDio34()
+        avail: { state: 'hidden', reason: 'not connected' },
+        rigIo: null,
+        log: D34 ? D34.createEdgeLog({ max: 8 }) : null,
+        busy: false,
+        // The firmware build was read on THIS connection (0xCB). A build identity kept
+        // from an earlier connection must never open the gate: the controller may have
+        // been swapped or reflashed, and older firmware shows an error glyph on 0xAF.
+        fwFresh: false,
+        pendingRig: null // rig io: handed over before the firmware build was known
+    };
+    function d34HasFw() {
+        const fv = Studio.firmwareVersion;
+        return !!(d34.fwFresh && fv && fv.dio34 && Wire.encodeGetDio34 && D34);
+    }
+    function d34Draining() {
+        const t = Studio.telemetry;
+        if (!(t && Studio.telemetryAvailable && t.poller && t.poller.state === 'polling')) return false;
+        // "polling" only says the timer runs: a drain that failed in the last 2 s means
+        // edges are not arriving, whatever the timer does.
+        return !d34DrainFailing();
+    }
+    function d34DrainFailing() {
+        const t = Studio.telemetry;
+        const ds = t && t.drainer && t.drainer.stats;
+        if (ds && ds.errors && ds.errors !== d34.drainErrSeen) {
+            d34.drainErrSeen = ds.errors;
+            d34.drainErrAt = Date.now();
+        }
+        return !!d34.drainErrAt && Date.now() - d34.drainErrAt < 2000;
+    }
+    function d34Render() {
+        const box = $('cDio34'), hint = $('cDio34Hint');
+        if (!box || !D34) return;
+        const state = d34.avail.state;
+        box.hidden = state !== 'ready';
+        if (hint) hint.hidden = state !== 'undeclared';
+        if (state !== 'ready') return;
+        const st = d34.status;
+        const outputs = !!st && st.mode === 'outputs';
+        $('cDio34In').classList.toggle('on', !outputs);
+        $('cDio34Out').classList.toggle('on', outputs);
+        $('cDio34In').setAttribute('aria-pressed', String(!outputs));
+        $('cDio34Out').setAttribute('aria-pressed', String(outputs));
+        $('cDio34InRows').hidden = outputs;
+        $('cDio34OutRows').hidden = !outputs;
+        if (st) {
+            for (const port of [3, 4]) {
+                const level = port === 3 ? st.level3 : st.level4;
+                const lv = $('cDio34Lvl' + port);
+                lv.textContent = level ? 'HIGH' : 'LOW';
+                lv.classList.toggle('hi', !!level);
+                const sel = $('cDio34Edge' + port);
+                const edge = port === 3 ? st.edge3 : st.edge4;
+                if (document.activeElement !== sel && sel.value !== edge) sel.value = edge;
+                $('cDio34O' + port + 'High').classList.toggle('on', !!level);
+                $('cDio34O' + port + 'Low').classList.toggle('on', !level);
+            }
+        }
+        const t = Studio.telemetry;
+        const rec = D34.recordingState({
+            status: st,
+            draining: d34Draining(),
+            pollMs: t && t.poller ? t.poller.intervalMs : 0,
+            drainReason: !Studio.telemetryAvailable ? 'the Studio is not collecting controller events' : d34DrainFailing() ? 'reading the controller\'s events is failing' : t && t.poller ? t.poller.reason : ''
+        });
+        const note = $('cDio34Note');
+        note.textContent = rec.text;
+        note.classList.toggle('warn', rec.level === 'warn');
+        const recent = d34.log.recent();
+        $('cDio34Edges').textContent = recent.length ? recent.map(D34.formatEdge).join('\n') : 'no edges yet';
+        $('cDio34Stats').textContent = D34.formatStats(d34.log, st);
+    }
+    // Read the pair's state. Quiet by default (the level poller calls it 4×/s).
+    async function d34Read() {
+        const resp = await session.send(Wire.encodeGetDio34(), { timeoutMs: 2000, silent: true });
+        const st = Wire.decodeDio34(resp);
+        if (!st) throw new Error('bad GET_DIO34 reply');
+        return st;
+    }
+    async function d34Refresh(opts) {
+        opts = opts || {};
+        if (!session || !session.connected || !d34HasFw()) {
+            d34.status = null;
+            d34.avail = { state: 'hidden', reason: !session || !session.connected ? 'not connected' : 'firmware' };
+            d34Render();
+            if (opts.log) clog('digital io 3/4: this controller firmware does not have them (0xCB flags bit 7 clear)', 'warn');
+            return null;
+        }
+        const gen = d34.gen;
+        try {
+            const st = await d34Read();
+            if (gen !== d34.gen) return null; // the link dropped meanwhile: not this controller's state
+            d34.status = st;
+        } catch (e) {
+            if (gen !== d34.gen) return null;
+            d34.status = null;
+            clog('digital io 3/4: ' + (e.message || e), 'err');
+        }
+        if (opts.rigIo !== undefined) d34.rigIo = opts.rigIo;
+        else if (Studio.fetchRigIoParsed) { try { d34.rigIo = await Studio.fetchRigIoParsed(); } catch (_) { d34.rigIo = null; } }
+        d34.avail = D34.availability({ firmwareVersion: Studio.firmwareVersion, status: d34.status, rigIo: d34.rigIo });
+        d34Render();
+        const st = d34.status;
+        if (opts.log && st) clog('  Digital IO 3/4: ' + st.mode + (st.mode === 'inputs' ? ' · edges ' + st.edge3 + ' / ' + st.edge4 : '') + ' · IO 3 ' + (st.level3 ? 'HIGH' : 'LOW') + ' · IO 4 ' + (st.level4 ? 'HIGH' : 'LOW') + ' · overflows ' + st.overflowEpisodes + (st.recording ? '' : ' · edges NOT recorded (controller events off)'), 'info');
+        return st;
+    }
+    function d34LogConfig(source) {
+        const b = Studio.session && Studio.session.bridge;
+        const ev = D34.configEvent(d34.status, source);
+        if (ev && b && b.logging) b.log(ev);
+    }
+    // ONE serialized path for every configuration, Console and rig: send, check each
+    // reply (a refusal is a reply, not an exception), read back, compare, record. A
+    // request made while another is in flight waits; a newer one replaces it.
+    function d34ReplyOk(resp) { const d = resp && Wire.decodeResponse(resp); return !!(d && d.ok); }
+    async function d34Configure(mode, edge3, edge4, source, defaults) {
+        if (d34.avail.state !== 'ready') return false;
+        if (d34.busy) { d34.queued = [mode, edge3, edge4, source, defaults]; return false; }
+        d34.busy = true;
+        let ok = false;
+        try {
+            ok = d34ReplyOk(await send(Wire.encodeSetDio34(mode, edge3, edge4), 'SET_DIO34 0xAE ' + mode + (mode === 'inputs' ? ' · edges ' + edge3 + ' / ' + edge4 : '')));
+            if (ok && mode === 'outputs' && defaults) {
+                for (const port of [3, 4]) {
+                    const lv = defaults[port - 3] ? 1 : 0;
+                    if (!d34ReplyOk(await send(Wire.encodeSetDigitalOut(port, lv), 'SET_DIGITAL_OUT 0xAA Digital IO ' + port + ' ' + (lv ? 'HIGH' : 'LOW')))) ok = false;
+                }
+            }
+            const st = await d34Refresh();
+            const took = !!st && st.mode === mode && (mode !== 'inputs' || (st.edge3 === edge3 && st.edge4 === edge4));
+            if (ok && !took) clog('digital io 3/4: the controller did not take the configuration (it reads back ' + (st ? st.mode + (st.mode === 'inputs' ? ' · edges ' + st.edge3 + ' / ' + st.edge4 : '') : 'nothing') + ')', 'err');
+            ok = ok && took;
+            if (st) { $('cDio34Edge3').value = st.edge3; $('cDio34Edge4').value = st.edge4; } // even when focused: show what the controller has
+            if (ok) d34LogConfig(source || 'console');
+        } catch (e) {
+            ok = false;
+            clog('digital io 3/4: ' + (e.message || e), 'err');
+            try { await d34Refresh(); } catch (_) { /* shown as not available */ }
+        } finally {
+            d34.busy = false;
+        }
+        const q = d34.queued;
+        d34.queued = null;
+        if (q && session && session.connected) return d34Configure(q[0], q[1], q[2], q[3], q[4]);
+        return ok;
+    }
+    // The ONLY way the pair becomes outputs, from the Console or from a rig file.
+    function d34ConfirmOutputs(why) {
+        return confirm('Make Digital IO 3 and 4 both OUTPUTS?' + (why ? ' ' + why : '') + '\n\nUnplug anything that drives these connectors first (a signal source wired to an output fights it). Edge logging stops.');
+    }
+    function d34SetMode(mode) {
+        const st = d34.status;
+        if (!st || st.mode === mode) return;
+        if (mode === 'outputs' && !d34ConfirmOutputs('')) return;
+        if (mode === 'outputs') d34Configure('outputs', 'off', 'off');
+        else d34Configure('inputs', $('cDio34Edge3').value, $('cDio34Edge4').value);
+    }
+    async function d34Drive(port, state) {
+        const st = d34.status;
+        if (d34.avail.state !== 'ready' || !st || st.mode !== 'outputs') return;
+        await send(Wire.encodeSetDigitalOut(port, state), 'SET_DIGITAL_OUT 0xAA Digital IO ' + port + ' ' + (state ? 'HIGH' : 'LOW'));
+        await d34Refresh();
+    }
+    for (const port of [3, 4]) {
+        const sel = $('cDio34Edge' + port);
+        if (sel) sel.addEventListener('change', () => {
+            const st = d34.status;
+            if (!st || st.mode !== 'inputs') return;
+            d34Configure('inputs', $('cDio34Edge3').value, $('cDio34Edge4').value);
+        });
+    }
+    // Live level: the Analog In poller's single-flight shape, ~4 Hz, quiet sends.
+    // It yields the link to a run, a post-mortem and the Console's FicTrac closed
+    // loop; edges keep arriving through the telemetry drain meanwhile.
+    function d34CanPoll() {
+        const p = document.querySelector('.panel[data-panel="io"]');
+        if (!(p && p.classList.contains('open'))) return { ok: false, reason: 'panel closed' };
+        if (!session || !session.connected) return { ok: false, reason: 'not connected' };
+        if (d34.avail.state !== 'ready' || d34.busy) return { ok: false, reason: 'not available' };
+        if (document.hidden) return { ok: false, reason: 'window hidden' };
+        if (session.running) return { ok: false, reason: 'run active' };
+        if (Studio._activePostmortem) return { ok: false, reason: 'post-mortem owns the link' };
+        const br = Studio.session && Studio.session.bridge;
+        if (br && br.apply) return { ok: false, reason: 'FicTrac closed loop active' };
+        return { ok: true };
+    }
+    const d34Poller = AI && D34 ? AI.createPoller({
+        read: d34Read,
+        canPoll: d34CanPoll,
+        onSample: (st) => { d34.status = st; d34Render(); },
+        onState: (state, reason) => { if (state === 'error') clog('digital io 3/4: ' + reason, 'err'); }
+    }) : null;
+    if (d34Poller) d34Poller.start(250);
+    // Apply the session rig's declaration at connect / "Apply I/O roles" (called from
+    // Studio.applyRigIo, module block). Both ports `off` in the rig = don't touch.
+    async function d34ApplyRig(io, applied) {
+        if (!d34.fwFresh) {
+            // The connect-time rig apply can run before the firmware build is read
+            // (the same race ensureCapabilities covers): wait for onFirmware().
+            d34.pendingRig = io || {};
+            return;
+        }
+        if (!d34HasFw()) {
+            if (io && io.dio34 && io.dio34.mode) clog('rig io: Digital IO 3/4 not applied — this controller firmware does not have them', 'warn');
+            await d34Refresh({ rigIo: io || null });
+            return;
+        }
+        await d34Refresh({ rigIo: io || null });
+        const plan = D34.planFromRig(io);
+        if (!plan) return;
+        if (d34.avail.state !== 'ready') {
+            clog('rig io: Digital IO 3/4 not applied — this controller board does not have them', 'warn');
+            return;
+        }
+        // A rig file may ask for outputs (both ports named, parseRigIo), but the switch
+        // itself still needs the operator: something may be plugged into the connectors.
+        if (plan.mode === 'outputs' && !(d34.status && d34.status.mode === 'outputs') && !d34ConfirmOutputs('The rig file asks for this.')) {
+            clog('rig io: Digital IO 3/4 left as inputs — the switch to outputs was declined', 'warn');
+            return;
+        }
+        const ok = await d34Configure(plan.mode, plan.edge3, plan.edge4, 'rig', plan.mode === 'outputs' ? [plan.default3, plan.default4] : null);
+        if (ok) applied.push(plan.mode === 'outputs'
+            ? 'Digital IO 3/4→outputs (' + (plan.default3 ? 'HIGH' : 'LOW') + ', ' + (plan.default4 ? 'HIGH' : 'LOW') + ')'
+            : 'Digital IO 3/4→inputs (edges ' + plan.edge3 + ' / ' + plan.edge4 + ')');
+        else clog('rig io: Digital IO 3/4 NOT applied (see the lines above)', 'warn');
+    }
+    Studio.dio34 = {
+        // Link down: forget the build identity gate and hide the controls.
+        onDisconnect() {
+            d34.gen = (d34.gen || 0) + 1;
+            d34.drainErrSeen = 0;
+            d34.drainErrAt = 0;
+            d34.queued = null;
+            d34.fwFresh = false;
+            d34.pendingRig = null;
+            d34.log.reset();
+            d34Refresh();
+        },
+        // The firmware build of THIS connection is known (Studio.refreshFirmwareVersion).
+        async onFirmware(known) {
+            d34.fwFresh = known !== false;
+            const pending = d34.pendingRig;
+            d34.pendingRig = null;
+            if (!pending) return d34Refresh();
+            // Apply what the session rig says NOW: the build read may just have derived
+            // a different rig from the controller's geometry.
+            let io = pending;
+            if (Studio.fetchRigIoParsed) { try { io = (await Studio.fetchRigIoParsed()) || null; } catch (_) { io = null; } }
+            if (!io) return d34Refresh();
+            const applied = [];
+            await d34ApplyRig(io, applied);
+            if (applied.length) clog('rig io defaults applied: ' + applied.join(' · '), 'info');
+        },
+        refresh: d34Refresh,
+        render: d34Render,
+        applyRig: d34ApplyRig,
+        logConfig: d34LogConfig,
+        // Telemetry drain → the recent-edges readout (called for every drained block).
+        onBlock(block) {
+            const AT = window.ArenaTelemetry;
+            if (!AT || !AT.dioEdges || !d34.log) return;
+            const events = AT.dioEdges(block);
+            // Count every edge; redraw at most 10×/s (a busy input must not cost a run its main thread).
+            if (events.length && d34.log.push(events) && !d34.renderTimer)
+                d34.renderTimer = setTimeout(() => { d34.renderTimer = null; d34Render(); }, 100);
+        },
+        // THE gate for 0xAE/0xAF: firmware bit 7 from a build read on this connection.
+        get hasFirmware() { return d34HasFw(); },
+        get status() { return d34.status; },
+        get available() { return d34.avail.state === 'ready'; },
+        edgeLog: d34.log
+    };
+
     // ---- Qwiic panel: discover + test the STEMMA QT / Qwiic peripherals (LAB-214) ----
     // ONE window: Scan → device dropdown → one device's readout at a time. Explore
     // only: nothing here is written to run logs (declare devices in the rig YAML for
@@ -7002,6 +7364,15 @@ function studioMarkerCurrent(stored, current) {
             const d = resp && Wire.decodeResponse(resp);
             if (d && d.ok && d.payload.length >= 2) $('cIoSum').textContent = 'DIO1 ' + d.payload[0] + ' · DIO2 ' + d.payload[1];
         },
+        // Digital IO 3/4 pair (SET_DIO34 0xAE / GET_DIO34 0xAF, gated on 0xCB flags bit 7)
+        cd34in: () => d34SetMode('inputs'),
+        cd34out: () => d34SetMode('outputs'),
+        cd34get: () => d34Refresh({ log: true }),
+        cd34clear: () => { d34.log.reset(); d34Render(); },
+        cd34o3low: () => d34Drive(3, 0),
+        cd34o3high: () => d34Drive(3, 1),
+        cd34o4low: () => d34Drive(4, 0),
+        cd34o4high: () => d34Drive(4, 1),
         // io_ext reads (0xA4 / 0xAD) — guarded: pre-io_ext firmware treats
         // unknown opcodes as errors AND raises a CE glyph on the arena.
         caiget: async () => {
@@ -7914,6 +8285,7 @@ function studioMarkerCurrent(stored, current) {
             // Forget the controller's capabilities so the NEXT connect re-detects
             // io_ext (avoids stale caps gating the rig-I/O roles for a swapped rig).
             Studio.capabilities = null;
+            if (Studio.dio34) Studio.dio34.onDisconnect(); // hides the Digital IO 3/4 controls until the next build read
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
             Studio.panelsStatus = 'disconnected';
@@ -8306,6 +8678,7 @@ function fetchRigSections() {
 function fetchRigIo() {
     return fetchRigSections().then((r) => (r ? r.io : null));
 }
+Studio.fetchRigIoParsed = fetchRigIo; // classic ConsoleView: does the rig list Digital IO 3/4?
 // Rig `peripherals:` for the Qwiic glue (classic ConsoleView) → {list, warnings}.
 Studio.fetchRigPeripherals = async function () {
     const r = await fetchRigSections();
@@ -8439,6 +8812,10 @@ Studio.applyRigIo = async function (opts) {
             clog('rig io: Digital IO ' + ch + ' role "' + r + '" not applied — controller lacks io_ext (0xC2 bit 5)', 'warn');
         }
     }
+    // Digital IO 3/4 pair (0xCB flags bit 7; the classic ConsoleView owns the controls).
+    if (Studio.dio34 && Studio.dio34.applyRig) {
+        try { await Studio.dio34.applyRig(io, applied); } catch (e) { clog('rig io: Digital IO 3/4 failed: ' + (e.message || e), 'err'); }
+    }
     const aoRole = roleOf('cIoRoleAo', io.ao.role);
     if (ext && aoRole === 'frame_number') {
         try {
@@ -8544,6 +8921,7 @@ Studio.readControllerSnapshot = async function () {
         spi_mhz: Wire.decodeSpiClock(await ctlSend(Wire.encodeGetSpiClock())),
         ao_mv: Wire.decodeAoVoltage(await ctlSend(Wire.encodeGetAoVoltage())),
         dio_roles: hasIoExt() ? Wire.decodeDioRole(await ctlSend(Wire.encodeGetDioRole())) : null,
+        dio34: Studio.dio34 && Studio.dio34.hasFirmware ? Wire.decodeDio34(await ctlSend(Wire.encodeGetDio34())) : null, // gate = the build read on THIS connection
         panel_firmware: Wire.decodeFirmwareInfo(await ctlSend(Wire.encodeGetFirmwareInfo())),
         controller_firmware: Studio.firmware || null,
         controller_id: Studio.controllerId || null,
@@ -10720,6 +11098,8 @@ Studio.initTelemetry = async function () {
                 // Per-trial stimulus quality (js/trial-quality.js): fed BEFORE the sink
                 // decides, in ring order; the module dedups re-delivered records by seq.
                 if (Studio.trialQuality) Studio.trialQuality.feed(block.records);
+                // Digital IO 3/4 edges → the Console readout (dedups re-delivered records by seq).
+                if (Studio.dio34 && Studio.dio34.onBlock) { try { Studio.dio34.onBlock(block); } catch (_) { /* readout only */ } }
                 // Return the bridge's acceptance: false ⇒ the drainer withholds its ack
                 // and the controller keeps the records (bridge down / logging off).
                 const b = Studio.session.bridge;
@@ -10737,11 +11117,15 @@ Studio.initTelemetry = async function () {
         }
         const poller = AT.createPoller({
             drainer,
+            // Worker-backed timer (the runner's): a page setInterval is clamped to 1 s
+            // while the Studio window is hidden or covered, which would make every
+            // controller event (and Digital IO edge) up to a second late.
+            timer: window.ArenaRunnerG6 && window.ArenaRunnerG6.sleepTimer ? window.ArenaRunnerG6.sleepTimer() : null,
             canPoll: () => {
                 if (!Studio.session.connected) return { ok: false, reason: 'disconnected' };
                 if (Studio._activePostmortem) return { ok: false, reason: 'post-mortem owns the link' };
                 // No sink ⇒ don't poll: rows would be refused (ack withheld) and the same
-                // block re-read every 100 ms. The ring keeps the last ~6 s on the
+                // block re-read every poll. The ring keeps the last ~6 s on the
                 // controller; when logging starts the drain resumes with that backlog.
                 const b = Studio.session.bridge;
                 if (!(b && b.connected && b.logging)) return { ok: false, reason: 'bridge not logging' };
@@ -10754,10 +11138,11 @@ Studio.initTelemetry = async function () {
                     // Coverage gap: a trial classified while the drain was paused is 'unknown', never 'pass'.
                     if (Studio.trialQuality && Studio.activeRunLog) Studio.trialQuality.noteCoverage('poller_paused', r);
                 }
+                if (Studio.dio34 && Studio.dio34.render) Studio.dio34.render(); // "edges are / are not reaching a log"
             }
         });
         Studio.telemetry = { drainer, poller, startedMs: Date.now(), lastReport: null };
-        poller.start(100);
+        poller.start(Studio.telemetryPollMs());
         // A quiet stats line once a minute (only when something changed).
         setInterval(() => {
             const st = drainer.stats;
@@ -10771,9 +11156,9 @@ Studio.initTelemetry = async function () {
         }, 60000);
     } else {
         Studio.telemetry.drainer.rearm(); // NO_ACK first: learn the ring incarnation before freeing anything
-        Studio.telemetry.poller.start(100);
+        Studio.telemetry.poller.start(Studio.telemetryPollMs());
     }
-    Studio.rawLog('telemetry ring: on (10 Hz drain, rows cc/cf/cs → run log)', 'info');
+    Studio.rawLog('telemetry ring: on (collected every ' + Studio.telemetryPollMs() + ' ms, ' + Studio.telemetry.poller.timerKind + ' timer; rows cc/cf/cs → run log)', 'info');
     return true;
 };
 
@@ -11223,7 +11608,7 @@ Studio.handleControllerFault = async function (summary) {
         Studio._pendingCommit = null;
         if (commit) { try { await commit(); } catch (e) { Studio.rawLog('deferred run-log commit failed: ' + (e && e.message ? e.message : e), 'err'); } }
         // Resume the ring drain only on a live, identified link (recovered controller).
-        if (Studio.telemetry && Studio.telemetryAvailable && Studio.session.connected && Studio.telemetryEnabled()) Studio.telemetry.poller.start(100);
+        if (Studio.telemetry && Studio.telemetryAvailable && Studio.session.connected && Studio.telemetryEnabled()) Studio.telemetry.poller.start(Studio.telemetryPollMs());
     }
 };
 
@@ -18522,6 +18907,13 @@ initFromUrl();
     '#runVarsReason': 'Optional: why you changed it. Saved with the change in the run log.',
     '#uiTheme': 'How the Studio looks on this computer — Dark, Light, High contrast, Night (dim red, for darkened rigs; cuts most green and blue light) or Color-blind safe. It never changes what the Studio does.',
     '#fmLogLevel': 'How much detail recorded runs keep. Leave it on the default unless an instructor asks otherwise.',
+    '#fmPollMs': 'How often the Studio collects the controller’s event records while a log is being written. Shorter means events (such as Digital IO edges) show up sooner; the recorded times are the controller’s own and do not change.',
+    '#cDio34In': 'Use Digital IO 3 and 4 as inputs. The two connectors always switch together.',
+    '#cDio34Out': 'Use Digital IO 3 and 4 as outputs. The two connectors always switch together; unplug anything that drives them first.',
+    '#cDio34Edge3': 'Log every rising edge, falling edge, or both on Digital IO 3, each with the controller’s timestamp.',
+    '#cDio34Edge4': 'Log every rising edge, falling edge, or both on Digital IO 4, each with the controller’s timestamp.',
+    '#cDio34Edges': 'The latest logged edges, newest last, with the time since the previous edge on the same connector.',
+    '#cDio34Note': 'Says whether the selected edges are being recorded and collected into a log right now.',
     '#scopeAutoY': 'Fit every trace to its own range automatically (on), or use the fixed ± limits (off).',
     '#scopeLabels': 'How many trial names to write on the trace: full shows every name that fits; clean shows only the current trial. Hover the trace for any trial’s name.',
     '#scopeSound': 'Hear the fly: turning sets the pitch, walking speed sets the volume.',

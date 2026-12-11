@@ -248,7 +248,18 @@ checkThrows('frame position 70000 throws', () => Wire.encodeSetFramePosition(700
 checkThrows('non-integer mhz throws', () => Wire.encodeSetSpiClock(20.5));
 checkThrows('ao voltage 6000 mV throws', () => Wire.encodeSetAoVoltage(6000));
 checkThrows('ao voltage -1 mV throws', () => Wire.encodeSetAoVoltage(-1));
-checkThrows('digital out channel 3 throws', () => Wire.encodeSetDigitalOut(3, 1));
+checkBytes(
+    'encodeSetDigitalOut(3,1) — Digital IO 3',
+    Wire.encodeSetDigitalOut(3, 1),
+    '03 aa 03 01'
+);
+checkBytes(
+    'encodeSetDigitalOut(4,0) — Digital IO 4',
+    Wire.encodeSetDigitalOut(4, 0),
+    '03 aa 04 00'
+);
+checkThrows('digital out channel 5 throws', () => Wire.encodeSetDigitalOut(5, 1));
+checkThrows('digital out channel 0 throws', () => Wire.encodeSetDigitalOut(0, 1));
 
 console.log('\n=== firmware domain validation (modes 2/3/4, patternId>=1, SPI 1..30) ===');
 // Firmware only accepts modes 2/3/4 — fail fast instead of emitting a bad frame.
@@ -1170,6 +1181,78 @@ console.log('\n=== Qwiic I2C bridge (0xB0 / 0xB1) — LAB-214 ===');
     check('OPCODES.GET_I2C_SCAN', Wire.OPCODES.GET_I2C_SCAN, 0xb0);
     check('OPCODES.I2C_TRANSFER', Wire.OPCODES.I2C_TRANSFER, 0xb1);
     check('I2C_READ_MAX', Wire.I2C_READ_MAX, 64);
+}
+
+console.log('\n=== Digital IO 3/4 pair: SET_DIO34 0xAE / GET_DIO34 0xAF (fw src/DioPair.h) ===');
+{
+    check('OPCODES.SET_DIO34', Wire.OPCODES.SET_DIO34, 0xae);
+    check('OPCODES.GET_DIO34', Wire.OPCODES.GET_DIO34, 0xaf);
+    checkBytes('encodeGetDio34', Wire.encodeGetDio34(), '01 af');
+    checkBytes('inputs, no logging', Wire.encodeSetDio34('inputs'), '03 ae 00 00');
+    checkBytes('inputs, port 3 both', Wire.encodeSetDio34('inputs', 'both', 'off'), '03 ae 00 03');
+    checkBytes(
+        'inputs, port 3 both + port 4 rising (edges bits 1:0 / 3:2)',
+        Wire.encodeSetDio34('inputs', 'both', 'rising'),
+        '03 ae 00 07'
+    );
+    checkBytes(
+        'inputs, port 4 falling only',
+        Wire.encodeSetDio34(0, 'off', 'falling'),
+        '03 ae 00 08'
+    );
+    checkBytes('numeric edge codes', Wire.encodeSetDio34(0, 1, 2), '03 ae 00 09');
+    checkBytes('outputs', Wire.encodeSetDio34('outputs'), '03 ae 01 00');
+    checkBytes('outputs (numeric, edges off)', Wire.encodeSetDio34(1, 'off', 0), '03 ae 01 00');
+    check('packDio34Edges(falling, both)', Wire.packDio34Edges('falling', 'both'), 0x0e);
+    checkThrows('outputs with edge logging is refused (firmware refuses it too)', () =>
+        Wire.encodeSetDio34('outputs', 'rising', 'off')
+    );
+    checkThrows('mode 2 throws', () => Wire.encodeSetDio34(2));
+    checkThrows('unknown mode name throws', () => Wire.encodeSetDio34('input'));
+    checkThrows('unknown edge name throws', () => Wire.encodeSetDio34('inputs', 'change'));
+    checkThrows('edge code 4 throws (bits 7:4 are reserved)', () => Wire.encodeSetDio34(0, 4, 0));
+    check('edge vocabulary', Wire.DIO34_EDGE_NAMES.join(','), 'off,rising,falling,both');
+
+    // GET_DIO34 reply: flags · mode · edges · level3 · level4 · overflow_episodes u16 LE
+    const reply = (payload) => Uint8Array.from([payload.length + 2, 0x00, 0xaf].concat(payload));
+    const a = Wire.decodeDio34(reply([0x03, 0, 0x07, 1, 0, 0x34, 0x12]));
+    check(
+        'decode: inputs, recording, port 3 both / port 4 rising',
+        [a.present, a.recording, a.mode, a.edge3, a.edge4, a.level3, a.level4].join(','),
+        'true,true,inputs,both,rising,1,0'
+    );
+    check('decode: overflow episodes u16 LE', a.overflowEpisodes, 0x1234);
+    check('decode: reserved trigger bits are 0', a.reservedEdgeBits, 0);
+    const b = Wire.decodeDio34(reply([0x01, 1, 0x00, 0, 1, 0, 0]));
+    check(
+        'decode: outputs, edges not recorded (telemetry events off)',
+        [b.present, b.recording, b.mode, b.edge3, b.edge4, b.level3, b.level4].join(','),
+        'true,false,outputs,off,off,0,1'
+    );
+    const c = Wire.decodeDio34(reply([0x00, 0, 0, 0, 0, 0, 0]));
+    check('decode: a board build without the ports → present false', c.present, false);
+    check('decode: short reply → null', Wire.decodeDio34(reply([1, 0, 0, 0, 0, 0])), null);
+    check(
+        'decode: error status → null',
+        Wire.decodeDio34(Uint8Array.from([9, 0x01, 0xaf, 1, 0, 0, 0, 0, 0, 0])),
+        null
+    );
+    check('DIO34_PAYLOAD_BYTES', Wire.DIO34_PAYLOAD_BYTES, 7);
+
+    // Capability: GET_FIRMWARE_VERSION flags bit 7 is the ONLY gate for 0xAE / 0xAF.
+    const pad = (s, n) => (s + ' '.repeat(n)).slice(0, n);
+    const bytes = (s) => Array.from(s).map((ch) => ch.charCodeAt(0));
+    const fv = (flags) => {
+        const p = [1, 3, 10, flags].concat(
+            bytes(pad('b5a5fb8', 8)),
+            bytes('2026-12-11'),
+            bytes(pad('feat/dio34-edge-events', 24))
+        );
+        return Wire.decodeFirmwareVersion(Uint8Array.from([p.length + 2, 0x00, 0xcb].concat(p)));
+    };
+    check('0xCB flags bit 7 set → dio34', fv(0xfc).dio34, true);
+    check('0xCB flags 0x7c (every older bit) → no dio34', fv(0x7c).dio34, false);
+    check('bit 7 does not disturb the other flags', fv(0x80).telemetry, false);
 }
 
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);

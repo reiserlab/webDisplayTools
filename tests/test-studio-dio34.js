@@ -1,0 +1,437 @@
+#!/usr/bin/env node
+/**
+ * Tests for js/studio-dio34.js — the pure helpers behind the Arena Studio's
+ * "Digital IO 3/4" controls: when to show them, what the rig asks for, whether
+ * edges are reaching a log, and the recent-edges readout. Also checks that the
+ * Studio page wires the gate, the setting and the replay freeze. No hardware.
+ */
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const D = require('../js/studio-dio34.js');
+const T = require('../js/arena-telemetry.js');
+const Wire = require('../js/arena-wire-g6.js');
+const Registry = require('../js/plugin-registry.js');
+
+let totalChecks = 0;
+let failures = 0;
+function check(name, got, expected) {
+    totalChecks++;
+    const ok = JSON.stringify(got) === JSON.stringify(expected);
+    console.log(
+        `  ${ok ? 'PASS' : 'FAIL'}  ${name}: got ${JSON.stringify(got)}, expected ${JSON.stringify(expected)}`
+    );
+    if (!ok) failures++;
+}
+function checkBool(name, ok, info) {
+    totalChecks++;
+    console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${info ? ' — ' + info : ''}`);
+    if (!ok) failures++;
+}
+
+const rigWith = (dio) => Registry.parseRigIo({ io: { dio } });
+const rigInputs = rigWith([
+    { port: 3, role: 'in', edges: 'rising' },
+    { port: 4, role: 'in', edges: 'both' }
+]);
+const status = (o) =>
+    Object.assign(
+        {
+            present: true,
+            recording: true,
+            mode: 'inputs',
+            edge3: 'off',
+            edge4: 'off',
+            level3: 0,
+            level4: 0,
+            overflowEpisodes: 0
+        },
+        o
+    );
+
+console.log('=== availability: firmware bit, board build, rig declaration ===');
+{
+    const fv = { dio34: true };
+    check(
+        'no firmware record → hidden',
+        D.availability({ firmwareVersion: null, status: status(), rigIo: rigInputs }).state,
+        'hidden'
+    );
+    check(
+        'firmware without 0xCB bit 7 → hidden (never probe)',
+        D.availability({ firmwareVersion: { dio34: false }, status: status(), rigIo: rigInputs }),
+        { state: 'hidden', reason: 'firmware' }
+    );
+    check(
+        'no GET_DIO34 reply → hidden',
+        D.availability({ firmwareVersion: fv, status: null, rigIo: rigInputs }).state,
+        'hidden'
+    );
+    check(
+        'a board build without the ports (present = 0) → hidden',
+        D.availability({
+            firmwareVersion: fv,
+            status: status({ present: false }),
+            rigIo: rigInputs
+        }),
+        { state: 'hidden', reason: 'board' }
+    );
+    check(
+        'the rig does not list ports 3/4 (a v1 arena_10-10 board) → undeclared',
+        D.availability({
+            firmwareVersion: fv,
+            status: status(),
+            rigIo: rigWith([{ port: 1, role: 'off' }])
+        }),
+        { state: 'undeclared', reason: 'rig' }
+    );
+    check(
+        'no rig readable → undeclared',
+        D.availability({ firmwareVersion: fv, status: status(), rigIo: null }).state,
+        'undeclared'
+    );
+    check(
+        'listed with role off still counts as "the BNCs exist"',
+        D.availability({
+            firmwareVersion: fv,
+            status: status(),
+            rigIo: rigWith([{ port: 3, role: 'off' }])
+        }).state,
+        'ready'
+    );
+    check(
+        'firmware + board + rig → ready',
+        D.availability({ firmwareVersion: fv, status: status(), rigIo: rigInputs }).state,
+        'ready'
+    );
+}
+
+console.log('\n=== planFromRig: what to send at connect ===');
+{
+    check('rig without the ports → nothing', D.planFromRig(rigWith([])), null);
+    check(
+        "both off → nothing (don't touch)",
+        D.planFromRig(rigWith([{ port: 3, role: 'off' }])),
+        null
+    );
+    check('inputs with per-port edges', D.planFromRig(rigInputs), {
+        mode: 'inputs',
+        edge3: 'rising',
+        edge4: 'both',
+        default3: 0,
+        default4: 0
+    });
+    const plan = D.planFromRig(rigInputs);
+    check(
+        'the plan encodes to the wire bytes',
+        Array.from(Wire.encodeSetDio34(plan.mode, plan.edge3, plan.edge4)),
+        [3, 0xae, 0, 0x0d]
+    );
+    check(
+        'outputs need BOTH ports named (output mode drives both connectors)',
+        D.planFromRig(
+            rigWith([
+                { port: 3, role: 'out_programmable' },
+                { port: 4, role: 'out_programmable', default: 1 }
+            ])
+        ),
+        { mode: 'outputs', edge3: 'off', edge4: 'off', default3: 0, default4: 1 }
+    );
+    check(
+        'one port as output, the other unlisted → nothing',
+        D.planFromRig(rigWith([{ port: 4, role: 'out_programmable', default: 1 }])),
+        null
+    );
+    check(
+        'a misspelled role never turns the pair into outputs',
+        D.planFromRig(
+            rigWith([
+                { port: 3, role: 'inn' },
+                { port: 4, role: 'out_programmable' }
+            ])
+        ),
+        null
+    );
+    check(
+        'a conflicting declaration → nothing',
+        D.planFromRig(
+            rigWith([
+                { port: 3, role: 'in' },
+                { port: 4, role: 'out_programmable' }
+            ])
+        ),
+        null
+    );
+}
+
+console.log('\n=== recordingState: say clearly when edges are not recorded ===');
+{
+    check('no status → nothing to say', D.recordingState({ status: null }).level, 'off');
+    check(
+        'logging off on both ports',
+        D.recordingState({ status: status(), draining: true }).level,
+        'off'
+    );
+    check(
+        'outputs → off',
+        D.recordingState({ status: status({ mode: 'outputs' }), draining: true }).level,
+        'off'
+    );
+    const notRec = D.recordingState({
+        status: status({ edge3: 'both', recording: false }),
+        draining: true
+    });
+    check('GET_DIO34 flags bit 1 clear → warn', notRec.level, 'warn');
+    checkBool(
+        '…and it says NOT being recorded',
+        /NOT being recorded/.test(notRec.text),
+        notRec.text
+    );
+    const notDrained = D.recordingState({
+        status: status({ edge4: 'rising' }),
+        draining: false,
+        drainReason: 'bridge not logging'
+    });
+    check('recorded on the controller but not collected → warn', notDrained.level, 'warn');
+    checkBool(
+        '…naming the reason',
+        /NOT reaching a log/.test(notDrained.text) && /bridge not logging/.test(notDrained.text),
+        notDrained.text
+    );
+    const ok = D.recordingState({
+        status: status({ edge3: 'rising' }),
+        draining: true,
+        pollMs: 50
+    });
+    check('recorded and collected → ok', ok.level, 'ok');
+    checkBool('…with the interval', /every 50 ms/.test(ok.text), ok.text);
+}
+
+console.log('\n=== edge log: counts, intervals, lag, re-delivery ===');
+{
+    const log = D.createEdgeLog({ max: 4 });
+    const ev = (seq, tUs, port, level, edgeCount, lagUs) => ({
+        seq,
+        tUs,
+        port,
+        level,
+        edge: level ? 'rising' : 'falling',
+        edgeCount,
+        lagUs
+    });
+    check(
+        'push returns how many were new',
+        log.push([ev(10, 1_000_000, 3, 1, 1, 20_000), ev(11, 1_000_500, 3, 0, 2, 19_500)]),
+        2
+    );
+    check('same-port interval (pulse width)', log.recent()[1].dtUs, 500);
+    check('first edge on a port has no interval', log.recent()[0].dtUs, undefined);
+    check('re-delivered records are dropped by seq', log.push([ev(10, 1_000_000, 3, 1, 1, 1)]), 0);
+    {
+        // A controller reset restarts seq and the edge counts: nothing may be dropped or
+        // counted as lost across it.
+        const lg = D.createEdgeLog();
+        const b = (boot, e) => Object.assign(e, { boot });
+        lg.push([b(4, ev(900, 5_000_000, 3, 1, 40, 100))]);
+        check(
+            'first record after a reboot is kept',
+            lg.push([b(5, ev(2, 1_000, 3, 1, 1, 100))]),
+            1
+        );
+        check('a reboot is not counted as lost edges', lg.stats.lost[3], 0);
+        check('no interval across a reboot', lg.recent()[1].dtUs, undefined);
+        check('dedup still works after the reboot', lg.push([b(5, ev(2, 1_000, 3, 1, 1, 100))]), 0);
+    }
+    log.push([
+        ev(12, 1_010_000, 4, 1, 7, 10_000),
+        { seq: 13, tUs: 1_020_000, overflow: true, overflowEpisodes: 1, lagUs: 5_000 },
+        ev(14, 1_100_000, 3, 1, 6, 2_000) // count jumped 2 → 6: three records never reached us
+    ]);
+    check('per-port counts', [log.stats.counts[3], log.stats.counts[4]], [3, 1]);
+    check(
+        'overflow marker counted, episode kept',
+        [log.stats.overflowMarkers, log.stats.overflowEpisodes],
+        [1, 1]
+    );
+    check('a jump in the accepted-edge count = records not collected', log.stats.lost[3], 3);
+    check(
+        'recent() keeps the newest `max`, oldest first',
+        log.recent().map((e) => e.seq),
+        [11, 12, 13, 14]
+    );
+    const lag = log.lagStats();
+    check('lag stats over all edges (ms)', [lag.n, lag.medianMs, lag.maxMs], [5, 10, 20]);
+    const wrap = D.createEdgeLog();
+    wrap.push([ev(1, 0xffffff00, 3, 1, 0xffff, 0), ev(2, 0x00000100, 3, 0, 0, 0)]);
+    check('interval across the u32 clock wrap', wrap.recent()[1].dtUs, 0x200);
+    check('edge count wraps at 65536 without a false loss', wrap.stats.lost[3], 0);
+    log.reset();
+    check(
+        'reset clears everything',
+        [log.recent().length, log.stats.total, log.lagStats().n],
+        [0, 0, 0]
+    );
+    check('…and accepts an old seq again (new connection)', log.push([ev(1, 5, 3, 1, 1, 0)]), 1);
+}
+
+console.log('\n=== telemetry block → edge log (the Studio path) ===');
+{
+    const u16 = (v) => [v & 0xff, (v >> 8) & 0xff];
+    const u32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+    const stateRec = (seq, t, kind, code, arg) => {
+        const body = [3].concat(u32(seq), u32(t), [kind, code], u16(arg));
+        return [body.length + 1].concat(body);
+    };
+    const recs = [
+        stateRec(1, 2_000_000, 15, 0x83, 1),
+        stateRec(2, 2_010_000, 15, 0x03, 2),
+        stateRec(3, 2_010_100, 7, 0, 4) // sd_open: not an edge
+    ];
+    const payload = [].concat(
+        u32(2_060_000),
+        u32(1),
+        u16(recs.length),
+        u32(0),
+        [0],
+        [1],
+        u16(0),
+        ...recs
+    );
+    const block = T.parseBlock(
+        Uint8Array.from([payload.length + 2, 0, 0xa9].concat(payload)),
+        Wire
+    );
+    const log = D.createEdgeLog();
+    log.push(T.dioEdges(block));
+    check('two edges reach the log', log.stats.counts[3], 2);
+    check('10 ms pulse', log.recent()[1].dtUs, 10_000);
+    check(
+        'readout line',
+        D.formatEdge(log.recent()[1]),
+        'IO 3 ↓ falling  t 2.010000 s  +10.000 ms'
+    );
+    check(
+        'stats line',
+        D.formatStats(log, status({ overflowEpisodes: 0 })),
+        'IO 3: 2 edges · IO 4: 0 edges · overflows 0 · delivery lag 55.0 ms median, 60.0 ms max'
+    );
+    check(
+        'overflow marker line',
+        D.formatEdge({ overflow: true, overflowEpisodes: 3 }),
+        '!! overflow: logging paused on both ports, edges lost (episode 3)'
+    );
+    check('fmtInterval', [5, 1500, 250_000, 2_500_000].map(D.fmtInterval), [
+        '5 µs',
+        '1.500 ms',
+        '250.0 ms',
+        '2.500 s'
+    ]);
+}
+
+console.log('\n=== run-log event ===');
+{
+    check(
+        'configEvent',
+        D.configEvent(status({ edge3: 'both', level4: 1, overflowEpisodes: 2 }), 'rig'),
+        {
+            event: 'dio34_config',
+            source: 'rig',
+            mode: 'inputs',
+            edges_3: 'both',
+            edges_4: 'off',
+            level_3: 0,
+            level_4: 1,
+            recording: true,
+            overflow_episodes: 2
+        }
+    );
+    check('configEvent(null) → null', D.configEvent(null), null);
+}
+
+console.log('\n=== Studio page wiring ===');
+{
+    const html = fs.readFileSync(path.join(__dirname, '..', 'arena_studio.html'), 'utf8');
+    const replay = fs.readFileSync(path.join(__dirname, '..', 'js', 'studio-replay.js'), 'utf8');
+    const presets = Array.from(html.matchAll(/<select id="fmPollMs"[\s\S]*?<\/select>/g))[0][0];
+    check(
+        'the Controller events setting offers exactly the presets',
+        Array.from(presets.matchAll(/<option value="(\d+)"/g)).map((m) => Number(m[1])),
+        T.POLL_PRESETS_MS
+    );
+    checkBool('the setting is stored per browser', html.includes("'studio_telemetry_poll_ms'"));
+    checkBool(
+        'no poller start is hard-coded to 100 ms any more',
+        !/poller\.start\(100\)/.test(html)
+    );
+    checkBool(
+        'the telemetry poller gets the Worker-backed timer',
+        /timer: window\.ArenaRunnerG6 && window\.ArenaRunnerG6\.sleepTimer/.test(html)
+    );
+    checkBool('replay freezes the new logging row', replay.includes("'#fmPollRow'"));
+    checkBool(
+        'the helper module is loaded as a classic script',
+        /<script src="js\/studio-dio34\.js"><\/script>/.test(html)
+    );
+    checkBool(
+        'every GET_DIO34 send sits behind the firmware gate',
+        (() => {
+            // d34Read is the only quiet reader; its callers check d34HasFw()/availability first.
+            const reads = html.match(/Wire\.encodeGetDio34\(\)/g) || [];
+            return (
+                reads.length === 2 &&
+                /function d34HasFw\(\)[\s\S]{0,200}fv\.dio34/.test(html) &&
+                /dio34: Studio\.dio34 && Studio\.dio34\.hasFirmware \? Wire\.decodeDio34/.test(
+                    html
+                ) &&
+                /get hasFirmware\(\) \{\s*return d34HasFw\(\);/.test(html)
+            );
+        })()
+    );
+    checkBool(
+        'the gate needs a firmware read from THIS connection',
+        /d34\.fwFresh && fv && fv\.dio34/.test(html)
+    );
+    checkBool(
+        'controls and hint start hidden',
+        /<div id="cDio34" hidden>/.test(html) && /id="cDio34Hint" hidden/.test(html)
+    );
+    for (const id of [
+        'cDio34In',
+        'cDio34Out',
+        'cDio34Edge3',
+        'cDio34Edge4',
+        'cDio34Lvl3',
+        'cDio34Lvl4',
+        'cDio34Edges',
+        'cDio34Stats',
+        'cDio34Note',
+        'cDio34O3High',
+        'cDio34O4High',
+        'fmPollMs'
+    ]) {
+        const m = html.match(new RegExp('<[^>]*id="' + id + '"[^>]*>'));
+        checkBool('#' + id + ' exists and has a tooltip', !!(m && /title="/.test(m[0])));
+    }
+    checkBool(
+        'edges reach the readout from the telemetry drain',
+        /Studio\.dio34\.onBlock\(block\)/.test(html)
+    );
+    checkBool(
+        'the run-start controller snapshot records the pair',
+        /dio34: Studio\.dio34 && Studio\.dio34\.hasFirmware/.test(html)
+    );
+    checkBool(
+        'one confirm guards every switch to outputs (Console and rig file)',
+        (html.match(/confirm\('Make Digital IO 3 and 4 both OUTPUTS\?/g) || []).length === 1 &&
+            (html.match(/d34ConfirmOutputs\(/g) || []).length === 3
+    );
+    checkBool(
+        'the rig path uses the checked configuration path, not raw sends',
+        !/session\.send\(Wire\.encodeSetDio34/.test(html) &&
+            /await d34Configure\(plan\.mode, plan\.edge3, plan\.edge4, 'rig'/.test(html)
+    );
+}
+
+console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
+process.exit(failures > 0 ? 1 : 0);
