@@ -2241,6 +2241,19 @@
   .console-view .ai-bar .fill{position:absolute;top:0;bottom:0;background:var(--accent);opacity:.85}
   .console-view .ai-range{font-size:10px;color:var(--dim);min-width:130px}
   /* Digital IO 3/4 pair (I/O panel): live level dot, recent-edges readout */
+  /* Controller load (GET_HEALTH ver 6): one line in the bench strip */
+  .console-view .cload{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;color:var(--dim);white-space:nowrap}
+  .console-view .cload[hidden]{display:none}
+  @media (max-width:1279px){ .console-view .cload .cload-wide{display:none} } /* narrow windows: the secondary numbers stay in the tooltip */
+  .console-view .cload b{font-weight:600;color:var(--text)}
+  .console-view .cload.warn b{color:var(--warn)}
+  .console-view .cload-bar{display:inline-flex;width:90px;height:8px;border:1px solid var(--border);border-radius:2px;overflow:hidden;background:var(--surface2)}
+  .console-view .cload-bar i{display:block;height:100%;flex:0 0 auto}
+  .console-view .cload-bar i[data-k="input"]{background:var(--beta)}
+  .console-view .cload-bar i[data-k="commands"]{background:var(--replay)}
+  .console-view .cload-bar i[data-k="display"]{background:var(--accent)}
+  .console-view .cload-bar i[data-k="background"]{background:var(--dim)}
+  .console-view .cload-bar i[data-k="output"]{background:var(--warn)}
   .console-view .dio-lvl{display:inline-block;min-width:44px;text-align:center;border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:10.5px;color:var(--dim)}
   .console-view .dio-lvl.hi{border-color:var(--accent);color:var(--accent);font-weight:700}
   .console-view .dio-edges{margin:0;flex:1 1 100%;min-height:2.6em;max-height:11em;overflow:auto;background:var(--surface2);border:1px solid var(--border);border-radius:4px;padding:6px 8px;font-family:var(--mono);font-size:10.5px;color:var(--text);white-space:pre}
@@ -3105,6 +3118,13 @@
       <span class="dim" id="consoleHint">connect to enable</span>
       <span class="dim v6-cap" title="Bench geometry (stream frames, ISP progress map, paste validation, FicTrac) comes from the SESSION rig — the shared, locked selector in ⚙ Settings (#135).">arena ← session rig</span>
       <span class="busy-chip" id="cBusyChip"></span>
+      <span class="cload" id="cLoad" hidden title="Controller load — an estimate of how much of each second the controller's main loop spends working instead of idling. Updated once per second.">
+        <span><span class="cload-wide">controller </span>load</span>
+        <b id="cLoadBusy">—</b>
+        <span class="cload-bar" id="cLoadBar" role="img" aria-label="controller load by section"><i data-k="input"></i><i data-k="commands"></i><i data-k="display"></i><i data-k="background"></i><i data-k="output"></i></span>
+        <span id="cLoadPeak"></span>
+        <span id="cLoadMore" class="cload-wide"></span>
+      </span>
       <span class="spacer"></span>
       <button class="pill" data-cmd="callon" title="Turn every LED on (ALL_ON)">All on</button>
       <button class="pill" data-cmd="calloff" title="Turn every LED off (ALL_OFF)">All off</button>
@@ -3487,6 +3507,7 @@
 <script src="js/studio-panel-inventory.js"></script>
 <script src="js/qwiic-drivers.js"></script>
 <script src="js/studio-qwiic.js"></script>
+<script src="js/studio-load.js"></script> <!-- controller CPU load: live line + per-run summary (pure helpers) -->
 <script src="js/studio-dio34.js"></script> <!-- Digital IO 3/4 pair: availability, edge readout (pure helpers) -->
 <script src="js/studio-stream-geometry.js"></script>
 <script src="js/panel-color.js"></script> <!-- color-bank test figure (PanelColor.bankAt) -->
@@ -3778,6 +3799,7 @@ function studioMarkerCurrent(stored, current) {
             const nm = s.step && s.step.conditionName;
             if (nm) $('runInlineTxt').textContent = '▸ ' + nm;
             if (s.step) highlightSeq(s.step);
+            if (Studio.load) Studio.load.markTrial(s.index, nm); // per-trial controller load
         }
         // forward to the Edit view (timeline "you are here" highlight)
         if (typeof Studio.editRunStatus === 'function') Studio.editRunStatus(s);
@@ -6528,6 +6550,134 @@ function studioMarkerCurrent(stored, current) {
         edgeLog: d34.log
     };
 
+    // ---- Controller load (GET_HEALTH ver 6): live line + run-log samples + run summary ----
+    // Pure logic: js/studio-load.js. The firmware publishes ONE value per completed
+    // ~1 s window, so the Studio reads health once per second (no averaging setting).
+    // Gates: the 0xC2 `health` capability (never send 0xCA blind), then the reply itself
+    // (ver >= 6 and 140 B → decodeHealth().load). Older firmware shows NOTHING, not zeros.
+    // Unlike the Console's other pollers this one keeps reading DURING a run (the run's
+    // load is the point); it uses the link's background lane so it never jumps ahead of
+    // a queued command, and it yields to a post-mortem and to a replay.
+    const LD = window.StudioLoad;
+    const ld = {
+        sample: null,        // latest load sample (permille), null = unknown / not supported
+        freshAt: 0,          // Date.now() of the last NEW window
+        unsupported: false,  // this connection's firmware answered without a load tail
+        notStored: 0,        // rows the run log refused (bridge closing)
+        sampler: LD ? LD.createSampler() : null,
+        run: LD ? LD.createRunRecorder() : null,
+        schemaLogged: null   // the bridge log file the `cl` schema was declared in
+    };
+    function ldRender() {
+        const box = $('cLoad');
+        if (!box || !LD) return;
+        const s = session && session.connected ? ld.sample : null;
+        box.hidden = !s;
+        if (!s) return;
+        const f = LD.formatLive(s, { stale: Date.now() - ld.freshAt > 3000 });
+        $('cLoadBusy').textContent = f.main;
+        $('cLoadPeak').textContent = f.peak;
+        $('cLoadMore').textContent = f.secondary + (f.note ? ' · ' + f.note : '');
+        box.classList.toggle('warn', f.level === 'warn');
+        const segs = LD.barSegments(s);
+        for (const el of $('cLoadBar').children) {
+            const g = segs.find((x) => x.key === el.dataset.k);
+            el.style.width = (g ? g.widthPct : 0) + '%';
+        }
+        const detail = LD.describe(s);
+        $('cLoadBar').title = 'Where the busy time goes — ' + detail;
+        $('cLoadBar').setAttribute('aria-label', 'controller load by section: ' + detail);
+        $('cLoadPeak').title = 'Highest one-second value since the controller started (it can be older than this run)';
+        $('cLoadBusy').title = 'Share of the last second the controller\'s main loop spent working instead of idling (an estimate; waiting for the panels or the SD card counts as busy). ' + f.secondary + '.';
+        $('cLoadMore').title = 'Main-loop passes per second, and the share of time inside interrupts (already counted in busy)';
+    }
+    function ldCanPoll() {
+        if (!LD || !session || !session.connected) return { ok: false, reason: 'not connected' };
+        if (!Array.isArray(Studio.capabilities) || !Studio.capabilities.includes('health')) return { ok: false, reason: 'firmware without health' };
+        if (ld.unsupported) return { ok: false, reason: 'firmware without the load estimate' };
+        if (Studio._activePostmortem) return { ok: false, reason: 'post-mortem owns the link' };
+        if (session.outputInhibited) return { ok: false, reason: 'replay' };
+        const b = Studio.session && Studio.session.bridge;
+        const wanted = session.running || (b && b.connected && b.logging) || (!document.hidden && Studio.mode === 'console');
+        if (!wanted) return { ok: false, reason: 'nobody is looking' };
+        return { ok: true };
+    }
+    function ldOnHealth(h) {
+        // Older firmware (health ver <= 5): no load estimate. Decide it from the VERSION byte only;
+        // a ver-6 reply without its tail is a bad reply (ldRead throws), not "unsupported".
+        if (!h.load) { ld.unsupported = true; ld.sample = null; ldRender(); return; }
+        const s = LD.sampleFromHealth(h);
+        if (!s) return; // ver 6, but no window completed yet
+        const now = Date.now();
+        const a = ld.sampler.accept(s, now);
+        ld.sample = s;
+        if (a.fresh) {
+            ld.freshAt = now;
+            let stored = null; // null = no log open
+            const b = Studio.session && Studio.session.bridge;
+            if (b && b.connected && b.logging && typeof b.logRows === 'function') {
+                // Declare the columns once per log file, then one row per new window.
+                const file = (b.logFile || 'log') + '';
+                if (ld.schemaLogged !== file) {
+                    ld.schemaLogged = file;
+                    // The whole schema: a reader may keep only the last declaration.
+                    b.log({ event: 'stream_schema', streams: Object.assign({}, (window.ArenaTelemetry && window.ArenaTelemetry.STREAM_SCHEMA) || {}, { cl: LD.ROW_SCHEMA }) });
+                }
+                stored = b.logRows([LD.toRow(s, now)]) !== false;
+            } else {
+                ld.schemaLogged = null; // the next log file gets its own declaration
+            }
+            if (ld.run.active) ld.run.add(s, a.missed, now, stored);
+        }
+        ldRender();
+    }
+    async function ldRead() {
+        const h = Wire.decodeHealth(await session.send(Wire.encodeGetHealth(), { timeoutMs: 2000, silent: true, background: true }));
+        if (!h) throw new Error('unreadable health reply');
+        if (h.ver >= 6 && !h.load) throw new Error('health ver ' + h.ver + ' reply without its load tail');
+        return h;
+    }
+    const ldPoller = LD ? LD.createPoller({
+        read: ldRead,
+        canPoll: ldCanPoll,
+        onHealth: ldOnHealth,
+        onState: (state) => { if (state !== 'polling') { ld.freshAt = 0; ldRender(); } }, // paused or failing: say "not updating" at once
+        timer: window.ArenaRunnerG6 && window.ArenaRunnerG6.sleepTimer ? window.ArenaRunnerG6.sleepTimer() : null
+    }) : null;
+    if (ldPoller) ldPoller.start();
+    Studio.load = {
+        get sample() { return ld.sample; },
+        get supported() { return !!ld.sample; },
+        render: ldRender,
+        onDisconnect() {
+            ld.sample = null; ld.unsupported = false; ld.freshAt = 0; ld.schemaLogged = null;
+            if (ld.sampler) ld.sampler.reset();
+            ldRender();
+        },
+        // Run start: the samples of THIS run only (the firmware's own peak is since boot).
+        beginRun() { if (ld.run) ld.run.begin(ld.sample); },
+        // A trial starts (Studio.onRunStatus, phase step-start).
+        markTrial(index, condition) { if (ld.run && ld.run.active) ld.run.mark({ trial: index + 1, condition: condition || null, t: Date.now() }); },
+        // No health read in flight (a post-mortem's quiet period, run finalization). Never rejects.
+        idle() { return ldPoller ? ldPoller.idle() : Promise.resolve(); },
+        // Run end: one last read, then the summary → the log line and the run log.
+        async finishRun() {
+            if (!ld.run || !ld.run.active) return null;
+            // A read in flight belongs to this run: let it land, then take one last sample. Bounded:
+            // this is a diagnostic and must never hold up the run's own finalization.
+            const bounded = (p) => Promise.race([p, new Promise((r) => setTimeout(r, 2500))]);
+            try {
+                if (ldPoller) { await bounded(ldPoller.idle()); if (ldCanPoll().ok) await bounded(ldPoller.tick()); }
+            } catch (_) { /* summary from what we have */ }
+            const sum = ld.run.finish();
+            if (!sum) return null;
+            const b = Studio.session && Studio.session.bridge;
+            if (b && b.connected && b.logging) b.log(Object.assign({ event: 'controller_load_summary' }, sum));
+            Studio.rawLog(LD.formatSummary(sum), 'info');
+            return sum;
+        }
+    };
+
     // ---- Qwiic panel: discover + test the STEMMA QT / Qwiic peripherals (LAB-214) ----
     // ONE window: Scan → device dropdown → one device's readout at a time. Explore
     // only: nothing here is written to run logs (declare devices in the rig YAML for
@@ -8285,6 +8435,7 @@ function studioMarkerCurrent(stored, current) {
             // Forget the controller's capabilities so the NEXT connect re-detects
             // io_ext (avoids stale caps gating the rig-I/O roles for a swapped rig).
             Studio.capabilities = null;
+            if (Studio.load) Studio.load.onDisconnect(); // the load line belongs to one connection
             if (Studio.dio34) Studio.dio34.onDisconnect(); // hides the Digital IO 3/4 controls until the next build read
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
@@ -10869,6 +11020,9 @@ Studio.finalizeTrialQuality = function (runId) {
     }
     if (Studio._tqFinal) return Studio._tqFinal;
     Studio._tqFinal = (async () => {
+        // Controller load of this run (mean / 95th / max, per trial and condition), while the log is
+        // still open. Before the trial-quality guard: it does not need the telemetry ring.
+        try { if (Studio.load) Studio.lastLoadSummary = await Studio.load.finishRun(); } catch (_) { /* best effort */ }
         if (!Studio.trialQuality) return null;
         const tel = Studio.telemetry;
         const bridge = Studio.session.bridge;
@@ -11494,6 +11648,7 @@ async function runSteps(steps, conditionsByName, exp, isExperiment) {
     Studio._linkDropped = false;
     if (Studio.hideRunAlert) Studio.hideRunAlert(); // a new run starts with no stale bridge-lost alert
     if (Studio.trialQuality) Studio.trialQuality.reset(); // per-trial stimulus-quality verdicts start fresh
+    if (Studio.load) Studio.load.beginRun(); // controller-load samples of this run only
     Studio._tqFinal = null; // finalizeTrialQuality() runs once per run (first caller wins, others await it)
     // Bind the verdict to THIS run: a late terminal event from a previous (aborted) run must not finalize
     // this one's trials — bench 2026-09-13: an overlapping start let the old run's finalize close the new
@@ -11581,6 +11736,7 @@ Studio.handleControllerFault = async function (summary) {
     if (Studio.telemetry) {
         Studio.telemetry.poller.stop();
         try { await Studio.telemetry.drainer.idle(); } catch (_) { /* never blocks the lifecycle */ }
+        try { if (Studio.load) await Studio.load.idle(); } catch (_) { /* the 1 Hz health read must not land in the quiet period */ }
     }
     Studio.showBanner('⚠ Controller fault — post-mortem probes running (' + policy + '). Do not unplug.');
     try {
@@ -18912,6 +19068,7 @@ initFromUrl();
     '#cDio34Out': 'Use Digital IO 3 and 4 as outputs. The two connectors always switch together; unplug anything that drives them first.',
     '#cDio34Edge3': 'Log every rising edge, falling edge, or both on Digital IO 3, each with the controller’s timestamp.',
     '#cDio34Edge4': 'Log every rising edge, falling edge, or both on Digital IO 4, each with the controller’s timestamp.',
+    '#cLoad': 'How busy the controller is: an estimate of the share of each second its main loop spends working instead of idling, with the highest value since it started. The bar shows where the time goes (receiving, commands, display, background, replies). Waiting for the panels or for the SD card counts as busy. It is not a frame-timing check: use the stimulus quality result for that. Shown only with controller firmware that reports it.',
     '#cDio34Edges': 'The latest logged edges, newest last, with the time since the previous edge on the same connector.',
     '#cDio34Note': 'Says whether the selected edges are being recorded and collected into a log right now.',
     '#scopeAutoY': 'Fit every trace to its own range automatically (on), or use the fixed ± limits (off).',

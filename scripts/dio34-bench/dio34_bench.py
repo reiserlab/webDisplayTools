@@ -50,6 +50,11 @@ SET_DIO_ROLE = 0xAC
 SET_DIO34 = 0xAE
 GET_DIO34 = 0xAF
 GET_FIRMWARE_VERSION = 0xCB
+GET_CONTROLLER_INFO = 0xC2
+GET_HEALTH = 0xCA
+CAP_HEALTH = 0x80          # GET_CONTROLLER_INFO capability bit 7: never send 0xCA without it
+HEALTH_V6_BYTES = 140      # GET_HEALTH ver 6: CPU load estimate at offsets 114..139 (fw src/Health.h)
+LOAD_SECTIONS = ("input", "commands", "display", "background", "output")
 
 FW_FLAG_TELEMETRY = 0x04
 FW_FLAG_DIO34 = 0x80
@@ -62,10 +67,26 @@ HEADER_BYTES = 18
 REC_STATE = 3
 ST_DIO_EDGE = 15
 EDGE_LEVEL, EDGE_OVERFLOW = 0x80, 0x40
-WINDOW_BUDGET = 32      # DioPair::kWindowBudget
+WINDOW_BUDGET = 10      # DioPair::kWindowBudget: edges accepted per window, BOTH ports together (--window-budget)
 THROTTLE_US = 10_000    # DioPair::kThrottleMs
 POLL_PRESETS_MS = (10, 25, 50, 100, 500)  # js/arena-telemetry.js POLL_PRESETS_MS
 U32 = 1 << 32
+
+
+def cap_per_s() -> float:
+    """Accepted edges per second at the cap (1000 with the firmware defaults)."""
+    return WINDOW_BUDGET * 1e6 / THROTTLE_US
+
+
+def under_cap_hz() -> float:
+    """A square-wave frequency whose BOTH edges stay at 80 % of the cap on one port (400 Hz by default)."""
+    return 0.8 * cap_per_s() / 2
+
+
+def pace_s() -> float:
+    """Gap after each self-generated level change so a burst never trips the cap: one change can
+    log 2 records (ports 3 and 4 on a tee), and the window must hold fewer than the budget."""
+    return 1.5 * 2 * THROTTLE_US / 1e6 / WINDOW_BUDGET
 
 
 def edges_byte(e3: str, e4: str) -> int:
@@ -94,6 +115,16 @@ def parse_block(payload: bytes) -> dict:
         o += ln
     return {"t_now_us": t_now, "first_seq": first_seq, "n": n, "dropped": dropped, "more": bool(more & 1),
             "flags": flags, "boot": boot, "records": recs}
+
+
+def parse_load(payload: bytes) -> dict | None:
+    """GET_HEALTH payload -> the ver 6 load tail, or None for an older / shorter reply."""
+    if len(payload) < HEALTH_V6_BYTES or payload[0] < 6:
+        return None
+    v = struct.unpack_from("<HHH5HIHHH", payload, 114)
+    out = {"busy": v[0], "busy_max": v[1], "isr": v[2], "loops": v[8], "window_ms": v[9], "windows": v[10], "dropped": v[11]}
+    out.update(zip(LOAD_SECTIONS, v[3:8]))
+    return out
 
 
 def dio_events(block: dict) -> list[dict]:
@@ -199,6 +230,14 @@ class Controller:
         if ack != NO_ACK:
             self.poll(ack)  # ack-only request frees the last block
         return events
+
+    def load(self) -> dict | None:
+        """The CPU load estimate of the last completed ~1 s window (GET_HEALTH ver 6), shares in
+        permille; None when this firmware has no health command or no load tail."""
+        info = self.ok(GET_CONTROLLER_INFO)
+        if len(info) < 2 or not info[1] & CAP_HEALTH:
+            return None
+        return parse_load(self.ok(GET_HEALTH))
 
     def trial(self, pattern_id: int, fps: int):
         # mode 2 (open loop) · pattern u16 · frame rate i16 · init pos u16 · gain i16 · duration u16 (0 = until STOP)
@@ -344,14 +383,14 @@ def max_in_window(ts, window_us) -> int:
     return best
 
 
-def pulse(ctl: Controller, n: int, gap_s: float = 0.0):
+def pulse(ctl: Controller, n: int, gap_s: float | None = None):
+    """n pulses on Digital IO 1, paced to stay under the edge-logging cap (see pace_s)."""
+    gap = pace_s() if gap_s is None else gap_s
     for _ in range(n):
         ctl.dout(1, 1)
-        if gap_s:
-            time.sleep(gap_s)
+        time.sleep(gap)
         ctl.dout(1, 0)
-        if gap_s:
-            time.sleep(gap_s)
+        time.sleep(gap)
 
 
 def start_state(ctl: Controller):
@@ -585,7 +624,7 @@ def stage_ad3gen(ctl, rep, a):
             return events + ctl.drain()
 
         # timestamp accuracy
-        for hz in (100.0, 1000.0):
+        for hz in (100.0, under_cap_hz()):  # both edges are logged: stay under the cap
             ev = capture("both", "off", hz, 0, 2.0)
             rising = unwrap([e["t_us"] for e in per_port(ev, 3) if e["level"] == 1])
             falling = unwrap([e["t_us"] for e in per_port(ev, 3) if e["level"] == 0])
@@ -609,14 +648,15 @@ def stage_ad3gen(ctl, rep, a):
         n3, n4 = len(per_port(ev, 3)), len(per_port(ev, 4))
         rep.check("T6d both ports at once (100 Hz and 70 Hz, rising): about 200 and 140 edges, no overflow",
                   abs(n3 - 200) <= 6 and abs(n4 - 140) <= 6 and not any(e.get("overflow") for e in ev), f"{n3} / {n4}")
-        # under the cap: 1.5 kHz both edges = 3000 edges/s (budget 3200/s)
+        # under the cap: both edges at 80 % of the budget
+        under = under_cap_hz()
         before = ctl.get_dio34()["overflow"]
-        ev = capture("both", "off", 1500.0, 0, 1.0)
+        ev = capture("both", "off", under, 0, 1.0)
         n3 = len(per_port(ev, 3))
-        rep.check("T8a 3000 edges/s (under the 3200/s budget): about 3000 edges, no overflow, nothing dropped",
-                  abs(n3 - 3000) <= 60 and not any(e.get("overflow") for e in ev) and ctl.get_dio34()["overflow"] == before and consecutive([e["count"] for e in per_port(ev, 3)]),
+        rep.check(f"T8a {2 * under:.0f} edges/s (under the {cap_per_s():.0f}/s cap): all logged, no overflow, nothing dropped",
+                  abs(n3 - 2 * under) <= 0.03 * 2 * under and not any(e.get("overflow") for e in ev) and ctl.get_dio34()["overflow"] == before and consecutive([e["count"] for e in per_port(ev, 3)]),
                   f"{n3} edges")
-        # over the cap: 5 kHz both edges = 10 000 edges/s
+        # over the cap: 5 kHz both edges = 10 000 edges/s (the firmware accepts cap_per_s() of them)
         t0 = time.monotonic()
         ev = capture("both", "off", 5000.0, 0, 1.0)
         resp_ms = None
@@ -666,7 +706,145 @@ def stage_ad3gen(ctl, rep, a):
             ctl.configure(MODE_INPUTS)
 
 
-STAGES = {"absent": stage_absent, "nocable": stage_nocable, "scope": stage_scope, "loopback": stage_loopback, "ad3gen": stage_ad3gen}
+def sample_load(ctl, seconds: float, tick=None, tick_s: float = 0.25) -> list[dict]:
+    """Every NEW load window published during `seconds` (the firmware publishes one per ~1 s).
+    `tick()` is called every `tick_s` meanwhile (the work whose cost is being measured)."""
+    out, last, t_end, t_read = [], None, time.monotonic() + seconds, 0.0
+    while time.monotonic() < t_end:
+        if tick:
+            tick()
+        now = time.monotonic()
+        if now - t_read >= 0.25:
+            t_read = now
+            s = ctl.load()
+            if s and s["windows"] and s["windows"] != last:
+                if last is not None:  # the first read is a window that started before this measurement
+                    out.append(s)
+                last = s["windows"]
+        time.sleep(tick_s if tick else 0.05)
+    return out
+
+
+def load_line(samples: list[dict]) -> str:
+    if not samples:
+        return "no window completed"
+    mean = lambda k: sum(s[k] for s in samples) / len(samples) / 10
+    return (f"busy mean {mean('busy'):.1f} % max {max(s['busy'] for s in samples) / 10:.1f} % · "
+            + " · ".join(f"{k} {mean(k):.1f} %" for k in LOAD_SECTIONS)
+            + f" · interrupts {mean('isr'):.1f} % · loops/s min {min(s['loops'] for s in samples)} · {len(samples)} windows")
+
+
+def load_data(samples: list[dict]) -> dict:
+    if not samples:
+        return {}
+    mean = lambda k: round(sum(s[k] for s in samples) / len(samples) / 10, 2)
+    return {"busy_mean_pct": mean("busy"), "busy_max_pct": max(s["busy"] for s in samples) / 10, "display_mean_pct": mean("display"),
+            "commands_mean_pct": mean("commands"), "background_mean_pct": mean("background"), "isr_mean_pct": mean("isr"),
+            "loops_min": min(s["loops"] for s in samples), "windows": len(samples)}
+
+
+def stage_load(ctl, rep, a):
+    """Controller CPU load ESTIMATE (firmware feat/cpu-load-monitor). Nothing connected to the BNCs."""
+    first = ctl.load()
+    if first is None:
+        rep.skip("L0 load estimate", "this firmware has no GET_HEALTH ver 6 load tail; nothing sent beyond GET_HEALTH")
+        return
+    ctl.stop()
+    time.sleep(1.2)
+    idle = sample_load(ctl, 4.0)
+    rep.note("L1 idle (display stopped)", load_line(idle), **load_data(idle))
+    rep.check("L1a at least two windows completed in 4 s", len(idle) >= 2, f"{len(idle)}")
+    if not idle:
+        return
+    rep.check("L1b idle windows are about 1 s long", all(900 <= s["window_ms"] <= 1200 for s in idle), str([s["window_ms"] for s in idle]))
+    rep.check("L1c the five sections add up to busy (within 0.5 %)", all(abs(sum(s[k] for k in LOAD_SECTIONS) - s["busy"]) <= 5 for s in idle))
+    rep.check("L1d idle controller is under 30 % busy", max(s["busy"] for s in idle) < 300, f"max {max(s['busy'] for s in idle) / 10:.1f} %")
+    rep.check("L1e the idle loop spins freely (over 1000 passes/s)", min(s["loops"] for s in idle) > 1000, f"{min(s['loops'] for s in idle)}")
+    rep.check("L1f the since-boot peak is at least the current value", all(s["busy_max"] >= s["busy"] for s in idle))
+    idle_disp = sum(s["display"] for s in idle) / len(idle)
+    idle_loops = sum(s["loops"] for s in idle) / len(idle)
+
+    if a.pattern_id:
+        try:
+            ctl.trial(a.pattern_id, a.fps)
+            time.sleep(1.2)
+            run = sample_load(ctl, 6.0)
+        finally:
+            ctl.stop()  # the trial has no duration: never leave it running
+        rep.note(f"L2 pattern {a.pattern_id} at {a.fps} fps", load_line(run), **load_data(run))
+        rep.check("L2a a running pattern raises the display share", bool(run) and sum(s["display"] for s in run) / len(run) > idle_disp,
+                  f"{sum(s['display'] for s in run) / max(1, len(run)) / 10:.1f} % vs idle {idle_disp / 10:.1f} %")
+        rep.check("L2b and slows the loop", bool(run) and min(s["loops"] for s in run) < idle_loops)
+        rep.check("L2c no window was dropped", bool(run) and run[-1]["dropped"] == idle[-1]["dropped"])
+        time.sleep(1.2)
+        back = sample_load(ctl, 3.0)
+        rep.check("L2d load returns to the idle value after STOP (within 5 points)",
+                  bool(back) and abs(back[-1]["busy"] - idle[-1]["busy"]) <= 50, f"{back[-1]['busy'] / 10:.1f} %" if back else "no window")
+    else:
+        rep.skip("L2 running pattern", "no --pattern-id (use --fps 500 for the high-rate case)")
+
+    if ctl.firmware_flags() & FW_FLAG_TELEMETRY:
+        # What does draining the event ring cost? Same health reads in both arms; only the 0xA9 rate differs.
+        ctl.telemetry(True)
+        ctl.drain()
+        arms = {}
+        for ms in (100, 10):
+            state = {"ack": NO_ACK}
+
+            def tick():
+                b = ctl.poll(state["ack"])
+                if b["records"]:
+                    state["ack"] = b["records"][-1]["seq"]
+
+            time.sleep(1.2)
+            arms[ms] = sample_load(ctl, 5.0, tick=tick, tick_s=ms / 1000)
+            rep.note(f"L3 event ring read every {ms} ms (display stopped)", load_line(arms[ms]), **load_data(arms[ms]))
+        if arms[100] and arms[10]:
+            d = (sum(s["busy"] for s in arms[10]) / len(arms[10]) - sum(s["busy"] for s in arms[100]) / len(arms[100])) / 10
+            rep.check("L3a the 10 ms preset costs less than 20 points of load over the 100 ms one", d < 20, f"{d:+.1f} points", delta_points=d)
+    else:
+        rep.skip("L3 event-ring polling cost", "firmware has no telemetry ring")
+
+
+def stage_loadedges(ctl, rep, a):
+    """Load and loop rate with Digital IO 3 edge logging at the rate cap. Needs BOTH firmware
+    features in one build (load estimate + Digital IO 3/4) and the AD3 on Digital IO 3."""
+    if ctl.load() is None:
+        rep.skip("L4 edge logging at the rate cap", "this firmware has no load estimate")
+        return
+    start_state(ctl)  # inputs BEFORE any cable goes on
+    ad3 = AD3()
+    try:
+        if not ad3_checked_connect(ad3, a.yes):
+            rep.check("T0 AD3 generator levels are 0–5 V", False)
+            return
+        if ctl.get_dio34()["mode"] != MODE_INPUTS:
+            raise RuntimeError("the pair is not in input mode — refusing to drive it")
+        ctl.configure(MODE_INPUTS, "both", "off")
+        ctl.drain()
+        time.sleep(1.2)
+        base = sample_load(ctl, 4.0, tick=ctl.drain, tick_s=0.02)
+        rep.note("L4 edge logging on, no signal", load_line(base), **load_data(base))
+        before = ctl.get_dio34()["overflow"]
+        ad3.square(0, 5000.0)  # 10 000 edges/s: the firmware accepts cap_per_s() of them and marks the rest
+        time.sleep(1.2)
+        capped = sample_load(ctl, 5.0, tick=ctl.drain, tick_s=0.02)
+        ad3.gen_off(0)
+        rep.note("L4 edge logging at the rate cap (5 kHz, both edges)", load_line(capped), **load_data(capped))
+        rep.check("L4a the input really was over the cap (overflow episodes counted)", ctl.get_dio34()["overflow"] > before)
+        rep.check("L4b the loop keeps running (over 1000 passes/s)", bool(capped) and min(s["loops"] for s in capped) > 1000,
+                  f"{min(s['loops'] for s in capped) if capped else 0}/s vs {min(s['loops'] for s in base) if base else 0}/s without signal")
+        rep.check("L4c windows stay about 1 s", bool(capped) and all(s["window_ms"] <= 1500 for s in capped), str([s["window_ms"] for s in capped]))
+        time.sleep(1.2)
+        after = sample_load(ctl, 3.0, tick=ctl.drain, tick_s=0.02)
+        rep.check("L4d load returns to the no-signal value (within 5 points)", bool(after) and bool(base) and abs(after[-1]["busy"] - base[-1]["busy"]) <= 50,
+                  f"{after[-1]['busy'] / 10:.1f} % vs {base[-1]['busy'] / 10:.1f} %" if after and base else "no window")
+    finally:
+        ad3.close()
+        ctl.configure(MODE_INPUTS)
+
+
+STAGES = {"load": stage_load, "loadedges": stage_loadedges, "absent": stage_absent, "nocable": stage_nocable, "scope": stage_scope, "loopback": stage_loopback, "ad3gen": stage_ad3gen}
 
 
 def selftest() -> int:
@@ -684,18 +862,46 @@ def selftest() -> int:
         {"seq": 7, "t_us": 5_000_500, "port": 4, "level": 1, "count": 65535, "lag_us": 49_500},
         {"seq": 8, "t_us": 5_010_000, "overflow": True, "episodes": 2, "lag_us": 40_000},
     ]
+    health6 = bytes([6]) + bytes(113) + struct.pack("<HHH5HIHHH", 137, 612, 41, 9, 20, 95, 11, 2, 70123, 1004, 3600, 1)
     checks = [
         ("decoder: three edges and one overflow marker", ev == want),
         ("edges byte packing", edges_byte("both", "rising") == 0x07 and edges_byte("off", "falling") == 0x08),
         ("consecutive counts across the u16 wrap", consecutive([65534, 65535, 0, 1]) and not consecutive([1, 3])),
         ("window count", max_in_window([0, 1, 2, 9_999, 10_000, 10_001], 10_000) == 4),
         ("clock unwrap", unwrap([U32 - 10, 5]) == [U32 - 10, U32 + 5]),
+        ("cap, test rate and pacing follow the window budget", (cap_per_s(), under_cap_hz(), round(pace_s() * 1000, 3)) == (1000.0, 400.0, 3.0)),
+        ("load tail of a GET_HEALTH ver 6 reply", parse_load(health6) == {
+            "busy": 137, "busy_max": 612, "isr": 41, "input": 9, "commands": 20, "display": 95, "background": 11,
+            "output": 2, "loops": 70123, "window_ms": 1004, "windows": 3600, "dropped": 1}),
+        ("ver 5 reply, short reply, and 140 B with ver 5 have no load",
+         parse_load(health6[:114]) is None and parse_load(health6[:139]) is None and parse_load(bytes([5]) + health6[1:]) is None),
+        ("load summary line", "busy mean 13.7 % max 13.7 %" in load_line([parse_load(health6)]) and load_line([]) == "no window completed"),
     ]
     bad = 0
     for name, ok in checks:
         print(f"  {'PASS' if ok else 'FAIL'}  {name}")
         bad += 0 if ok else 1
     return 1 if bad else 0
+
+
+def ad3_checked_connect(ad3, yes: bool) -> bool:
+    """Check the generator is 0-5 V on the scope BEFORE the controller is connected, then ask for the cables."""
+    ask("Do NOT connect the controller yet. Wire AD3 W1 to scope 1+ and W2 to scope 2+ (1- and 2- to AD3 GND). "
+        "The script checks the generator levels first.", yes)
+    ad3.square(0, 1000)
+    ad3.square(1, 1000)
+    time.sleep(0.1)
+    data = ad3.capture(1e5, 8192)
+    ad3.gen_off(0)
+    ad3.gen_off(1)
+    lo, hi = min(min(d) for d in data), max(max(d) for d in data)
+    print(f"  generator levels: min {lo:.2f} V, max {hi:.2f} V")
+    if not (lo >= -0.4 and 4.0 <= hi <= 5.4):
+        print("  Not 0-5 V: do not connect it to the controller.")
+        return False
+    ask("Now connect W1 (with 1+) to Digital IO 3 and W2 (with 2+) to Digital IO 4, BNC center; AD3 GND to the BNC "
+        "shell. A 330 ohm series resistor in each signal lead is recommended.", yes)
+    return True
 
 
 def generator(hz: float, yes: bool) -> int:
@@ -730,7 +936,9 @@ def main() -> int:
     ap.add_argument("--port", help="controller USB serial device, e.g. /dev/cu.usbmodem216096301")
     ap.add_argument("--stage", choices=list(STAGES), action="append", help="stage to run (repeatable)")
     ap.add_argument("--pattern-id", type=int, default=0, help="SD pattern slot (1-based) for the running-pattern checks")
-    ap.add_argument("--fps", type=int, default=100, help="frame rate for the running-pattern checks (default 100)")
+    ap.add_argument("--fps", type=int, default=100, help="frame rate for the running-pattern checks (default 100; use 500 with --stage load)")
+    ap.add_argument("--window-budget", type=int, default=WINDOW_BUDGET,
+                    help=f"firmware DioPair::kWindowBudget, edges accepted per 10 ms on both ports together (default {WINDOW_BUDGET})")
     ap.add_argument("--report", help="write the results as JSON to this file")
     ap.add_argument("--yes", action="store_true", help="do not wait for Enter at the wiring prompts (cables already in place)")
     ap.add_argument("--selftest", action="store_true", help="decoder self-check, no hardware")
@@ -738,6 +946,9 @@ def main() -> int:
     a = ap.parse_args()
     if a.selftest:
         return selftest()
+    if not 2 <= a.window_budget <= 64:
+        ap.error("--window-budget must be 2 to 64")
+    globals()["WINDOW_BUDGET"] = a.window_budget  # every rate and pace below derives from it
     if a.gen:
         if not 0 < a.gen <= 20000:
             ap.error("--gen takes 0 < HZ <= 20000")
@@ -760,6 +971,9 @@ def main() -> int:
                 print("--stage absent must be run alone.", file=sys.stderr)
                 return 2
             stage_absent(ctl, rep, a)
+        elif a.stage == ["load"]:
+            print("\n=== stage load ===")  # needs only GET_HEALTH ver 6, not Digital IO 3/4
+            stage_load(ctl, rep, a)
         elif not flags & FW_FLAG_DIO34:
             print("This firmware does not advertise Digital IO 3/4 (0xCB flags bit 7). Nothing sent. Use --stage absent.", file=sys.stderr)
             return 2
@@ -780,8 +994,11 @@ def main() -> int:
         crashed = f"{type(e).__name__}: {e}"
         rep.check("stage ran to the end", False, crashed)
     finally:
-        if "absent" not in (a.stage or []) and flags & FW_FLAG_DIO34:
-            for cleanup in (ctl.stop, lambda: ctl.set_dio34(MODE_INPUTS, 0)):  # no pattern left running, pair back to inputs
+        if "absent" not in (a.stage or []):
+            cleanups = [ctl.stop]  # no pattern left running, whatever the firmware has
+            if flags & FW_FLAG_DIO34:
+                cleanups.append(lambda: ctl.set_dio34(MODE_INPUTS, 0))  # pair back to inputs
+            for cleanup in cleanups:
                 try:
                     cleanup()
                 except Exception:

@@ -22,6 +22,7 @@ This plan covers the whole feature:
 | Rig `io:` schema for ports 3/4 | `pixi run test -- roundtrip-v3` (suite N12io34) | passes |
 | Rig Python path (`stimulus_core`) | `cd rig && pixi run test-stimulus` | passes |
 | Bench script's own decoder | `pixi run test -- dio34-bench` | passes |
+| Load: GET_HEALTH ver 5 / ver 6 / short reply, summary math, live line, 1 Hz reader | `pixi run test -- studio-load`, `pixi run test -- arena-wire` | passes |
 | Page layout, themes, contrast, replay freeze | `pixi run studio-smoke` | passes |
 | Firmware codec | firmware repo: `pixi run pytest tests/test_telemetry_codec.py` | passes (firmware session) |
 
@@ -45,6 +46,15 @@ installed (`/opt/homebrew/bin/python3.14 -m pip install pyserial`).
 
 **Never run the firmware repo's `pixi run test-serial`: the whole suite formats the SD card.**
 Run single files only.
+
+## The rate cap
+
+The firmware accepts at most **10 edges per 10 ms on both ports together (1000 per second)**:
+`kWindowBudget` and `kThrottleMs` in `src/DioPair.h` (lowered from 32 on 2026-12-11, firmware commit
+8f14286). The script takes the same number as `--window-budget` (default 10) and derives its test rates
+and the pacing of its own pulses from it, so a later change needs only that option. A burst of more
+than 10 edges inside 10 ms writes an overflow marker; the loopback stage paces Digital IO 1 at one
+level change per 3 ms for that reason.
 
 ## Safety rule for the cables
 
@@ -147,14 +157,14 @@ series with each signal lead is recommended.
 | ID | Check | Pass |
 |---|---|---|
 | T0 | Generator levels before connecting | 0 to 5 V (min ≥ −0.4 V, max 4.0 to 5.4 V) |
-| T7a | Timestamp accuracy at 100 Hz and 1 kHz, 2 s each: mean period | within 200 ppm of the generator (two crystals) |
+| T7a | Timestamp accuracy at 100 Hz and 400 Hz (both edges logged, 80 % of the cap), 2 s each: mean period | within 200 ppm of the generator (two crystals) |
 | T7b | Every rising edge against the fitted line | within 50 µs |
 | T7c | High time | reported |
 | T7d | Accepted-edge counts | consecutive |
 | T6d | Both ports at once, 100 Hz and 70 Hz, rising | about 200 and 140 edges in 2 s, no overflow |
-| T8a | 1.5 kHz, both edges = 3000 edges/s (budget 3200/s) | no overflow, counts consecutive |
+| T8a | 400 Hz, both edges = 800 edges/s (cap 1000/s) | about 800 edges, no overflow, counts consecutive |
 | T8b | 5 kHz, both edges = 10 000 edges/s | overflow markers are written |
-| T8c | Accepted edges in any 10 ms window | never more than 32 |
+| T8c | Accepted edges in any 10 ms window | more than 0, never more than 10 |
 | T8d | GET_DIO34 overflow count | equals the last marker's episode number |
 | T8e | Marker episode numbers | increase by one |
 | T8f | Controller after the burst | answers within 100 ms |
@@ -171,7 +181,8 @@ firmware session before changing anything.
 
 - **Crash-history interaction.** Edge records share the 64 KiB ring. After stage A4, read
   GET_HEALTH / the ring `dropped` counter in the Studio and note whether the burst evicted
-  older records (expected: yes, at 10 000 edges/s the cap still writes 3200 records/s).
+  older records. At the cap (1000 records/s) the ring fills in about 4.7 s if nothing drains it; the
+  script drains throughout, so also repeat stage A4 once with the Studio connected but **not** logging.
 - **Edges lost at a reset.** Not tested; documented limit.
 
 ## Part B: Arena Studio (manual, about 20 minutes)
@@ -225,6 +236,68 @@ gzip -dc run.jsonl.gz | grep -c '"cs",[0-9]*,[0-9]*,[0-9]*,15,'
 | C4 | arena_10-10 **v1** board with the new firmware, rig that does **not** list ports 3/4 | Connect | Hint line only; nothing is sent beyond GET_DIO34 |
 | C5 | Same board, rig that lists the ports (wrong on purpose) | Connect, select edges | Controls show, levels read LOW, no edges ever arrive, nothing breaks |
 | C6 | arena_10-10 **v2** board, rig that lists the ports | Repeat A1 and A3 | As on the arena_10-14 |
+
+## Part D: controller load estimate (GET_HEALTH ver 6)
+
+Firmware: branch `feat/cpu-load-monitor` (contract: `src/Health.h`, "CPU load ESTIMATE"). It is
+independent of the Digital IO 3/4 branch; D1 needs only the load firmware, D2 needs **one build with
+both** features. "Busy" is an estimate of loop time above the idle floor, not a frame-timing check, so
+the limits below are first guesses: record the numbers.
+
+### D0. Firmware repo's own tests (no cables)
+
+```bash
+pixi run pytest tests/test_health.py --transport=serial --port /dev/cu.usbmodem216096301 --pat 1
+```
+
+### D1. `--stage load` — nothing connected to the BNCs
+
+```bash
+/opt/homebrew/bin/python3.14 scripts/dio34-bench/dio34_bench.py --port /dev/cu.usbmodem216096301 --stage load --pattern-id 1 --fps 500 --report load.json
+```
+
+| ID | Check | Pass |
+|---|---|---|
+| L1 | Idle value, display stopped, 4 s | reported: busy, five sections, interrupts, loops/s |
+| L1a–f | Windows complete once per second (900 to 1200 ms); sections add up to busy; idle under 30 %; over 1000 loops/s; since-boot peak ≥ current | each holds |
+| L2 | Pattern `--pattern-id` at `--fps` (500 for the high-rate case; repeat at 100 and at the rig's usual rate), 6 s | reported |
+| L2a–d | Display share above idle; loop slower than idle; no window dropped; back to the idle value within 5 points after STOP | each holds |
+| L3 | Cost of reading the event ring: every 100 ms against every 10 ms, display stopped, 5 s each | reported per arm |
+| L3a | The 10 ms preset costs less than 20 points over the 100 ms one | holds |
+
+On a firmware without the load estimate the stage reports SKIP and sends nothing beyond GET_HEALTH
+(and not even that without the health capability bit).
+
+### D2. `--stage loadedges` — AD3 on Digital IO 3 (cabling of stage A4)
+
+```bash
+/opt/homebrew/bin/python3.14 scripts/dio34-bench/dio34_bench.py --port /dev/cu.usbmodem216096301 --stage loadedges --report loadedges.json
+```
+
+| ID | Check | Pass |
+|---|---|---|
+| L4 | Edge logging on Digital IO 3 (both edges), no signal, ring drained every 20 ms | reported (baseline) |
+| L4 | 5 kHz square (10 000 edges/s, over the 1000/s cap) for 5 s | reported: busy, interrupts, loops/s |
+| L4a | The input really was over the cap | overflow count rose |
+| L4b | The loop keeps running | over 1000 passes/s |
+| L4c | Windows stay about 1 s | ≤ 1500 ms |
+| L4d | Load returns to the baseline within 5 points after the signal stops | holds |
+
+The Digital IO edge interrupt is not one of the wrapped interrupts, so its time shows up as busy time
+in whichever section it interrupted, not in the interrupt share.
+
+### D3. Arena Studio (manual)
+
+| ID | Step | Expect |
+|---|---|---|
+| D3a | Connect a controller with the load firmware, Console view | A "load" line in the top strip within 2 s: busy %, a five-part bar, the since-boot peak; in a wide window also loops/s and interrupts %. It changes about once per second |
+| D3b | Hover the bar and the numbers | The tooltip names the five sections with their shares and says it is an estimate |
+| D3c | Play a pattern from the Console at a high frame rate | The display part of the bar grows; STOP brings it back |
+| D3d | ⚙ Settings → Run logging → Controller events: 100 ms, then 10 ms, with Console logging on | The change in busy % matches L3 roughly |
+| D3e | Record a short run with at least two conditions | At run end one log line "controller load (estimate, N windows): busy mean … 95th … max … display … slowest loop rate …"; the run log has `cl` rows about 1 s apart, a `stream_schema` event naming `cl`, and one `controller_load_summary` with `trials[]` and `conditions[]` |
+| D3f | Cover the Studio window during a recorded run | `cl` rows keep arriving once per second |
+| D3g | Connect a controller with older firmware (health ver ≤ 5) | No load line, no zeros; exactly one GET_HEALTH is sent for it per connection; no `cl` rows |
+| D3h | Start a replay (Protocol ▾ → Replay) while connected | The load line stops updating and says "not updating" after 3 s; nothing is sent |
 
 ## Results
 

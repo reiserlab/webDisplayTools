@@ -284,6 +284,23 @@ tr4.feed({"type": "rows", "rows": [
     ["cf", 50000, 9_010_000, 3, 1, 4, 900, 700],
 ]}, 50000)
 check("dio edges: a late edge is not taken for a reboot", len(tr4.cf_times) == 2 and tr4.dio_edges[0][0] == 6_500_000, str(len(tr4.cf_times)))
+# Controller load rows (`cl`) are not on the controller clock: column 2 is a share, not t_us.
+tr5 = SC.StimulusTracker(SC.PatternLibrary([REPO / "protocols"]), SC.ProtocolIndex([tmp]))
+check("load: nothing reported before a row", tr5.health(1)["values"]["controller_busy_pct"] is None)
+tr5.feed({"type": "rows", "rows": [
+    ["cf", 60000, 9_000_000, 1, 0, 4, 900, 700],
+    ["cl", 60000, 137, 41, 9, 20, 95, 11, 2, 70123, 1004, 3600, 1],
+    ["cl", 61000, 612, 40, 9, 20, 570, 11, 2, 31000, 1010, 3601, 1],
+    ["zz", 61000, 5, 6, 7, 8, 9],
+    ["cf", 61000, 9_010_000, 2, 1, 4, 900, 700],
+]}, 61000)
+v5 = tr5.health(61001)["values"]
+check("load: last row in the health values (percent)", (v5["controller_busy_pct"], v5["controller_display_pct"], v5["controller_loops_per_s"]) == (61.2, 57.0, 31000), str(v5))
+check("load: highest busy seen", v5["controller_busy_pct_max"] == 61.2)
+check("load and unknown rows stay off the controller clock", len(tr5.cf_times) == 2 and tr5._unwrap(9_020_000) == 9_020_000, str(len(tr5.cf_times)))
+v5old = tr5.health(61000 + 3_600_000)["values"]
+check("load: a value older than 5 s is not reported as current", v5old["controller_busy_pct"] is None and v5old["controller_load_age_s"] == 3600.0 and v5old["controller_busy_pct_max"] == 61.2, str(v5old))
+check("decode_load_row: short row → None", SC.decode_load_row(["cl", 1, 2, 3]) is None)
 v = tr2.health(30001)["values"]
 check("dio edges: counts in the health values", (v["dio3_edges"], v["dio4_edges"], v["dio_edge_overflows"]) == (2, 1, 1))
 

@@ -965,6 +965,8 @@ const ArenaWireG6 = (function () {
     const HEALTH_PAYLOAD_BYTES_V3 = 97; // fw 86eeb4a: + raw WDOG3_CS at boot and live
     const HEALTH_PAYLOAD_BYTES_V4 = 106; // fw 54b57d0: + measured tick rate, live TOVAL, verify bits
     const HEALTH_PAYLOAD_BYTES_V5 = 114; // fw 4860fef: + WDOG3_CNT around each kick (offset diagnostics)
+    const HEALTH_PAYLOAD_BYTES_V6 = 140; // fw 6be4544: + CPU load estimate (26 B)
+    const HEALTH_LOAD_SECTIONS = ['input', 'commands', 'display', 'background', 'output'];
     function decodeHealth(resp) {
         const r = asResponse(resp);
         if (!r || !r.ok || r.payload.length < HEALTH_PAYLOAD_BYTES) return null;
@@ -1089,6 +1091,29 @@ const ArenaWireG6 = (function () {
             h.wdogCntAfterMin = u16();
             h.wdogCntAfterMax = u16();
             h.wdogCntNow = u16();
+        }
+        // ver 6 tail (fw 6be4544, src/Health.h "CPU load ESTIMATE"): share of the last
+        // completed ~1 s window spent above the loop's idle floor, in permille. Read at
+        // FIXED offsets (older offsets never move). Present only when the reply says
+        // ver >= 6 AND carries the bytes: older firmware gets no `load` at all, never zeros.
+        if (ver >= 6 && m.length >= HEALTH_PAYLOAD_BYTES_V6) {
+            const w = (at) => m[at] | (m[at + 1] << 8);
+            h.load = {
+                busyPermille: w(114), // all sections; 1000 = no time at the idle floor
+                busyPermilleMax: w(116), // highest window since boot
+                isrPermille: w(118), // inside wrapped interrupts (already part of busy)
+                sectionPermille: {
+                    input: w(120),
+                    commands: w(122),
+                    display: w(124), // SD frame reads + panel transfers
+                    background: w(126),
+                    output: w(128)
+                },
+                loopsPerS: (w(130) | (w(132) << 16)) >>> 0,
+                windowMs: w(134), // 1000 when healthy, longer under heavy load
+                windows: w(136), // completed since boot (saturates); 0 = nothing published yet
+                windowsDropped: w(138) // a section ran over 6 s; that window was discarded
+            };
         }
         return h;
     }
@@ -1693,6 +1718,8 @@ const ArenaWireG6 = (function () {
         HEALTH_PAYLOAD_BYTES_V3,
         HEALTH_PAYLOAD_BYTES_V4,
         HEALTH_PAYLOAD_BYTES_V5,
+        HEALTH_PAYLOAD_BYTES_V6,
+        HEALTH_LOAD_SECTIONS,
         HEALTH_BREADCRUMB_OPS,
         HEALTH_ISR_NAMES,
         encodeGetCrashReport,

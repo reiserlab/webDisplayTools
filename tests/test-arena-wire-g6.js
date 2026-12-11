@@ -892,6 +892,67 @@ check('FIRMWARE_VERSION_PAYLOAD_BYTES', Wire.FIRMWARE_VERSION_PAYLOAD_BYTES, 46)
         [h5.wdogCntBeforeMax, h5.wdogCntAfterMin, h5.wdogCntAfterMax, h5.wdogCntNow].join(),
         '16,0,1,7'
     );
+    // ver 6: CPU load estimate (fw src/Health.h). 26 B at fixed offsets 114..139.
+    check('v5 reply has no load (older firmware shows nothing, not zeros)', h5.load, undefined);
+    const tail6 = [].concat(
+        u16b(137), // busy
+        u16b(612), // busy max since boot
+        u16b(41), // isr
+        u16b(9),
+        u16b(20),
+        u16b(95),
+        u16b(11),
+        u16b(2), // input, commands, display, background, output
+        u32(70123), // loops/s (> 16 bit)
+        u16b(1004), // window ms
+        u16b(3600), // windows
+        u16b(1) // dropped
+    );
+    const v6 = v5.concat(tail6);
+    v6[0] = 6;
+    check('v6 payload is 140 B', v6.length, Wire.HEALTH_PAYLOAD_BYTES_V6);
+    const h6 = Wire.decodeHealth(Uint8Array.from([v6.length + 2, 0x00, 0xca].concat(v6)));
+    check(
+        'v6 load fields',
+        JSON.stringify(h6.load),
+        JSON.stringify({
+            busyPermille: 137,
+            busyPermilleMax: 612,
+            isrPermille: 41,
+            sectionPermille: { input: 9, commands: 20, display: 95, background: 11, output: 2 },
+            loopsPerS: 70123,
+            windowMs: 1004,
+            windows: 3600,
+            windowsDropped: 1
+        })
+    );
+    check('v6 keeps the v5 fields where they were', h6.wdogCntNow, 7);
+    check(
+        'section names in wire order',
+        Wire.HEALTH_LOAD_SECTIONS.join(),
+        Object.keys(h6.load.sectionPermille).join()
+    );
+    const short6 = v6.slice(0, 139);
+    check(
+        'ver 6 but one byte short → no load',
+        Wire.decodeHealth(Uint8Array.from([short6.length + 2, 0x00, 0xca].concat(short6))).load,
+        undefined
+    );
+    const long5 = v6.slice();
+    long5[0] = 5;
+    check(
+        '140 B but ver 5 → no load (the version byte is the gate)',
+        Wire.decodeHealth(Uint8Array.from([long5.length + 2, 0x00, 0xca].concat(long5))).load,
+        undefined
+    );
+    const v7 = v6.concat([1, 2, 3, 4]);
+    v7[0] = 7;
+    check(
+        'a later, longer version still decodes the load',
+        Wire.decodeHealth(Uint8Array.from([v7.length + 2, 0x00, 0xca].concat(v7))).load
+            .busyPermille,
+        137
+    );
     const h66 = Wire.decodeHealth(Uint8Array.from([66 + 2, 0x00, 0xca].concat(base)));
     check('66 B payload has no v2 fields', h66.wdogFlags, undefined);
 }

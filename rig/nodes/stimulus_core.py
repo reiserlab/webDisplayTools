@@ -82,6 +82,25 @@ DIO_EDGE_OVERFLOW = 0x40
 U32 = 1 << 32
 
 
+LOAD_STALE_MS = 5000.0
+CL_SECTIONS = ("input", "commands", "display", "background", "output")
+
+
+def decode_load_row(r) -> dict | None:
+    """A `cl` row (js/studio-load.js: the controller's CPU load ESTIMATE, GET_HEALTH ver 6, one row
+    per completed ~1 s window) → percent values. Shares are permille on the wire. "busy" is time
+    above the main loop's idle polling floor; it is not a frame-timing check. None when malformed.
+    ["cl", rx_ms, busy, isr, input, commands, display, background, output, loops_per_s, window_ms,
+     windows, dropped]"""
+    if not isinstance(r, list) or len(r) < 13 or r[0] != "cl" or not all(isinstance(v, (int, float)) for v in r[1:13]):
+        return None
+    out = {"busy_pct": r[2] / 10, "isr_pct": r[3] / 10, "loops_per_s": r[9], "window_ms": r[10],
+           "windows": r[11], "windows_dropped": r[12]}
+    for i, name in enumerate(CL_SECTIONS):
+        out[f"{name}_pct"] = r[4 + i] / 10
+    return out
+
+
 def decode_dio_edge(code, arg) -> dict | None:
     """A `cs` kind-15 row's (code, arg) → {"port", "level", "count"} for an edge, or
     {"overflow": True, "episodes"} for an overflow marker (edges were lost on both ports for at
@@ -238,6 +257,9 @@ class StimulusTracker:
         self.warnings: list[tuple[float, str]] = []
         self.dio_edges: deque = deque(maxlen=512)   # (t_us unwrapped, port, level, count) — Digital IO 3/4 edges
         self.dio_edge_counts: dict[int, int] = {3: 0, 4: 0}
+        self.load: dict | None = None               # last `cl` row (controller CPU load estimate)
+        self.load_rx_ms: float | None = None        # its host receive time; older than LOAD_STALE_MS = not reported
+        self.load_busy_max = 0.0
         self.dio_overflows = 0                      # overflow markers seen (edges lost on both ports)
         self.flagged = 0
         self.trials_judged = 0
@@ -352,6 +374,19 @@ class StimulusTracker:
         self._t_last_raw = t
         return self._t_base + t
 
+    def _load_values(self, now_ms: float) -> dict:
+        """The controller load for the health message; None once the last row is older than
+        LOAD_STALE_MS (rows come once per second while a log is open), never a stale number."""
+        fresh = self.load is not None and self.load_rx_ms is not None and now_ms - self.load_rx_ms <= LOAD_STALE_MS
+        ld = self.load if fresh else None
+        return {
+            "controller_busy_pct": ld["busy_pct"] if ld else None,
+            "controller_display_pct": ld["display_pct"] if ld else None,
+            "controller_loops_per_s": ld["loops_per_s"] if ld else None,
+            "controller_busy_pct_max": self.load_busy_max if self.load else None,
+            "controller_load_age_s": None if self.load_rx_ms is None else round(max(0.0, now_ms - self.load_rx_ms) / 1000.0, 1),
+        }
+
     def _unwrap_late(self, t_us) -> int | None:
         """Unwrapped time of a record whose `t_us` is an EVENT time that can precede the records
         before it (Digital IO 3/4 edges). It is placed in the wrap epoch nearest the cursor and
@@ -376,6 +411,15 @@ class StimulusTracker:
             if not isinstance(r, list) or len(r) < 7 or not isinstance(r[0], str):
                 continue
             tag = r[0]
+            if tag == "cl":
+                load = decode_load_row(r)
+                if load:
+                    self.load = load
+                    self.load_rx_ms = r[1]
+                    self.load_busy_max = max(self.load_busy_max, load["busy_pct"])
+                continue
+            if tag not in ("cc", "cf", "cs"):
+                continue  # another stream: its columns are not (rx, t_us, …), keep it off the clock
             late = tag == "cs" and len(r) > 4 and r[4] == CS_DIO_EDGE
             t = self._unwrap_late(r[2]) if late else self._unwrap(r[2])
             if t is None:
@@ -530,6 +574,7 @@ class StimulusTracker:
             "observed_idx": self.observed_index(), "telemetry_rows": self.rows,
             "telemetry_age_s": None if age_s is None else round(age_s, 2),
             "dio3_edges": self.dio_edge_counts[3], "dio4_edges": self.dio_edge_counts[4], "dio_edge_overflows": self.dio_overflows,
+            **self._load_values(now_ms),
             "other_cmds_refused": self.refused_other, "trials_flagged": self.flagged, "trials_judged": self.trials_judged,
             "clock_offset_ms": None if self.clock_offset_us() is None else round(self.clock_offset_us() / 1000.0, 1),
         }
