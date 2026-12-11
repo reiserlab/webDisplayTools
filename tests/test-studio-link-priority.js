@@ -44,8 +44,10 @@ check(
     /encodeGetPatternInfo\(p\.index\)[^)]*background: true/.test(info)
 );
 check(
-    'caches frames + file size on the entry',
-    /p\.card = \{ frames: info\.frameCount, fileSize: info\.fileSize \}/.test(info)
+    'caches frames + file size (+ panel rows and cols) on the entry',
+    /p\.card = \{ frames: info\.frameCount, fileSize: info\.fileSize, rows: info\.rows, cols: info\.cols \}/.test(
+        info
+    )
 );
 check(
     'keeps preview.frames, the closed-loop modulus',

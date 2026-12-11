@@ -42,6 +42,7 @@ import time
 
 # ── wire (mirrors js/arena-wire-g6.js and the firmware's src/commands.h) ──────────────────
 STOP_DISPLAY = 0x30
+ALL_ON = 0xFF
 TRIAL_PARAMS = 0x08
 SET_TELEMETRY = 0xA8
 GET_TELEMETRY_BLOCK = 0xA9
@@ -52,6 +53,10 @@ GET_DIO34 = 0xAF
 GET_FIRMWARE_VERSION = 0xCB
 GET_CONTROLLER_INFO = 0xC2
 GET_HEALTH = 0xCA
+STREAM_FRAME = 0x32        # [32 lenLo lenHi] + "FR\0\0" + one block per panel (53 B at 2 levels, 203 B at 16)
+GET_ACTIVE_ROWS = 0xD2     # [01 D2] -> [active rows, rows of this build, cols, source]  (gate: 0xCB ver >= 2)
+SET_ACTIVE_ROWS = 0xD3     # [02 D3 rows] rows 0 = erase the setting; refused while the display runs
+ROWS_SOURCE = ("nothing stored", "stored", "damaged record")
 CAP_HEALTH = 0x80          # GET_CONTROLLER_INFO capability bit 7: never send 0xCA without it
 HEALTH_V6_BYTES = 140      # GET_HEALTH ver 6: CPU load estimate at offsets 114..139 (fw src/Health.h)
 LOAD_SECTIONS = ("input", "commands", "display", "background", "output")
@@ -140,6 +145,15 @@ def dio_events(block: dict) -> list[dict]:
             out.append({"seq": r["seq"], "t_us": r["t_us"], "port": r["code"] & 7,
                         "level": 1 if r["code"] & EDGE_LEVEL else 0, "count": r["arg"], "lag_us": lag})
     return out
+
+
+def dark_frame(n_panels: int, gs16: bool = True) -> bytes:
+    """A dark STREAM_FRAME body: "FR\\0\\0" + n_panels panel blocks with a valid parity bit."""
+    b = bytearray(203 if gs16 else 53)
+    b[0], b[1] = 0x01, 0x30 if gs16 else 0x10
+    if (bin(b[0] & 0x7F).count("1") + sum(bin(x).count("1") for x in b[1:])) & 1:
+        b[0] |= 0x80
+    return b"FR\x00\x00" + bytes(b) * n_panels
 
 
 class Controller:
@@ -245,6 +259,37 @@ class Controller:
 
     def stop(self):
         self.command(STOP_DISPLAY)
+
+    # ── active panel rows (firmware src/ArenaRows.h) ──
+    def firmware_ver(self) -> int:
+        return self.ok(GET_FIRMWARE_VERSION)[0]
+
+    def firmware_geometry(self) -> tuple:
+        p = self.ok(GET_FIRMWARE_VERSION)
+        return p[1], p[2]  # rows (the ACTIVE rows from ver 2), cols
+
+    def get_rows(self) -> tuple:
+        p = self.ok(GET_ACTIVE_ROWS)
+        if len(p) != 4:
+            raise RuntimeError(f"GET_ACTIVE_ROWS: expected 4 bytes, got {len(p)}")
+        return tuple(p)  # (active, build rows, cols, source)
+
+    def set_rows(self, rows: int):
+        return self.command(SET_ACTIVE_ROWS, bytes([rows]))
+
+    def stream_dark(self, n_panels: int, gs16: bool = True) -> int:
+        """One dark streamed frame of n_panels blocks. Returns the status byte (0 = shown)."""
+        frame = dark_frame(n_panels, gs16)
+        self.ser.write(bytes([STREAM_FRAME, len(frame) & 0xFF, len(frame) >> 8]) + frame)
+        self.ser.flush()
+        deadline = time.monotonic() + 5.0
+        while True:
+            first = self._read(1, deadline)[0]
+            if first == 0xFF:
+                while self._read(1, deadline) != b"\n":
+                    pass
+                continue
+            return self._read(first, deadline)[0]
 
 
 # ── AD3 through the WaveForms runtime (ctypes; see the `instruments` notes) ───────────────
@@ -881,7 +926,59 @@ def stage_loadedges(ctl, rep, a):
         ctl.configure(MODE_INPUTS)
 
 
-STAGES = {"load": stage_load, "loadedges": stage_loadedges, "absent": stage_absent, "nocable": stage_nocable, "scope": stage_scope, "loopback": stage_loopback, "ad3gen": stage_ad3gen}
+def stage_rows(ctl, rep, a):
+    """Active panel rows: set, verify, stream, refuse, restore. Changes the controller's stored
+    setting and puts back what it found (rows 0 = erase when nothing was stored)."""
+    ver = ctl.firmware_ver()
+    if ver < 2:
+        rep.check("R0 firmware reports the row setting (0xCB ver >= 2)", False, f"ver {ver}: nothing else sent")
+        return
+    ctl.stop()
+    before = ctl.get_rows()
+    active, build, cols, source = before
+    rep.check("R1a GET_ACTIVE_ROWS is valid", 1 <= active <= build and cols > 0 and source in (0, 1, 2),
+              f"{active} of {build} rows x {cols} cols, {ROWS_SOURCE[source] if source < 3 else source}")
+    rep.check("R1b 0xCB rows = the active rows", ctl.firmware_geometry() == (active, cols), str(ctl.firmware_geometry()))
+    if build < 2:
+        rep.skip("R2-R6", "this build has one panel row")
+        return
+    want = a.rows if a.rows else (3 if build >= 4 else build - 1)
+    if not 1 <= want < build:
+        rep.check("R2 --rows is below the build rows", False, f"--rows {want}, build {build}")
+        return
+    other = build  # a frame size that must be refused at `want` rows
+    ask(f"STAGE rows — this stores {want} of {build} panel rows in the controller, streams dark frames, "
+        f"then restores {'the stored ' + str(active) if source == 1 else 'no stored setting (' + str(active) + ' rows)'}. "
+        "Nothing needs to be connected.", a.yes)
+    try:
+        st, _, payload = ctl.set_rows(want)
+        rep.check(f"R2a SET_ACTIVE_ROWS {want} accepted, reply names the new state", st == 0 and tuple(payload) == (want, build, cols, 1), f"status {st} {tuple(payload)}")
+        rep.check("R2b GET_ACTIVE_ROWS reads it back as stored", ctl.get_rows() == (want, build, cols, 1), str(ctl.get_rows()))
+        rep.check(f"R2c 0xCB rows = {want}", ctl.firmware_geometry() == (want, cols), str(ctl.firmware_geometry()))
+        rep.check(f"R3a a {want}-row frame ({want * cols} panels, 16 levels) is shown", ctl.stream_dark(want * cols) == 0)
+        ctl.stop()
+        rep.check(f"R3b a {want}-row frame at 2 levels is shown", ctl.stream_dark(want * cols, gs16=False) == 0)
+        ctl.stop()
+        rep.check(f"R5 a {other}-row frame ({other * cols} panels) is refused", ctl.stream_dark(other * cols) != 0)
+        ctl.stop()
+        ctl.ok(ALL_ON)  # lights the active rows; the setting must not change while the display runs
+        st, _, payload = ctl.set_rows(want)
+        rep.check("R4 SET_ACTIVE_ROWS refused while the display runs (all-on)", st != 0, repr(payload))
+        ctl.stop()
+        st, _, payload = ctl.set_rows(build + 1)
+        rep.check(f"R6a rows {build + 1} refused", st != 0, repr(payload))
+        rep.check("R6b a refused command changes nothing", ctl.get_rows() == (want, build, cols, 1), str(ctl.get_rows()))
+    finally:
+        ctl.stop()
+        st, _, payload = ctl.set_rows(active if source == 1 else 0)
+        now = ctl.get_rows()
+        good = st == 0 and (now == before if source != 2 else now[:3] == before[:3])
+        rep.check("R7 the setting found at the start is restored", good, f"before {before}, now {now}")
+        if not good:
+            print(f"!! the controller is NOT as it was: before {before}, now {now}. Fix it in the Studio (Controller ▾ → Panel rows).", file=sys.stderr)
+
+
+STAGES = {"rows": stage_rows, "load": stage_load, "loadedges": stage_loadedges, "absent": stage_absent, "nocable": stage_nocable, "scope": stage_scope, "loopback": stage_loopback, "ad3gen": stage_ad3gen}
 
 
 def selftest() -> int:
@@ -912,6 +1009,8 @@ def selftest() -> int:
             "output": 2, "loops": 70123, "window_ms": 1004, "windows": 3600, "dropped": 1}),
         ("ver 5 reply, short reply, and 140 B with ver 5 have no load",
          parse_load(health6[:114]) is None and parse_load(health6[:139]) is None and parse_load(bytes([5]) + health6[1:]) is None),
+        ("dark stream frame: size and parity", len(dark_frame(30)) == 4 + 30 * 203 and len(dark_frame(40, gs16=False)) == 4 + 40 * 53
+         and sum(bin(x).count("1") for x in dark_frame(1)[4:]) % 2 == 0 and sum(bin(x).count("1") for x in dark_frame(1, False)[4:]) % 2 == 0),
         ("load summary line", "busy mean 13.7 % max 13.7 %" in load_line([parse_load(health6)]) and load_line([]) == "no window completed"),
     ]
     bad = 0
@@ -976,6 +1075,8 @@ def main() -> int:
     ap.add_argument("--fps", type=int, default=100, help="frame rate for the running-pattern checks (default 100; use 500 with --stage load)")
     ap.add_argument("--window-budget", type=int, default=WINDOW_BUDGET,
                     help=f"firmware DioPair::kWindowBudget, edges accepted per 10 ms on both ports together (default {WINDOW_BUDGET})")
+    ap.add_argument("--rows", type=int, default=0,
+                    help="--stage rows: the row count to test (default 3 on a 4-row build, else build rows - 1)")
     ap.add_argument("--single-port", type=int, choices=(3, 4),
                     help="loopback stage without a BNC tee: the cable goes from Digital IO 1 to this port only (run once per port)")
     ap.add_argument("--two-cables", action="store_true",
@@ -1014,6 +1115,12 @@ def main() -> int:
                 print("--stage absent must be run alone.", file=sys.stderr)
                 return 2
             stage_absent(ctl, rep, a)
+        elif "rows" in a.stage:
+            if a.stage != ["rows"]:
+                print("--stage rows must be run alone.", file=sys.stderr)
+                return 2
+            print("\n=== stage rows ===")  # needs only 0xCB ver >= 2, not Digital IO 3/4
+            stage_rows(ctl, rep, a)
         elif a.stage == ["load"]:
             print("\n=== stage load ===")  # needs only GET_HEALTH ver 6, not Digital IO 3/4
             stage_load(ctl, rep, a)

@@ -306,6 +306,69 @@ in whichever section it interrupted, not in the interrupt share.
 | D3g | Connect a controller with older firmware (health ver ≤ 5) | No load line, no zeros; exactly one GET_HEALTH is sent for it per connection; no `cl` rows |
 | D3h | Start a replay (Protocol ▾ → Replay) while connected | The load line stops updating and says "not updating" after 3 s; nothing is sent |
 
+## Part E: active panel rows (GET_ACTIVE_ROWS / SET_ACTIVE_ROWS)
+
+One firmware build drives 1 to N of its panel rows; the count is stored in the
+controller's EEPROM (firmware `src/ArenaRows.h`). Frames and SD patterns must match
+it exactly. The firmware reports the setting only when `GET_FIRMWARE_VERSION` says
+`ver` >= 2; the script and the Studio send nothing to older firmware.
+
+### E0. Firmware repo's own test (no cables)
+
+```bash
+pixi run pytest tests/test_active_rows.py --transport=serial --port <device>
+```
+
+One file only. Never `pixi run test-serial`: the whole suite formats the SD card.
+
+### E1. `--stage rows` — nothing connected
+
+```bash
+pixi run python scripts/dio34-bench/dio34_bench.py --port <device> --stage rows --report rows.json
+```
+
+Runs alone. It changes the stored setting and puts back what it found (it erases the
+setting again when nothing was stored). `--rows N` picks the row count to test; the
+default is 3 on a 4-row build, otherwise one row fewer than the build.
+
+| Check | Pass when |
+|---|---|
+| R1 | `GET_ACTIVE_ROWS` is valid and 0xCB `rows` equals the active rows |
+| R2 | set N: the reply and a new read both say N rows, stored; 0xCB `rows` = N |
+| R3 | an N-row dark frame is shown, at 16 levels and at 2 levels |
+| R5 | a frame of the build's full row count is refused |
+| R4 | the setting is refused while the display runs (all-on) |
+| R6 | a row count above the build is refused and changes nothing |
+| R7 | the setting found at the start is back |
+
+If R7 fails the script says so on stderr: set the rows by hand in the Studio
+(Console → Controller ▾ → Panel rows).
+
+### E2. Arena Studio (manual, about 10 minutes)
+
+Connect, open Console → Controller ▾, unlock "advanced".
+
+1. "Panel rows" shows the rows in use, the rows of the build and where the value
+   comes from. On firmware without the setting the controls are greyed out and the
+   line says so; the log shows no error and the arena no error display.
+2. Pick 3, Set. A dialog names the panel count and says the value is stored in the
+   controller. Cancel: nothing is sent. Set again and accept: the display stops, the
+   log shows the command and the read-back, the status line says "3 of 4 rows · stored".
+3. Without reconnecting: the firmware line in the provenance box reads `3x10`, and a
+   Test display figure appears on the three rows (a non-explicit session rig follows
+   the controller to a 3-row rig).
+4. With a 4-row session rig picked by hand: the status line and the log warn that the
+   rig has 4 rows; Test display refuses to stream and says why.
+5. Patterns: select a 4×10 pattern and press "Send trial params": the Console refuses
+   and names both geometries; the arena shows no error display. Upload a 4×10 pattern:
+   it uploads, with a warning in the log.
+6. Run a protocol that uses a 4×10 pattern: the run is refused with a banner before
+   anything is sent.
+7. Record a short run with matching patterns: the log's `run_metadata` line has
+   `controller_rows: {active: 3, build: 4, cols: 10, source: "stored"}`.
+8. Erase: after the dialog, the line reads "4 of 4 rows · nothing stored".
+9. Power-cycle the controller between steps 2 and 8 once: the setting is still there.
+
 ## Results
 
 Fill in after each session (date, firmware label from the script's first line, who).

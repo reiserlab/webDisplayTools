@@ -38,6 +38,10 @@ const ArenaWireG6 = (function () {
     // different on-wire header than the binary commands below: opcode first, then
     // a uint16 LE payload length (per the firmware SerialManager stream header),
     // not the single leading length byte the `frame()` helper emits.
+    // GET/SET_ACTIVE_ROWS opcode numbers (firmware feat/runtime-rows 4cffc98). NOT 0xD0/0xD1:
+    // those are the panel-inventory commands below.
+    const ACTIVE_ROWS_OPCODES = { get: 0xd2, set: 0xd3 };
+
     const OPCODES = {
         ALL_OFF: 0x00,
         SYSTEM_RESET: 0x01, // software reset — acks then reboots (SCB_AIRCR SYSRESETREQ)
@@ -92,6 +96,10 @@ const ArenaWireG6 = (function () {
         G6_VERIFY_PANEL: 0xc9, // [02 C9 panel_index] CRC the panel's running app flash vs /firmware/panel.bin footer
         PANEL_INVENTORY_SCAN: 0xd0, // [02 D0 action] re-probe the fleet: 0 presence (keeps fingerprints), 1 presence + fresh fingerprints; replies with 0xD1 page 0 (feature bit 0)
         GET_PANEL_INVENTORY: 0xd1, // [01 D1] | [02 D1 first] per-panel presence + firmware fingerprint, 32-panel pages (feature bit 0)
+        // Active panel rows (fw src/ArenaRows.h): how many of the build's panel rows the controller
+        // drives, stored in its EEPROM. Gate BOTH on GET_FIRMWARE_VERSION ver >= 2 (`rowsSetting`).
+        GET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.get, // [01 D2] returns [active rows, rows of this build, cols, source]
+        SET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.set, // [02 D3 rows] rows 1..build rows, 0 = erase the setting; display must be stopped; same 4-byte reply
         // Qwiic / STEMMA QT I2C bridge (feature bit 1, arena_12-18 jack J2 = Wire1). Sensor-agnostic:
         // every register map lives host-side (js/qwiic-drivers.js). 0xB2–0xBF stay reserved.
         GET_I2C_SCAN: 0xb0, // [01 B0] returns [count, addr...] — every 7-bit address that ACKs (setup only: ~10 ms loop stall)
@@ -1210,6 +1218,7 @@ const ArenaWireG6 = (function () {
             sdFastPath: !!(m[3] & 0x20), // fw 200fada+: O(1) seeks, same-index skip, 26 B FRAME (ring v2), GET_SD_INFO 0xCD — the ONLY gate for 0xCD
             sdDiag: !!(m[3] & 0x40), // fw 2c83f45+: SET_SD_DIAG 0xCE + STATE kind 14 — the ONLY gate for 0xCE
             dio34: !!(m[3] & 0x80), // SET_DIO34 0xAE / GET_DIO34 0xAF + 0xAA channel 3|4 + STATE kind 15 — the ONLY gate for them
+            rowsSetting: m[0] >= 2, // ver 2+: `rows` is the ACTIVE row count and GET/SET_ACTIVE_ROWS answer — the ONLY gate for them
             sha: ascii(4, 8),
             date: ascii(12, 10),
             branch: ascii(22, 24)
@@ -1227,6 +1236,47 @@ const ArenaWireG6 = (function () {
             (v.freeRunningTimer ? ' freerun' : '') +
             (v.sdFastPath ? ' sdfast' : '');
         return v;
+    }
+
+    // Active panel rows (fw src/ArenaRows.h). One build drives 1..N of its panel
+    // rows; the count is a setting in the controller's EEPROM (survives resets and
+    // firmware uploads). Frames (0x32), SD patterns and 0xCB `rows` all follow it,
+    // so re-read 0xCB after a set. GATE both commands on decodeFirmwareVersion()
+    // .rowsSetting (ver >= 2): older firmware answers an unknown opcode with the
+    // error display, so never probe.
+    const ACTIVE_ROWS_PAYLOAD_BYTES = 4;
+    const ACTIVE_ROWS_SOURCE_NAMES = ['default', 'stored', 'damaged']; // 0 nothing stored (all rows) · 1 EEPROM · 2 damaged record (all rows)
+    function encodeGetActiveRows() {
+        return frame(OPCODES.GET_ACTIVE_ROWS);
+    }
+    // rows 1..buildRows stores and applies; rows 0 ERASES the setting (back to all
+    // rows of the build). Refused while the display runs (CE_DISPLAY_ACTIVE) or
+    // during an SD transfer: send STOP_DISPLAY first. `buildRows` (optional) is
+    // GET_ACTIVE_ROWS byte 1; when given, a larger value is refused here.
+    function encodeSetActiveRows(rows, buildRows) {
+        requireInt(rows, 'rows');
+        const max = buildRows == null ? 255 : buildRows;
+        if (buildRows != null) requireInt(buildRows, 'buildRows');
+        if (rows < 0 || rows > max) {
+            throw new RangeError('rows must be 0 (erase) or 1..' + max + ', got ' + rows);
+        }
+        return frame(OPCODES.SET_ACTIVE_ROWS, [rows]);
+    }
+    // Reply of both commands → { rows, buildRows, cols, source, sourceName, stored }
+    // or null (error status, short payload, or values a controller cannot report).
+    function decodeActiveRows(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < ACTIVE_ROWS_PAYLOAD_BYTES) return null;
+        const p = r.payload;
+        if (!(p[0] >= 1 && p[0] <= p[1] && p[2] > 0)) return null;
+        return {
+            rows: p[0],
+            buildRows: p[1],
+            cols: p[2],
+            source: p[3],
+            sourceName: ACTIVE_ROWS_SOURCE_NAMES[p[3]] || 'source' + p[3],
+            stored: p[3] === 1
+        };
     }
 
     // get-sd-info (0xCD) — the SD CARD's identity (CID/CSD, cached by SdFat at
@@ -1710,6 +1760,11 @@ const ArenaWireG6 = (function () {
         decodeFramePosition,
         decodeFirmwareVersion,
         FIRMWARE_VERSION_PAYLOAD_BYTES,
+        encodeGetActiveRows,
+        encodeSetActiveRows,
+        decodeActiveRows,
+        ACTIVE_ROWS_PAYLOAD_BYTES,
+        ACTIVE_ROWS_SOURCE_NAMES,
         decodeSdInfo,
         SD_INFO_PAYLOAD_BYTES,
         HEALTH_PAYLOAD_BYTES,

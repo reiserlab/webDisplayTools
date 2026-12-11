@@ -1316,5 +1316,109 @@ console.log('\n=== Digital IO 3/4 pair: SET_DIO34 0xAE / GET_DIO34 0xAF (fw src/
     check('bit 7 does not disturb the other flags', fv(0x80).telemetry, false);
 }
 
+// ---- Active panel rows (GET_ACTIVE_ROWS / SET_ACTIVE_ROWS, fw src/ArenaRows.h) ----
+console.log('\n=== Active panel rows ===');
+{
+    const G = Wire.OPCODES.GET_ACTIVE_ROWS;
+    const S = Wire.OPCODES.SET_ACTIVE_ROWS;
+    const hx = (n) => n.toString(16).padStart(2, '0');
+    check('opcodes are 0xD2 / 0xD3 (0xD0 / 0xD1 are panel inventory)', [G, S].join(','), '210,211');
+    check(
+        'no opcode number is used twice',
+        new Set(Object.values(Wire.OPCODES)).size,
+        Object.values(Wire.OPCODES).length
+    );
+    checkBytes('encodeGetActiveRows', Wire.encodeGetActiveRows(), '01 ' + hx(G));
+    checkBytes('encodeSetActiveRows(3)', Wire.encodeSetActiveRows(3), '02 ' + hx(S) + ' 03');
+    checkBytes(
+        'encodeSetActiveRows(0) erases',
+        Wire.encodeSetActiveRows(0, 4),
+        '02 ' + hx(S) + ' 00'
+    );
+    checkBytes(
+        'rows = build rows is allowed',
+        Wire.encodeSetActiveRows(4, 4),
+        '02 ' + hx(S) + ' 04'
+    );
+    const throws = (fn) => {
+        try {
+            fn();
+            return false;
+        } catch (_) {
+            return true;
+        }
+    };
+    check(
+        'rows above the build rows refused',
+        throws(() => Wire.encodeSetActiveRows(5, 4)),
+        true
+    );
+    check(
+        'negative rows refused',
+        throws(() => Wire.encodeSetActiveRows(-1)),
+        true
+    );
+    check(
+        'non-integer rows refused',
+        throws(() => Wire.encodeSetActiveRows(2.5)),
+        true
+    );
+    check(
+        'missing rows refused',
+        throws(() => Wire.encodeSetActiveRows()),
+        true
+    );
+    const reply = (cmd, status, p) => Uint8Array.from([p.length + 2, status, cmd].concat(p));
+    const st = Wire.decodeActiveRows(reply(G, 0, [3, 4, 10, 1]));
+    check(
+        'decode [3,4,10,1]',
+        [st.rows, st.buildRows, st.cols, st.source, st.sourceName, st.stored].join(','),
+        '3,4,10,1,stored,true'
+    );
+    check(
+        'source 0 = default',
+        Wire.decodeActiveRows(reply(S, 0, [4, 4, 10, 0])).sourceName,
+        'default'
+    );
+    check(
+        'source 2 = damaged',
+        Wire.decodeActiveRows(reply(G, 0, [4, 4, 10, 2])).sourceName,
+        'damaged'
+    );
+    check(
+        'source 2 is not "stored"',
+        Wire.decodeActiveRows(reply(G, 0, [4, 4, 10, 2])).stored,
+        false
+    );
+    check('error status → null', Wire.decodeActiveRows(reply(S, 10, [3, 4, 10, 1])), null);
+    check('short payload → null', Wire.decodeActiveRows(reply(G, 0, [3, 4, 10])), null);
+    check(
+        'active rows above build rows → null',
+        Wire.decodeActiveRows(reply(G, 0, [5, 4, 10, 1])),
+        null
+    );
+    check('zero active rows → null', Wire.decodeActiveRows(reply(G, 0, [0, 4, 10, 0])), null);
+    // The gate: GET_FIRMWARE_VERSION ver >= 2.
+    const pad = (t, n) => (t + ' '.repeat(n)).slice(0, n);
+    const bytes = (t) => Array.from(t).map((ch) => ch.charCodeAt(0));
+    const fv = (ver, rows) => {
+        const p = [ver, rows, 10, 0xfc].concat(
+            bytes(pad('76112b6', 8)),
+            bytes('2026-12-11'),
+            bytes(pad('feat/runtime-rows', 24))
+        );
+        return Wire.decodeFirmwareVersion(Uint8Array.from([p.length + 2, 0x00, 0xcb].concat(p)));
+    };
+    check('0xCB ver 1 → no row setting', fv(1, 4).rowsSetting, false);
+    check('0xCB ver 2 → row setting', fv(2, 3).rowsSetting, true);
+    check('0xCB ver 2 rows = the active rows', fv(2, 3).arena, '3x10');
+    check('a later ver keeps the gate open', fv(3, 4).rowsSetting, true);
+    check(
+        'both encoders exported',
+        typeof Wire.encodeGetActiveRows + typeof Wire.decodeActiveRows,
+        'functionfunction'
+    );
+}
+
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
 process.exit(failures > 0 ? 1 : 0);

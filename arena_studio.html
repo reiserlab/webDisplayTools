@@ -3041,6 +3041,15 @@
             <button class="cmenu-item" data-cmd="setpanelmode" style="width:auto" title="SET_PANEL_DISPLAY_MODE (0x1B)">Set</button>
             <button class="cmenu-item" data-cmd="getpanelmode" style="width:auto" title="GET_PANEL_DISPLAY_MODE (0x1C)">Get</button>
           </div>
+          <div class="cmenu-sep" title="How many of this firmware build's panel rows the controller drives (GET_ACTIVE_ROWS / SET_ACTIVE_ROWS). Stored in the controller itself: it survives power cycles and firmware updates. Frames and SD patterns must match it exactly.">Panel rows</div>
+          <div class="cmenu-row">
+            <label title="Panel rows the controller drives, counted from the bottom row connector">Rows</label>
+            <select id="cActiveRows" disabled title="Panel rows to drive: 1 to the row count of this firmware build"></select>
+            <button class="cmenu-item" data-cmd="crowsset" id="cActiveRowsSet" disabled style="width:auto" title="Store this row count in the controller and use it now. Stops the display first. Asks before writing: the setting stays in the controller.">Set</button>
+            <button class="cmenu-item" data-cmd="crowserase" id="cActiveRowsErase" disabled style="width:auto" title="Erase the stored setting: the controller goes back to all rows of its firmware build. Stops the display first. Asks before writing.">Erase</button>
+            <button class="cmenu-item" data-cmd="crowsget" id="cActiveRowsGet" disabled style="width:auto" title="Read the setting from the controller again">Get</button>
+          </div>
+          <div class="cmenu-row"><span class="dim" id="cActiveRowsState" title="Rows in use, rows this firmware build can drive, and where the value comes from">connect to read</span></div>
           <div class="cmenu-sep" title="Rig-declared controller I/O roles + power-on defaults (rig YAML io: block, #135). Applied automatically at connect; the role selectors are SESSION-LOCAL overrides — they never edit the rig YAML. Greyed roles need firmware that doesn't exist yet. Names match the board's BNC silkscreen.">Rig I/O — session roles</div>
           <div class="cmenu-row">
             <label title="The BNC silkscreened 'Digital IO 1 (5V)' on the controller (J3; rig io: port 1 = 0xAA channel 1). It can't be the trigger input: only Digital IO 2 (5V) is wired to the panels' trigger (EINT).">Digital IO 1</label>
@@ -3501,7 +3510,7 @@
 <!-- ============================================================ -->
 <!-- (1) CLASSIC SUBSTRATE — window globals, dodges ES-import gotcha -->
 <!-- ============================================================ -->
-<script src="js/arena-wire-g6.js?v=20261211-dio34"></script> <!-- ?v=: the Digital IO 3/4 controls need the 0xAE/0xAF encoders (and the Qwiic panel 0xB0/0xB1) -->
+<script src="js/arena-wire-g6.js?v=20261211-rows"></script> <!-- ?v=: the Digital IO 3/4 and Panel rows controls need their encoders (and the Qwiic panel 0xB0/0xB1) -->
 <script src="js/controller-settings.js"></script>
 <script src="js/studio-analog-in.js"></script>
 <script src="js/studio-panel-inventory.js"></script>
@@ -3509,6 +3518,7 @@
 <script src="js/studio-qwiic.js"></script>
 <script src="js/studio-load.js"></script> <!-- controller CPU load: live line + per-run summary (pure helpers) -->
 <script src="js/studio-dio34.js"></script> <!-- Digital IO 3/4 pair: availability, edge readout (pure helpers) -->
+<script src="js/studio-active-rows.js"></script> <!-- controller "active panel rows" setting (pure helpers) -->
 <script src="js/studio-stream-geometry.js"></script>
 <script src="js/panel-color.js"></script> <!-- color-bank test figure (PanelColor.bankAt) -->
 <script src="js/arena-link.js"></script>
@@ -4406,11 +4416,32 @@ function studioMarkerCurrent(stored, current) {
     // SD card identity (GET_SD_INFO 0xCD, fw sd_fastpath): every stall measurement and card
     // comparison must be attributable to a physical card → run_metadata.sd_card.
     Studio.sdCard = null;
+    // Active panel rows (fw src/ArenaRows.h): the decoded GET_ACTIVE_ROWS reply of THIS
+    // connection, or null (firmware without the setting / not read). Gate = 0xCB ver >= 2
+    // (StudioActiveRows.supported) — never probe. Read inside refreshFirmwareVersion, so the
+    // two records always describe the same moment; Studio.setActiveRows (Console) re-runs it.
+    Studio.activeRows = null;
+    Studio.refreshActiveRows = async function () {
+        const AR = window.StudioActiveRows;
+        let st = null;
+        if (AR && AR.supported(Studio.firmwareVersion) && Wire.encodeGetActiveRows && Studio.session && Studio.session.connected) {
+            try {
+                st = Wire.decodeActiveRows(await Studio.session.send(Wire.encodeGetActiveRows(), { timeoutMs: 2000, expectedCmd: Wire.OPCODES.GET_ACTIVE_ROWS }));
+                if (st) rawLine('‹ panel rows: ' + AR.describe(st), st.source === 2 ? 'warn' : 'info');
+                else rawLine('panel rows: no usable GET_ACTIVE_ROWS reply', 'warn');
+            } catch (e) { rawLine('panel rows: ' + (e && e.message ? e.message : e), 'warn'); }
+        }
+        Studio.activeRows = st;
+        if (Studio.activeRowsRender) Studio.activeRowsRender();
+        return st;
+    };
     Studio.refreshFirmwareVersion = async function () {
         if (!Studio.session || !Studio.session.connected) return null;
         const caps = Studio.capabilities || [];
         if (!caps.includes('health') || !Wire.encodeGetFirmwareVersion) {
             Studio.firmwareVersion = null;
+            Studio.activeRows = null;
+            if (Studio.activeRowsRender) Studio.activeRowsRender();
             if ($('pvFw')) $('pvFw').textContent = Studio.firmware || '—';
             if (Studio.dio34) Studio.dio34.onFirmware(false).catch(() => {}); // no build record → no Digital IO 3/4
             return null;
@@ -4421,7 +4452,9 @@ function studioMarkerCurrent(stored, current) {
             if (v) {
                 Studio.firmwareVersion = v;
                 Studio.firmware = v.label;
+                await Studio.refreshActiveRows(); // ver >= 2: v.rows is the ACTIVE row count; this adds build rows + where it is stored
                 if (Studio.deriveRigFromController) Studio.deriveRigFromController(v.rows, v.cols); // no explicit rig → follow the hardware
+                if (Studio.checkRigRows) Studio.checkRigRows(); // explicit rig with another row count → say so (never writes)
                 if ($('pvFw')) { $('pvFw').textContent = v.label; $('pvFw').title = 'git ' + v.sha + (v.dirty ? ' (dirty tree)' : '') + ' · ' + v.branch + ' · built ' + v.date + ' · ' + v.arena + (v.debug ? ' · DEBUG_SERIAL' : ''); }
                 rawLine('‹ firmware build: ' + v.label, 'info');
                 Studio.sdCard = null;
@@ -4447,6 +4480,8 @@ function studioMarkerCurrent(stored, current) {
             rawLine('firmware version: ' + (e && e.message ? e.message : e), 'warn');
         }
         if (Studio.dio34) Studio.dio34.onFirmware(false).catch(() => {}); // no usable reply: keep the Digital IO 3/4 gate shut
+        Studio.activeRows = null;
+        if (Studio.activeRowsRender) Studio.activeRowsRender();
         return null;
     };
 
@@ -6287,6 +6322,116 @@ function studioMarkerCurrent(stored, current) {
         fwFresh: false,
         pendingRig: null // rig io: handed over before the firmware build was known
     };
+    // ---- Panel rows (Controller ▾): the controller's "active panel rows" setting ----
+    // Pure logic: js/studio-active-rows.js. Gate: 0xCB ver >= 2 (Studio.activeRows is
+    // non-null only then). The setting is PERSISTENT controller state (EEPROM), so a
+    // write always asks first; the firmware refuses it while the display runs, so the
+    // display is stopped before it. After a write the cached 0xCB record is stale
+    // (frame builders size stream frames from it): Studio.refreshFirmwareVersion()
+    // re-reads 0xCB + the setting and re-derives a non-explicit session rig.
+    const AR = window.StudioActiveRows;
+    function rowsRender() {
+        const st = Studio.activeRows;
+        const sel = $('cActiveRows');
+        if (!sel) return;
+        const locked = !!($('ctlMenu') && $('ctlMenu').classList.contains('ctl-locked'));
+        const want = st ? AR.choices(st).join(',') : '';
+        if (sel.dataset.choices !== want) {
+            sel.innerHTML = '';
+            (st ? AR.choices(st) : []).forEach((n) => { const o = document.createElement('option'); o.value = String(n); o.textContent = String(n); sel.appendChild(o); });
+            sel.dataset.choices = want;
+        }
+        if (st) sel.value = String(st.rows);
+        sel.disabled = !st || locked;
+        $('cActiveRowsSet').disabled = !st || locked;
+        $('cActiveRowsErase').disabled = !st || locked;
+        $('cActiveRowsGet').disabled = !st;
+        const chk = st ? rowsRigCheck() : null;
+        $('cActiveRowsState').textContent = st
+            ? AR.describe(st) + ' · ' + st.rows * st.cols + ' panels' + (chk ? ' · ⚠ rig has ' + chk.rigRows + ' rows' : '')
+            : !(session && session.connected) ? 'connect to read'
+            : 'this firmware has no row setting (it drives all rows of its build)';
+        $('cActiveRowsState').style.color = st && (st.source === 2 || chk) ? 'var(--warn)' : '';
+    }
+    Studio.activeRowsRender = rowsRender;
+    // Session rig rows vs the controller. Warns, never writes (the rig file does not
+    // set the controller). → { rigRows, message, suggestRows } | null
+    function rowsRigCheck() {
+        const cfg = Studio.currentRig && Studio.currentRig.arenaConfig;
+        const rig = AR.rigRowsFromConfig(cfg);
+        const c = rig ? AR.rigCheck(rig, Studio.activeRows) : null;
+        return c ? Object.assign({ rigRows: rig.rowCount }, c) : null;
+    }
+    let rowsRigWarned = '';
+    Studio.checkRigRows = function () {
+        const c = rowsRigCheck();
+        rowsRender();
+        const key = c ? (Studio.currentRig && Studio.currentRig.name) + '|' + Studio.activeRows.rows : '';
+        if (c && key !== rowsRigWarned) clog('⚠ panel rows: ' + c.message, 'warn'); // once per rig + setting
+        rowsRigWarned = key;
+        return c;
+    };
+    function rowsBusy() {
+        if (!session || !session.connected) { clog('panel rows: connect first', 'err'); return true; }
+        if (!Studio.activeRows) { clog('panel rows: this firmware has no row setting', 'warn'); return true; }
+        if (session.running) { clog('panel rows: a run owns the controller — stop it first', 'err'); return true; }
+        if (Studio.ispBatchRunning && Studio.ispBatchRunning()) { clog('panel rows: a batch program is running — stop it first', 'err'); return true; }
+        if (Studio._activePostmortem) { clog('panel rows: a controller post-mortem is running', 'err'); return true; }
+        return false;
+    }
+    // rows 1..build rows, or 0 to erase. → the new state, or null (refused / cancelled / failed).
+    let rowsWriting = false;
+    Studio.setActiveRows = async function (rows, opts) {
+        if (rowsBusy() || rowsWriting) return null;
+        const plan = AR.planSet(Studio.activeRows, rows);
+        if (!plan.ok) { clog('panel rows: ' + plan.reason, 'err'); return null; }
+        if (plan.noop) { clog('panel rows: already ' + AR.describe(Studio.activeRows) + ' — nothing written', 'info'); return Studio.activeRows; }
+        if (!(opts && opts.confirmed) && !confirm(plan.confirm)) { rowsRender(); return null; }
+        rowsWriting = true;
+        try {
+            if (session.bridge && session.bridge.apply) { clog('panel rows: closed-loop apply is on — turn it off first', 'err'); return null; }
+            await quiesceDisplay(); // refused while the display runs (CE_DISPLAY_ACTIVE)
+            const label = plan.erase ? 'SET_ACTIVE_ROWS · erase the stored setting' : 'SET_ACTIVE_ROWS · ' + plan.rows + ' rows';
+            const r = await send(Wire.encodeSetActiveRows(plan.rows, Studio.activeRows.buildRows), label, { timeoutMs: 3000, expectedCmd: Wire.OPCODES.SET_ACTIVE_ROWS });
+            const st = r && Wire.decodeActiveRows(r);
+            if (!st) clog('panel rows: the controller refused the change (see the reply above) — re-reading what is in force', 'err');
+            // Everything cached at connect is stale now: 0xCB rows, the setting, the derived rig, the fleet.
+            const fv = await Studio.refreshFirmwareVersion();
+            if (!fv) {
+                Studio.firmwareVersion = null; // unknown geometry: never size a frame from the old record
+                clog('panel rows: could not re-read the firmware record — reconnect before streaming or running', 'err');
+            }
+            if (Studio.refreshPanelInventory) { try { await Studio.refreshPanelInventory({ quiet: true }); } catch (_) { /* best effort */ } }
+            if (Studio.refreshPatternInfo) Studio.refreshPatternInfo();
+            const now = Studio.activeRows;
+            const want = plan.erase ? null : plan.rows;
+            const ok = !!(st && now && (plan.erase ? now.source === 0 : now.source === 1 && now.rows === want));
+            if (ok) clog('panel rows: now ' + AR.describe(now) + ' (' + now.rows + '×' + now.cols + ' panels) — patterns must match this', 'info');
+            else if (st) clog('panel rows: read back ' + (now ? AR.describe(now) : 'nothing') + ' — not what was asked', 'err');
+            return ok ? now : null;
+        } catch (e) {
+            clog('panel rows: ' + (e && e.message ? e.message : e), 'err');
+            return null;
+        } finally {
+            rowsWriting = false;
+            rowsRender();
+        }
+    };
+    // A card pattern's panel geometry vs what the controller accepts, BEFORE it is
+    // started (the controller would refuse it with the arena-mismatch error display).
+    // → true when it is safe to send. Unknown (no build record, no reply) → true.
+    async function patGeometryOk(idx, what) {
+        const fv = Studio.firmwareVersion;
+        if (!AR || !fv || !connected()) return true;
+        let info = null;
+        try { info = Wire.decodePatternInfo(await session.send(Wire.encodeGetPatternInfo(idx), { timeoutMs: 2000 })); } catch (_) { /* unknown */ }
+        const why = info && AR.patternMismatch(info, fv);
+        if (!why) return true;
+        clog(what + ' not sent: pattern ' + idx + ' ' + why + '. Pick a ' + fv.rows + '×' + fv.cols + ' pattern' +
+            (Studio.activeRows ? ', or change Controller ▾ → Panel rows' : '') + '.', 'err');
+        return false;
+    }
+
     function d34HasFw() {
         const fv = Studio.firmwareVersion;
         return !!(d34.fwFresh && fv && fv.dio34 && Wire.encodeGetDio34 && D34);
@@ -7369,6 +7514,7 @@ function studioMarkerCurrent(stored, current) {
                     clog('trial params invalid: ' + (e.message || e), 'err');
                     return;
                 }
+                if (!(await patGeometryOk(p.patternId, 'trial params'))) return;
                 const label =
                     'TRIAL_PARAMS 0x08 mode ' + p.mode + ' pat ' + p.patternId +
                     ' rate ' + p.frameRate + ' init ' + p.initPos + ' gain ' + p.gain +
@@ -7387,6 +7533,7 @@ function studioMarkerCurrent(stored, current) {
         cframeload: async () => {
             clearAutoStop(); // a mode-3 load replaces any pending timed trial
             const pat = num('cPat');
+            if (!(await patGeometryOk(pat, 'Mode 3 load'))) return;
             await send(Wire.encodeTrialParams({ mode: 3, patternId: pat, frameRate: 0, gain: 0, initPos: 0 }), 'load Mode 3 · pat ' + pat);
             // pull frame count so the stepper + FicTrac clamp know the range
             try {
@@ -7518,6 +7665,9 @@ function studioMarkerCurrent(stored, current) {
         cd34in: () => d34SetMode('inputs'),
         cd34out: () => d34SetMode('outputs'),
         cd34get: () => d34Refresh({ log: true }),
+        crowsset: () => Studio.setActiveRows(num('cActiveRows')),
+        crowserase: () => Studio.setActiveRows(0),
+        crowsget: async () => { if (!rowsBusy()) { await Studio.refreshFirmwareVersion(); clog('panel rows: ' + (Studio.activeRows ? AR.describe(Studio.activeRows) : 'not available'), 'info'); } },
         cd34clear: () => { d34.log.reset(); d34Render(); },
         cd34o3low: () => d34Drive(3, 0),
         cd34o3high: () => d34Drive(3, 1),
@@ -7859,6 +8009,13 @@ function studioMarkerCurrent(stored, current) {
         const tag = srcLabel ? ' (' + srcLabel + ')' : '';
         if (!files.length) { $('cSdUpStatus').textContent = 'nothing to upload' + tag; return { done: 0, failed: 0 }; }
         if (!connected()) { clog('SD upload: connect first', 'err'); return { done: 0, failed: 0 }; }
+        // A pattern that does not match the controller's panel geometry uploads fine but cannot
+        // be played (arena mismatch): say so now, per file, and upload it anyway (one card can
+        // serve more than one row setting).
+        if (AR && Studio.firmwareVersion) files.forEach((f) => {
+            const why = AR.patternMismatch(AR.patHeaderGeometry(f.bytes), Studio.firmwareVersion);
+            if (why) clog('⚠ ' + f.name + ' ' + why + ' until the row setting changes', 'warn');
+        });
         await quiesceDisplay(); // 0x85 requires the display stopped
         // Breathing room between writes: the controller commits each .pat to the
         // SD (FAT + long-filename entry) before it's ready for the next; back-to-
@@ -8293,11 +8450,12 @@ function studioMarkerCurrent(stored, current) {
         const label = menu.querySelector('.ctl-lockrow label');
         function applyCtlLock(locked) {
             menu.classList.toggle('ctl-locked', locked);
-            menu.querySelectorAll('#cPanelMode, #cIoRoleDio1, #cIoRoleDio2, #cIoRoleAo, #cIoRoleAi, [data-cmd="setpanelmode"], [data-cmd="getpanelmode"], [data-cmd="cioapply"], [data-cmd="cioget"]').forEach((el) => {
+            menu.querySelectorAll('#cActiveRows, [data-cmd="crowsset"], [data-cmd="crowserase"], #cPanelMode, #cIoRoleDio1, #cIoRoleDio2, #cIoRoleAo, #cIoRoleAi, [data-cmd="setpanelmode"], [data-cmd="getpanelmode"], [data-cmd="cioapply"], [data-cmd="cioget"]').forEach((el) => {
                 el.disabled = locked;
             });
             lockBtn.textContent = locked ? 'Unlock' : 'Lock';
             if (label) label.textContent = locked ? '🔒 advanced — locked' : '🔓 advanced — unlocked';
+            if (Studio.activeRowsRender) Studio.activeRowsRender(); // its controls also need a connected controller with the setting
         }
         lockBtn.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -8776,6 +8934,7 @@ function setSessionRig(rigName, opts) {
     }
     sel.value = rigName;
     const ballDia = parseFloat(opt.dataset.ball);
+    if (Studio.checkRigRows) setTimeout(() => Studio.checkRigRows(), 0); // after currentRig is set below
     Studio.currentRig = {
         name: opt.value,
         arenaConfig: opt.dataset.arena || null,
@@ -9108,6 +9267,51 @@ Studio.referencedPatternInfo = async function (exp) {
     }
     return out;
 };
+// Run preflight: every pattern the sequence starts must have the controller's panel
+// geometry (0xCB rows x cols = the ACTIVE rows), or TRIAL_PARAMS fails mid-run with the
+// arena-mismatch error display. → ['<name> is RxC panels but …'] (empty = fine or unknown).
+Studio.patternGeometryMismatches = async function (exp, onlyCondition) {
+    const AR = window.StudioActiveRows;
+    const fv = Studio.firmwareVersion;
+    const s = Studio.session;
+    if (!AR || !fv || !s || !s.connected || s.running) return [];
+    // Resolve exactly as the runner will (name → card index, else the numeric pattern_ID).
+    const wanted = new Map(); // card index → label for the message
+    for (const c of (exp && exp.conditions) || []) {
+        if (onlyCondition && c.name !== onlyCondition) continue;
+        for (const cmd of c.commands || []) {
+            if (!cmd || cmd.type !== 'controller' || cmd.command_name !== 'trialParams') continue;
+            const idx = resolvePatternIdForCmd(cmd);
+            if (idx != null && !wanted.has(idx)) wanted.set(idx, cmd.pattern ? String(cmd.pattern) : 'pattern ' + idx);
+        }
+    }
+    const entries = Studio.patternSet && Studio.patternSet.patterns ? Object.values(Studio.patternSet.patterns) : [];
+    const out = [];
+    for (const [idx, label] of wanted) {
+        let geom = null;
+        try {
+            const p = entries.find((x) => x && x.index === idx);
+            if (p) {
+                if (p.card && !(p.card.rows > 0)) p.card = null; // cached before rows/cols were kept
+                geom = await cardPatternInfo(p);
+            } else {
+                geom = Wire.decodePatternInfo(await s.send(Wire.encodeGetPatternInfo(idx), { timeoutMs: 1500, silent: true, background: true }));
+            }
+        } catch (_) { /* unknown → not flagged: the controller has the last word */ }
+        const why = geom && AR.patternMismatch(geom, fv);
+        if (why) out.push(label + ' ' + why);
+    }
+    return out;
+};
+async function refusePatternGeometry(exp, onlyCondition) {
+    const bad = await Studio.patternGeometryMismatches(exp, onlyCondition);
+    if (!bad.length) return false;
+    const msg = 'Run refused: ' + bad.length + ' pattern' + (bad.length === 1 ? ' does' : 's do') + ' not fit the controller — ' + bad.slice(0, 3).join('; ') +
+        (bad.length > 3 ? '; …' : '') + (Studio.activeRows ? '. Use matching patterns or change Controller ▾ → Panel rows.' : '.');
+    Studio.showBanner(msg);
+    if (Studio.rawLog) Studio.rawLog(msg, 'err');
+    return true;
+}
 function rigNameForProtocol(exp) {
     const rp = exp && exp.rig_path ? String(exp.rig_path) : '';
     if (!rp) return null;
@@ -9976,7 +10180,7 @@ function cardPatternInfo(p) {
         .then((resp) => {
             const info = W.decodePatternInfo(resp);
             if (!info || !(info.frameCount > 0)) return null;
-            p.card = { frames: info.frameCount, fileSize: info.fileSize };
+            p.card = { frames: info.frameCount, fileSize: info.fileSize, rows: info.rows, cols: info.cols };
             p.preview = Object.assign(p.preview || {}, { frames: info.frameCount });
             return p.card;
         })
@@ -10922,6 +11126,7 @@ Studio.runOnce = async function (isExperiment) {
     if (!doc || !Studio.session || !Studio.session.connected) return null;
     const exp = doc.experiment;
     if (refuseUnsupportedRequires(exp)) return null;
+    if (await refusePatternGeometry(exp)) return null;
     // Sticky controller state (panel mode, refresh, panel firmware) — assert before the run,
     // refuse on mismatch, and keep the before/after snapshot for the run header.
     Studio._controllerHeader = null;
@@ -11387,6 +11592,7 @@ Studio.runCondition = async function (name) {
     const cond = (doc.experiment.conditions || []).find((c) => c.name === name);
     if (!cond) return;
     if (refuseUnsupportedRequires(doc.experiment)) return;
+    if (await refusePatternGeometry(doc.experiment, name)) return;
     const steps = [{ kind: 'ref', label: name, conditionName: name, seqIdx: 0, dur: RunnerLib.conditionDuration(cond) }];
     const conditionsByName = new Map([[name, cond]]);
     startRunLog(false); // per-condition test is never recorded
@@ -11633,6 +11839,9 @@ async function runSteps(steps, conditionsByName, exp, isExperiment) {
                 mdt: sc.mdtYear + '-' + String(sc.mdtMonth).padStart(2, '0'), capacity_gb: sc.capacityGB,
                 card_type: sc.cardTypeName, fat: sc.fatTypeName, bytes_per_cluster: sc.bytesPerCluster, cid_hex: sc.cidHex
             } : null;
+            // Panel rows the controller drove (its stored setting), the rows of its firmware
+            // build, and where the value came from. null = firmware without the setting.
+            md.controller_rows = window.StudioActiveRows ? window.StudioActiveRows.toRunMeta(Studio.activeRows) : null;
             md.gap_threshold_ms = Studio.trialQuality ? Studio.trialQuality.thresholdUs / 1000 : null;
             if (md.sd_card) md.sd_card.sd_diag = sc.sdDiag || 0; // A/B arm in force (SET_SD_DIAG 0xCE); 0 = production
             bridge.log(md);
