@@ -385,12 +385,17 @@ def max_in_window(ts, window_us) -> int:
 
 def pulse(ctl: Controller, n: int, gap_s: float | None = None):
     """n pulses on Digital IO 1, paced to stay under the edge-logging cap (see pace_s)."""
-    gap = pace_s() if gap_s is None else gap_s
+    gap = (pace_s() * len(PULSE_PORTS)) if gap_s is None else gap_s  # two sources = twice the edges
     for _ in range(n):
-        ctl.dout(1, 1)
+        for src in PULSE_PORTS:
+            ctl.dout(src, 1)
         time.sleep(gap)
-        ctl.dout(1, 0)
+        for src in PULSE_PORTS:
+            ctl.dout(src, 0)
         time.sleep(gap)
+
+
+PULSE_PORTS = [1]  # [1, 2] with --two-cables (Digital IO 1 -> 3 and Digital IO 2 -> 4, no tee)
 
 
 def start_state(ctl: Controller):
@@ -494,11 +499,28 @@ def stage_loopback(ctl, rep, a):
     start_state(ctl)  # inputs BEFORE any cable goes on
     ctl.ok(SET_DIO_ROLE, bytes([1, ROLE_OUT_PROGRAMMABLE]))
     ctl.dout(1, 0)
-    ask("STAGE loopback — BNC cable from Digital IO 1 to a BNC tee; the tee's two other ends to Digital IO 3 and "
-        "Digital IO 4. Nothing else on Digital IO 1, 3 or 4.", a.yes)
+    single = getattr(a, "single_port", None)  # no tee: one cable, Digital IO 1 to this port only
+    two = bool(getattr(a, "two_cables", False)) and not single
+    if two:
+        PULSE_PORTS[:] = [1, 2]
+        ctl.ok(SET_DIO_ROLE, bytes([2, ROLE_OUT_PROGRAMMABLE]))
+        ctl.dout(2, 0)
+        ask("STAGE loopback (two cables) — one BNC cable from Digital IO 1 to Digital IO 3, a second from Digital IO 2 "
+            "to Digital IO 4. Nothing else on Digital IO 1, 2, 3 or 4.", a.yes)
+    elif single:
+        ask(f"STAGE loopback (single port) — BNC cable from Digital IO 1 to Digital IO {single}. Nothing on Digital IO "
+            f"{7 - single}, nothing else on Digital IO 1.", a.yes)
+    else:
+        ask("STAGE loopback — BNC cable from Digital IO 1 to a BNC tee; the tee's two other ends to Digital IO 3 and "
+            "Digital IO 4. Nothing else on Digital IO 1, 3 or 4.", a.yes)
     n = 10
+    P = single or 3  # the port the single-port checks below read
+
+    def on(choice):  # edge selection for port P alone
+        return (choice, "off") if P == 3 else ("off", choice)
+
     # every port × every edge choice
-    for port in (3, 4):
+    for port in ((single,) if single else (3, 4)):
         for choice, want in (("rising", [1] * n), ("falling", [0] * n), ("both", [1, 0] * n), ("off", [])):
             ctl.configure(MODE_INPUTS, choice if port == 3 else "off", choice if port == 4 else "off")
             ctl.drain()
@@ -515,31 +537,43 @@ def stage_loopback(ctl, rep, a):
     pulse(ctl, n)
     ev = ctl.drain()
     p3, p4 = per_port(ev, 3), per_port(ev, 4)
+    if single:
+        mine, other = per_port(ev, single), per_port(ev, 7 - single)
+        rep.check(f"T6s both ports logging, cable on Digital IO {single} only: 20 edges there, the open port logs none",
+                  len(mine) == 2 * n and not other and consecutive([e["count"] for e in mine]), f"{len(mine)} / {len(other)}")
+        rep.skip("T6a/T6b both ports on one signal", "needs a BNC tee")
+        widths = [(y["t_us"] - x["t_us"]) % U32 for x, y in zip(mine[0::2], mine[1::2])]
+        if widths:
+            rep.note(f"T6c pulse widths seen on Digital IO {single}", f"{min(widths)}–{max(widths)} us (one USB command apart)")
+        p3 = p4 = []
     ok = len(p3) == 2 * n and len(p4) == 2 * n and consecutive([e["count"] for e in p3]) and consecutive([e["count"] for e in p4])
-    rep.check("T6a both ports logging: 20 edges each, counts consecutive per port", ok, f"{len(p3)} / {len(p4)}")
-    if len(p3) == len(p4) and p3:
+    if not single:
+        rep.check("T6a both ports logging: 20 edges each, counts consecutive per port", ok, f"{len(p3)} / {len(p4)}")
+    if two:
+        rep.skip("T6b same edge stamped on both ports", "two separate sources (one USB command apart); needs a BNC tee")
+    elif len(p3) == len(p4) and p3:
         skew = [abs(((x["t_us"] - y["t_us"] + U32 // 2) % U32) - U32 // 2) for x, y in zip(p3, p4)]
         rep.check("T6b the same edge is stamped within 100 us on both ports", max(skew) <= 100, f"max {max(skew)} us, median {statistics.median(skew)} us", skew_us=skew)
         widths = [(y["t_us"] - x["t_us"]) % U32 for x, y in zip(p3[0::2], p3[1::2])]
         rep.note("T6c pulse widths seen on Digital IO 3", f"{min(widths)}–{max(widths)} us (one USB command apart)")
     # reconfigure during capture (no drain between the steps)
-    ctl.configure(MODE_INPUTS, "both", "off")
+    ctl.configure(MODE_INPUTS, *on("both"))
     ctl.drain()
     pulse(ctl, 5)
-    ctl.configure(MODE_INPUTS, "rising", "off")
+    ctl.configure(MODE_INPUTS, *on("rising"))
     pulse(ctl, 5)
     ctl.configure(MODE_INPUTS, "off", "off")
     pulse(ctl, 5)
-    ctl.configure(MODE_INPUTS, "falling", "off")
+    ctl.configure(MODE_INPUTS, *on("falling"))
     pulse(ctl, 5)
     ev = ctl.drain()
-    levels = [e["level"] for e in per_port(ev, 3)]
+    levels = [e["level"] for e in per_port(ev, P)]
     want = [1, 0] * 5 + [1] * 5 + [0] * 5
     rep.check("T9 reconfiguring during capture: both -> rising -> off -> falling gives exactly the selected edges",
-              levels == want and consecutive([e["count"] for e in per_port(ev, 3)]) and not any(e.get("overflow") for e in ev),
+              levels == want and consecutive([e["count"] for e in per_port(ev, P)]) and not any(e.get("overflow") for e in ev),
               f"got {levels}")
     # delivery lag at each poll preset (what the Studio's drain interval implies)
-    ctl.configure(MODE_INPUTS, "both", "off")
+    ctl.configure(MODE_INPUTS, *on("both"))
     ctl.drain()
     for preset in POLL_PRESETS_MS:
         period = preset / 1000.0
@@ -547,8 +581,8 @@ def stage_loopback(ctl, rep, a):
         next_poll = time.monotonic() + period
         for _ in range(rounds):
             time.sleep(random.uniform(0, max(0.0, next_poll - time.monotonic() - 0.004)))
-            ctl.dout(1, 1)
-            ctl.dout(1, 0)
+            ctl.dout(1 if P == 3 else PULSE_PORTS[-1], 1)
+            ctl.dout(1 if P == 3 else PULSE_PORTS[-1], 0)
             time.sleep(max(0.0, next_poll - time.monotonic()))
             next_poll += period
             while True:
@@ -573,13 +607,16 @@ def stage_loopback(ctl, rep, a):
         ctl.stop()
         ev = ctl.drain()
         p3, p4 = per_port(ev, 3), per_port(ev, 4)
-        rep.check(f"T10a 100 edges per port while pattern {a.pattern_id} plays at {a.fps} fps, none lost, no overflow",
-                  len(p3) == 100 and len(p4) == 100 and consecutive([e["count"] for e in p3]) and not any(e.get("overflow") for e in ev),
-                  f"{len(p3)} / {len(p4)}")
+        want3, want4 = (0 if single == 4 else 100), (0 if single == 3 else 100)
+        rep.check(f"T10a 100 edges per connected port while pattern {a.pattern_id} plays at {a.fps} fps, none lost, no overflow",
+                  len(p3) == want3 and len(p4) == want4 and consecutive([e["count"] for e in p3]) and consecutive([e["count"] for e in p4])
+                  and not any(e.get("overflow") for e in ev), f"{len(p3)} / {len(p4)}")
     else:
         rep.skip("T10a edges during a running pattern", "pass --pattern-id N (an SD pattern slot) to run it")
     ctl.configure(MODE_INPUTS)
-    ctl.dout(1, 0)
+    for src in PULSE_PORTS:
+        ctl.dout(src, 0)
+    PULSE_PORTS[:] = [1]  # a later stage in the same run pulses Digital IO 1 only
 
 
 def stage_ad3gen(ctl, rep, a):
@@ -939,6 +976,10 @@ def main() -> int:
     ap.add_argument("--fps", type=int, default=100, help="frame rate for the running-pattern checks (default 100; use 500 with --stage load)")
     ap.add_argument("--window-budget", type=int, default=WINDOW_BUDGET,
                     help=f"firmware DioPair::kWindowBudget, edges accepted per 10 ms on both ports together (default {WINDOW_BUDGET})")
+    ap.add_argument("--single-port", type=int, choices=(3, 4),
+                    help="loopback stage without a BNC tee: the cable goes from Digital IO 1 to this port only (run once per port)")
+    ap.add_argument("--two-cables", action="store_true",
+                    help="loopback stage without a BNC tee: Digital IO 1 -> Digital IO 3 and Digital IO 2 -> Digital IO 4")
     ap.add_argument("--report", help="write the results as JSON to this file")
     ap.add_argument("--yes", action="store_true", help="do not wait for Enter at the wiring prompts (cables already in place)")
     ap.add_argument("--selftest", action="store_true", help="decoder self-check, no hardware")
@@ -946,6 +987,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.selftest:
         return selftest()
+    if a.single_port and a.two_cables:
+        ap.error("--single-port and --two-cables are different wirings; give one")
     if not 2 <= a.window_budget <= 64:
         ap.error("--window-budget must be 2 to 64")
     globals()["WINDOW_BUDGET"] = a.window_budget  # every rate and pace below derives from it

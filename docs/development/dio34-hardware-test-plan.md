@@ -126,6 +126,13 @@ running `--stage nocable`.
 **Digital IO 3** and **Digital IO 4**. The script sets Digital IO 1 to a programmable output
 and pulses it over USB, so the edge count is exact.
 
+**No tee?** Two variants cover everything except T6b (the same edge stamped on both ports):
+`--two-cables` (one cable Digital IO 1 → Digital IO 3, a second Digital IO 2 → Digital IO 4; the
+script pulses both outputs, so "other port silent" tests the edge selection itself) or
+`--single-port 3` / `--single-port 4` (one cable from Digital IO 1, run once per port; the open
+port must log nothing). Use an SD slot whose pattern matches the firmware's arena size for
+`--pattern-id` (a 2×10 pattern is refused by a 4×10 build).
+
 ```bash
 /opt/homebrew/bin/python3.14 scripts/dio34-bench/dio34_bench.py --port /dev/cu.usbmodem216096301 --stage loopback --pattern-id 1 --report dio34-loopback.json
 ```
