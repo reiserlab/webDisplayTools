@@ -3401,7 +3401,7 @@
             <button class="pill" data-cmd="cinvscan" title="PANEL_INVENTORY_SCAN 0xD0 action 1 — re-probe every panel and fingerprint them afresh (stops the display first); the result lands a few seconds later">Rescan</button>
             <span class="dim" id="cInvSum"></span></div>
           <div class="crow" style="border-top:1px dashed var(--border);padding-top:9px;margin-bottom:0"><span class="lbl">batch</span>
-            <input id="cIspRange" type="text" value="1-20" style="width:86px" title="Panels to program: a range/list like 1-20 or 1,3,5-8">
+            <input id="cIspRange" type="text" value="1-20" style="width:86px" title="Panels to program: a range/list like 1-20 or 1,3,5-8. Starts as every panel of the session rig's arena.">
             <label title="Verify each panel's CRC (0xC9) right after flashing; the report marks verified vs flashed-only"><input type="checkbox" id="cIspVerify" checked> verify each</label>
             <label id="cIspShowWrap" title="Blink a progress map on the arena between panels (done bright · pending dim · failed checker); the final map stays lit. The display must be stopped DURING each flash (firmware), so it blinks rather than persists. 20-panel arenas only."><input type="checkbox" id="cIspShow" checked> show on arena</label>
             <button class="pill danger" data-cmd="cispbatch" id="cIspBtn" title="Flash /firmware/panel.bin to every panel in the set over SPI ISP (0xC8), retrying once on failure. ~5 s/panel — do NOT power off.">⚡ Program set</button>
@@ -4454,7 +4454,7 @@ function studioMarkerCurrent(stored, current) {
                 Studio.firmware = v.label;
                 await Studio.refreshActiveRows(); // ver >= 2: v.rows is the ACTIVE row count; this adds build rows + where it is stored
                 if (Studio.deriveRigFromController) Studio.deriveRigFromController(v.rows, v.cols); // no explicit rig → follow the hardware
-                if (Studio.checkRigRows) Studio.checkRigRows(); // explicit rig with another row count → say so (never writes)
+                if (Studio.checkRigRows) Studio.checkRigRows({ offer: true }); // chosen rig with another row count → warn and offer (writes only after a yes)
                 if ($('pvFw')) { $('pvFw').textContent = v.label; $('pvFw').title = 'git ' + v.sha + (v.dirty ? ' (dirty tree)' : '') + ' · ' + v.branch + ' · built ' + v.date + ' · ' + v.arena + (v.debug ? ' · DEBUG_SERIAL' : ''); }
                 rawLine('‹ firmware build: ' + v.label, 'info');
                 Studio.sdCard = null;
@@ -6330,6 +6330,7 @@ function studioMarkerCurrent(stored, current) {
     // (frame builders size stream frames from it): Studio.refreshFirmwareVersion()
     // re-reads 0xCB + the setting and re-derives a non-explicit session rig.
     const AR = window.StudioActiveRows;
+    let rowsWriting = false;
     function rowsRender() {
         const st = Studio.activeRows;
         const sel = $('cActiveRows');
@@ -6363,13 +6364,48 @@ function studioMarkerCurrent(stored, current) {
         return c ? Object.assign({ rigRows: rig.rowCount }, c) : null;
     }
     let rowsRigWarned = '';
-    Studio.checkRigRows = function () {
+    let rowsOffered = '';
+    function rowsRig() { return AR.rigRowsFromConfig(Studio.currentRig && Studio.currentRig.arenaConfig); }
+    // Batch panel programming defaults to every panel of the rig's arena. A range the
+    // user typed is kept: only a value this function wrote is replaced.
+    function rowsSyncIspRange() {
+        const el = $('cIspRange');
+        if (!el) return;
+        const want = AR.batchDefaultRange(rowsRig());
+        if (el.dataset.auto === undefined) el.dataset.auto = el.defaultValue;
+        if (el.value === el.dataset.auto) el.value = want;
+        el.dataset.auto = want;
+    }
+    Studio.ispBatchCheck = (panels) => AR.batchCheck(panels, rowsRig(), Studio.activeRows);
+    // opts.offer (link-up and rig changes only): when the rig was CHOSEN (by hand or URL)
+    // and this build can drive its rows, ask once per rig + controller + setting whether
+    // to set the controller. Never in safe mode, never while something owns the link.
+    Studio.checkRigRows = function (opts) {
         const c = rowsRigCheck();
         rowsRender();
-        const key = c ? (Studio.currentRig && Studio.currentRig.name) + '|' + Studio.activeRows.rows : '';
+        rowsSyncIspRange();
+        const rig = Studio.currentRig;
+        const key = c ? (rig && rig.name) + '|' + (Studio.controllerId || '') + '|' + Studio.activeRows.rows : '';
         if (c && key !== rowsRigWarned) clog('⚠ panel rows: ' + c.message, 'warn'); // once per rig + setting
         rowsRigWarned = key;
+        if (!c) rowsOffered = '';
+        const text = c && opts && opts.offer && rig && rig.explicit && key !== rowsOffered ? AR.offerText(c, Studio.activeRows, rig.name) : null;
+        if (text) {
+            rowsOffered = key;
+            if (!Studio.advanced) clog('panel rows: an instructor can change the controller setting (Controller ▾ → Panel rows, advanced mode)', 'warn');
+            else setTimeout(() => {
+                const now = rowsRigCheck(); // still true, and nothing else has the controller?
+                if (!now || now.suggestRows !== c.suggestRows || !session || !session.connected || session.running || Studio.soak || Studio._activePostmortem || rowsWriting) return;
+                if (confirm(text)) Studio.setActiveRows(c.suggestRows, { confirmed: true });
+                else clog('panel rows: left at ' + AR.describe(Studio.activeRows) + ' — the rig and the controller disagree, runs are refused until they match', 'warn');
+            }, 0);
+        }
         return c;
+    };
+    // Run gate: a rig and a controller that disagree on the panel rows. → message | null
+    Studio.rigRowsProblem = function () {
+        const c = rowsRigCheck();
+        return c ? c.message : null;
     };
     function rowsBusy() {
         if (!session || !session.connected) { clog('panel rows: connect first', 'err'); return true; }
@@ -6380,7 +6416,6 @@ function studioMarkerCurrent(stored, current) {
         return false;
     }
     // rows 1..build rows, or 0 to erase. → the new state, or null (refused / cancelled / failed).
-    let rowsWriting = false;
     Studio.setActiveRows = async function (rows, opts) {
         if (rowsBusy() || rowsWriting) return null;
         const plan = AR.planSet(Studio.activeRows, rows);
@@ -8934,7 +8969,7 @@ function setSessionRig(rigName, opts) {
     }
     sel.value = rigName;
     const ballDia = parseFloat(opt.dataset.ball);
-    if (Studio.checkRigRows) setTimeout(() => Studio.checkRigRows(), 0); // after currentRig is set below
+    if (Studio.checkRigRows) setTimeout(() => Studio.checkRigRows({ offer: true }), 0); // after currentRig is set below
     Studio.currentRig = {
         name: opt.value,
         arenaConfig: opt.dataset.arena || null,
@@ -9304,6 +9339,13 @@ Studio.patternGeometryMismatches = async function (exp, onlyCondition) {
     return out;
 };
 async function refusePatternGeometry(exp, onlyCondition) {
+    const rigWhy = Studio.rigRowsProblem ? Studio.rigRowsProblem() : null;
+    if (rigWhy) {
+        const m = 'Run refused: ' + rigWhy + '.';
+        Studio.showBanner(m);
+        if (Studio.rawLog) Studio.rawLog(m, 'err');
+        return true;
+    }
     const bad = await Studio.patternGeometryMismatches(exp, onlyCondition);
     if (!bad.length) return false;
     const msg = 'Run refused: ' + bad.length + ' pattern' + (bad.length === 1 ? ' does' : 's do') + ' not fit the controller — ' + bad.slice(0, 3).join('; ') +
@@ -10556,6 +10598,13 @@ Studio.ispBatchRun = async function () {
     const panels = parsePanelRange($('cIspRange').value);
     if (!panels || !panels.length) {
         ispLog('program set: enter a panel range like 1-20 or 1,3,5-8', 'err');
+        return;
+    }
+    // The set must be programmable as a whole: the controller never addresses a panel
+    // above its active rows, and a rig that disagrees with it means the range is a guess.
+    const rowsWhy = Studio.ispBatchCheck ? Studio.ispBatchCheck(panels) : null;
+    if (rowsWhy) {
+        ispLog('program set refused: ' + rowsWhy, 'err');
         return;
     }
     // Precheck: a firmware image must be on the SD (single /firmware/panel.bin).

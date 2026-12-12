@@ -99,6 +99,45 @@ eq('rig rows = active rows → null', AR.rigCheck({ rowCount: 3 }, st(3, 4, 1)),
 eq('no state → null', AR.rigCheck({ rowCount: 3 }, null), null);
 eq('no rig → null', AR.rigCheck(null, st(3, 4, 1)), null);
 
+console.log('\n=== connect offer + batch programming ===');
+{
+    const c = AR.rigCheck({ rowCount: 3 }, st(4, 4, 0));
+    const t = AR.offerText(c, st(4, 4, 0), 'g6_3x10of14');
+    ok(
+        'offer names the rig, both row counts and the panel count',
+        /g6_3x10of14/.test(t) && /3 rows/.test(t) && /4 of 4/.test(t) && /30 panels/.test(t)
+    );
+    ok('offer says the value is stored in the controller', /stored in the controller/.test(t));
+    eq(
+        'no offer when the build cannot drive the rig',
+        AR.offerText(AR.rigCheck({ rowCount: 4 }, st(2, 2, 0)), st(2, 2, 0), 'r'),
+        null
+    );
+    eq('no offer without a mismatch', AR.offerText(null, st(3, 4, 1), 'r'), null);
+    eq('default range 3×10', AR.batchDefaultRange({ rowCount: 3, colCount: 10 }), '1-30');
+    eq('default range 2×10', AR.batchDefaultRange({ rowCount: 2, colCount: 10 }), '1-20');
+    eq('default range without a rig', AR.batchDefaultRange(null), '1-20');
+    const all = (n) => Array.from({ length: n }, (_, i) => i + 1);
+    eq(
+        'firmware without the setting: no check',
+        AR.batchCheck(all(40), { rowCount: 3 }, null),
+        null
+    );
+    eq(
+        'rig and controller agree, range inside: fine',
+        AR.batchCheck(all(30), { rowCount: 3 }, st(3, 4, 1)),
+        null
+    );
+    ok(
+        'a panel above the active rows refuses the whole batch',
+        /panel 31 \(and 9 more\)/.test(AR.batchCheck(all(40), { rowCount: 3 }, st(3, 4, 1)))
+    );
+    ok(
+        'rig and controller disagree: refused',
+        /session rig has 4 rows/.test(AR.batchCheck(all(30), { rowCount: 4 }, st(3, 4, 1)))
+    );
+}
+
 console.log('\n=== pattern geometry ===');
 eq(
     'matching pattern → null',
@@ -220,13 +259,22 @@ console.log('\n=== arena_studio.html wiring ===');
     ok(
         'refused during a run, a batch program and a post-mortem',
         /session\.running/.test(
-            html.slice(html.indexOf('function rowsBusy()'), html.indexOf('let rowsWriting'))
+            html.slice(
+                html.indexOf('function rowsBusy()'),
+                html.indexOf('Studio.setActiveRows = async function')
+            )
         ) &&
             /ispBatchRunning/.test(
-                html.slice(html.indexOf('function rowsBusy()'), html.indexOf('let rowsWriting'))
+                html.slice(
+                    html.indexOf('function rowsBusy()'),
+                    html.indexOf('Studio.setActiveRows = async function')
+                )
             ) &&
             /_activePostmortem/.test(
-                html.slice(html.indexOf('function rowsBusy()'), html.indexOf('let rowsWriting'))
+                html.slice(
+                    html.indexOf('function rowsBusy()'),
+                    html.indexOf('Studio.setActiveRows = async function')
+                )
             )
     );
     ok(
@@ -289,11 +337,47 @@ console.log('\n=== arena_studio.html wiring ===');
             html
         )
     );
+    const chk = between('Studio.checkRigRows = function', 'Studio.rigRowsProblem = function');
+    ok('the connect offer needs a chosen rig', /opts\.offer && rig && rig\.explicit/.test(chk));
     ok(
-        'the rig check only warns: no write outside Studio.setActiveRows',
-        !/checkRigRows[\s\S]{0,600}setActiveRows\(/.test(
-            between('Studio.checkRigRows = function', 'function rowsBusy()')
+        'the offer is made once per rig + controller + setting',
+        /key !== rowsOffered/.test(chk) && /rowsOffered = key;/.test(chk)
+    );
+    ok('safe mode gets no offer', /if \(!Studio\.advanced\) clog\(/.test(chk));
+    ok(
+        'the offer writes only after a yes, through Studio.setActiveRows',
+        /if \(confirm\(text\)\) Studio\.setActiveRows\(c\.suggestRows, \{ confirmed: true \}\)/.test(
+            chk
+        ) && chk.split('setActiveRows(').length - 1 === 1
+    );
+    ok(
+        'no offer while a run, a soak, a post-mortem or a write owns the controller',
+        /session\.running \|\| Studio\.soak \|\| Studio\._activePostmortem \|\| rowsWriting/.test(
+            chk
         )
+    );
+    ok(
+        'link-up and rig changes ask with offer: true',
+        (html.match(/Studio\.checkRigRows\(\{ offer: true \}\)/g) || []).length === 2
+    );
+    const gate = between(
+        'async function refusePatternGeometry(exp, onlyCondition) {',
+        'function rigNameForProtocol'
+    );
+    ok(
+        'runs are refused while the rig and the controller disagree on the rows',
+        gate.indexOf('Studio.rigRowsProblem()') >= 0 &&
+            gate.indexOf('Studio.rigRowsProblem()') < gate.indexOf('patternGeometryMismatches')
+    );
+    const batch = between('Studio.ispBatchRun = async function', 'isp.running = true;');
+    ok(
+        'batch programming is checked before the image precheck and the confirm',
+        batch.indexOf('Studio.ispBatchCheck(panels)') >= 0 &&
+            batch.indexOf('Studio.ispBatchCheck(panels)') < batch.indexOf('encodeGetFirmwareInfo')
+    );
+    ok(
+        'the batch range follows the rig but keeps a typed range',
+        /if \(el\.value === el\.dataset\.auto\) el\.value = want;/.test(html)
     );
 }
 

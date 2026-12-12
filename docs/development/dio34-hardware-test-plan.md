@@ -357,8 +357,13 @@ Connect, open Console → Controller ▾, unlock "advanced".
 3. Without reconnecting: the firmware line in the provenance box reads `3x10`, and a
    Test display figure appears on the three rows (a non-explicit session rig follows
    the controller to a 3-row rig).
-4. With a 4-row session rig picked by hand: the status line and the log warn that the
-   rig has 4 rows; Test display refuses to stream and says why.
+4. Pick a 4-row session rig by hand (⚙ Settings, advanced mode): a dialog offers to set
+   the controller to 4 rows. Decline: the status line and the log warn that the rig has
+   4 rows, Test display refuses to stream, a run is refused with a banner, and the
+   dialog does not come back for the same rig and setting. Pick the 3-row rig again
+   (no dialog, they agree). In safe mode there is no dialog, only the warning.
+   Batch programming: the range field starts as every panel of the rig (1-30 for a
+   3×10 rig); "Program set" with 1-40 at 3 rows is refused before anything is sent.
 5. Patterns: select a 4×10 pattern and press "Send trial params": the Console refuses
    and names both geometries; the arena shows no error display. Upload a 4×10 pattern:
    it uploads, with a warning in the log.

@@ -117,6 +117,61 @@
     }
 
     /**
+     * The connect-time offer for a rig check that has a suggestion: one dialog that
+     * says why and what will be written (planSet's own text). → string | null
+     */
+    function offerText(check, state, rigName) {
+        if (!check || check.suggestRows == null) return null;
+        const plan = planSet(state, check.suggestRows);
+        if (!plan.ok || plan.noop) return null;
+        return (
+            'The rig' +
+            (rigName ? ' "' + rigName + '"' : '') +
+            ' has ' +
+            plural(check.suggestRows) +
+            ' of panels, but this controller is set to ' +
+            state.rows +
+            ' of ' +
+            state.buildRows +
+            '.\n\n' +
+            plan.confirm
+        );
+    }
+
+    /** Default batch-programming range for a rig: every panel of its arena grid. */
+    function batchDefaultRange(rig) {
+        const n = rig && rig.rowCount > 0 && rig.colCount > 0 ? rig.rowCount * rig.colCount : 20;
+        return '1-' + n;
+    }
+
+    /**
+     * May this batch of 1-based panel numbers be programmed? The controller never
+     * addresses a panel above its active rows, so a batch that reaches past them, or
+     * a rig that disagrees with the controller, is refused whole (never a partial
+     * set). state null (firmware without the setting) → no check. → null | reason
+     */
+    function batchCheck(panels, rig, state) {
+        if (!state) return null;
+        const c = rigCheck(rig, state);
+        if (c) return c.message;
+        const max = state.rows * state.cols;
+        const over = (panels || []).filter((n) => n > max);
+        if (over.length) {
+            return (
+                'panel ' +
+                over[0] +
+                (over.length > 1 ? ' (and ' + (over.length - 1) + ' more)' : '') +
+                " is above the controller's " +
+                plural(state.rows) +
+                ' (' +
+                max +
+                ' panels) — it would not be programmed'
+            );
+        }
+        return null;
+    }
+
+    /**
      * A pattern's panel geometry vs what the controller accepts.
      * pat = { rows, cols } (GET_PATTERN_INFO or the .pat header); geom = the active
      * geometry { rows, cols } (the decoded 0xCB record or `state`).
@@ -165,6 +220,9 @@
         planSet,
         rigCheck,
         rigRowsFromConfig,
+        offerText,
+        batchDefaultRange,
+        batchCheck,
         patternMismatch,
         patHeaderGeometry,
         toRunMeta
