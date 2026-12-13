@@ -168,9 +168,9 @@ const ArenaWireG6 = (function () {
         [0, 'panel_inventory'], // PANEL_INVENTORY_SCAN 0xD0 / GET_PANEL_INVENTORY 0xD1
         [1, 'qwiic_i2c'], // GET_I2C_SCAN 0xB0 / I2C_TRANSFER 0xB1 (arena_12-18 only)
         [2, 'ai_sampler'], // background analog-in sampler: SET/GET_ANALOG_IN_CONFIG + STATE kind 18 (was reserved as ai_stream)
-        [3, 'panel_reply_check'] // GET_PANEL_REPLY_STATS 0xD4 / SET_PANEL_REPLY_CHECK 0xD5 + STATE kinds 16/17
-        // Bit 4 is NOT listed: two unmerged firmware branches claim it (Mode 4 loop input on
-        // feat/ai-sampler, PSRAM duty on feat/panel-diag-query). Add it when one is settled.
+        [3, 'panel_reply_check'], // GET_PANEL_REPLY_STATS 0xD4 / SET_PANEL_REPLY_CHECK 0xD5 + STATE kinds 16/17
+        [4, 'mode4_input'] // trial params 13th byte (loop input) + STATE kind 19. Decided 2026-12-13: this
+        // feature keeps bit 4; PSRAM duty / panel diagnostics (unmerged feat/panel-diag-query) take later bits.
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
