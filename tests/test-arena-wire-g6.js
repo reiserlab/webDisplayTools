@@ -1551,14 +1551,14 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
         false
     );
     // --- sampler ---
-    // Literal numbers ON PURPOSE (firmware draft pull 79, feat/ai-sampler): when the numbers
-    // are settled, this test must be edited together with AIN_SAMPLER_OPCODES.
-    const S = 0xb2;
-    const G = 0xb3;
+    // Literal numbers ON PURPOSE (decided 2026-12-13; firmware draft pull 79 was built with
+    // 0xB2/0xB3, inside the Qwiic reservation, and has to follow).
+    const S = 0x90;
+    const G = 0x91;
     check(
-        'sampler opcodes as built in firmware pull 79',
+        'sampler opcodes 0x90 (set) / 0x91 (get), outside the Qwiic block',
         [Wire.OPCODES.SET_ANALOG_IN_CONFIG, Wire.OPCODES.GET_ANALOG_IN_CONFIG].join(','),
-        '178,179'
+        '144,145'
     );
     checkBytes('sampler off', Wire.encodeSetAnalogInConfig(0), '04 ' + hx(S) + ' 00 00 00');
     checkBytes(

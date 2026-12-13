@@ -41,10 +41,11 @@ const ArenaWireG6 = (function () {
     // GET/SET_ACTIVE_ROWS opcode numbers (firmware feat/runtime-rows 4cffc98). NOT 0xD0/0xD1:
     // those are the panel-inventory commands below.
     const ACTIVE_ROWS_OPCODES = { get: 0xd2, set: 0xd3 };
-    // SET/GET_ANALOG_IN_CONFIG opcode numbers, in ONE place: PROVISIONAL. Firmware draft
-    // pull 79 uses 0xB2/0xB3, but g6_03-controller.md reserves 0xB2-0xBF for Qwiic sensor
-    // commands; the numbers are not settled and nothing in the Studio sends them yet.
-    const AIN_SAMPLER_OPCODES = { set: 0xb2, get: 0xb3 };
+    // SET/GET_ANALOG_IN_CONFIG opcode numbers, in ONE place. Decided 2026-12-13: 0x90 (set) /
+    // 0x91 (get), the first pair of the free 0x90-0x9F block. Firmware draft pull 79 was built
+    // with 0xB2/0xB3, which g6_03-controller.md reserves for Qwiic sensor commands; firmware
+    // must move to these numbers before anything in the Studio sends them.
+    const AIN_SAMPLER_OPCODES = { set: 0x90, get: 0x91 };
 
     const OPCODES = {
         ALL_OFF: 0x00,
