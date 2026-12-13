@@ -1063,7 +1063,7 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_stream'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check'
     );
 
     checkBytes('panel-inventory-scan presence', Wire.encodePanelInventoryScan(0), '02 d0 00');
@@ -1417,6 +1417,243 @@ console.log('\n=== Active panel rows ===');
         'both encoders exported',
         typeof Wire.encodeGetActiveRows + typeof Wire.decodeActiveRows,
         'functionfunction'
+    );
+}
+
+console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
+{
+    const hx = (n) => n.toString(16).padStart(2, '0');
+    const reply = (op, status, payload) =>
+        Uint8Array.from([payload.length + 2, status, op].concat(payload));
+    const u16 = (v) => [v & 0xff, (v >> 8) & 0xff];
+    const u32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+    const J = (v) => JSON.stringify(v);
+    check(
+        'no opcode number is used twice (with the analog-in block)',
+        new Set(Object.values(Wire.OPCODES)).size,
+        Object.values(Wire.OPCODES).length
+    );
+    check(
+        'calibration opcodes 0xA5 / 0xA6 / 0xA7',
+        [Wire.OPCODES.GET_ANALOG_IN_RAW, Wire.OPCODES.SET_ANALOG_CAL, Wire.OPCODES.GET_ANALOG_CAL]
+            .map(hx)
+            .join(','),
+        'a5,a6,a7'
+    );
+    // --- calibration ---
+    checkBytes('get-analog-in-raw', Wire.encodeGetAnalogInRaw(), '01 a5');
+    checkBytes('get-analog-cal', Wire.encodeGetAnalogCal(), '01 a7');
+    checkBytes(
+        'sample A at -5000 mV',
+        Wire.encodeAnalogCalSample(1, 'A', -5000),
+        '05 a6 01 00 78 ec'
+    );
+    checkBytes(
+        'sample B at +5000 mV',
+        Wire.encodeAnalogCalSample(2, 'b', 5000),
+        '05 a6 02 01 88 13'
+    );
+    checkBytes('deadband 25 mV', Wire.encodeAnalogCalDeadband(1, 25), '05 a6 01 02 19 00');
+    checkBytes(
+        'commit with unix time',
+        Wire.encodeAnalogCalCommit(2, 0x675a1234),
+        '07 a6 02 03 34 12 5a 67'
+    );
+    checkBytes('discard', Wire.encodeAnalogCalDiscard(1), '03 a6 01 04');
+    checkBytes('clear', Wire.encodeAnalogCalClear(2), '03 a6 02 ff');
+    checkThrows('channel 0 refused', () => Wire.encodeAnalogCalDiscard(0));
+    checkThrows('channel 3 refused', () => Wire.encodeAnalogCalClear(3));
+    checkThrows('point C refused', () => Wire.encodeAnalogCalSample(1, 'C', 0));
+    checkThrows('mV outside int16 refused', () => Wire.encodeAnalogCalSample(1, 'A', 40000));
+    checkThrows('negative unix time refused', () => Wire.encodeAnalogCalCommit(1, -1));
+    check(
+        'decodeAnalogInRaw',
+        J(Wire.decodeAnalogInRaw(reply(0xa5, 0, [].concat(u16(2048), u16(4095))))),
+        J({ raw1: 2048, raw2: 4095 })
+    );
+    check('decodeAnalogInRaw short → null', Wire.decodeAnalogInRaw(reply(0xa5, 0, [1, 2])), null);
+    check(
+        'decodeAnalogCalSample (counts x16)',
+        J(
+            Wire.decodeAnalogCalSample(
+                reply(
+                    0xa6,
+                    0,
+                    [1, 1].concat(u16(2048 * 16 + 8), u16(12), u16(2046), u16(2051), u16(200))
+                )
+            )
+        ),
+        J({ channel: 1, point: 'B', mean: 2048.5, sd: 0.75, min: 2046, max: 2051, n: 200 })
+    );
+    check(
+        'a record is not a sample reply',
+        Wire.decodeAnalogCalSample(reply(0xa6, 0, new Array(34).fill(0))),
+        null
+    );
+    const chan = (valid, ra, ma, rb, mb, db, t) =>
+        [valid].concat(u16(ra), u16(ma & 0xffff), u16(rb), u16(mb & 0xffff), u16(db), u32(t));
+    const recBytes = (ver, flags) =>
+        [ver, 12, 1, flags].concat(
+            chan(1, 400 * 16, -5000, 3700 * 16 + 4, 5000, 25, 1765000000),
+            chan(0, 0, 0, 0, 0, 0, 0)
+        );
+    const cal = Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(2, 0x01 | 0x08 | 0x20)));
+    check('record is 34 B', recBytes(2, 0).length, Wire.ANALOG_CAL_PAYLOAD_BYTES);
+    check(
+        'decodeAnalogCal header',
+        J([cal.version, cal.adcBits, cal.source, cal.sdCopyWritten, cal.oneGoodCopy]),
+        J([2, 12, 1, true, true])
+    );
+    check(
+        'decodeAnalogCal channel 1',
+        J(cal.channels[0]),
+        J({
+            valid: true,
+            rawA: 400,
+            mvA: -5000,
+            rawB: 3700.25,
+            mvB: 5000,
+            deadbandMv: 25,
+            unixTime: 1765000000,
+            heldA: false,
+            heldB: false
+        })
+    );
+    check(
+        'channel 2: not valid, point A held (flags bit 3)',
+        J([cal.channels[1].valid, cal.channels[1].heldA, cal.channels[1].heldB]),
+        J([false, true, false])
+    );
+    check(
+        'ch1 held bits are flags bits 1-2',
+        J(
+            ((c) => [c.heldA, c.heldB])(
+                Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(2, 0x04))).channels[0]
+            )
+        ),
+        J([false, true])
+    );
+    check('version 1 record → null', Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(1, 0))), null);
+    check(
+        'wrong length → null',
+        Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(2, 0).slice(0, 33))),
+        null
+    );
+    check('error status → null', Wire.decodeAnalogCal(reply(0xa7, 1, recBytes(2, 0))), null);
+    // --- 0xA4 over-range flags ---
+    const a4 = Wire.decodeAnalogIn(reply(0xa4, 0, [0, 0, 0, 0, 0x08 | 0x01]));
+    check('0xA4 over-range bits', J([a4.over1, a4.over2, a4.cal1]), J([true, false, true]));
+    const a4b = Wire.decodeAnalogIn(reply(0xa4, 0, [0, 0, 0, 0, 0x10]));
+    check('0xA4 Analog In 2 over range', J([a4b.over1, a4b.over2]), J([false, true]));
+    check(
+        '0xA4 without a flags byte: not over range',
+        Wire.decodeAnalogIn(reply(0xa4, 0, [0, 0, 0, 0])).over1,
+        false
+    );
+    // --- sampler ---
+    // Literal numbers ON PURPOSE (firmware draft pull 79, feat/ai-sampler): when the numbers
+    // are settled, this test must be edited together with AIN_SAMPLER_OPCODES.
+    const S = 0xb2;
+    const G = 0xb3;
+    check(
+        'sampler opcodes as built in firmware pull 79',
+        [Wire.OPCODES.SET_ANALOG_IN_CONFIG, Wire.OPCODES.GET_ANALOG_IN_CONFIG].join(','),
+        '178,179'
+    );
+    checkBytes('sampler off', Wire.encodeSetAnalogInConfig(0), '04 ' + hx(S) + ' 00 00 00');
+    checkBytes(
+        'both channels, 500 Hz log',
+        Wire.encodeSetAnalogInConfig(3, 500),
+        '04 ' + hx(S) + ' 03 f4 01'
+    );
+    checkBytes(
+        'object form, Analog In 2 only at 10 Hz',
+        Wire.encodeSetAnalogInConfig({ ain2: true }, 10),
+        '04 ' + hx(S) + ' 02 0a 00'
+    );
+    checkBytes('get-analog-in-config', Wire.encodeGetAnalogInConfig(), '01 ' + hx(G));
+    checkThrows('mask 4 refused', () => Wire.encodeSetAnalogInConfig(4, 0));
+    checkThrows('log rate 20 Hz refused', () => Wire.encodeSetAnalogInConfig(1, 20));
+    check('log rates', Wire.AIN_LOG_RATES_HZ.join(','), '0,10,50,100,250,500');
+    const cfgBytes = [1, 3].concat(
+        u16(1000),
+        u16(250),
+        [0x03],
+        u32(123456),
+        u32(2),
+        u32(70000),
+        u16(41)
+    );
+    check('sampler reply is 21 B', cfgBytes.length, Wire.AIN_CONFIG_PAYLOAD_BYTES);
+    check(
+        'decodeAnalogInConfig',
+        J(Wire.decodeAnalogInConfig(reply(G, 0, cfgBytes))),
+        J({
+            version: 1,
+            activeMask: 3,
+            ain1: true,
+            ain2: true,
+            sampleHz: 1000,
+            logHz: 250,
+            flags: 3,
+            sampling: true,
+            recording: true,
+            samples: 123456,
+            missed: 2,
+            logLost: 70000,
+            isrMaxUs: 41
+        })
+    );
+    check(
+        'short sampler reply → null',
+        Wire.decodeAnalogInConfig(reply(G, 0, cfgBytes.slice(0, 20))),
+        null
+    );
+    check(
+        'unknown sampler reply version → null',
+        [0, 2, 255]
+            .map((v) => Wire.decodeAnalogInConfig(reply(G, 0, [v].concat(cfgBytes.slice(1)))))
+            .join(','),
+        ',,'
+    );
+    check('refused sampler set → null', Wire.decodeAnalogInConfig(reply(S, 1, cfgBytes)), null);
+    // --- trial params: Mode 4 loop input ---
+    const tp = { mode: 4, patternId: 1, frameRate: 0, initPos: 1, gain: -25, duration: 0 };
+    const base = Wire.encodeTrialParams(tp);
+    const withDuty = Wire.encodeTrialParams(Object.assign({ duty: 50 }, tp));
+    const withLoop = Wire.encodeTrialParams(Object.assign({ loopInput: 1 }, tp));
+    const both = Wire.encodeTrialParams(Object.assign({ duty: 50, loopInput: 0 }, tp));
+    check('no loop input: frame unchanged', base.length, 13);
+    check('duty only: 0x0D frame', J([withDuty[0], withDuty.length]), J([0x0d, 14]));
+    check(
+        'loop input forces a duty byte of 0',
+        J([withLoop[0], withLoop.length, withLoop[13], withLoop[14]]),
+        J([0x0e, 15, 0, 1])
+    );
+    check('duty + loop input 0', J([both[0], both[13], both[14]]), J([0x0e, 50, 0]));
+    check('the first 13 bytes do not change', hex(withLoop.slice(1, 13)), hex(base.slice(1, 13)));
+    checkThrows('loop input 2 refused', () =>
+        Wire.encodeTrialParams(Object.assign({ loopInput: 2 }, tp))
+    );
+    const expected = [
+        'encodeGetAnalogInRaw',
+        'encodeGetAnalogCal',
+        'encodeAnalogCalSample',
+        'encodeAnalogCalDeadband',
+        'encodeAnalogCalCommit',
+        'encodeAnalogCalDiscard',
+        'encodeAnalogCalClear',
+        'encodeSetAnalogInConfig',
+        'encodeGetAnalogInConfig',
+        'decodeAnalogInRaw',
+        'decodeAnalogCalSample',
+        'decodeAnalogCal',
+        'decodeAnalogInConfig'
+    ];
+    check(
+        'everything is exported',
+        expected.filter((n) => typeof Wire[n] !== 'function').join(','),
+        ''
     );
 }
 

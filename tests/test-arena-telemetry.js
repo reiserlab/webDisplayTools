@@ -526,6 +526,53 @@ function block(h, records) {
         check('stop() with a this-sensitive clearInterval does not throw', threw, null);
         check('poller stopped', p.state, 'stopped');
     }
+    console.log('\n=== STATE kinds 16-19: panel reply, analog-in sample, loop config ===');
+    {
+        check(
+            'STATE_KINDS 16..19',
+            [16, 17, 18, 19].map((k) => T.STATE_KINDS[k]),
+            ['panel_reply', 'panel_reply_raw', 'ain_sample', 'loop_config']
+        );
+        check('stream schema lists ain_sample', T.STREAM_SCHEMA.cs.kinds[18], 'ain_sample');
+        const b = T.parseBlock(
+            block({ tNowUs: 9_050_000, firstSeq: 200 }, [
+                stateRec(200, 9_000_000, 19, 1, 0xffe7), // loop input 1, gain -25
+                frameRec(201, 9_010_000, 3, 7, 900, 700),
+                // The log interval STARTED 2 ms before the frame record ahead of it.
+                stateRec(202, 9_008_000, 18, 0x81, 0xec78), // Analog In 1, calibrated, -5000 mV
+                stateRec(203, 9_008_000, 18, 0x42, 10000), // Analog In 2, clipped, not calibrated
+                stateRec(204, 9_020_000, 16, 37, 0x2005), // class 2, 5 bad replies
+                stateRec(205, 9_020_001, 17, 0xa5, 0x1234)
+            ]),
+            Wire
+        );
+        check('nothing malformed', b.malformed, 0);
+        const r = b.records;
+        check('loop_config', [r[0].stateName, r[0].loopInput, r[0].gain], ['loop_config', 1, -25]);
+        check(
+            'ain_sample channel 1',
+            [r[2].stateName, r[2].channel, r[2].calibrated, r[2].clipped, r[2].mv],
+            ['ain_sample', 1, true, false, -5000]
+        );
+        check(
+            'ain_sample channel 2 clipped',
+            [r[3].channel, r[3].calibrated, r[3].clipped, r[3].mv],
+            [2, false, true, 10000]
+        );
+        check(
+            'panel_reply: panel, class, count, raw arg kept',
+            [r[4].stateName, r[4].panel, r[4].replyClass, r[4].replyCount, r[4].arg],
+            ['panel_reply', 37, 2, 5, 0x2005]
+        );
+        check('panel_reply_raw', [r[5].code, r[5].arg], [0xa5, 0x1234]);
+        check(
+            'isBackdated: ain_sample and dio_edge only',
+            [T.isBackdated(r[2]), T.isBackdated(r[0]), T.isBackdated(r[1]), T.isBackdated(null)],
+            [true, false, false, false]
+        );
+        check('isBackdated(dio_edge)', T.isBackdated({ kind: 'state', stateKind: 15 }), true);
+    }
+
     console.log('\n=== dio_edge (STATE kind 15): Digital IO 3/4 input edges ===');
     {
         check('STATE_KINDS[15]', T.STATE_KINDS[15], 'dio_edge');

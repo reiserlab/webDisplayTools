@@ -66,9 +66,25 @@
         12: 'sd_slow_ctx', // follows sd_slow: code = SdFat card errorCode() (sticky), arg = errorData() >> 16 (USDHC error bits)
         13: 'sd_reads', // at STOP / next trial start: reads = arg << code (readFrame calls while that pattern was open)
         14: 'sd_reads_ckpt', // every 30k reads while open: cumulative so far = arg << code (lower bound if the run dies)
-        15: 'dio_edge' // Digital IO 3/4 input edge: code bits 2:0 port, bit 7 level, bit 6 overflow marker; arg = accepted-edge count (or overflow episodes)
+        15: 'dio_edge', // Digital IO 3/4 input edge: code bits 2:0 port, bit 7 level, bit 6 overflow marker; arg = accepted-edge count (or overflow episodes)
+        16: 'panel_reply', // panel reply check (fw PanelReply.h), rate-limited: code = panel (0-based) of the first bad reply, arg = reply class << 12 | min(4095, bad replies since the last record)
+        17: 'panel_reply_raw', // follows panel_reply: code = byte 0 of that reply as received, arg = byte 1 | byte 2 << 8
+        18: 'ain_sample', // logged analog input (fw feat/ai-sampler): code bits 1:0 channel, bit 7 calibrated, bit 6 clipped; arg = int16 mV, mean of the log interval; t_us = START of the interval
+        19: 'loop_config' // start of a closed-loop trial: code = loop input (0 Analog In 1, 1 Analog In 1 - Analog In 2), arg = gain int16 (tenths of fps per volt)
     };
     const ST_DIO_EDGE = 15;
+    const ST_PANEL_REPLY = 16;
+    const ST_AIN_SAMPLE = 18;
+    const ST_LOOP_CONFIG = 19;
+    const AIN_SAMPLE_CALIBRATED = 0x80;
+    const AIN_SAMPLE_CLIPPED = 0x40;
+    // Records whose t_us is NOT the time the record was written (an edge, the start of a
+    // log interval): they can precede the record before them. Consumers that keep a clock
+    // (js/trial-quality.js) must skip them.
+    const isBackdated = (rec) =>
+        !!rec &&
+        rec.kind === 'state' &&
+        (rec.stateKind === ST_DIO_EDGE || rec.stateKind === ST_AIN_SAMPLE);
     const DIO_EDGE_LEVEL = 0x80;
     const DIO_EDGE_OVERFLOW = 0x40;
     // Ring drain interval (ms). The delivery lag of a controller event (a Digital IO
@@ -240,6 +256,21 @@
                         rec.edge = rec.level ? 'rising' : 'falling';
                         rec.edgeCount = rec.arg; // that port's accepted edges since boot, low 16 bits
                     }
+                }
+                if (rec.stateKind === ST_PANEL_REPLY) {
+                    rec.panel = rec.code; // 0-based
+                    rec.replyClass = rec.arg >> 12;
+                    rec.replyCount = rec.arg & 0x0fff; // saturates at 4095
+                }
+                if (rec.stateKind === ST_AIN_SAMPLE) {
+                    rec.channel = rec.code & 0x03; // 1 | 2
+                    rec.calibrated = !!(rec.code & AIN_SAMPLE_CALIBRATED);
+                    rec.clipped = !!(rec.code & AIN_SAMPLE_CLIPPED);
+                    rec.mv = rec.arg >= 0x8000 ? rec.arg - 0x10000 : rec.arg; // mean of the interval
+                }
+                if (rec.stateKind === ST_LOOP_CONFIG) {
+                    rec.loopInput = rec.code; // 0 Analog In 1, 1 Analog In 1 - Analog In 2
+                    rec.gain = rec.arg >= 0x8000 ? rec.arg - 0x10000 : rec.arg; // tenths of fps per volt
                 }
             } else {
                 rec.kind = 'unknown';
@@ -652,6 +683,9 @@
         ARENA_STATES,
         NO_ACK,
         ST_DIO_EDGE,
+        ST_AIN_SAMPLE,
+        ST_LOOP_CONFIG,
+        isBackdated,
         POLL_PRESETS_MS,
         DEFAULT_POLL_MS,
         normalizePollMs,

@@ -167,6 +167,10 @@ Not recorded by the firmware: 0xA9 itself, 0x32 stream frames, 0x85/0xE0 bulk he
 | 13 | `sd_reads` | shift | reads for that open = `arg << code` | pattern close / re-open |
 | 14 | `sd_reads_ckpt` | shift | cumulative so far = `arg << code` (lower bound if the run dies) | every 30 k reads while open (fw flag bit 6) |
 | 15 | `dio_edge` | bits 2:0 port (3 \| 4) · bit 7 level **after** the edge · bit 6 = overflow marker (port and level 0) | that port's accepted-edge count since boot, low 16 bits; on a marker: overflow episodes since boot | one selected edge on "Digital IO 3/4 (5V)" (fw flag bit 7; § 2.5.1) |
+| 16 | `panel_reply` | panel (0-based) of the first bad reply | reply class << 12 \| min(4095, bad replies since the last record) | panel reply check found a bad reply (rate-limited; fw feature bit 3) |
+| 17 | `panel_reply_raw` | byte 0 of that reply as received | byte 1 \| byte 2 << 8 | follows a `panel_reply` record |
+| 18 | `ain_sample` | bits 1:0 channel (1 \| 2) · bit 7 calibrated · bit 6 clipped | int16 mV, mean of the log interval | logged analog input (fw `feat/ai-sampler`, NOT merged; `t_us` = START of the interval, so it can precede the record before it, like kind 15) |
+| 19 | `loop_config` | loop input (0 = Analog In 1, 1 = Analog In 1 − Analog In 2) | gain, int16, tenths of fps per volt | start of a closed-loop trial (fw `feat/ai-sampler`, NOT merged) |
 
 Source: fw `src/Telemetry.h:169–214` (`StateKind`, `kSdSlow*`, `kFrameFlag*`, `kSdSlowThresholdUs`),
 `CommandProcessor.cpp:2151–2178`; names mirrored in `js/arena-telemetry.js:45` `STATE_KINDS` and written into every

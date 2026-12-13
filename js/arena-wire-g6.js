@@ -41,6 +41,10 @@ const ArenaWireG6 = (function () {
     // GET/SET_ACTIVE_ROWS opcode numbers (firmware feat/runtime-rows 4cffc98). NOT 0xD0/0xD1:
     // those are the panel-inventory commands below.
     const ACTIVE_ROWS_OPCODES = { get: 0xd2, set: 0xd3 };
+    // SET/GET_ANALOG_IN_CONFIG opcode numbers, in ONE place: PROVISIONAL. Firmware draft
+    // pull 79 uses 0xB2/0xB3, but g6_03-controller.md reserves 0xB2-0xBF for Qwiic sensor
+    // commands; the numbers are not settled and nothing in the Studio sends them yet.
+    const AIN_SAMPLER_OPCODES = { set: 0xb2, get: 0xb3 };
 
     const OPCODES = {
         ALL_OFF: 0x00,
@@ -81,6 +85,13 @@ const ArenaWireG6 = (function () {
         GET_AO_VOLTAGE: 0xa1, // [01 A1] returns last commanded AO level as uint16 LE mV
         SET_AO_MODE: 0xa3, // [02 A3 mode] 0=programmable | 1=frame_number (io_ext fw)
         GET_ANALOG_IN: 0xa4, // [01 A4] returns Analog In 1+2 as two int16 LE mV (io_ext fw)
+        // Analog-in calibration, record version 2 (fw feat/ai-calibration; capability bit 6 `ai_cal`).
+        GET_ANALOG_IN_RAW: 0xa5, // [01 A5] raw ADC counts of Analog In 1 + 2, two u16 LE
+        SET_ANALOG_CAL: 0xa6, // [len A6 ch action args] two driven points held in RAM, then a commit
+        GET_ANALOG_CAL: 0xa7, // [01 A7] the calibration record, 34 B
+        // Background analog-in sampler (fw feat/ai-sampler, feature bit 2 `ai_sampler`).
+        SET_ANALOG_IN_CONFIG: AIN_SAMPLER_OPCODES.set, // [04 op active_mask log_hz_lo log_hz_hi]; not stored on the controller
+        GET_ANALOG_IN_CONFIG: AIN_SAMPLER_OPCODES.get, // [01 op] 21 B state + counters (also the SET reply)
         SET_DIGITAL_OUT: 0xaa, // [03 AA ch state] DO1 (ch=1, J3/D37) or DO2 (ch=2, J4/D35)
         GET_DIGITAL_OUT: 0xab, // [01 AB] returns current state of DO1 and DO2 as two bytes
         SET_DIO_ROLE: 0xac, // [03 AC port role] "Digital IO 1/2 (5V)" role (io_ext fw)
@@ -155,7 +166,10 @@ const ArenaWireG6 = (function () {
     const FEATURE_BITS = [
         [0, 'panel_inventory'], // PANEL_INVENTORY_SCAN 0xD0 / GET_PANEL_INVENTORY 0xD1
         [1, 'qwiic_i2c'], // GET_I2C_SCAN 0xB0 / I2C_TRANSFER 0xB1 (arena_12-18 only)
-        [2, 'ai_stream'] // reserved: sampled analog-input block stream
+        [2, 'ai_sampler'], // background analog-in sampler: SET/GET_ANALOG_IN_CONFIG + STATE kind 18 (was reserved as ai_stream)
+        [3, 'panel_reply_check'] // GET_PANEL_REPLY_STATS 0xD4 / SET_PANEL_REPLY_CHECK 0xD5 + STATE kinds 16/17
+        // Bit 4 is NOT listed: two unmerged firmware branches claim it (Mode 4 loop input on
+        // feat/ai-sampler, PSRAM duty on feat/panel-diag-query). Add it when one is settled.
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -285,6 +299,16 @@ const ArenaWireG6 = (function () {
      *                                  on ALL_OFF / SET_PATTERN_ID). Omitted or `0`
      *                                  = the pattern's stored duty_cycle flows
      *                                  through unchanged; transmit-time only.
+     * @param {number} [p.loopInput]    Mode 4 loop input (fw feat/ai-sampler): 0 =
+     *                                  Analog In 1, 1 = Analog In 1 minus Analog In 2.
+     *                                  Appends a 13th param byte (length 0x0E) and
+     *                                  forces the duty byte (0 when not given). The
+     *                                  CALLER gates this on the firmware's feature
+     *                                  bit BEFORE sending: older firmware accepts the
+     *                                  longer frame, ignores the byte and runs on
+     *                                  Analog In 1, so an OK reply proves nothing.
+     *                                  On that firmware gain is tenths of fps per
+     *                                  volt (fps = V x gain / 10).
      */
     function encodeTrialParams(p) {
         p = p || {};
@@ -304,10 +328,19 @@ const ArenaWireG6 = (function () {
         ); // seconds -> 10ms ticks, matching AC::constants::duration_tick_ms
         // mode, pat(2), rate(2), init(2), gain(2), duration(2) = 11 param bytes.
         const params = [mode, ...pat, ...rate, ...init, ...gain, ...durationTicks];
-        if (p.duty !== undefined) {
-            params.push(u8(p.duty, 'duty')); // optional 12th param byte
+        const loopInput = p.loopInput === undefined ? undefined : p.loopInput;
+        if (loopInput !== undefined && loopInput !== 0 && loopInput !== 1) {
+            throw new RangeError(
+                'loopInput must be 0 (Analog In 1) or 1 (Analog In 1 - Analog In 2), got ' +
+                    loopInput
+            );
         }
-        return frame(OPCODES.TRIAL_PARAMS, params); // 0C/0D 08 ...
+        if (p.duty !== undefined || loopInput !== undefined) {
+            // optional 12th param byte; the loop input needs it in place (0 = pattern's stored duty)
+            params.push(u8(p.duty === undefined ? 0 : p.duty, 'duty'));
+        }
+        if (loopInput !== undefined) params.push(loopInput); // optional 13th param byte (fw feat/ai-sampler)
+        return frame(OPCODES.TRIAL_PARAMS, params); // 0C/0D/0E 08 ...
     }
 
     // set-frame-position (0x70) — Mode 3 host-commanded frame index (u16 LE).
@@ -1538,7 +1571,184 @@ const ArenaWireG6 = (function () {
             flags: flags,
             cal1: flags !== null && !!(flags & 0x01),
             cal2: flags !== null && !!(flags & 0x02),
-            bits12: flags !== null && !!(flags & 0x04)
+            bits12: flags !== null && !!(flags & 0x04),
+            over1: flags !== null && !!(flags & 0x08), // Analog In 1 at an end of the ADC range (fw feat/ai-calibration)
+            over2: flags !== null && !!(flags & 0x10)
+        };
+    }
+
+    // ---- analog-in calibration, record version 2 (fw feat/ai-calibration) ----
+    // Two DRIVEN points per channel (voltages typed from a meter), held in the
+    // controller's RAM until a commit; a sampled point is not stored before the
+    // commit, and discard drops it. Deadband and clear are stored AT ONCE and
+    // discard does not undo them (clear erases the stored calibration). Gate
+    // on capability bit 6 (`ai_cal`) AND on GET_ANALOG_CAL version 2: older
+    // firmware gives the same action numbers other meanings and stores at once.
+    const ANALOG_CAL_VERSION = 2;
+    const ANALOG_CAL_PAYLOAD_BYTES = 34;
+    const ANALOG_CAL_SAMPLE_BYTES = 12;
+    const ANALOG_CAL_ACTIONS = {
+        sampleA: 0,
+        sampleB: 1,
+        deadband: 2,
+        commit: 3,
+        discard: 4,
+        clear: 0xff
+    };
+    function calChannel(ch) {
+        requireInt(ch, 'channel');
+        if (ch !== 1 && ch !== 2) throw new RangeError('channel must be 1 or 2, got ' + ch);
+        return ch;
+    }
+    function encodeGetAnalogInRaw() {
+        return frame(OPCODES.GET_ANALOG_IN_RAW); // 01 A5
+    }
+    function encodeGetAnalogCal() {
+        return frame(OPCODES.GET_ANALOG_CAL); // 01 A7
+    }
+    // Sample one point: point 'A' | 'B', mv = the voltage applied to the BNC (int16 mV).
+    function encodeAnalogCalSample(ch, point, mv) {
+        const pt = String(point).toUpperCase();
+        if (pt !== 'A' && pt !== 'B') throw new RangeError("point must be 'A' or 'B'");
+        const action = pt === 'A' ? ANALOG_CAL_ACTIONS.sampleA : ANALOG_CAL_ACTIONS.sampleB;
+        return frame(OPCODES.SET_ANALOG_CAL, [calChannel(ch), action, ...i16le(mv, 'mv')]);
+    }
+    function encodeAnalogCalDeadband(ch, mv) {
+        return frame(OPCODES.SET_ANALOG_CAL, [
+            calChannel(ch),
+            ANALOG_CAL_ACTIONS.deadband,
+            ...u16le(mv, 'deadband mv')
+        ]);
+    }
+    // Commit the two held points; unixTime (seconds, u32) dates the record.
+    function encodeAnalogCalCommit(ch, unixTime) {
+        requireInt(unixTime, 'unixTime');
+        if (unixTime < 0 || unixTime > 0xffffffff) throw new RangeError('unixTime must be a u32');
+        return frame(OPCODES.SET_ANALOG_CAL, [
+            calChannel(ch),
+            ANALOG_CAL_ACTIONS.commit,
+            unixTime & 0xff,
+            (unixTime >>> 8) & 0xff,
+            (unixTime >>> 16) & 0xff,
+            (unixTime >>> 24) & 0xff
+        ]);
+    }
+    // Drop the points held in RAM (start every calibration with this).
+    function encodeAnalogCalDiscard(ch) {
+        return frame(OPCODES.SET_ANALOG_CAL, [calChannel(ch), ANALOG_CAL_ACTIONS.discard]);
+    }
+    // Erase the stored calibration of one channel.
+    function encodeAnalogCalClear(ch) {
+        return frame(OPCODES.SET_ANALOG_CAL, [calChannel(ch), ANALOG_CAL_ACTIONS.clear]);
+    }
+    // get-analog-in-raw (0xA5) reply → { raw1, raw2 } ADC counts, or null.
+    function decodeAnalogInRaw(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < 4) return null;
+        const p = r.payload;
+        return { raw1: p[0] | (p[1] << 8), raw2: p[2] | (p[3] << 8) };
+    }
+    // Reply of a sample action (12 B): statistics of the 200 ms sample. Counts
+    // are sent x16; mean/sd come back as counts.
+    function decodeAnalogCalSample(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length !== ANALOG_CAL_SAMPLE_BYTES) return null;
+        const p = r.payload;
+        const u16 = (o) => p[o] | (p[o + 1] << 8);
+        return {
+            channel: p[0],
+            point: p[1] === 0 ? 'A' : p[1] === 1 ? 'B' : 'point' + p[1],
+            mean: u16(2) / 16,
+            sd: u16(4) / 16,
+            min: u16(6),
+            max: u16(8),
+            n: u16(10)
+        };
+    }
+    // The calibration record (0xA7, and the reply of commit / discard / deadband /
+    // clear). null unless it is a version-2, 34-byte record.
+    function decodeAnalogCal(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length !== ANALOG_CAL_PAYLOAD_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== ANALOG_CAL_VERSION) return null;
+        const u16 = (o) => p[o] | (p[o + 1] << 8);
+        const i16 = (o) => (u16(o) >= 0x8000 ? u16(o) - 0x10000 : u16(o));
+        const u32 = (o) => (p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | (p[o + 3] << 24)) >>> 0;
+        const flags = p[3];
+        const channel = (i) => {
+            const o = 4 + 15 * i;
+            const held = (flags >> (1 + 2 * i)) & 3;
+            return {
+                valid: p[o] !== 0,
+                rawA: u16(o + 1) / 16,
+                mvA: i16(o + 3),
+                rawB: u16(o + 5) / 16,
+                mvB: i16(o + 7),
+                deadbandMv: u16(o + 9),
+                unixTime: u32(o + 11),
+                heldA: !!(held & 1), // a sampled point waiting in RAM for the commit
+                heldB: !!(held & 2)
+            };
+        };
+        return {
+            version: p[0],
+            adcBits: p[1],
+            source: p[2],
+            flags,
+            sdCopyWritten: !!(flags & 0x01),
+            oneGoodCopy: !!(flags & 0x20), // only one good EEPROM copy: set the deadband again to rewrite
+            channels: [channel(0), channel(1)]
+        };
+    }
+
+    // ---- background analog-in sampler (fw feat/ai-sampler, feature bit 2) ----
+    // 1 kHz per channel while any channel is active; block means at `logHz` go
+    // into the telemetry ring as STATE kind 18 (js/arena-telemetry.js). NOT stored
+    // on the controller: the host sends it after connecting. Refused during a
+    // closed-loop trial. Two channels at 500 Hz fill the ring in under 5 s, so
+    // logging needs a continuous drain.
+    const AIN_LOG_RATES_HZ = [0, 10, 50, 100, 250, 500];
+    const AIN_CONFIG_PAYLOAD_BYTES = 21;
+    const AIN_CONFIG_VERSION = 1;
+    // channels: a mask (bit0 Analog In 1, bit1 Analog In 2) or { ain1, ain2 }.
+    function encodeSetAnalogInConfig(channels, logHz) {
+        let mask = channels;
+        if (channels && typeof channels === 'object') {
+            mask = (channels.ain1 ? 1 : 0) | (channels.ain2 ? 2 : 0);
+        }
+        requireInt(mask, 'active mask');
+        if (mask < 0 || mask > 3) throw new RangeError('active mask must be 0..3, got ' + mask);
+        const hz = logHz === undefined ? 0 : logHz;
+        if (AIN_LOG_RATES_HZ.indexOf(hz) < 0) {
+            throw new RangeError('log rate must be one of ' + AIN_LOG_RATES_HZ.join('/') + ' Hz');
+        }
+        return frame(OPCODES.SET_ANALOG_IN_CONFIG, [mask, hz & 0xff, hz >> 8]);
+    }
+    function encodeGetAnalogInConfig() {
+        return frame(OPCODES.GET_ANALOG_IN_CONFIG);
+    }
+    function decodeAnalogInConfig(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < AIN_CONFIG_PAYLOAD_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== AIN_CONFIG_VERSION) return null; // an unknown layout is never guessed at
+        const u16 = (o) => p[o] | (p[o + 1] << 8);
+        const u32 = (o) => (p[o] | (p[o + 1] << 8) | (p[o + 2] << 16) | (p[o + 3] << 24)) >>> 0;
+        return {
+            version: p[0],
+            activeMask: p[1],
+            ain1: !!(p[1] & 1),
+            ain2: !!(p[1] & 2),
+            sampleHz: u16(2),
+            logHz: u16(4),
+            flags: p[6],
+            sampling: !!(p[6] & 0x01),
+            recording: !!(p[6] & 0x02), // log samples are being recorded (telemetry events on)
+            samples: u32(7),
+            missed: u32(11), // conversions not finished at the next tick (expect 0)
+            logLost: u32(15), // log samples the main loop did not collect in time
+            isrMaxUs: u16(19)
         };
     }
 
@@ -1750,6 +1960,15 @@ const ArenaWireG6 = (function () {
         encodeGetDio34,
         encodeSetAoMode,
         encodeGetAnalogIn,
+        encodeGetAnalogInRaw,
+        encodeGetAnalogCal,
+        encodeAnalogCalSample,
+        encodeAnalogCalDeadband,
+        encodeAnalogCalCommit,
+        encodeAnalogCalDiscard,
+        encodeAnalogCalClear,
+        encodeSetAnalogInConfig,
+        encodeGetAnalogInConfig,
         encodeGetI2cScan,
         encodeI2cTransfer,
 
@@ -1794,6 +2013,17 @@ const ArenaWireG6 = (function () {
         decodeDioRole,
         decodeDio34,
         decodeAnalogIn,
+        decodeAnalogInRaw,
+        decodeAnalogCalSample,
+        decodeAnalogCal,
+        decodeAnalogInConfig,
+        ANALOG_CAL_VERSION,
+        ANALOG_CAL_PAYLOAD_BYTES,
+        ANALOG_CAL_SAMPLE_BYTES,
+        ANALOG_CAL_ACTIONS,
+        AIN_LOG_RATES_HZ,
+        AIN_CONFIG_PAYLOAD_BYTES,
+        AIN_CONFIG_VERSION,
         decodeSetFirmwareFileResponse,
         decodeFirmwareInfo,
         decodeProgramPanelResponse,
