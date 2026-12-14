@@ -2265,7 +2265,7 @@
   .console-view .pt-cell{position:relative;min-height:30px;padding:9px 2px 3px;border:1px solid var(--border);border-radius:3px;text-align:center;font-size:11px;line-height:1.2;color:var(--text)}
   .console-view .pt-cell .pt-n{position:absolute;top:1px;left:3px;font-size:8px;color:var(--dim)}
   .console-view .pt-cell.skip{border-style:dashed;opacity:var(--off-opacity)}
-  .console-view .pt-cell.bad{color:var(--danger-text);border-color:var(--danger)}
+  .console-view .pt-cell.bad{color:var(--dim);border-style:dashed}
   .console-view .ai-table{font-size:10.5px;border-collapse:collapse}
   /* Qwiic panel (LAB-214): scan table, one-device readout grid, AS7343 spectrum bars */
   .console-view table.qw-table td,.console-view table.qw-table th{padding:2px 10px 2px 0;text-align:left;vertical-align:top}
@@ -6490,7 +6490,7 @@ function studioMarkerCurrent(stored, current) {
         const text = pt.result ? PT.describe(sum) : '';
         $('cPtSummary').textContent = text;
         $('cPtStatus').textContent = pt.busy ? 'reading…' : why ? why : pt.result && pt.result.aborted ? 'stopped: ' + pt.result.aborted : pt.result ? 'read ' + new Date(pt.at).toLocaleTimeString() : 'not read';
-        $('cPtStatus').style.color = !pt.busy && (why || (pt.result && (pt.result.aborted || pt.result.failed))) ? 'var(--warn)' : '';
+        $('cPtStatus').style.color = !pt.busy && (why || (pt.result && pt.result.aborted)) ? 'var(--warn)' : '';
         $('cPtSum').textContent = sum.n ? sum.min.toFixed(0) + '–' + sum.max.toFixed(0) + ' °C' : '–';
         // Only what lasts for the whole connection disables the buttons. A run, a replay or
         // a batch program ends without telling this panel, so those are refused at the click.
@@ -6508,8 +6508,10 @@ function studioMarkerCurrent(stored, current) {
         if (why) { if (!repeat) clog('panel temps: ' + why, 'warn'); ptRender(); return null; }
         if (pt.busy) return null;
         const lay = ptLayout();
-        const cells = PT.askList(lay);
-        if (!cells.length) { clog('panel temps: no panel to ask', 'warn'); return null; }
+        // A Repeat tick leaves out the positions that gave no reply to the last Read (drawn as ✕).
+        const prev = repeat && pt.result ? pt.result.readings : null;
+        const cells = PT.askList(lay, repeat ? pt.skip : null);
+        if (!cells.length) { clog('panel temps: no panel to ask', 'warn'); if (repeat) ptRepeat(false); return null; }
         if (pt.confirmedFor !== ptPanelsKey()) {
             if (repeat || !confirm(PT.confirmText(lay, Studio.panels))) { if (repeat) ptRepeat(false); return null; }
             pt.confirmedFor = ptPanelsKey();
@@ -6526,14 +6528,18 @@ function studioMarkerCurrent(stored, current) {
             const res = await PT.sweep({
                 cells, Wire,
                 send: (b) => session.send(b, b[1] === Wire.OPCODES.GET_PANEL_DIAG ? { timeoutMs: 1500, expectedCmd: Wire.OPCODES.GET_PANEL_DIAG } : { timeoutMs: 2000 }),
-                shouldStop: () => (stale() ? 'disconnected' : ptGate())
+                shouldStop: () => (stale() ? 'disconnected' : repeat && !(ptPoller && ptPoller.running) ? 'Repeat was turned off' : ptGate())
             });
             if (stale()) return null; // the connection it read from is gone
+            if (repeat) PT.carryMarks(lay, pt.skip, res.readings); // keep the ✕ cells
+            else if (res.asked) pt.skip = PT.unanswered(res.readings);
+            const lost = repeat ? PT.newlyLost(prev, res.readings) : [];
+            if (lost.length) clog('panel temps: no reply now from panel' + (lost.length === 1 ? ' ' : 's ') + lost.join(', '), 'warn');
             // A pass the controller refused keeps the last complete picture on screen.
             if (res.asked || !pt.result || !pt.result.asked) pt.result = res; else pt.result.aborted = res.aborted;
             pt.at = Date.now();
             const sum = PT.summarize(res.readings);
-            if (!repeat || res.aborted || res.failed) clog('panel temps: ' + PT.describe(sum) + (res.aborted ? ' · stopped: ' + res.aborted : ''), res.aborted || res.failed ? 'warn' : 'info');
+            if (!repeat || res.aborted) clog('panel temps: ' + PT.describe(sum) + (res.aborted ? ' · stopped: ' + res.aborted : ''), res.aborted ? 'warn' : 'info');
             if (res.aborted) ptRepeat(false);
             return res;
         } finally {
@@ -6560,7 +6566,7 @@ function studioMarkerCurrent(stored, current) {
     }
     Studio.panelTemps = {
         render: ptRender,
-        onDisconnect() { pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.layout = null; pt.confirmedFor = null; ptRender(); }
+        onDisconnect() { pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.skip = null; pt.layout = null; pt.confirmedFor = null; ptRender(); }
     };
     function rowsBusy() {
         if (!session || !session.connected) { clog('panel rows: connect first', 'err'); return true; }

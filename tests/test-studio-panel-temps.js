@@ -152,7 +152,7 @@ console.log('=== read loop ===');
         eq('STOP is sent after a failed query, before the next one', sent, [OP, OP, 0x30, OP, OP]);
         eq('one failure, the rest read', [res.asked, res.failed, res.aborted], [4, 1, null]);
         eq('failure text kept', res.readings[2], { ok: false, error: 'no valid reply: 00' });
-        eq('failed cell text', PT.cellText(cells[1], res.readings[2]), '?');
+        eq('failed cell text', PT.cellText(cells[1], res.readings[2]), '✕');
         ok('describe counts it', PT.describe(PT.summarize(res.readings)).includes('1 no reply'));
     }
     {
@@ -208,9 +208,64 @@ console.log('=== read loop ===');
             }
         });
         eq(
-            'three panels in a row without a reply → stop asking',
-            [sent, res.asked, res.aborted],
-            [[OP, 0x30, OP, 0x30, OP], 3, '3 panels in a row gave no valid reply']
+            'panels that do not answer are marked and the read goes on (20 panels on a 30-panel ring)',
+            [sent, res.asked, res.failed, res.aborted],
+            [[OP, 0x30, OP, 0x30, OP, 0x30, OP, 0x30], 4, 4, null]
+        );
+        {
+            // 2 answering panels after 4 silent ones (more than the old limit of three).
+            const lay6 = PT.layout({ rig: null, firmware: { rows: 1, cols: 6 } });
+            const rec = new Array(20).fill(0);
+            rec[0] = 1;
+            rec[1] = 0x2c;
+            rec[2] = 0x01; // 30.0 °C
+            const r6 = await PT.sweep({
+                cells: PT.askList(lay6),
+                Wire,
+                send: async (b) =>
+                    b[1] !== OP
+                        ? reply(0x30, 0, [])
+                        : b[2] <= 4
+                          ? reply(OP, 1, ascii('no valid reply: 00'))
+                          : reply(OP, 0, [0].concat(rec))
+            });
+            eq(
+                'four silent positions in a row, then the panels after them are still read',
+                [r6.asked, r6.failed, r6.aborted, r6.readings[5].ok, r6.readings[6].ok],
+                [6, 4, null, true, true]
+            );
+            const skip = PT.unanswered(r6.readings);
+            eq('the Read decides which positions Repeat leaves out', Object.keys(skip), [
+                '1',
+                '2',
+                '3',
+                '4'
+            ]);
+            // A Repeat pass: panel 5 fails once, panel 6 answers.
+            const pass = { 5: { ok: false, error: 'timeout' }, 6: { ok: true, tempAvgC: 30 } };
+            eq(
+                'a panel that answered before and fails now is reported',
+                PT.newlyLost(r6.readings, pass),
+                [5]
+            );
+            PT.carryMarks(lay6, skip, pass);
+            eq('the marks of the left-out positions come back', Object.keys(pass).length, 6);
+            eq(
+                'that panel is asked again on the next pass (only the Read excludes)',
+                PT.askList(lay6, skip).map((c) => c.panel),
+                [5, 6]
+            );
+            const small = { 1: { ok: true, tempAvgC: 30 } };
+            PT.carryMarks(PT.layout({ rig: null, firmware: { rows: 1, cols: 2 } }), skip, small);
+            eq('marks outside the current layout are dropped', Object.keys(small), ['1', '2']);
+        }
+        eq(
+            'a Repeat pass does not ask them again',
+            PT.askList(PT.layout({ rig: null, firmware: { rows: 1, cols: 4 } }), {
+                2: { ok: false, error: 'x' },
+                3: { ok: true, tempAvgC: 30 }
+            }).map((c) => c.panel),
+            [1, 3, 4]
         );
     }
     {
@@ -310,9 +365,15 @@ console.log('=== read loop ===');
     );
     ok('a refused pass turns Repeat off', body.includes('if (res.aborted) ptRepeat(false);'));
     ok(
+        'a Repeat tick leaves out the unanswered positions and keeps their marks',
+        body.includes('const cells = PT.askList(lay, repeat ? pt.skip : null);') &&
+            body.includes('if (repeat) PT.carryMarks(lay, pt.skip, res.readings);') &&
+            body.includes('else if (res.asked) pt.skip = PT.unanswered(res.readings);')
+    );
+    ok(
         'a disconnect starts a new generation and forgets the readings and the confirmation',
         studio.includes(
-            'onDisconnect() { pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.layout = null; pt.confirmedFor = null; ptRender(); }'
+            'onDisconnect() { pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.skip = null; pt.layout = null; pt.confirmedFor = null; ptRender(); }'
         ) && studio.includes('if (Studio.panelTemps) Studio.panelTemps.onDisconnect();')
     );
     ok(
@@ -323,7 +384,8 @@ console.log('=== read loop ===');
     );
     ok(
         'the read loop stops for anything the gate refuses',
-        body.includes("shouldStop: () => (stale() ? 'disconnected' : ptGate())")
+        body.includes("shouldStop: () => (stale() ? 'disconnected' : repeat &&") &&
+            body.includes("? 'Repeat was turned off' : ptGate())")
     );
     ok(
         'the confirmation is tied to the panel firmware the inventory found',

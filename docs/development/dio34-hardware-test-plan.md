@@ -392,6 +392,8 @@ Needs controller firmware with the `panel_diag` feature and panel firmware with 
 6. Touch or warm one panel: its cell gets the strongest tint within a few repeats.
 7. Start a run with Repeat on: Repeat turns off, the run is not disturbed.
 8. Disconnect and reconnect: the grid is empty and Read asks again.
+9. On an arena with empty positions (for example 20 panels on a 3×10 ring): the empty
+   positions show ✕, the rest show temperatures, and Repeat keeps running.
 
 ## Results
 
@@ -399,7 +401,12 @@ Fill in after each session (date, firmware label from the script's first line, w
 
 | Date | Firmware | Stage | Result | Notes |
 |---|---|---|---|---|
-| | | | | |
+| 2026-12-13 | d777c514 3x10 soak/ai-plus-replay | `load` (D1), pattern 17 at 500 fps | 11/11 pass | idle 5.7 % busy; playing 43.3 % (display 38.1 %); 10 ms vs 100 ms event reads +0.0 points |
+| 2026-12-13 | same | `rows` (E1), 3 rows then `--rows 2` | 12/12 pass, twice | the stored 3 rows were restored both times |
+| 2026-12-13 | same | `nocable` (A1) | 24/24 pass | open inputs read 3 = HIGH, 4 = LOW before the output test, both LOW after |
+| 2026-12-13 | same | `loopback --two-cables` (A3) | 16/16 pass, T6b skipped (needs a tee) | lag median 7.3 / 13.8 / 24.7 / 37.5 / 347 ms at 10 / 25 / 50 / 100 / 500 ms polls |
+| 2026-12-13 | same | Studio by hand (parts B, D3, E2, F, cut down), M. Reiser | works | 20 panels on a 3×10 ring: Panel temps stopped at the empty row; changed to mark those positions ✕ and go on; rechecked on the arena the same evening |
+| | | `scope`, `ad3gen`, `loadedges`, Part C | not run | need the Analog Discovery 3; second controller not available |
 
 ## Proposed additions to the firmware repo's `tests/test_dio34.py`
 

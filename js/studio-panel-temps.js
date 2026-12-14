@@ -63,9 +63,42 @@
         return { rows, cols, cells };
     }
 
-    /** The cells to query, in panel order. */
-    function askList(lay) {
-        return lay.cells.filter((c) => !c.skip);
+    /**
+     * The cells to query, in panel order. `skipPanels` (optional) = readings of an earlier
+     * pass: a position that gave no valid reply then is not asked again, so a Repeat tick
+     * costs an empty position nothing (each failed query needs a STOP_DISPLAY after it).
+     */
+    function askList(lay, skipPanels) {
+        return lay.cells.filter(
+            (c) => !c.skip && !(skipPanels && skipPanels[c.panel] && !skipPanels[c.panel].ok)
+        );
+    }
+
+    /**
+     * The positions a Repeat pass leaves out: those that gave no reply to the last Read. Only
+     * a Read decides this. A panel that answered the Read and fails later is asked again.
+     */
+    function unanswered(readings) {
+        const out = {};
+        for (const k of Object.keys(readings || {})) if (!readings[k].ok) out[k] = readings[k];
+        return out;
+    }
+
+    /** Put the ✕ marks of the left-out positions back into a Repeat pass (current layout only). */
+    function carryMarks(lay, skipPanels, readings) {
+        for (const c of lay.cells) {
+            if (c.skip || readings[c.panel] || !skipPanels || !skipPanels[c.panel]) continue;
+            readings[c.panel] = skipPanels[c.panel];
+        }
+        return readings;
+    }
+
+    /** Panels that answered in the pass before and failed in this one, ascending. */
+    function newlyLost(prev, readings) {
+        return Object.keys(readings || {})
+            .filter((k) => !readings[k].ok && prev && prev[k] && prev[k].ok)
+            .map(Number)
+            .sort((x, y) => x - y);
     }
 
     /** Rows for drawing, TOP row first (row 0 is the bottom of the arena). */
@@ -125,8 +158,6 @@
      * @param {function(Uint8Array):Promise<Uint8Array>} o.send  one round trip (rejects on timeout)
      * @param {function():string|null} [o.shouldStop]  a reason to stop before the next panel
      * @param {function(object):void} [o.onReading]    ({panel, reading}) after each panel
-     * @param {number} [o.maxFailuresInARow=3]  panels in a row without a valid reply before giving up
-     *        (an arena on older panel firmware must not get a query and a STOP per panel)
      * → { readings: {panel: reading}, asked, failed, aborted: string|null }
      *   reading = { ok: true, …Wire.decodePanelDiag() } | { ok: false, error }
      */
@@ -134,11 +165,9 @@
         const Wire = o.Wire;
         const shouldStop = o.shouldStop || (() => null);
         const onReading = o.onReading || (() => {});
-        const maxInARow = isNum(o.maxFailuresInARow) ? o.maxFailuresInARow : 3;
         const readings = {};
         let asked = 0;
         let failed = 0;
-        let inARow = 0;
         let aborted = null;
         // After a failed query the panel may still wait for its read (firmware README):
         // STOP_DISPLAY before the next query. → true when the controller confirmed it.
@@ -182,21 +211,15 @@
             asked++;
             readings[cell.panel] = reading;
             onReading({ panel: cell.panel, reading });
-            if (reading.ok) {
-                inARow = 0;
-                continue;
-            }
+            if (reading.ok) continue;
+            // No valid reply: an empty position, or a panel without the query. The cell is
+            // drawn as an X and the read goes on (a bench arena is often not fully populated).
             failed++;
-            inARow++;
             // The owner of the controller may have changed while the query was out (a run
             // started, the link dropped): the recovery STOP must not reach someone else's display.
             const why2 = shouldStop();
             if (why2) {
                 aborted = why2;
-                break;
-            }
-            if (inARow >= maxInARow) {
-                aborted = inARow + ' panels in a row gave no valid reply';
                 break;
             }
             if (!(await recover())) {
@@ -275,7 +298,7 @@
     function cellText(cell, reading) {
         if (cell.skip) return '';
         if (!reading) return '·';
-        if (!reading.ok) return '?';
+        if (!reading.ok) return '✕';
         const t = shownTemp(reading);
         return t === null ? '…' : t.toFixed(1);
     }
@@ -288,7 +311,13 @@
         if (cell.skip === 'no panel')
             return head + ': the panel inventory found no panel here; not asked';
         if (!reading) return head + ': not read yet';
-        if (!reading.ok) return head + ': no valid reply (' + reading.error + ')';
+        if (!reading.ok)
+            return (
+                head +
+                ': no reply. An empty position, or a panel without the temperature query (' +
+                reading.error +
+                '). Not asked again until the next Read.'
+            );
         return (
             head +
             ': average ' +
@@ -314,6 +343,9 @@
         supported,
         layout,
         askList,
+        unanswered,
+        carryMarks,
+        newlyLost,
         gridRows,
         confirmText,
         shownTemp,
