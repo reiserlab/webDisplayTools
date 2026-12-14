@@ -632,6 +632,49 @@ function newSession(m) {
 
     // ── summary ─────────────────────────────────────────────────────────────────
 
+    console.log('\n=== displayCommandCount counts display requests from every sender ===');
+    {
+        const RealWire = require('../js/arena-wire-g6.js');
+        const m = makeMocks();
+        const sess = new ArenaSession({
+            wire: RealWire,
+            LinkClass: m.MockLink,
+            RunnerLib: m.RunnerLib
+        });
+        sess._link = {
+            connected: true,
+            send: async () => Uint8Array.from([2, 0x00, 0x30]),
+            setCallbacks() {},
+            on() {
+                return () => {};
+            }
+        };
+        check('starts at 0', sess.displayCommandCount, 0);
+        await sess.send(RealWire.encodeGetPanelDiag(1));
+        await sess.send(RealWire.encodeGetFirmwareVersion(), { silent: true });
+        check('reads do not count', sess.displayCommandCount, 0);
+        const p = sess.send(RealWire.encodeAllOn());
+        check('counted when queued, before the reply', sess.displayCommandCount, 1);
+        await p;
+        await sess.send(RealWire.encodeStop());
+        check('ALL_ON + STOP', sess.displayCommandCount, 2);
+        const stale = new ArenaSession({
+            wire: { mark: 1 }, // a cached wire module without isDisplayCommand
+            LinkClass: m.MockLink,
+            RunnerLib: m.RunnerLib
+        });
+        stale._link = sess._link;
+        await stale.send(RealWire.encodeAllOn());
+        check('an old wire module: no count, no throw', stale.displayCommandCount, 0);
+        check('and it says so', [stale.displayTracking, sess.displayTracking].join(), 'false,true');
+        await sess.send(Uint8Array.from([1, 0xc2]), { display: true });
+        check(
+            'display: true counts a request the wire module cannot classify',
+            sess.displayCommandCount,
+            3
+        );
+    }
+
     console.log('\n=== send({silent:true}) skips the bridge command log ===');
     {
         const logged = [];

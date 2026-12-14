@@ -5793,6 +5793,9 @@ function studioMarkerCurrent(stored, current) {
         return LOG_LEVELS.includes(v) ? v : 'behavior_v2';
     }
     Studio.sessionLogLevel = sessionLogLevel;
+    // The level is remembered per browser, so a choice made months ago is still in force:
+    // the Console says when it is not the default.
+    function logLevelLabel(lvl) { return lvl + (lvl && lvl !== LOG_LEVELS[0] ? ' (not the default)' : ''); }
     function applyLogLevel(level) {
         const lvl = LOG_LEVELS.includes(level) ? level : 'behavior_v2';
         localStorage.setItem('studio_log_level', lvl);
@@ -5800,7 +5803,7 @@ function studioMarkerCurrent(stored, current) {
         if (b && b.setLogLevel) b.setLogLevel(lvl); // so ad-hoc Console logging uses it too
         const sel = $('fmLogLevel'); if (sel && sel.value !== lvl) sel.value = lvl;
         const disp = $('cFtLogLevel');
-        if (disp) { disp.textContent = lvl; disp.title = 'Requested log format (read-only here — change it in ⚙ Settings → Run logging); the bridge confirms it when logging starts'; }
+        if (disp) { disp.textContent = logLevelLabel(lvl); disp.title = 'Requested log format (read-only here — change it in ⚙ Settings → Run logging); the bridge confirms it when logging starts'; }
     }
     Studio.applyLogLevel = applyLogLevel;
     (function initLogLevel() {
@@ -6038,7 +6041,7 @@ function studioMarkerCurrent(stored, current) {
                 const disp = $('cFtLogLevel');
                 if (!disp || !info) return;
                 if (info.ok) {
-                    disp.textContent = info.level || info.requested;
+                    disp.textContent = logLevelLabel(info.level || info.requested);
                     disp.title = 'Log format confirmed by the bridge' + (info.levels ? ' (it offers: ' + info.levels.join(', ') + ')' : '') + ' — change it in ⚙ Settings → Run logging';
                 } else {
                     disp.textContent = (info.level || '?') + ' ⚠';
@@ -6523,12 +6526,16 @@ function studioMarkerCurrent(stored, current) {
         if (!pt.result) pt.result = { readings: {}, asked: 0, failed: 0, aborted: null };
         ptRender();
         try {
-            if (!repeat) await quiesceDisplay();
+            // Someone else changing the display during this read (a Console button, a slider, a
+            // run) must not be cancelled by the read's STOP after a failed query. The guard is
+            // made before the first STOP; without counting, that STOP is never sent.
+            const guard = PT.displayGuard(session);
+            if (!repeat) await guard.own(() => quiesceDisplay());
             if (stale()) return null;
             const res = await PT.sweep({
                 cells, Wire,
-                send: (b) => session.send(b, b[1] === Wire.OPCODES.GET_PANEL_DIAG ? { timeoutMs: 1500, expectedCmd: Wire.OPCODES.GET_PANEL_DIAG } : { timeoutMs: 2000 }),
-                shouldStop: () => (stale() ? 'disconnected' : repeat && !(ptPoller && ptPoller.running) ? 'Repeat was turned off' : ptGate())
+                send: (b) => guard.own(() => session.send(b, b[1] === Wire.OPCODES.GET_PANEL_DIAG ? { timeoutMs: 1500, expectedCmd: Wire.OPCODES.GET_PANEL_DIAG } : { timeoutMs: 2000 })),
+                shouldStop: (at) => (stale() ? 'disconnected' : repeat && !(ptPoller && ptPoller.running) ? 'Repeat was turned off' : guard.other() ? 'another display command was sent' : at && at.beforeRecovery && !guard.tracked ? 'this page cannot tell whether the display changed; reload it' : ptGate())
             });
             if (stale()) return null; // the connection it read from is gone
             if (repeat) PT.carryMarks(lay, pt.skip, res.readings); // keep the ✕ cells
@@ -8016,7 +8023,7 @@ function studioMarkerCurrent(stored, current) {
         crawsend: () => {
             const parts = $('cRawHex').value.trim().split(/[\s,]+/).filter(Boolean).map((h) => parseInt(h, 16));
             if (!parts.length || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) { clog('invalid hex', 'err'); return; }
-            guardDestructive(() => send(Uint8Array.from(parts), 'RAW ' + hex(Uint8Array.from(parts))));
+            guardDestructive(() => send(Uint8Array.from(parts), 'RAW ' + hex(Uint8Array.from(parts)), { display: true })); // raw bytes may change the display
         },
         crawclear: () => { logEl().innerHTML = ''; },
         crawcopy: async () => { try { await navigator.clipboard.writeText(logEl().innerText); } catch (e) {} },

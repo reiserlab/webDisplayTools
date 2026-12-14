@@ -101,6 +101,34 @@
             .sort((x, y) => x - y);
     }
 
+    /**
+     * Tells whether anyone ELSE changed the display since this was made. The session counts
+     * display requests from every sender when they are queued (ArenaSession
+     * displayCommandCount); requests sent inside own(fn) are this operation's own. Make it
+     * BEFORE the operation's first request, the STOP that quiets the display included.
+     * tracked = false with a cached session or wire module that cannot count.
+     */
+    function displayGuard(session) {
+        const tracked =
+            !!session &&
+            typeof session.displayCommandCount === 'number' &&
+            session.displayTracking === true;
+        const count = () => (tracked ? session.displayCommandCount : 0);
+        const base = count();
+        let own = 0;
+        return {
+            tracked,
+            /** Run fn; the display requests it queues before returning are counted as own. */
+            own(fn) {
+                const before = count();
+                const r = fn();
+                own += count() - before;
+                return r;
+            },
+            other: () => tracked && count() - own !== base
+        };
+    }
+
     /** Rows for drawing, TOP row first (row 0 is the bottom of the arena). */
     function gridRows(lay) {
         const out = [];
@@ -217,7 +245,7 @@
             failed++;
             // The owner of the controller may have changed while the query was out (a run
             // started, the link dropped): the recovery STOP must not reach someone else's display.
-            const why2 = shouldStop();
+            const why2 = shouldStop({ beforeRecovery: true });
             if (why2) {
                 aborted = why2;
                 break;
@@ -343,6 +371,7 @@
         supported,
         layout,
         askList,
+        displayGuard,
         unanswered,
         carryMarks,
         newlyLost,

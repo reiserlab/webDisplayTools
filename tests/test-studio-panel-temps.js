@@ -290,6 +290,106 @@ console.log('=== read loop ===');
         );
     }
     {
+        // A Console button (ALL_ON) is clicked while this read has a request out. The read's
+        // STOP after a failed query would cancel the click. Real ArenaSession + the guard,
+        // wired as in the page; the link only records the wire order.
+        const ArenaSession = require('../js/arena-session.js');
+        const mk = (wireMod) => {
+            const order = [];
+            const noop = () => {};
+            const s = new ArenaSession({
+                wire: wireMod,
+                LinkClass: function () {
+                    this.connected = true;
+                    this.send = async (b) => {
+                        order.push(b[1]);
+                        return b[1] === OP
+                            ? reply(OP, 1, ascii('no valid reply: 00'))
+                            : reply(b[1], 0, []);
+                    };
+                    this.setCallbacks = noop;
+                },
+                RunnerLib: {
+                    ArenaRunner: function () {
+                        this.active = false;
+                        this.abort = noop;
+                    }
+                }
+            });
+            return { s, order };
+        };
+        const read = async (s, hooks) => {
+            const guard = PT.displayGuard(s);
+            const q = guard.own(() => s.send(Wire.encodeStop())); // the quiesce STOP
+            if (hooks.duringQuiesce) hooks.duringQuiesce(); // someone else, while it is out
+            await q;
+            return PT.sweep({
+                cells,
+                Wire,
+                send: (b) =>
+                    guard
+                        .own(() => {
+                            const p = s.send(b);
+                            return p;
+                        })
+                        .then((r) => {
+                            if (b[1] === OP && hooks.duringQuery) hooks.duringQuery();
+                            return r;
+                        }),
+                shouldStop: (at) =>
+                    guard.other()
+                        ? 'another display command was sent'
+                        : at && at.beforeRecovery && !guard.tracked
+                          ? 'cannot tell'
+                          : null
+            });
+        };
+        {
+            const { s, order } = mk(Wire);
+            let done = false;
+            const res = await read(s, {
+                duringQuery: () => {
+                    if (!done) s.send(Wire.encodeAllOn());
+                    done = true;
+                }
+            });
+            eq(
+                'a click while a query is out: no recovery STOP',
+                [order, res.aborted],
+                [[0x30, OP, 0xff], 'another display command was sent']
+            );
+        }
+        {
+            const { s, order } = mk(Wire);
+            const res = await read(s, { duringQuiesce: () => s.send(Wire.encodeAllOn()) });
+            eq(
+                'a click while the first STOP is out: no query, no second STOP',
+                [order, res.asked, res.aborted],
+                [[0x30, 0xff], 0, 'another display command was sent']
+            );
+        }
+        {
+            const { s, order } = mk(Wire);
+            const res = await read(s, {});
+            eq(
+                'its own STOPs do not end the read',
+                [order.filter((o) => o === 0x30).length, res.asked, res.aborted],
+                [5, 4, null]
+            );
+        }
+        {
+            // A cached wire module that cannot classify requests: nothing is counted, so
+            // the read must not send a STOP it cannot justify.
+            const { s, order } = mk({ mark: 1 });
+            const res = await read(s, {});
+            eq(
+                'no counting: the read ends at the first failed query without a STOP',
+                [order, res.aborted, PT.displayGuard(s).tracked],
+                [[0x30, OP], 'cannot tell', false]
+            );
+        }
+    }
+    {
         const res = await PT.sweep({
             cells,
             Wire,
@@ -356,7 +456,7 @@ console.log('=== read loop ===');
     );
     ok(
         'the display is stopped before the queries, but not by a repeat tick',
-        body.includes('if (!repeat) await quiesceDisplay();') &&
+        body.includes('if (!repeat) await guard.own(() => quiesceDisplay());') &&
             body.indexOf('quiesceDisplay()') < body.indexOf('PT.sweep(')
     );
     ok(
@@ -384,8 +484,24 @@ console.log('=== read loop ===');
     );
     ok(
         'the read loop stops for anything the gate refuses',
-        body.includes("shouldStop: () => (stale() ? 'disconnected' : repeat &&") &&
-            body.includes("? 'Repeat was turned off' : ptGate())")
+        body.includes("shouldStop: (at) => (stale() ? 'disconnected' : repeat &&") &&
+            body.includes("? 'another display command was sent' :") &&
+            body.includes(': ptGate())')
+    );
+    ok(
+        'the page makes the display guard before its first STOP and never recovers blind',
+        body.includes('const guard = PT.displayGuard(session);') &&
+            body.indexOf('PT.displayGuard(session)') < body.indexOf('quiesceDisplay()') &&
+            body.includes('if (!repeat) await guard.own(() => quiesceDisplay());') &&
+            body.includes('send: (b) => guard.own(() => session.send(b,') &&
+            body.includes('at && at.beforeRecovery && !guard.tracked') &&
+            studio.includes('{ display: true })); // raw bytes may change the display')
+    );
+    ok(
+        'a remembered log level that is not the default is marked in the Console',
+        studio.includes("lvl !== LOG_LEVELS[0] ? ' (not the default)' : ''") &&
+            studio.includes('disp.textContent = logLevelLabel(lvl);') &&
+            studio.includes('disp.textContent = logLevelLabel(info.level || info.requested);')
     );
     ok(
         'the confirmation is tied to the panel firmware the inventory found',

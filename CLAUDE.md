@@ -740,7 +740,7 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   positions the inventory reports empty are never asked. The display must be stopped: Read stops it, Repeat
   never does. A position that gives no valid reply is drawn as ✕ and the read goes on (bench arenas are often
   not fully populated); Repeat leaves out the positions that gave no reply to the last Read (`pt.skip`; only a Read decides, a panel that fails later is asked again and logged). After a failed query the loop sends STOP before the
-  next one, but only after re-checking the gate (a run may have started). Not written to run logs.
+  next one, but only after re-checking the gate (a run may have started). A multi-step Console operation that sends a STOP of its own makes `PT.displayGuard(session)` BEFORE its first request and sends its own requests inside `guard.own()`: the session counts display requests from every sender (`displayCommandCount`, `Wire.isDisplayCommand`; add a new display opcode there), and the STOP is skipped when anyone else moved the count or the page cannot count. Not written to run logs.
 - **Analog-in wire layer (no UI yet).** Calibration 0xA5–0xA7, sampler config 0x90 set / 0x91 get (decided
   2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
   bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`; gate each command on its bit. STATE kinds 16–19;

@@ -1657,6 +1657,42 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
     );
 }
 
+console.log('\n=== isDisplayCommand ===');
+{
+    const yes = [
+        Wire.encodeAllOn(),
+        Wire.encodeAllOff(),
+        Wire.encodeStop(),
+        Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 10 }),
+        Wire.encodeSetFramePosition(3),
+        Wire.encodeStreamFrame(new Uint8Array(Wire.streamFrameBytes(20, 2))),
+        Uint8Array.from([0x03, 0x3a, 0, 0]), // display-psram-index
+        Uint8Array.from([0x07, 0x3b, 0, 0, 1, 0, 10, 0]) // psram-play
+    ];
+    check(
+        'display-changing requests',
+        yes.map((b) => Wire.isDisplayCommand(b)).join(),
+        yes.map(() => true).join()
+    );
+    const no = [
+        Wire.encodeGetPanelDiag(1),
+        Wire.encodeGetFirmwareVersion(),
+        Wire.encodeSetAoVoltage(1000),
+        Uint8Array.from([0x32, 0xa9].concat(new Array(49).fill(0))), // an ordinary 0x32-long request
+        // Bulk requests start with the opcode; their byte 1 is an index or a length.
+        Wire.encodeSetPatternFilename(0x30, 'test.pat'),
+        Wire.encodeSetPatternFilename(0x08, 'test.pat'),
+        Wire.encodeSetPatternFile(0xff, new Uint8Array(400)),
+        Wire.encodeSetFirmwareFile(new Uint8Array(0x70)),
+        new Uint8Array(0)
+    ];
+    check(
+        'reads, analog out and a 0x32-byte ordinary request are not',
+        no.map((b) => Wire.isDisplayCommand(b)).join(),
+        no.map(() => false).join()
+    );
+}
+
 console.log('\n=== panel diagnostics query (GET_PANEL_DIAG 0xD6) ===');
 {
     const OP = 0xd6;

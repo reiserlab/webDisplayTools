@@ -257,6 +257,29 @@ const ArenaWireG6 = (function () {
         return Uint8Array.from([params.length + 1, cmd, ...params]);
     }
 
+    /**
+     * True for a request that changes what the arena shows: ALL_ON / ALL_OFF, TRIAL_PARAMS,
+     * STOP_DISPLAY, SET_FRAME_POSITION, a STREAM_FRAME, and the PSRAM display requests
+     * 0x3A / 0x3B (no encoder here; reachable through the Console's raw sender). An ordinary
+     * request is [len, opcode, ...] with len + 1 bytes in all. The bulk requests (stream
+     * frame, pattern upload and rename, firmware upload) start with the opcode instead, so
+     * the opcode is byte 0 whenever the total length does not fit the length prefix.
+     */
+    function isDisplayCommand(bytes) {
+        if (!bytes || bytes.length < 2) return false;
+        const op = bytes.length === bytes[0] + 1 ? bytes[1] : bytes[0];
+        return (
+            op === OPCODES.ALL_ON ||
+            op === OPCODES.ALL_OFF ||
+            op === OPCODES.TRIAL_PARAMS ||
+            op === OPCODES.STOP_DISPLAY ||
+            op === OPCODES.STREAM_FRAME ||
+            op === OPCODES.SET_FRAME_POSITION ||
+            op === 0x3a || // display-psram-index
+            op === 0x3b // psram-play
+        );
+    }
+
     // ───────────────────────────── encoders ───────────────────────────────
     // Each returns a Uint8Array request frame ready to write to the transport.
 
@@ -2034,6 +2057,7 @@ const ArenaWireG6 = (function () {
         encodeSetActiveRows,
         decodeActiveRows,
         ACTIVE_ROWS_PAYLOAD_BYTES,
+        isDisplayCommand,
         encodeGetPanelDiag,
         decodePanelDiag,
         PANEL_DIAG_PAYLOAD_BYTES,
