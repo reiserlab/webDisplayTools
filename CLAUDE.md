@@ -21,8 +21,6 @@ instructions in `CLAUDE.md` or inside the wrappers. See
 Roadmap and planning content belongs in:
 - **`docs/development/ROADMAP.md`** — roadmap, milestones, changelog, and open items
 
-**Review needed (future session):** Audit existing CLAUDE.md sections for roadmap content that has leaked in (e.g., "Future Improvements" lists, "Testing Required (Next Session)" checklists). Move planning items to the roadmap file and keep CLAUDE.md focused on technical reference.
-
 ## Versioning
 
 Use simple two-digit versions for all web tools (e.g., `v1`, `v2`, `v6`). No semantic versioning (1.0.0) needed.
@@ -170,7 +168,7 @@ pixi run prettier --write path/to/file.js  # Format a single file
 
 **Before committing:** Run `pixi run format` on any modified JavaScript files to ensure consistent style.
 
-**⚠ Prettier is scoped to `**/*.js` ONLY — never run `prettier --write` on the `*.html` tools.** The `format`/`format:check` scripts target JS by design. The HTML tools are hand-formatted; their embedded `<script>` blocks do NOT match Prettier's HTML-indentation rules, so `prettier --write some_tool.html` reflows the entire file (e.g. ~8,800-line churn on `experiment_designer_v3.html`). Edit HTML by hand and match the surrounding style. (No CI workflow runs Prettier, so a stray HTML format won't be caught automatically.)
+**⚠ Prettier is scoped to `**/*.js` ONLY — never run `prettier --write` on the `*.html` tools.** The `format`/`format-check` tasks target JS by design. The HTML tools are hand-formatted; their embedded `<script>` blocks do NOT match Prettier's HTML-indentation rules, so `prettier --write some_tool.html` reflows the entire file (e.g. ~8,800-line churn on `experiment_designer_v3.html`). Edit HTML by hand and match the surrounding style. (No CI workflow runs Prettier, so a stray HTML format won't be caught automatically.)
 
 ### Shared Modules
 
@@ -324,41 +322,19 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   equal to both the silkscreen number and the 0xAA wire channel (one number
   everywhere; `parseRigIo` rejects `port: 0` with a warning). Label new I/O UI
   with the silkscreen names, not DO1/DO2/J3/J4 refdes.
-- **Controller-fault lifecycle (fw #50, v0.76) — THE fail-closed rule:** a Mode-3 controller
-  wedge is detected in `js/fictrac-bridge-client.js` (`_recordApply`: ≥ `faultThreshold` (3) failed
-  applies in the last `faultWindow` (10) — NOT "3 consecutive", a late same-opcode reply can satisfy
-  the next request) → latched `fault` event, apply forced OFF → `ArenaSession` calls
-  `runner.fault(reason, detail)` (wakes the wait, `summary.fault`, `summary.stopAcked`) → the
-  run's outcome is `CONTROLLER_FAULT` (`run-log.js` `deriveOutcome`, adapter) and it **auto-commits**
-  (only `ABORTED_BY_USER`/`DISCONNECTED` skip). A timed-out protocol command (`isTimeoutError`) is
-  labelled the same. After the run unwinds, `runSteps` (module block) calls
-  `Studio.handleControllerFault(summary)` → `js/studio-postmortem.js` (`createPostmortem().run`):
-  quiet ≥ 1 s + `session.flushRx()` → confirm 0xC2 (2 s) → probe window (5 s timeouts; typed
-  `probe` rows with decoded + raw hex, because `["a",…]` rows carry no payload) → policy `halt` |
-  `reset-continue` (0x01 → `session.reconnect()` via `ArenaLink.reconnect()`/`getPorts()`, VID/PID
-  match, ambiguity refused → MAC verified → post-reset probe). Runner sends go through
-  `session.send` (a link facade) so trialParams/STOP are logged. New wire commands used by probes
-  MUST be exported + golden-tested (`GET_HEALTH` 0xCA decodes 55 B + optional 11 B slowest-op tail;
-  `GET_FRAME_POSITION` 0x72). **Soak driver** (`Studio.startSoak`, Protocol ▾ → Soak…, `?soak=1`,
-  advanced-only) loops `Studio.runOnce(false)` (the no-dialog half of `beginRun`), refuses without
-  a `behavior_v2` ack or without bridge frames, halts on the first fault by default, never
-  auto-commits. Analyzer: `scripts/wedge-scan.py` (+ `tests/test-wedge-scan.py`, standalone
-  harness, no pytest). Design + campaign spec: `docs/development/mode3-wedge-soak-plan.md`.
-  **Firmware build identity (permanent):** `GET_FIRMWARE_VERSION` 0xCB (`encodeGetFirmwareVersion` /
-  `decodeFirmwareVersion` → `label` "sha[*] RxC date branch") is read by `Studio.refreshFirmwareVersion()`
-  on every link-up (Connect button AND the `identityOnConnect` state hook that covers gesture-free
-  `session.reconnect()`), stored as `Studio.firmware` → `run_metadata.firmware`. **Gate it on the
-  `health` capability bit**: this firmware answers an unknown opcode with `CE_UNKNOWN_CMD` and an
-  error GLYPH on the arena, so never send 0xCB (or 0xCA) blind. Firmware `main` is compiled for a
-  **4×10** arena (`panel_count_per_frame_row = 4`); the CSHL 2×10 controllers run `arena-2x10-local` —
-  a build from `main` rejects every 2×10 pattern (`TRIAL_PARAMS: load failed`, CE_ARENA_MISMATCH).
-  **Telemetry ring (T4):** `js/arena-telemetry.js` decodes 0xA9 blocks (18 B header + records) and
-  runs the ack-cursor drainer; `Studio.initTelemetry()` starts the 10 Hz poller on link-up (gated on
-  GET_FIRMWARE_VERSION `flags` bit 2 — NOT on `health` — then a SET_TELEMETRY 0xA8 ack; Debug ▾
-  toggle `studio_telemetry`); rows go to the bridge as `{type:'rows'}` (bridge ≥ 3.1
-  `write_rows`, verbatim `["cc"|"cf"|"cs", …]`). The record schema lives in ONE place — the header
-  comment of `js/arena-telemetry.js` — mirror any firmware change there + in `wedge-scan.py`
-  (`CTL_TAGS`/`CTL_STATE_KINDS`). Never drain while the post-mortem owns the link (its `canPoll`).
+- **Controller-fault lifecycle (fw #50, v0.76) — THE fail-closed rule:** a Mode-3 controller wedge is
+  detected in `js/fictrac-bridge-client.js` (≥ 3 failed applies in the last 10, NOT "3 consecutive") →
+  latched `fault`, apply forced OFF → `runner.fault()` → outcome `CONTROLLER_FAULT`, which auto-commits.
+  After the run unwinds, `Studio.handleControllerFault(summary)` runs the post-mortem
+  (`js/studio-postmortem.js`), which OWNS the link: quiet period, confirm, probes, then `halt` or
+  `reset-continue`. Rules: runner sends go through `session.send`; a new wire command used by a probe is
+  exported + golden-tested; **never send 0xCA or 0xCB blind** (gate on the `health` capability bit — an
+  unknown opcode draws an error glyph on the arena); `GET_FIRMWARE_VERSION` 0xCB is read on every link-up
+  (`Studio.refreshFirmwareVersion()` → `Studio.firmware`); firmware `main` is a 4×10 build, CSHL 2×10
+  controllers run `arena-2x10-local`. Telemetry ring: `js/arena-telemetry.js` (the record schema lives in
+  its header comment — mirror firmware changes there and in `scripts/wedge-scan.py`); never drain while the
+  post-mortem owns the link. Soak driver: `Studio.startSoak` (advanced-only). Detail:
+  `docs/development/arena-studio-rules-detail.md`, `docs/development/mode3-wedge-soak-plan.md`.
 - **Bridge-loss lifecycle (LAB-303 S1, ww18 2026-10-15) — the other fail-closed rule:** an OPEN
   bridge socket that closes without `disconnect()` asking is a LOSS (`disconnect()` clears `_ws`
   BEFORE `close()` — that is the discriminator; keep it). `FicTracBridgeClient` then forces apply
@@ -415,76 +391,27 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   when adding encoders/decoders, add them to the export list AND a test; audit
   with `Object.keys(require('./js/arena-wire-g6.js'))` vs the page's `Wire.*`
   uses (a missing export throws silently inside async handlers).
-- **Closed-loop bias (LAB-185):** a disturbance waveform added to the FicTrac
-  closed loop so the display moves even when the fly is still. Authored
-  per-condition on the `fictrac` plugin's `startClosedLoop`
-  (`bias_type`/`bias_amplitude`/`bias_frequency`) — deliberately NOT in the
-  plugin's `configFields` and NOT a Console input, so there is one source of
-  truth. The MATH lives in the bridge (`bias_angle_deg` in
-  `fictrac-bridge/bridge.py`, pure + Python-tested); the runner only validates
-  (`normalizeBias` → `{bias, warning}`) and pushes it as bridge config. GOTCHAS:
-  (1) the `none|constant|sine|square` vocabulary is declared in THREE places —
-  bridge `BIAS_TYPES`, runner `BIAS_TYPES`, registry `bias_type.options` — and a
-  registry test pins them equal; (2) `stopClosedLoop` MUST push
-  `bias:{type:'none'}` or the waveform keeps accumulating into the frame index
-  through later trials — and because a mid-trial STOP never REACHES it, the loop
-  is torn down twice over: `_disarmClosedLoop()` (setApply(false) + bias none — ONE
-  helper, shared with the fw #50 fail-closed work) is called from ALL teardown paths
-  (sequence start, `runSequence` finally, `stop()`, `_clear()`/`abort()`, symmetric
-  with `_clearLedActivator()`) and `startClosedLoop` ALWAYS carries an explicit bias
-  so an epoch can never inherit a stale one. Call `_disarmClosedLoop()` from any NEW
-  teardown path;
-  (3) `bias` is the one OBJECT-valued key in
-  `FicTracBridgeClient.setConfig`, whose scalar keys gate on `Number.isFinite`;
-  (4a) every epoch also TARES THE HEADING (`hd0`, latched on the epoch's first frame,
-  logged as `heading_tare`) — FicTrac heading is absolute, so without it an epoch
-  opened by jumping the display up to 340° away (bench03, real flies). Since bridge 3.3
-  the turn since the tare is UNWRAPPED (Σ wrap180(Δhd) per frame, never wrapped itself) and
-  the mapping is `round((coupling·Δh + offset + b)/deg_per_frame) mod n` — `coupling`
-  dimensionless (1 = 1:1, 0 = bias-only replay, negative = reversed; the bias is OUTSIDE
-  it), `deg_per_frame` the PATTERN pitch from the rig (`Studio.rigDegPerFrame()` =
-  360/(num_cols×pixels_per_panel); NOT 360/frame_count). The pre-3.3 `gain` (deg/frame on a
-  WRAPPED heading) jumped the display (k−1)·360° once per revolution for any value but
-  ±1.8 — it is RETIRED with a SOFT edge: `gain: ±1.8` (= coupling ±1, 37 course protocols on
-  ship day) runs with a deprecation warning (runner: legacy param → `coupling` ±1 + `warning`;
-  Studio `refuseRetiredGain`: plugin-config ±1.8 → `Studio._legacyDefaultCoupling` →
-  `runSequence({defaultCoupling})`), any other value is refused (runner error step / run banner). The
-  runner pushes `{coupling, deg_per_frame, epoch:true, bias, frames}` per startClosedLoop;
-  `epoch` re-tares (bias presence still does too). Armed by epochs ONLY, not at bridge
-  startup. Offline analysis MUST apply `heading_tare` (+ `reason`, `ft_reset` on a FicTrac
-  restart) or every index is off by round(hd0/deg_per_frame); `closed-loop-report.py`
-  picks the 3.3 vs ≤3.2 formula from whether the config echo carries `coupling`;
-  (4) never widen `BEHAVIOR_V1_COLS` to log it — the per-frame `bias` on the
-  WebSocket is display-only, and offline reconstruction uses the `bias_config`
-  log event, which `js/runlog-replay.js` surfaces as a status event
-  (`status.phase === 'bias_config'`, spec on `status.bias`) so `buildTimeline`
-  and every `status.phase === '…'` consumer keep working untouched;
-  (5) **the FRAME MODULUS must reach the bridge.** It wraps every index with
-  `% n_frames`, and firmware REJECTS `index >= frame_count_` with
-  `showError(CE_BAD_PARAM)`. Bench 2026-08-12 (Isabel): a 20-frame grating ran
-  against the bridge's `--frames` default of 200 (the runner pushed none) → 91% of
-  0x70s rejected, a flickering error glyph with the pattern flashing through, and a
-  Console left unresponsive until a power cycle (single-slot `resp_buf_` overrun →
-  request↔response desync). The 200-frame validation pattern had hidden this by
-  matching the default. `ArenaRunner._resolveFrameModulus()` now resolves it: the
-  `resolvePatternFrames` hook (Studio-side, only knows patterns whose Console
-  thumbnail rendered — `onSdListing` sets `preview: null`), else **GET_PATTERN_INFO
-  (0x88)** on the controller (cached per pattern per run), else the step FAILS
-  rather than starting the loop on a guess. `FicTracBridgeClient` also defaults
-  `clampFrame` to wrap on the last pushed count. Resolve the modulus this way from
-  any NEW closed-loop entry point. A short pattern is legitimate — a 20-px grating
-  needs 20 frames and the modulus tiles it; the pitch stays 360/azimuth_pixels.
-  Full spec: `docs/development/closed-loop-bias.md`.
-- **Closed-loop start position = the trialParams `frame_index` (v0.91) + epoch gate (bridge 3.4):**
-  since the 3.3 tare every epoch would open on `round(offset / pitch)` = frame 0, so the runner records
-  each trialParams' wire `init_pos` (`acc.fictracInitPos`) and pushes it as the bridge config
-  `start_frame` (mod the resolved frame count) with every `startClosedLoop`; the bridge sets
-  `offset = start × pitch` — one-shot in the client, never stored. ONE field in YAML: the protocol
-  `params.start_frame` (v0.89) is deprecated (accepted; wins with a warning when it differs from
-  `frame_index`). Bridge < 3.4 ignores the key → one warning per run (`supportsStartFrame()`). The
-  bridge stamps frames with `epoch` (+1 per tare) and the client withholds pre-tare frames after an
-  epoch request (`stats.stale`). Any NEW closed-loop entry point must send the start frame the same
-  way. Why, evidence, alternatives: `docs/development/closed-loop-start-frame.md`.
+- **Closed-loop bias (LAB-185) + coupling:** the bias waveform is authored per condition on the `fictrac`
+  plugin's `startClosedLoop` (`bias_type`/`bias_amplitude`/`bias_frequency`) — NOT in `configFields`, NOT a
+  Console input. The math lives in the bridge (`bias_angle_deg`, `fictrac-bridge/bridge.py`); the runner only
+  validates (`normalizeBias`). Rules: (1) the `none|constant|sine|square` vocabulary is declared in THREE
+  places (bridge, runner, registry) and a test pins them equal; (2) every teardown path calls
+  `_disarmClosedLoop()` (setApply(false) + bias none) and `startClosedLoop` always carries an explicit bias
+  — call it from any NEW teardown path; (3) every epoch tares the heading (`heading_tare`); offline analysis
+  MUST apply it; (4) the mapping is `round((coupling·Δh + offset + b)/deg_per_frame) mod n` with
+  `deg_per_frame` = the PATTERN pitch from the rig (`Studio.rigDegPerFrame()`), never 360/frame_count;
+  `gain` is retired (±1.8 runs as coupling ±1 with a warning, anything else is refused); (5) never widen
+  `BEHAVIOR_V1_COLS` to log bias — reconstruction uses the `bias_config` log event; (6) **the frame modulus
+  must reach the bridge**: resolve it with `ArenaRunner._resolveFrameModulus()` (hook, else GET_PATTERN_INFO
+  0x88, else the step FAILS) from any new closed-loop entry point — a wrong modulus makes firmware reject
+  frames and can wedge the Console. Detail: `docs/development/closed-loop-bias.md`,
+  `docs/development/arena-studio-rules-detail.md`.
+- **Closed-loop start position = the trialParams `frame_index` (v0.91) + epoch gate (bridge 3.4):** the
+  runner records each trialParams' wire `init_pos` and pushes it as the bridge config `start_frame` with
+  every `startClosedLoop` (one-shot, never stored). The protocol `params.start_frame` is deprecated
+  (accepted; wins with a warning when it differs). The bridge stamps frames with `epoch` and the client
+  withholds pre-tare frames. Any NEW closed-loop entry point must send the start frame the same way.
+  Detail: `docs/development/closed-loop-start-frame.md`.
 - URL state ([#107](https://github.com/reiserlab/webDisplayTools/issues/107),
   read+write): `js/studio-url-state.js` (`mode` ∈ run|edit|console; a shared
   `p` forces `edit`→Run on fresh loads, never `console`). Write side:
@@ -561,52 +488,17 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   REFUSED to run (a `repeat_until` block would otherwise flatten to a plain block and run wrong).
   When the web runner implements a capability, add its token to `WEB_RUNNER_CAPABILITIES`.
   Tests: `tests/test-studio-runtime-vars.js`, `tests/test-runtime-controls.js`.
-- **Run-log replay (v0.88) — `js/studio-replay.js`** (pure core, dual-export, Node-tested in
-  `tests/test-studio-replay.js`; `install()` is the Run-view controller, called from the classic
-  "(2c) RUN-LOG REPLAY" glue script — classic on purpose, it owns the interlock). Rules:
-  (1) `enterShell` latches `session.setOutputInhibited` + `inert` BEFORE any file is read, and
-  refuses while a run or FicTrac apply is active — never add a replay entry point that skips it;
-  `stop()`/pagehide release it. (2) ONE projection (`applyStatus`/`applyItem`) serves playback AND
-  seek-priming (`primeProjection`) — put replay semantics there, never in the UI loop; the display
-  changes only on display commands (an ITI that only waits HOLDS the previous pattern, as the
-  controller does). (3) Protocol lookup matches `run_metadata.protocol_sha256`, which is the sha of
-  the DESIGNER SERIALIZATION (`exp._doc.toString()`), not the raw bytes — compare both
-  (`Studio.protocolDocSha` = same parser); order: open doc → repo `protocols/<rig_id>|<log
-  bench>|shared|<every dir>/` → site `protocols/index.json` → the file's git history
-  (`GH.reqListCommits`) → HEAD-with-warning → log-only. (4) Signed-out reads of public repos go
-  through `GH.rawUrl` (raw.githubusercontent.com — CORS `*`, outside the 60/h anonymous API quota);
-  directory listings + commit lists still use the API. (5) URL: an active repo-backed replay owns
-  the link — `encodeApp({replayRepo, replayPath})` → `?repo=&replay=` with NO `p`; `initFromUrl`
-  calls `Studio.replay.openFromUrl` un-awaited (its sync prefix records the pending link so the
-  canonical write keeps it) and lands PAUSED (no gesture → the first ▶ Play opens the 3D popup).
-  (6) The 3D popup is sized/placed by the pure `viewerPlacement()` (beside the Studio window →
-  over the greyed-out Run-details column → screen corner; outer metrics sanitized), and the viewer
-  has a compact `@media (max-width: 680px), (max-height: 500px)` layout for that small window.
-  (6a) The ball's orientation is integrated IN THE CORE per FicTrac sample (`ballDelta`/`ballStep`,
-  kinematics.js conventions; +Δh about +Y, −fwd about +Z, +side about +X in the viewer's frame —
-  fly faces −X; `BALL_SIGNS` is the one knob if a rig is mirrored) and sent as `state.ball`
-  (quaternion, validated by `normalizeReplayState`) — seek-priming integrates the same path, so
-  never integrate it in the viewer. The markings are drawn in the ball material's shader
-  (`applyFicTracSpots`: discs + convex polygons from a fixed seed), not a texture.
-  (6c) The fly WALKS (v0.90) from **`js/fly-gait.js`** (pure, dual-export, classic `<script>`
-  loaded before studio-replay.js in the Studio AND before the module in
-  `arena_replay_viewer.html`; both sides tolerate it missing → the fly just stands). The 2-D
-  drive is (forward mm/s, yaw rad/s), a 100 ms sliding average of the SAME `ballDelta` the ball
-  integrates; `stepGait` runs in `applyItem` beside `ballStep` and integrates the tripod phase
-  in LOG time (so seek == walk and 4× plays 4× faster), and `state.gait` = `gaitState()`
-  (validated by `normalizeGait`). The viewer only poses: `footPosition` puts stance feet on the
-  ball moving with ω × r (no slip — per-leg stride = surface velocity × stance time, which
-  yields NeuroMechFly v2's left/right drive regimes), knees by two-bone IK (`poseFlyLegs`).
-  Keep gait semantics in fly-gait.js; tune the cadence law there (`gaitDrive`).
-  (6b) The tick uses rAF, and a timer while `document.hidden` (a minimized Studio would otherwise
-  freeze the 3D window). (7) Alt keeps its own reference replay; `install()` refuses on
-  `html.arena-alt`. **3D viewer** (`js/arena-replay-viewer.js`): the ball, its Ø12 mm holder and
-  the cartoon fly (drawn at `FLY_DISPLAY_SCALE` = 2× life size; `buildFly` solves the legs against
-  the ball radius in model units so the feet stay on the ball at any scale) and the tether
-  (steel pin in the fly model, so it scales with the fly; real-size brass rod leaning back out of
-  the arena's open top) are one depth domain on top of the cutaway — the ball's `onBeforeRender` sets
-  the depth mask then clears depth (three's `clear()` does not force the mask on). The popup's
-  entry `?v=` token must equal the ThreeViewer import token (tests pin it) — bump them together.
+- **Run-log replay (v0.88) — `js/studio-replay.js`** (pure core, dual-export, `tests/test-studio-replay.js`;
+  `install()` is called from the classic "(2c) RUN-LOG REPLAY" glue script, which owns the interlock). Rules:
+  (1) `enterShell` latches `session.setOutputInhibited` + `inert` BEFORE any file is read and refuses while a
+  run or FicTrac apply is active — never add a replay entry point that skips it; (2) ONE projection
+  (`applyStatus`/`applyItem`) serves playback AND seek-priming — replay semantics go there, never in the UI
+  loop or the viewer (ball orientation and the fly's gait, `js/fly-gait.js`, are integrated in the core in
+  LOG time); (3) protocol lookup matches `run_metadata.protocol_sha256` = the sha of the DESIGNER
+  SERIALIZATION, not the raw bytes; (4) signed-out reads of public repos use `GH.rawUrl`; (5) an active
+  repo-backed replay owns the URL (`?repo=&replay=`, no `p`) and lands PAUSED; (6) the popup's entry `?v=`
+  token must equal the ThreeViewer import token — bump them together; (7) `install()` refuses on
+  `html.arena-alt`. Detail: `docs/development/arena-studio-rules-detail.md`.
 - **? Help mode:** top-bar `?` toggles `body.helpmode`; a managed tooltip shows curated
   `data-help` text (applied from the `HELP` map in the v6 glue classic script — extend the
   map, don't scatter attributes) and suppresses the native engineer `title=` while shown.
@@ -769,6 +661,25 @@ localStorage) — no auth UI of its own. Repo layout: free-standing patterns in 
   `?panel=<key>`, omitted for the default. Spec + recipe:
   `docs/development/pattern-designer-color-panels.md`.
 
+### 3D viewer rules
+
+**CRITICAL: The 3D viewer MUST fully rebuild its geometry whenever the arena configuration changes or a new pattern is loaded.** This means:
+
+1. **Arena config changes** (dropdown selection, pattern load auto-detect) → call `threeViewer.reinit(config, specs)` to rebuild all panel/LED geometry
+2. **`_buildArena()` must NEVER reset the camera position** — only the initial `init()` call sets the camera to top-down. Rebuilds preserve the user's current view.
+3. **Track which arena config the 3D viewer was last built with** using `threeViewerArenaConfig`. Compare on every `init3DViewer()` call and reinit if stale.
+4. **If `init()` fails** (scene is null), destroy the viewer and retry on next attempt — never leave a half-initialized viewer that silently ignores all controls.
+5. **CSHL G6_2x10 previews intentionally omit physical panels 8 and 18.** They
+   are the two rows of zero-based column 7 in G6 row-major numbering. Keep this
+   visual-only in `ThreeViewer`: do not mutate `columns_installed`, the 200×40
+   pattern address map, or configured arena statistics. Partial G6_2x8of10 and
+   other arena shapes must remain unchanged.
+
+These rules prevent stale geometry bugs where the 3D viewer shows an old arena after config changes.
+
+Shared LED glow architecture, tuning, performance budget, and reuse checklist:
+`docs/development/three-viewer-led-glow.md`.
+
 ## CI/CD Validation
 
 Web calculations are validated against MATLAB reference data:
@@ -794,192 +705,26 @@ Arena radius formula: `cRadius = panelWidth / (tan(alpha/2)) / 2` where `alpha =
 
 ## Arena 3D Viewer (`arena_3d_viewer.html`)
 
-### Key Implementation Details
-- Uses Three.js r182 with OrbitControls (ES6 modules)
-- Renderer requires `preserveDrawingBuffer: true` for screenshot functionality
-- LED meshes stored in `ledMeshes[]` array for efficient animation (color-only updates)
-- Pattern rotation uses `state.phaseOffset` to shift pattern, not world rotation
-- Controls disabled during auto-rotate for performance
+- Three.js r182 with OrbitControls (ES modules from the CDN import map).
+- The renderer needs `preserveDrawingBuffer: true` for screenshots.
+- LED meshes live in `ledMeshes[]`; animation updates colors only. Pattern rotation shifts
+  `state.phaseOffset`, not the world.
+- Grating and sine wavelengths must be integer divisors of the total azimuth pixels so patterns tile
+  seamlessly (`getIntegerDivisors()` fills the options).
+- URL parameters: `gen` (G3, G4, G4.1, G6; default G6), `cols` (default 10), `rows` (default 3), `active`
+  (comma-separated 0-based column indices; omitted when all are active).
+- Loads `.pat` files through `js/pat-parser.js` (`PatParser.parsePatFile()`); `window.testLoadPattern(url)`
+  loads one programmatically and logs generation, dimensions, frames and grayscale mode.
+- Orientation: row 0 is at the bottom; vertical stripes must look vertical.
 
-### State Object
-```javascript
-state = {
-    panelType: 'G6',      // G3, G4, G4.1, G6
-    numCols: 12,          // panels around (from 2D editor URL params)
-    numRows: 3,           // panels vertically
-    activePanels: null,   // array of active column indices, null = all
-    pattern: 'allOn',     // 'allOn', 'grating', 'sine'
-    gratingPixels: 20,    // pixels on/off (must be integer divisor)
-    sineWavelength: 120,  // wavelength in pixels (must be integer divisor)
-    phaseOffset: 0        // current phase for rotation animation
-}
-```
+## Browser testing
 
-### Pattern Constraints
-- Grating and sine wavelengths must be integer divisors of total azimuth pixels
-- This ensures patterns tile seamlessly around the arena
-- Use `getIntegerDivisors()` to populate valid options
+- Serve the repo with the no-cache server in `.claude/launch.json` (the preview tools start it); a plain
+  `python -m http.server` needs a hard refresh after every change.
+- `pixi run studio-smoke` is the headless layout, theme and console-error check for the Studio.
+- `window.testLoadPattern(url)` in the 3D viewer loads a pattern for inspection.
 
-### Screenshot Filenames
-Format: `arena_{gen}_{cols}c{rows}r_{pattern}[_stats]_{timestamp}.png`
-Example: `arena_G6_12c3r_sine120_stats_2026-01-17T10-30-45.png`
-
-### URL Parameters
-- `gen`: Panel generation (G3, G4, G4.1, G6) - defaults to G6
-- `cols`: Number of columns (panels around) - defaults to 10
-- `rows`: Number of rows (panels vertically) - defaults to 3
-- `active`: Comma-separated 0-based indices of active panels (omitted if all active)
-
-When accessed from the Arena Layout Editor, all parameters are passed through. When accessed directly from the index page, defaults are used (G6, 10 columns, 3 rows, all active).
-
-## TODO / Future Improvements
-
-### Angular Resolution Display
-The current 3D viewer shows "average" angular resolution, which is simply total field of view divided by number of pixels. This is not accurate because each pixel subtends a different angle depending on its position.
-
-A proper implementation should:
-- Calculate per-pixel angular resolution
-- Show a histogram of resolution values
-- Display min, max, and median resolution
-- Consider both azimuth (constant) and vertical (varies with elevation) components
-
-The azimuth resolution is constant (360° / total_azimuth_pixels), but vertical resolution varies based on viewing angle from center - pixels near the vertical center subtend smaller angles than those at the top/bottom edges.
-
-### Icon Generator Arena Mapping
-**Status:** ✅ FIXED as of 2026-02-02
-
-The regex in `inferArenaFromPath()` was updated to handle partial arena names like `G6_2x8of10`:
-```javascript
-const arenaPattern = /G(6|4\.1|4|3)[_-](\d+)[x×](\d+)(?:of(\d+))?/i;
-```
-
-### Spherical Pattern Generation
-**Status:** ✅ VERIFIED WORKING as of 2026-02-03
-
-Detailed byte-for-byte comparison with MATLAB confirmed the JavaScript implementation is correct:
-- `cart2sphere`, `sphere2cart`, and `rotateCoordinates` match MATLAB exactly
-- All motion types (rotation, expansion, translation) with rotated poles produce identical output
-
-**Bug Fix (2026-02-03):** A JavaScript falsy-value bug in the UI was causing `poleElevation = 0` to be silently converted to `-90`. The expression `parseFloat(value) || -90` evaluates to `-90` when value is `0` because `0` is falsy. Fixed by adding `parseFloatWithDefault()` helper using `Number.isFinite()`. Pattern Editor v0.9.7 now correctly handles Pole El = 0 and produces concentric rings matching MATLAB.
-
-### Load Pattern Feature
-The 3D viewer supports loading `.pat` files directly:
-
-**Supported Formats:**
-- G6: 17-byte header with "G6PT" magic, 20x20 panels, GS2 (binary) and GS16 (4-bit grayscale)
-- G4: 7-byte header, 16x16 panels, subpanel addressing
-
-**UI Controls:**
-- "Load .pat File" button opens file picker
-- Pattern info displays filename, dimensions, frames, grayscale mode
-- Frame slider scrubs through multi-frame patterns
-- Play/Pause button with FPS dropdown (5, 10, 15, 20, 30 FPS)
-- "Clear Pattern" button returns to synthetic patterns
-
-**Implementation Files:**
-- `js/pat-parser.js` - Pattern file parser module (use `PatParser.parsePatFile()` method)
-- Pattern loading integrated into `arena_3d_viewer.html`
-
-## Pattern Validation
-
-### Programmatic Testing
-Use `window.testLoadPattern(url)` for automated pattern validation:
-
-```javascript
-// In browser console or via Claude Chrome extension
-await testLoadPattern('/test_patterns/grating_G6.pat');
-// Logs: Generation, dimensions, frames, grayscale mode
-// Returns true if load succeeded
-```
-
-### Verification Checklist
-After loading a pattern, verify in console output:
-- ✓ Generation detected correctly (G6 vs G4)
-- ✓ Panel dimensions match expected (20×20 for G6, 16×16 for G4)
-- ✓ Total pixels = rows × cols × panelSize²
-- ✓ Frame count matches expected
-- ✓ Pixel values in valid range (0-1 for GS2, 0-15 for GS16)
-
-### Orientation Verification
-Patterns should display with:
-- Row 0 at bottom (not flipped vertically)
-- Column 0 at correct azimuth position
-- Gratings aligned properly (vertical stripes appear vertical)
-
-Use corner marker test patterns to verify:
-```javascript
-// Bottom-left corner should be brightest
-console.log('Pixel (0,0):', patternData.frames[0][0]);
-console.log('Pixel (0,max):', patternData.frames[0][totalCols-1]);
-```
-
-## Browser Testing with Claude Chrome Extension
-
-The Claude in Chrome extension enables automated browser testing without manual interaction.
-
-### Setup
-1. Start local HTTP server: `python -m http.server 8080`
-2. Use Chrome extension tools to navigate and interact
-
-### Available Tools
-| Tool | Purpose |
-|------|---------|
-| `tabs_context_mcp` | List open tabs |
-| `navigate` | Go to URL |
-| `read_page` | Get page content |
-| `javascript_tool` | Execute JS in page context |
-| `read_console_messages` | Get console output |
-| `computer` (screenshot) | Capture visual state |
-
-### Testing Workflow
-
-**1. Navigate to test page:**
-```
-navigate to http://localhost:8080/arena_3d_viewer.html
-```
-
-**2. Execute test JavaScript:**
-```javascript
-// Load pattern
-await testLoadPattern('/test_patterns/grating_G6.pat');
-
-// Verify playback controls
-document.getElementById('frameSlider').max;
-document.getElementById('playPauseButton').textContent;
-```
-
-**3. Capture and verify screenshot:**
-- Take screenshot with `computer` tool (action: screenshot)
-- Use Read tool to view screenshot image
-- Verify UI elements render correctly
-
-**4. Check console for errors:**
-- Use `read_console_messages` to check for JavaScript errors
-- Verify pattern validation output
-
-### Example Test Session
-```
-1. Start server: python -m http.server 8080
-2. navigate → http://localhost:8080/arena_3d_viewer.html
-3. javascript_tool → await testLoadPattern('/test_patterns/grating_G6.pat')
-4. read_console_messages → verify no errors, check pattern info
-5. computer screenshot → capture visual state
-6. Read screenshot → verify pattern displays correctly
-```
-
-### UI Element IDs for Testing
-| Element | ID | Purpose |
-|---------|-----|---------|
-| Pattern load button | `loadPatternBtn` | Trigger file picker |
-| Pattern info display | `patternInfo` | Shows loaded pattern details |
-| Frame slider | `frameSlider` | Multi-frame navigation |
-| Frame label | `frameLabel` | Current frame display |
-| Play/Pause button | `playPauseButton` | Playback control |
-| FPS dropdown | `fpsSelect` | Playback speed |
-| FOV slider | `fovSlider` | Camera field of view |
-| Clear button | `clearPatternBtn` | Reset to synthetic patterns |
-
-### Testing Gotchas
+### Testing gotchas
 
 **Browser Caching with GitHub Pages:**
 - GitHub Pages and browser caching can prevent updated JS files from loading
@@ -1019,442 +764,52 @@ When an ES6 `import` statement fails, the **entire** `<script type="module">` bl
 - Push fix immediately
 - Hard refresh on GitHub Pages to verify
 
-## Pattern Editor 3D Viewer Rules
-
-**CRITICAL: The 3D viewer MUST fully rebuild its geometry whenever the arena configuration changes or a new pattern is loaded.** This means:
-
-1. **Arena config changes** (dropdown selection, pattern load auto-detect) → call `threeViewer.reinit(config, specs)` to rebuild all panel/LED geometry
-2. **`_buildArena()` must NEVER reset the camera position** — only the initial `init()` call sets the camera to top-down. Rebuilds preserve the user's current view.
-3. **Track which arena config the 3D viewer was last built with** using `threeViewerArenaConfig`. Compare on every `init3DViewer()` call and reinit if stale.
-4. **If `init()` fails** (scene is null), destroy the viewer and retry on next attempt — never leave a half-initialized viewer that silently ignores all controls.
-5. **CSHL G6_2x10 previews intentionally omit physical panels 8 and 18.** They
-   are the two rows of zero-based column 7 in G6 row-major numbering. Keep this
-   visual-only in `ThreeViewer`: do not mutate `columns_installed`, the 200×40
-   pattern address map, or configured arena statistics. Partial G6_2x8of10 and
-   other arena shapes must remain unchanged.
-
-These rules prevent stale geometry bugs where the 3D viewer shows an old arena after config changes.
-
-Shared LED glow architecture, tuning, performance budget, and reuse checklist:
-`docs/development/three-viewer-led-glow.md`.
-
-## Pattern Editor Migration Plan
-
-The Pattern Editor is being developed in phases. The full migration plan is saved at:
-
-**Plan file:** `~/.claude/plans/fuzzy-waddling-harbor.md`
-
-This plan covers:
-- Two-pane layout (tools left, viewer right)
-- Tool tabs: Generate, Frame to Pattern, Combine
-- Viewer tabs: Grid/Edit, 3D, Mercator, Mollweide
-- Frame clipboard for capturing and sequencing frames
-- 7 implementation phases over ~6-7 weeks
-
-**Current status:** Pattern Editor v0.9 complete. All major features implemented: Grid/Edit mode, 3D viewer, pattern generation, tabbed clipboard (frames/patterns), frame animation mode, sequence builder, pattern combiner. Pending: MATLAB reference validation, manual testing, polish.
-
-### Testing Required (Next Session)
-
-The following UI improvements were made on 2026-02-02 and need testing on GitHub Pages:
-
-1. **Pattern Editor v0.9**:
-   - [ ] GENERATE button visually larger and bolder
-   - [ ] Clipboard tabs switch between Frames and Patterns view
-   - [ ] "↓ Frame" capture button works, switches to Frames tab
-   - [ ] "↓ Pat" capture button works, switches to Patterns tab
-   - [ ] Clipboard clears when arena dropdown changes
-   - [ ] Clipboard clears when arena unlocked (with confirmation)
-   - [ ] Animate tab mode toggle works (Frame Shifting vs Frame Animation)
-   - [ ] Frame Animation: "Add All Clipboard Frames" populates sequence
-   - [ ] Frame Animation: Preview button generates pattern
-   - [ ] Frame Animation: Save .pat downloads file
-   - [ ] Image tab shows placeholder
-
-2. **Icon Generator v0.9** (was v0.8):
-   - [x] No arena dropdown visible (removed)
-   - [x] Loading `G6_2x10_*.pat` file shows "✓ Detected: G6 (2×10)"
-   - [x] Loading file without arena in name shows error AND manual dropdown
-   - [x] Manual arena dropdown allows selection when auto-detect fails
-   - [ ] "Select Folder..." button opens folder picker
-   - [ ] Selecting folder with .pat files loads them with arena from folder name
-   - [x] Test patterns still work (use G6_2x10 default)
-
-**GitHub Issue:** [#6 - additional web tools for making patterns](https://github.com/reiserlab/webDisplayTools/issues/6)
-
-## Experiment Designer
-
-### Architecture (v0.9 — 2026-04-10)
-- 3-zone layout: settings panel (280px left), editor with tab bar (flex right), filmstrip with lane view (bottom)
-- Single `<script type="module">` importing from `js/arena-configs.js`, `js/protocol-yaml.js`, `js/plugin-registry.js`
-- Data model: `experiment` object with `experiment_info`, `arena_info`, `rig_path`, `plugins[]`, `experiment_structure`, phases with `commands[]`, and `conditions[]` with `commands[]`
-- Undo/redo: snapshot-based history stack (JSON.stringify/parse of `experiment`, max 50 entries)
-
-### Shared Modules
-- **`js/protocol-yaml.js`** — YAML parser (`simpleYAMLParse` with inline comment stripping), v1/v2 generators, string helpers. Dual-export (window.ProtocolYAML + ES6 module). Used by HTML, both test files.
-  - `yamlStr(str)` — double-quotes strings for YAML
-  - `yamlPath(str)` — single-quotes paths (no escape sequences, safe for Windows backslashes)
-- **`js/plugin-registry.js`** — Built-in plugin definitions (LEDControllerPlugin: 7 commands, BiasPlugin: 7 commands incl. connect), controller command definitions (6 commands), lookup functions for dropdown population. Dual-export.
-  - Plugin config fields use `rigDefined: true` for fields already in rig YAML (ip, port) — these are NOT auto-included in exports
-  - `createPluginEntry()` skips fields with empty string defaults
-
-### Data Model (v2 commands)
-Conditions and phases use **command arrays** as the primary data model:
-```javascript
-condition = {
-    id: "string",
-    commands: [
-        { type: "plugin", plugin_name: "camera", command_name: "getTimestamp" },
-        { type: "controller", command_name: "trialParams", pattern: "...",
-          duration: 10, mode: 2, frame_index: 1, frame_rate: 10, gain: 0 },
-        { type: "wait", duration: 3 },
-        { type: "plugin", plugin_name: "backlight", command_name: "setRedLEDPower",
-          params: { power: 5, panel_num: 0, pattern: "1010" } },
-    ]
-}
-phase = { include: true/false, commands: [ ...same format... ] }
-experiment.plugins = [
-    { name: "backlight", type: "class", matlab: { class: "LEDControllerPlugin" }, config: { ... } },
-    { name: "camera", type: "class", matlab: { class: "BiasPlugin" }, config: { ... } }
-]
-experiment.rig_path = "./configs/rigs/test_rig_1.yaml"
-```
-Helper functions: `cmdFindTrialParams(commands)`, `condGetDuration(cond)`, `condGetPattern(cond)`, `phaseGetDuration(phase)`.
-
-**Duration formula**: `max(trialParams.duration, sum_of_waits)` — shows the actual wall-clock time. If waits exceed trialParams duration, the condition runs longer than the pattern display (visible to the user as a mismatch).
-
-**Shared command helpers** (used by Commands tab, Table view, and phase editor):
-- `buildAddCommandOptions()` — returns HTML `<option>`/`<optgroup>` string for add-command dropdowns
-- `createCommandFromSelectValue(value)` — parses `"controller:trialParams"` / `"wait:wait"` / `"plugin:backlight:setRedLEDPower"` into a command object
-- `createPluginCommand(pluginName, commandName)` — builds plugin command with default params from registry schema
-
-### YAML Export (v2)
-- Generates protocol v2 via `generateV2Protocol()` from `js/protocol-yaml.js`
-- `rig:` field replaces inline `arena_info`
-- **All string values use single quotes** via `yamlPath()` — pattern filenames, paths, plugin string params — prevents Windows backslash escape issues
-- **Empty optional plugin params are omitted** — e.g., an empty `pattern` field is not exported (would cause MATLAB errors)
-- **Plugin param types respected**: input handlers consult `getCommandParams()` schema — string-typed params like `pattern: "1010"` are kept as strings, not coerced to numbers
-- `plugins:` section lists enabled plugins with class/config — only user-set config values are exported (empty = omit)
-- Conditions export full command arrays including plugin commands with params
-- Phases export command arrays directly
-
-### Editor Tabs
-Two tabs in the right panel, both views of the same data model:
-1. **Commands** (was "Visual" in v0.6) — Command card editor with color-coded cards (green=controller, gray=wait, blue=plugin), inline field editing, "Add Command" dropdown, up/down reorder arrows, delete buttons
-2. **Table** — Fully editable spreadsheet view with collapsible sections, inline field editing, add/move/delete commands, condition reorder/remove, Expand All/Collapse All buttons
-
-### Bottom Filmstrip + Lane View
-The bottom timeline area is a unified scroll container:
-- **Block strip**: Colored blocks (green=condition, gray=phase, dark=ITI) with drag-to-reorder conditions
-- **Lane view**: Always-visible SVG showing controller spans (green bars), plugin events (blue dots), and wait bars (gray) across all blocks
-- **Fixed lane labels**: Left column (70px) with lane names stays visible during scroll
-- Block strip and lane SVG share the same scroll parent for perfect alignment
-- Block widths use `Math.max(48, duration * pxPerSecond)` — lane SVG must match this + account for 2px CSS gap between blocks
-- Clicking any filmstrip block switches to the Commands tab
-
-### Undo/Redo System (v0.9)
-- **Snapshot stack**: `undoStack[]` and `redoStack[]` store `JSON.stringify(experiment)` snapshots (max 50)
-- **`saveSnapshot()`**: Called before every mutation. Pushes current state to undoStack, clears redoStack.
-- **`_restoring` guard**: Boolean flag set during `restoreSnapshot()` (wrapped in try/finally). Prevents focus events on re-rendered inputs from calling `saveSnapshot()` and clearing the redo stack.
-- **Selection clamping**: `restoreSnapshot()` clamps `selection.index` to valid bounds after restoring, since the restored state may have fewer conditions.
-- **Text inputs**: Snapshot on `focus` (not `input`) — one undo step per field visit, not per keystroke. Browser native Ctrl+Z still works inside inputs.
-- **Reset button**: Clears conditions/phases/plugins to defaults, keeps settings (experiment_info, arena, rig_path). Clears both undo/redo stacks. Shows confirm dialog.
-- **Keyboard**: Ctrl+Z/Cmd+Z (undo), Ctrl+Y/Cmd+Y/Ctrl+Shift+Z (redo) — only fires when focus is not in INPUT/TEXTAREA/SELECT.
-
-**When adding new mutation sites**: Always call `saveSnapshot()` before the mutation. For new text inputs, add a `focus` event listener that calls `saveSnapshot`.
-
-### Key Implementation Notes
-- **Must use `<script type="module">`** to import shared modules
-- Mode 2 (Constant Rate): `gain` fixed at 0, `frame_rate` editable
-- Mode 4 (Closed-Loop): `frame_rate` fixed at 0, `gain` editable
-- `handleTrackClick` calls `switchEditorTab('commands')` then `renderEditor()` — always shows Commands tab on block click
-- `computeLaneData()`: trialParams fires controller autonomously (doesn't advance clock), wait advances clock, plugin commands are instantaneous
-- **Phase initialization must deep-clone**: `{ include: false, commands: JSON.parse(JSON.stringify(DEFAULT_PHASE.commands)) }` — shallow spread shares the commands array reference
-- Plugin config uses `setPluginConfig()` helper that deletes empty values and removes config object when empty
-
-### Related Files
-- `experiment_designer.html` — Main tool (v0.9)
-- `experiment_designer_quickstart.html` — Step-by-step guide (v0.9)
-- `js/protocol-yaml.js` — Shared YAML parser/generator (added `yamlPath`)
-- `js/plugin-registry.js` — Plugin definitions + command schemas (BiasPlugin: connect command added)
-- `tests/test-protocol-roundtrip.js` — 137 CI checks (10 suites, v1+v2 + bug regression)
-- `tests/generate-roundtrip-protocol.js` — YAML + manifest generator for MATLAB
-- `tests/fixtures/v2_*.yaml` — V2 YAML test fixtures from maDisplayTools
-- `docs/development/experiment-designer-v06-testing.md` — Manual testing checklist
-- `docs/development/protocol-roundtrip-testing.md` — Roundtrip testing architecture
-- GitHub Issues: [#33](https://github.com/reiserlab/webDisplayTools/issues/33), [#53–60 closed](https://github.com/reiserlab/webDisplayTools/issues?q=is%3Aissue+is%3Aclosed) (tooltips, bugs, undo/redo, connect cmd, param backfill)
-
-### Testing & Validation (v0.9)
-
-**Automated:** `node tests/test-protocol-roundtrip.js` — 137 checks across 10 suites (v1+v2 parse/generate roundtrips + bug #55-58 regressions). Run after any change to `protocol-yaml.js` or the data model.
-
-**Manual testing checklist (import a v2 YAML like `full_experiment_test.yaml` to populate):**
-
-Phase independence:
-- [ ] Edit pretrial commands → intertrial/posttrial must NOT change
-- [ ] Each phase independently editable with different commands
-
-Plugin commands:
-- [ ] Adding `setRedLEDPower` shows power, panel_num, pattern fields with defaults
-- [ ] Adding `turnOffLED` shows NO parameter fields
-- [ ] Plugin params appear in exported YAML
-
-YAML export:
-- [ ] Paths use single quotes (check with Windows-style path like `C:\Users\lab\patterns`)
-- [ ] `critical` does NOT appear in backlight config
-- [ ] Camera ip/port/frame_rate/video_format NOT in export unless user-set
-- [ ] Backlight port NOT in export unless user-set
-
-Table view:
-- [ ] All fields editable inline (duration, mode, FR/gain, pattern, plugin params)
-- [ ] Add Command dropdown works for conditions and phases
-- [ ] Up/down arrows reorder commands
-- [ ] Up/down arrows in section headers reorder conditions
-- [ ] X button removes conditions (only when >1)
-- [ ] Expand All / Collapse All buttons work
-
-Filmstrip + lane view:
-- [ ] Clicking a block switches to Commands tab
-- [ ] Lane view labels stay fixed on left during scroll
-- [ ] Lane SVG aligns with blocks above (check across zoom levels)
-- [ ] White separator lines in gaps between blocks
-- [ ] Zoom in/out and Fit update both blocks and lanes
-- [ ] Selected block highlighted in lane view
-
-**Known issues from 2026-04-08 session:**
-- **Last-block lane alignment**: Minor drift may still be visible at certain zoom levels on the last block. Root cause was `totalWidth` not accounting for min-width clamping (`Math.max(48, ...)`) — fixed, but may need further tuning with complex experiments.
-- **GitHub Pages caching**: After pushing, the arena dropdown appeared empty until hard refresh (`Cmd+Shift+R`). This is the standard ES6 module caching issue — always hard refresh after deploy.
-- **CSS `content: '\u2807'` escape**: Unicode escapes in CSS `content` property rendered as literal text on some browsers. Fixed by using the literal character `⠇` instead.
-- **Filmstrip delete button removed**: Was too easy to accidentally delete a condition when double-clicking to select. Conditions can now only be removed from the Table view or the Commands tab's "Remove" button.
-- **Phase shallow copy bug**: `{ ...DEFAULT_PHASE }` shares the `commands` array reference between pretrial/intertrial/posttrial. Must use `JSON.parse(JSON.stringify(...))` for deep clone.
-- **Visual editor first-click alert**: The table view's `.btn-row-delete` class overlapped with visual editor delete buttons, causing a "Phase 3" alert on first click. Fixed by giving visual editor buttons a separate `.cmd-delete-btn` class.
-
-## v3 Experiment Designer — D4 Cross-Library Import
-
-`experiment_designer_v3.html` (the v3 editor) lets a user open a **second** v3
-protocol YAML and copy selected conditions — with the anchors and plugin
-declarations they transitively depend on — into the currently-loaded protocol,
-preserving comments/aliases. This is "D4" (the library-copy feature). The v3
-editor's general architecture lives in the handoff docs (see below); this section
-documents D4 specifically.
-
-### Module split
-- **`js/v3-import.js`** (new in D4) — the cross-doc substrate + staging buffer +
-  commit pipeline. **Dual-export** (window global `V3Import` + ES named exports +
-  CommonJS for tests), mirroring `js/protocol-yaml-v3.js`.
-- **`js/protocol-yaml-v3.js`** — D4 added node-based inserters
-  `ensureTopLevelSection`, `docInsertConditionNode`, `docInsertVariableNode`,
-  `docInsertPluginNode` (preserve comments/aliases, unlike the JS-object-building
-  `docInsertCondition`).
-
-### v3-import.js API (what the UI drives)
-- **Primitives:** `collectAliasReferences`, `resolveAlias` (via
-  `alias.resolve(doc)` — **not** name lookup), `cloneNodeAcrossDocs` (one shared
-  `aliasRewriteMap`), `yamlNodeStructuralEquals` + `sortedJson` (recursive key
-  sort, used only on the plugin-merge path).
-- **Staging:** `createStagingBuffer` (duplicate-anchor preflight; filename-derived
-  prefix), `addToStaging` (visited-set transitive anchor closure + per-batch
-  dependency registry), `removeFromStaging`, `setStagingPrefix` (recompute planned
-  names; per-item overrides persist), `setItemTargetName`, `setAnchorPlannedName`,
-  `setPluginPlannedName`, `refreshStagingValidation`, `commitStaging`.
-
-### The anchor/plugin asymmetry (the core product rule)
-- **Anchors namespace by default** (`&dur_short` → `&prefix__dur_short`). They're
-  data aliases — safe to prefix.
-- **Plugins MERGE by default** when `matlab.class` + `config` match (identity =
-  all plugin fields except `name`, plus same `rig` when both are config-less);
-  namespace only on mismatch. Plugins are runtime resources (cameras, controllers)
-  — duplicating one is a real runtime bug. The built-in `log` plugin is always
-  left as-is.
-- Imported nodes are **comment-stamped** `# imported from <source>` for provenance.
-
-### `commitStaging` contract (important for UI wiring)
-- **Atomic:** validates first (throws `V3ImportError` `COMMIT_BLOCKED` with
-  `.blocking`), snapshots `yours._doc.toString()`, and rolls back on any
-  mid-commit throw (`COMMIT_FAILED`). All-or-nothing.
-- **Does NOT call `pushUndo`** — the UI wrapper does, once, so the whole batch is
-  a single undo step. Validate *before* `pushUndo` so a blocked attempt leaves no
-  spurious undo entry; on a `COMMIT_FAILED` throw, `undoStack.pop()` (nothing
-  changed).
-- Handles bare-ref appending internally when `staging.addBareRefs` is true.
-
-### Import-mode UI (in `experiment_designer_v3.html`)
-- `enterImportMode` / `exitImportMode` / `commitImport` swap the three-zone layout:
-  `#libraryZone` → "yours" locked, `#sequenceZone` → read-only "import source"
-  pane, `#inspectorZone` → staging-item detail / source preview. A top
-  `#importBanner` carries the editable prefix, staged count, "append bare refs"
-  toggle, and Cancel/Commit.
-- **`renderConditionList(listEl, conditions, opts)`** is the shared row renderer
-  extracted from `renderLibrary`; reused by the locked "yours" pane and the
-  read-only "theirs" pane. `opts`: `getUsage`, `isSelected`, `onRowClick`,
-  `extraButtons`, `draggable`, `rowClass`, `emptyText`.
-- **Locking (D4 design fix #8):** every target-doc mutation entry point guards on
-  `if (importMode) return` **and** the controls are disabled on enter — never a
-  global `pushUndo` suppression (commit itself pushes the one snapshot). When
-  adding a new mutation handler to the v3 editor, **add an `importMode` guard.**
-- Entering import mode must **not** `setDirty(true)` (cancelling mutates nothing);
-  only a successful commit does. The `beforeunload` guard fires on `dirty ||
-  importMode`.
-
-### Tests + scope
-- `tests/test-protocol-roundtrip-v3.js` suites **N1–N10** cover the whole
-  substrate in Node (no browser). Run `pixi run test` after any `v3-import.js` or
-  `protocol-yaml-v3.js` change.
-- **Out of scope for D4 v1** (design §12): sequence/block-membership import,
-  multi-doc YAML streams, pattern-path validation, a per-anchor "merge with
-  existing" toggle. Imported conditions are *runnable* (bare ref appended), not
-  behaviorally identical to how the sibling ran them.
-- Authoritative docs: `docs/development/v3-d4-design.md` (rev 3),
-  `docs/development/v3-d4-implementation-handoff.md`,
-  `docs/development/v3-d4-design-reviews.md`.
-
-## v3 Experiment Designer — Rig-Aware Plugins (#91) + #89 import fix
-
-`experiment_designer_v3.html` (v0.21+) reads the **rig YAML** the user picks via
-Settings → Rig → Browse… and uses its `plugins:` block to drive the plugin UI, and
-D4 import binds **canonical** rig plugin names instead of prefixing them (closes #89).
-
-### The rig→class mapping (in `js/plugin-registry.js`, pure, no YAML dep)
-- `WELL_KNOWN_RIG_PLUGIN_NAMES = ['backlight', 'camera', 'temperature']` — the
-  canonical rig plugin names. The DAQ thermometer's registry key is **`temperature`**
-  (class `DAQThermometerPlugin`), matching the rig + experiment YAML — adding it in the
-  designer produces `name: temperature` so the rig's config inherits (name-based match).
-  Fixed 2026-06-11 (reported by Lisa F.): it used to be keyed `thermometer`, which
-  exported as `name: thermometer` and silently broke config inheritance. The legacy
-  `thermometer` rig key is still tolerated (`RIG_PLUGIN_KEY_MAP`/`TYPE_MAP` map it to
-  the `temperature` built-in). v3 command lookup is by `matlab.class`, so import is
-  name-agnostic regardless.
-- `mapRigPluginToBuiltin(rigKey, rigType)` — **tolerant**: match the well-known
-  KEY first (`RIG_PLUGIN_KEY_MAP`), then a normalized `type` (`RIG_PLUGIN_TYPE_MAP`,
-  handles `"LED Controller"`, `"Bias"`/`"BIAS"`), else `null` ("unknown plugin type").
-- `deriveRigPlugins(rigData)` → `{ plugins:[{key,enabled,type,builtinName,matlabClass,mapped}], unmapped }`.
-  Never throws on null/partial input.
-- `diffRigVsProtocol(derived, experiment.plugins)` → `{ unsupported, unused }`,
-  **name-based** (a plugin's declared name must equal the rig key to inherit config).
-- `createPluginEntry(builtinName, overrideName)` — the optional override lets a rig
-  plugin be added under its canonical rig key (e.g. `temperature`) while reusing the
-  built-in's class/defaults. `rigDefined` fields (ip/port) already have empty defaults,
-  so rig-added plugins come out **config-less** by design.
-
-### Rig YAML entry point
-- `parseRigYAMLText(text)` in `js/protocol-yaml-v3.js` — thin `YAML.parse` wrapper;
-  malformed/non-mapping input throws a clean `V3ParseError('RIG_PARSE_ERROR')`. The
-  HTML imports this because it doesn't import the `yaml` package directly.
-
-### HTML wiring
-- Module state `loadedRig = { path, derived }`; `rigIsCurrent()` gates everything on
-  `loadedRig.path === experiment.rig_path` (a manual path edit makes it stale → ignored).
-- The Browse handler is `async` (reads `await f.text()`), then **must call
-  `renderSettings()` itself** — `onRigEdit` doesn't re-render on success and re-picking
-  the same path is a no-op there.
-- Add-plugin dropdown option values are namespaced: `rig:<key>` (canonical add) vs
-  `registry:<builtinName>`. `onAddPlugin(value)` parses the prefix.
-- Mismatch warnings render **inline in Settings → Plugins** (only when `rigIsCurrent()`).
-
-### #89 — canonical import binding (in `js/v3-import.js`)
-- `_computePluginAction()` has a **canonical-name branch at the top**: if the source
-  plugin name is in `WELL_KNOWN_RIG_PLUGIN_NAMES` or `staging.rigPluginNames`, never
-  prefix — merge into an existing same-named target plugin, else add under the
-  canonical name (`{ action:'add', canonical:true }`). The well-known names are an
-  **always-on baseline**, so #89 is fixed even when no rig is loaded.
-- `createStagingBuffer(src, file, { rigPluginNames })` threads extra loaded-rig names
-  (the HTML passes them from `loadedRig` when `rigIsCurrent()`).
-- A `canonical` entry is **non-renamable** — `setPluginPlannedName` and
-  `setStagingPrefix` skip it; the import inspector renders "→ binds to rig plugin X".
-- **When adding a new entry-point that prefixes plugin names, route through the
-  canonical-name check** so #89 doesn't regress.
-
-### Tests
-- `tests/test-protocol-roundtrip-v3.js` suites **N12** (rig parse + tolerant map +
-  `diffRigVsProtocol`, using `tests/fixtures/rigs/*`) and **N13** (#89 canonical
-  import binding). Existing **N9** was updated to assert `camera` is added unprefixed.
-
-## Planning Best Practices
-
-### Project Size Assessment
-
-Before starting work, assess whether the request is a **big project** or a **small task**:
-
-**Small tasks** (no formal planning needed):
-- Single file changes
-- Bug fixes with clear scope
-- Adding a single feature to existing code
-- Documentation updates
-- Running tests or validation
-
-**Big projects** (use EnterPlanMode):
-- Multi-file changes across different modules
-- New features requiring architecture decisions
-- Implementing multiple related features
-- Refactoring that touches >3 files
-- Work estimated to take >30 minutes of focused effort
-
-### Parallel Agent Strategy
-
-When a big project involves **multiple independent features**, evaluate whether they would benefit from parallelization:
-
-**When to parallelize:**
-- Features don't depend on each other's output
-- Each feature can be tested independently
-- Different expertise areas (e.g., frontend + backend + tests)
-
-**How to coordinate parallel agents:**
-1. Create a shared plan document outlining the work split
-2. Launch agents simultaneously with clear scope boundaries
-3. Use the TodoWrite tool to track progress across agents
-4. Merge results and resolve any integration issues
-
-**Example: Implementing 3 independent features**
-```
-Agent 1: Implement feature A (generator module)
-Agent 2: Implement feature B (viewer module)
-Agent 3: Write tests for both A and B
-```
-
-### Codebase Exploration
-
-When starting a new task or entering plan mode, consider using **parallel Explore agents** to efficiently understand the codebase:
-
-- **Use 1 agent** when the task is isolated to known files or making a small targeted change
-- **Use 2-3 agents in parallel** when:
-  - The scope is uncertain or spans multiple areas
-  - You need to understand existing patterns before planning
-  - Multiple subsystems are involved (e.g., parser + encoder + viewer)
-
-**Example parallel exploration:**
-```
-Agent 1: Search for existing pattern generation implementations
-Agent 2: Explore viewer integration patterns
-Agent 3: Investigate testing/validation approaches
-```
-
-Launch all agents in a single message with multiple Task tool calls for maximum parallelism. This significantly reduces planning time for complex tasks.
-
-## Close Session Protocol
-
-When the user says **"close session"**, enter plan mode and prepare documentation updates:
-
-1. **Summarize session work**
-   - List files modified/created
-   - Describe features added, bugs fixed, or refactors completed
-
-2. **Review CLAUDE.md for updates**
-   - New testing patterns or best practices discovered
-   - Browser quirks or gotchas encountered
-   - New utility functions that should be documented
-   - Any corrections to existing documentation
-
-3. **Review maDisplayTools docs/G4G6_ROADMAP.md for updates**
-   - This is the unified roadmap for both MATLAB and web tools
-   - Add a one-line entry to the changelog table in `G4G6_ROADMAP.md`
-   - Append detailed session notes to `G4G6_ROADMAP_SESSIONS.md`
-   - Mark completed tasks as done
-   - Add any new issues discovered during the session
-   - Note deferred items or future improvements identified
-
-4. **Present plan for approval**
-   - Show all proposed documentation changes
-   - Wait for user approval before making edits
-
-5. **After approval**
-   - Make the documentation updates
-   - Optionally offer to create a git commit summarizing the session
+## v3 designer — D4 import and rig-aware plugins
+
+These rules bind the Studio's embedded designer (Edit view) and the standalone
+`experiment_designer_v3.html` (maintenance mode). Design docs: `docs/development/v3-d4-design.md` (rev 3),
+`v3-d4-implementation-handoff.md`, `v3-d4-design-reviews.md`.
+
+### D4 cross-library import (`js/v3-import.js`, dual-export)
+
+- A user opens a second v3 protocol and copies selected conditions, with the anchors and plugin
+  declarations they depend on, into the loaded protocol; comments and aliases are preserved. Node-based
+  inserters live in `js/protocol-yaml-v3.js` (`ensureTopLevelSection`, `docInsertConditionNode`,
+  `docInsertVariableNode`, `docInsertPluginNode`).
+- **Anchors namespace by default** (`&dur_short` → `&prefix__dur_short`). **Plugins MERGE by default** when
+  `matlab.class` + `config` match, and are prefixed only on a mismatch: a duplicated camera or controller is
+  a real runtime bug. The built-in `log` plugin is left as is. Imported nodes are comment-stamped
+  `# imported from <source>`.
+- Resolve aliases with `alias.resolve(doc)`, never by name lookup.
+- **`commitStaging` is atomic and does NOT call `pushUndo`.** The UI wrapper validates first (a blocked
+  attempt leaves no undo entry), pushes ONE snapshot, and on a `COMMIT_FAILED` throw pops it.
+- **Import mode locks the target document:** every target-doc mutation entry point guards on
+  `if (importMode) return` and the controls are disabled on enter — never a global `pushUndo` suppression.
+  A new mutation handler needs the same guard. Entering import mode must not `setDirty(true)`.
+- `renderConditionList(listEl, conditions, opts)` is the shared row renderer for the library, the locked
+  "yours" pane and the read-only source pane.
+- Out of scope (design §12): sequence/block-membership import, multi-doc YAML streams, pattern-path
+  validation, a per-anchor "merge with existing" toggle.
+
+### Rig-aware plugins (#91) and canonical import binding (#89)
+
+- The designer reads the rig YAML's `plugins:` block (`parseRigYAMLText` in `js/protocol-yaml-v3.js`) and
+  maps it with the pure helpers in `js/plugin-registry.js`: `mapRigPluginToBuiltin` (well-known KEY first,
+  then a normalized `type`, else `null`), `deriveRigPlugins` (never throws on partial input),
+  `diffRigVsProtocol` (name-based).
+- `WELL_KNOWN_RIG_PLUGIN_NAMES = ['backlight', 'camera', 'temperature']`. A plugin inherits rig config only
+  when its declared name equals the rig key. The DAQ thermometer's key is **`temperature`** (class
+  `DAQThermometerPlugin`); the legacy `thermometer` key is tolerated on read.
+- `loadedRig = { path, derived }` is used only while `rigIsCurrent()` (`loadedRig.path ===
+  experiment.rig_path`); a manual path edit makes it stale.
+- **Canonical names are never prefixed on import:** `_computePluginAction()` merges into a same-named
+  target plugin or adds under the canonical name, and such an entry is not renamable. Any new entry point
+  that prefixes plugin names must go through that check.
+- Tests: `tests/test-protocol-roundtrip-v3.js` suites N1–N10 (import), N12 (rig parse + map), N13
+  (canonical binding). Run `pixi run test` after any change to `v3-import.js` or `protocol-yaml-v3.js`.
+
+## Closing out work
+
+Follow the Linear sync rule in the user's global instructions: find the LAB ticket, propose the status
+change or comment with the exact text, and apply it only after the user's OK. Update this file only for
+rules a future session needs: a gotcha, a gate, or a convention. Roadmap and status belong in Linear.
