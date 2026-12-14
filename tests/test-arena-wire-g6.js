@@ -1063,7 +1063,7 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag'
     );
 
     checkBytes('panel-inventory-scan presence', Wire.encodePanelInventoryScan(0), '02 d0 00');
@@ -1655,6 +1655,68 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
         expected.filter((n) => typeof Wire[n] !== 'function').join(','),
         ''
     );
+}
+
+console.log('\n=== panel diagnostics query (GET_PANEL_DIAG 0xD6) ===');
+{
+    const OP = 0xd6;
+    check('opcode', Wire.OPCODES.GET_PANEL_DIAG, OP);
+    checkBytes('encode panel 1', Wire.encodeGetPanelDiag(1), '02 d6 01');
+    checkBytes('encode panel 40', Wire.encodeGetPanelDiag(40), '02 d6 28');
+    for (const bad of [0, 256, 1.5, '3', null]) {
+        let threw = false;
+        try {
+            Wire.encodeGetPanelDiag(bad);
+        } catch (_) {
+            threw = true;
+        }
+        check('encode refuses panel ' + JSON.stringify(bad), threw, true);
+    }
+    const reply = (status, p) => Uint8Array.from([p.length + 2, status, OP].concat(p));
+    // [panel status, format 1, avg 31.2, last 31.5, samples 8, msgs 100000,
+    //  drops 2, errors 1, skipped 3, sample 42 us, scan faults 5]
+    const rec = [
+        0x00, 0x01, 0x38, 0x01, 0x3b, 0x01, 0x08, 0x00, 0xa0, 0x86, 0x01, 0x00, 0x02, 0x00, 0x01,
+        0x00, 0x03, 0x00, 0x2a, 0x05, 0x00
+    ];
+    check('payload size constant', Wire.PANEL_DIAG_PAYLOAD_BYTES, 21);
+    const d = Wire.decodePanelDiag(reply(0, rec));
+    check(
+        'decoded record',
+        JSON.stringify(d),
+        JSON.stringify({
+            panelStatus: 0,
+            format: 1,
+            tempAvgC: 31.2,
+            tempLastC: 31.5,
+            samples: 8,
+            msgCount: 100000,
+            queueDrops: 2,
+            errorsShown: 1,
+            framesSkipped: 3,
+            sampleUsMax: 42,
+            scanFaults: 5
+        })
+    );
+    const cold = rec.slice();
+    cold[2] = 0x9c; // -10.0 °C = 0xFF9C
+    cold[3] = 0xff;
+    check('negative temperature', Wire.decodePanelDiag(reply(0, cold)).tempAvgC, -10);
+    const none = rec.slice();
+    none[2] = 0x00; // -32768 = no sample yet
+    none[3] = 0x80;
+    check('no sample yet → null', Wire.decodePanelDiag(reply(0, none)).tempAvgC, null);
+    check('short payload → null', Wire.decodePanelDiag(reply(0, rec.slice(0, 20))), null);
+    const fmt2 = rec.slice();
+    fmt2[1] = 2;
+    check('unknown record format → null', Wire.decodePanelDiag(reply(0, fmt2)), null);
+    check('error status → null', Wire.decodePanelDiag(reply(10, rec)), null);
+    const info = Wire.decodeControllerInfo(
+        Uint8Array.from([
+            0x0f, 0x00, 0xc2, 0x02, 0xe3, 1, 2, 3, 4, 5, 6, 0x04, 0x40, 0x00, 0x00, 0x00
+        ])
+    );
+    check('0xC2 feature bit 6 → panel_diag', info.features.join(','), 'panel_diag');
 }
 
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);

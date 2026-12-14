@@ -374,6 +374,25 @@ Connect, open Console → Controller ▾, unlock "advanced".
 8. Erase: after the dialog, the line reads "4 of 4 rows · nothing stored".
 9. Power-cycle the controller between steps 2 and 8 once: the setting is still there.
 
+## Part F: panel temperatures (GET_PANEL_DIAG 0xD6)
+
+Needs controller firmware with the `panel_diag` feature and panel firmware with the query on
+**every** panel (a panel without it shows PE04 until the next picture). No cables.
+
+1. Connect, open Console → Panel temps. On firmware without the feature the buttons are greyed
+   out and the status says so; nothing is sent.
+2. Read: a dialog names the panel count and PE04. Cancel: nothing is sent. Read again and accept:
+   the display stops, the grid fills with one temperature per panel in arena positions (panel 1
+   bottom left), and the log has one summary line. No panel shows an error code.
+3. Hover a cell: average, last sample, sample count and the counters.
+4. Repeat: the numbers refresh every 5 seconds and settle as each panel's average fills
+   (one sample per read, eight in the average). Read again does not ask a second time.
+5. With Repeat on, play a pattern from Arena Trial: Repeat turns itself off with
+   "stopped: the display is running" and the pattern keeps playing.
+6. Touch or warm one panel: its cell gets the strongest tint within a few repeats.
+7. Start a run with Repeat on: Repeat turns off, the run is not disturbed.
+8. Disconnect and reconnect: the grid is empty and Read asks again.
+
 ## Results
 
 Fill in after each session (date, firmware label from the script's first line, who).

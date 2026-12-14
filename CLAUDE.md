@@ -734,6 +734,12 @@ fix flows to every page automatically; two hand-written HTML pages never will.
 - **Controller load.** `js/studio-load.js` samples GET_HEALTH through `createPoller` (single-flight, direct
   `session.send`, never `send()`), writes `cl` run-log rows and a per-run summary (`createRunRecorder`). `cl` is
   one more string-tagged stream row: readers skip it like `cc`/`cf`/`cs`.
+- **Panel temps (Console tool, fw GET_PANEL_DIAG 0xD6).** Pure logic + the read loop in `js/studio-panel-temps.js`.
+  Gate on the 0xC2 feature `panel_diag` (bit 6; bit 5 is `psram_duty`). A panel on firmware without the query
+  shows PE04 and the controller cannot tell, so the first read for a set of panel firmware asks (`ptPanelsKey`);
+  positions the inventory reports empty are never asked. The display must be stopped: Read stops it, Repeat
+  never does. After a failed query the loop sends STOP before the next one, but only after re-checking the gate
+  (a run may have started), and it gives up after three failures in a row. Not written to run logs.
 - **Analog-in wire layer (no UI yet).** Calibration 0xA5–0xA7, sampler config 0x90 set / 0x91 get (decided
   2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
   bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`; gate each command on its bit. STATE kinds 16–19;

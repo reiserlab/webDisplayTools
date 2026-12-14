@@ -111,6 +111,7 @@ const ArenaWireG6 = (function () {
         // Active panel rows (fw src/ArenaRows.h): how many of the build's panel rows the controller
         // drives, stored in its EEPROM. Gate BOTH on GET_FIRMWARE_VERSION ver >= 2 (`rowsSetting`).
         GET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.get, // [01 D2] returns [active rows, rows of this build, cols, source]
+        GET_PANEL_DIAG: 0xd6, // [02 D6 panel] 1-based; ONE panel's diagnostics record (temperature, counters). Display stopped. Gate: feature bit 6
         SET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.set, // [02 D3 rows] rows 1..build rows, 0 = erase the setting; display must be stopped; same 4-byte reply
         // Qwiic / STEMMA QT I2C bridge (feature bit 1, arena_12-18 jack J2 = Wire1). Sensor-agnostic:
         // every register map lives host-side (js/qwiic-drivers.js). 0xB2–0xBF stay reserved.
@@ -169,8 +170,10 @@ const ArenaWireG6 = (function () {
         [1, 'qwiic_i2c'], // GET_I2C_SCAN 0xB0 / I2C_TRANSFER 0xB1 (arena_12-18 only)
         [2, 'ai_sampler'], // background analog-in sampler: SET/GET_ANALOG_IN_CONFIG + STATE kind 18 (was reserved as ai_stream)
         [3, 'panel_reply_check'], // GET_PANEL_REPLY_STATS 0xD4 / SET_PANEL_REPLY_CHECK 0xD5 + STATE kinds 16/17
-        [4, 'mode4_input'] // trial params 13th byte (loop input) + STATE kind 19. Decided 2026-12-13: this
-        // feature keeps bit 4; PSRAM duty / panel diagnostics (unmerged feat/panel-diag-query) take later bits.
+        [4, 'mode4_input'], // trial params 13th byte (loop input) + STATE kind 19. Decided 2026-12-13: this
+        // feature keeps bit 4; PSRAM duty and panel diagnostics take bits 5 and 6.
+        [5, 'psram_duty'], // PSRAM replay takes [index u16, duty u8] (fw issue #40)
+        [6, 'panel_diag'] // GET_PANEL_DIAG 0xD6: one panel's diagnostics record
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -1313,6 +1316,53 @@ const ArenaWireG6 = (function () {
         };
     }
 
+    // get-panel-diag (0xD6) — ONE panel's diagnostics record: die temperature and
+    // counters. Gate on 0xC2 feature bit 6 (`panel_diag`). Two more rules the
+    // controller cannot enforce for the host:
+    //   · A panel whose firmware lacks the query reads it as a wrong protocol
+    //     version and shows the PE04 glyph. The controller cannot tell which
+    //     firmware a panel runs, so the HOST decides which positions to ask.
+    //   · After a failed query (status 1 "no valid reply: …") the panel may still
+    //     be waiting for its read: send STOP_DISPLAY before the next query.
+    // Refused with status 10 while the display runs, and with status 1 while the
+    // inventory's background fingerprint sweep is still going.
+    function encodeGetPanelDiag(panel) {
+        if (!Number.isInteger(panel) || panel < 1 || panel > 255)
+            throw new Error('encodeGetPanelDiag: panel must be 1..255');
+        return frame(OPCODES.GET_PANEL_DIAG, [panel]); // 02 D6 panel
+    }
+    // Reply payload: [panel status u8, record[20]]. The record belongs to the
+    // PANEL firmware (format 1, little-endian): temperatures are i16 in 0.1 °C,
+    // -32768 = no sample yet. On a quiet bus the panel samples once per query,
+    // so `tempAvgC` covers the last eight queries. → null unless ok, 21 bytes
+    // and format 1.
+    const PANEL_DIAG_PAYLOAD_BYTES = 21;
+    const PANEL_DIAG_FORMAT = 1;
+    function decodePanelDiag(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < PANEL_DIAG_PAYLOAD_BYTES) return null;
+        const p = r.payload;
+        if (p[1] !== PANEL_DIAG_FORMAT) return null;
+        const dv = new DataView(p.buffer, p.byteOffset + 1, 20);
+        const temp = (o) => {
+            const v = dv.getInt16(o, true);
+            return v === -32768 ? null : v / 10;
+        };
+        return {
+            panelStatus: p[0],
+            format: p[1],
+            tempAvgC: temp(1),
+            tempLastC: temp(3),
+            samples: dv.getUint16(5, true),
+            msgCount: dv.getUint32(7, true),
+            queueDrops: dv.getUint16(11, true),
+            errorsShown: dv.getUint16(13, true),
+            framesSkipped: dv.getUint16(15, true),
+            sampleUsMax: dv.getUint8(17),
+            scanFaults: dv.getUint16(18, true)
+        };
+    }
+
     // get-sd-info (0xCD) — the SD CARD's identity (CID/CSD, cached by SdFat at
     // mount, so O(1)) plus volume geometry. Every stall measurement / card
     // comparison must be attributable to a physical card. Gate on 0xCB flags
@@ -1984,6 +2034,9 @@ const ArenaWireG6 = (function () {
         encodeSetActiveRows,
         decodeActiveRows,
         ACTIVE_ROWS_PAYLOAD_BYTES,
+        encodeGetPanelDiag,
+        decodePanelDiag,
+        PANEL_DIAG_PAYLOAD_BYTES,
         ACTIVE_ROWS_SOURCE_NAMES,
         decodeSdInfo,
         SD_INFO_PAYLOAD_BYTES,

@@ -2261,6 +2261,11 @@
   .console-view #cDio34Hint[hidden]{display:none}
   .console-view #cDio34{border-top:1px solid var(--border);margin-top:9px;padding-top:9px}
   .console-view #cAiChart{display:block;width:100%;max-width:460px;height:90px;border:1px solid var(--border);border-radius:4px;background:var(--chart-bg)}
+  .console-view .pt-grid{display:grid;gap:3px;width:100%;max-width:900px}
+  .console-view .pt-cell{position:relative;min-height:30px;padding:9px 2px 3px;border:1px solid var(--border);border-radius:3px;text-align:center;font-size:11px;line-height:1.2;color:var(--text)}
+  .console-view .pt-cell .pt-n{position:absolute;top:1px;left:3px;font-size:8px;color:var(--dim)}
+  .console-view .pt-cell.skip{border-style:dashed;opacity:var(--off-opacity)}
+  .console-view .pt-cell.bad{color:var(--danger-text);border-color:var(--danger)}
   .console-view .ai-table{font-size:10.5px;border-collapse:collapse}
   /* Qwiic panel (LAB-214): scan table, one-device readout grid, AS7343 spectrum bars */
   .console-view table.qw-table td,.console-view table.qw-table th{padding:2px 10px 2px 0;text-align:left;vertical-align:top}
@@ -2309,6 +2314,7 @@
     .console-view .stage>.panel[data-panel="ai"]{order:8}
     .console-view .stage>.panel[data-panel="fictrac"]{order:9}
     .console-view .stage>.panel[data-panel="qwiic"]{order:10}
+    .console-view .stage>.panel[data-panel="ptemp"]{order:11}
   }
   /* Outer panel box: soft near-white 1.5px edge so panels stay distinct on a
      dark monitor in a lit room (grey var(--border) washed out). Internal
@@ -3150,6 +3156,7 @@
         <div class="rail-btn" data-panel="io" role="checkbox" tabindex="0" aria-checked="false" title="Analog / digital BNCs on the controller">I/O<span class="sub" id="cIoSum">AO – · DIO –</span></div>
         <div class="rail-btn" data-panel="ai" role="checkbox" tabindex="0" aria-checked="false" title="Live readout of both 'Analog In (±10V)' BNCs — preview at up to 10 Hz, min/max, strip chart, and the Analog Out → Analog In loopback self-test">Analog In<span class="sub" id="cAiSum">AI1 – · AI2 –</span></div>
         <div class="rail-btn" data-panel="qwiic" role="checkbox" tabindex="0" aria-checked="false" title="Qwiic / STEMMA QT jack — scan the I2C bus, pick one device, see its readings; servo go-to-position. Test only (nothing logged).">Qwiic<span class="sub" id="cQwSum">—</span></div>
+        <div class="rail-btn" data-panel="ptemp" role="checkbox" tabindex="0" aria-checked="false" title="Panel temperatures — every panel's die temperature in a grid that matches the arena (GET_PANEL_DIAG 0xD6, display stopped)">Panel temps<span class="sub" id="cPtSum">–</span></div>
         <div class="rail-btn sel" data-panel="led" role="checkbox" tabindex="0" aria-checked="true" title="Stimulus LED — set brightness % or turn off (BuckPuck on Analog Out)">LED<span class="sub">BuckPuck</span></div>
         <div class="rail-btn" data-panel="fw" role="checkbox" tabindex="0" aria-checked="false" title="Program the panels’ firmware">Panel firmware<span class="sub" id="cFwSum">flash · verify</span></div>
         <div class="rail-btn sel" data-panel="fictrac" role="checkbox" tabindex="0" aria-checked="true" title="Closed loop from the FicTrac bridge">FicTrac<span class="sub" id="cFtSum">ws · idle</span></div>
@@ -3371,6 +3378,17 @@
           </div>
         </section>
 
+        <section class="panel" data-panel="ptemp">
+          <div class="panel-h"><span class="panel-title" title="GET_PANEL_DIAG 0xD6 — one query per panel, 0xC2 feature bit 6 (panel_diag). The display must be stopped. Panels whose firmware lacks the query show PE04, so the first read of a connection asks. Explore/test only: nothing here is written to run logs.">Panel temps</span><span class="spacer"></span><span class="dim" id="cPtStatus" title="State of the last read">–</span><span class="panel-x" data-close="ptemp" role="button" title="Collapse to the rail">✕</span></div>
+          <div class="panel-b">
+          <div class="crow"><span class="lbl" title="Die temperature of every panel, in °C">°C</span>
+            <button class="pill" id="cPtRead" data-cmd="cptread" title="Stop the display and read every panel's temperature once (about 10 ms per panel). The first read of a connection asks for confirmation: panels with older firmware show PE04. Refused during a run, a batch program or a replay.">Read</button>
+            <button class="pill" id="cPtRepeat" data-cmd="cptrepeat" aria-pressed="false" title="Read again every 5 seconds while the display stays stopped. Turns itself off when a pattern or a run starts.">Repeat: off</button>
+            <span class="dim" id="cPtSummary" title="Coolest and warmest panel and the mean of the last read"></span></div>
+          <div class="crow"><div class="pt-grid" id="cPtGrid" title="One cell per panel, laid out as the arena: bottom row at the bottom, panel 1 at the bottom left. The tint runs from the coolest to the warmest panel of this read; it is a relative scale, not an alarm."></div></div>
+          <div class="crow"><span class="dim" id="cPtNote" title="How to read the numbers">Each number is the panel's average over its last eight samples; it takes one sample per read, so the first reads after power-up settle over a few repeats.</span></div>
+          </div>
+        </section>
         <section class="panel open" data-panel="led">
           <div class="panel-h"><span class="panel-title" title="Stimulus LED via the BuckPuck driver on the 'Analog Out (0-5V)' BNC (0xA0). Power % maps to control voltage (mV); OFF = 5000 mV dark.">LED</span><span class="spacer"></span><span class="panel-x" data-close="led" role="button" title="Collapse to the rail">✕</span></div>
           <div class="panel-b">
@@ -3519,6 +3537,7 @@
 <script src="js/studio-load.js"></script> <!-- controller CPU load: live line + per-run summary (pure helpers) -->
 <script src="js/studio-dio34.js"></script> <!-- Digital IO 3/4 pair: availability, edge readout (pure helpers) -->
 <script src="js/studio-active-rows.js"></script> <!-- controller "active panel rows" setting (pure helpers) -->
+<script src="js/studio-panel-temps.js"></script> <!-- Console "Panel temps": layout, read loop, summary (pure helpers) -->
 <script src="js/studio-stream-geometry.js"></script>
 <script src="js/panel-color.js"></script> <!-- color-bank test figure (PanelColor.bankAt) -->
 <script src="js/arena-link.js"></script>
@@ -4530,6 +4549,7 @@ function studioMarkerCurrent(stored, current) {
             if ($('cInvSum')) $('cInvSum').textContent = label;
             if (!quiet) rawLine('‹ panels: ' + label, worry ? 'warn' : 'info');
             if (inv.fpInProgress || !inv.presenceValid) Studio.scheduleInventoryFollowUp(4000);
+            if (Studio.panelTemps) Studio.panelTemps.render(); // empty positions + "inventory still being read"
             return inv;
         } catch (e) {
             Studio.panelsStatus = 'failed';
@@ -4575,6 +4595,7 @@ function studioMarkerCurrent(stored, current) {
                     if (ctl) ctl.textContent = Studio.controllerId || '— (needs fw with MAC in 0xC2)';
                     await Studio.refreshFirmwareVersion(); // build identity → run_metadata.firmware
                     await Studio.refreshPanelInventory(); // which panels + their firmware → run_metadata.panels
+                    if (Studio.panelTemps) Studio.panelTemps.render(); // grid shape + whether this firmware has the query
                     if (Studio.initTelemetry) await Studio.initTelemetry(); // ring drain (T4) when the fw has it
                     // Un-grey the fw-gated rig-I/O roles now that caps are known
                     // (the role menu may have rendered before this reply landed).
@@ -6407,6 +6428,140 @@ function studioMarkerCurrent(stored, current) {
         const c = rowsRigCheck();
         return c ? c.message : null;
     };
+    // ── Panel temperatures (GET_PANEL_DIAG 0xD6). Pure logic: js/studio-panel-temps.js.
+    // Gate: 0xC2 feature `panel_diag`. The display must be stopped, so this is an
+    // idle-time readout: Read stops the display; Repeat never does and turns itself
+    // off when the controller says the display is running. Panels on older firmware
+    // show PE04 on the query, so the first read of a connection asks. Not logged.
+    const PT = window.StudioPanelTemps;
+    // gen counts connections: a read that outlives its connection drops its result.
+    const pt = { result: null, layout: null, confirmedFor: null, busy: false, gen: 0, at: 0 };
+    function ptLayout() {
+        const SG0 = window.StudioStreamGeometry;
+        const arena = Studio.rigArena ? Studio.rigArena() : null; // module block; absent if it failed to load
+        return PT.layout({
+            rig: SG0 && arena ? SG0.rigGeometry(arena) : null,
+            activeRows: Studio.activeRows, firmware: Studio.firmwareVersion, inventory: Studio.panels
+        });
+    }
+    // The PE04 question is answered for one set of panel firmware: a reconnect or a
+    // panel programming pass (new fingerprints) asks again.
+    function ptPanelsKey() {
+        const inv = Studio.panels;
+        return 'gen' + pt.gen + ':' + (inv && inv.firmware ? inv.firmware.map((f) => f.hex + 'x' + f.panels.length).join(',') : '');
+    }
+    function ptHardGate() { // → why this connection can never read, or null
+        if (!PT) return 'not available (module not loaded)';
+        if (!session || !session.connected) return 'connect to read';
+        if (!PT.supported(Studio.features)) return 'this controller firmware has no panel temperature query';
+        return null;
+    }
+    function ptGate() { // → why a read cannot start (or go on) now, or null
+        const hard = ptHardGate();
+        if (hard) return hard;
+        if (session.running) return 'a run owns the controller';
+        if (session.outputInhibited) return 'a replay is open';
+        if (Studio.ispBatchRunning && Studio.ispBatchRunning()) return 'a batch program is running';
+        if (Studio._activePostmortem) return 'a controller post-mortem is running';
+        if (Studio.panels && Studio.panels.fpInProgress) return 'the panel inventory is still being read';
+        return null;
+    }
+    function ptRender() {
+        if (!PT || !$('cPtGrid')) return;
+        const why = ptGate();
+        const lay = pt.layout || ptLayout();
+        const readings = pt.result ? pt.result.readings : {};
+        const sum = PT.summarize(readings);
+        const grid = $('cPtGrid');
+        grid.style.gridTemplateColumns = 'repeat(' + lay.cols + ',minmax(30px,1fr))';
+        grid.innerHTML = '';
+        PT.gridRows(lay).forEach((row) => row.forEach((cell) => {
+            const r = readings[cell.panel];
+            const el = document.createElement('div');
+            el.className = 'pt-cell' + (cell.skip ? ' skip' : r && !r.ok ? ' bad' : '');
+            el.title = PT.cellTitle(cell, r);
+            const n = document.createElement('span'); n.className = 'pt-n'; n.textContent = String(cell.panel);
+            el.appendChild(n);
+            el.appendChild(document.createTextNode(PT.cellText(cell, r)));
+            const t = PT.shownTemp(r);
+            if (t !== null) el.style.background = 'color-mix(in srgb,var(--warn) ' + Math.round(8 + 52 * PT.heat(t, sum)) + '%,transparent)';
+            grid.appendChild(el);
+        }));
+        const text = pt.result ? PT.describe(sum) : '';
+        $('cPtSummary').textContent = text;
+        $('cPtStatus').textContent = pt.busy ? 'reading…' : why ? why : pt.result && pt.result.aborted ? 'stopped: ' + pt.result.aborted : pt.result ? 'read ' + new Date(pt.at).toLocaleTimeString() : 'not read';
+        $('cPtStatus').style.color = !pt.busy && (why || (pt.result && (pt.result.aborted || pt.result.failed))) ? 'var(--warn)' : '';
+        $('cPtSum').textContent = sum.n ? sum.min.toFixed(0) + '–' + sum.max.toFixed(0) + ' °C' : '–';
+        // Only what lasts for the whole connection disables the buttons. A run, a replay or
+        // a batch program ends without telling this panel, so those are refused at the click.
+        const hard = ptHardGate();
+        $('cPtRead').disabled = !!hard || pt.busy;
+        const rep = !!(ptPoller && ptPoller.running);
+        $('cPtRepeat').disabled = !!hard && !rep;
+        $('cPtRepeat').setAttribute('aria-pressed', rep ? 'true' : 'false');
+        $('cPtRepeat').textContent = 'Repeat: ' + (rep ? 'on' : 'off');
+    }
+    // One pass over the arena. repeat = a timer tick: never stops the display, never asks.
+    async function ptRead(opts) {
+        const repeat = !!(opts && opts.repeat);
+        const why = ptGate();
+        if (why) { if (!repeat) clog('panel temps: ' + why, 'warn'); ptRender(); return null; }
+        if (pt.busy) return null;
+        const lay = ptLayout();
+        const cells = PT.askList(lay);
+        if (!cells.length) { clog('panel temps: no panel to ask', 'warn'); return null; }
+        if (pt.confirmedFor !== ptPanelsKey()) {
+            if (repeat || !confirm(PT.confirmText(lay, Studio.panels))) { if (repeat) ptRepeat(false); return null; }
+            pt.confirmedFor = ptPanelsKey();
+        }
+        const gen = pt.gen;
+        const stale = () => gen !== pt.gen;
+        pt.busy = true;
+        pt.layout = lay;
+        if (!pt.result) pt.result = { readings: {}, asked: 0, failed: 0, aborted: null };
+        ptRender();
+        try {
+            if (!repeat) await quiesceDisplay();
+            if (stale()) return null;
+            const res = await PT.sweep({
+                cells, Wire,
+                send: (b) => session.send(b, b[1] === Wire.OPCODES.GET_PANEL_DIAG ? { timeoutMs: 1500, expectedCmd: Wire.OPCODES.GET_PANEL_DIAG } : { timeoutMs: 2000 }),
+                shouldStop: () => (stale() ? 'disconnected' : ptGate())
+            });
+            if (stale()) return null; // the connection it read from is gone
+            // A pass the controller refused keeps the last complete picture on screen.
+            if (res.asked || !pt.result || !pt.result.asked) pt.result = res; else pt.result.aborted = res.aborted;
+            pt.at = Date.now();
+            const sum = PT.summarize(res.readings);
+            if (!repeat || res.aborted || res.failed) clog('panel temps: ' + PT.describe(sum) + (res.aborted ? ' · stopped: ' + res.aborted : ''), res.aborted || res.failed ? 'warn' : 'info');
+            if (res.aborted) ptRepeat(false);
+            return res;
+        } finally {
+            pt.busy = false;
+            ptRender();
+        }
+    }
+    const ptPoller = AI && PT ? AI.createPoller({
+        read: () => ptRead({ repeat: true }),
+        canPoll: () => { const w = ptGate(); return w ? { ok: false, reason: w } : { ok: true }; },
+        onState: (s) => { if (s !== 'polling') { ptRepeat(false); } }
+    }) : null;
+    function ptRepeat(on) {
+        if (!ptPoller) return;
+        if (on) ptPoller.start(5000); else ptPoller.stop();
+        ptRender();
+    }
+    async function ptToggleRepeat() {
+        if (!ptPoller) return;
+        if (ptPoller.running) { ptRepeat(false); return; }
+        const gen = pt.gen;
+        const res = await ptRead(); // asks and stops the display once, like Read
+        if (res && !res.aborted && gen === pt.gen) ptRepeat(true);
+    }
+    Studio.panelTemps = {
+        render: ptRender,
+        onDisconnect() { pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.layout = null; pt.confirmedFor = null; ptRender(); }
+    };
     function rowsBusy() {
         if (!session || !session.connected) { clog('panel rows: connect first', 'err'); return true; }
         if (!Studio.activeRows) { clog('panel rows: this firmware has no row setting', 'warn'); return true; }
@@ -7703,6 +7858,8 @@ function studioMarkerCurrent(stored, current) {
         crowsset: () => Studio.setActiveRows(num('cActiveRows')),
         crowserase: () => Studio.setActiveRows(0),
         crowsget: async () => { if (!rowsBusy()) { await Studio.refreshFirmwareVersion(); clog('panel rows: ' + (Studio.activeRows ? AR.describe(Studio.activeRows) : 'not available'), 'info'); } },
+        cptread: () => ptRead(),
+        cptrepeat: () => ptToggleRepeat(),
         cd34clear: () => { d34.log.reset(); d34Render(); },
         cd34o3low: () => d34Drive(3, 0),
         cd34o3high: () => d34Drive(3, 1),
@@ -8633,6 +8790,7 @@ function studioMarkerCurrent(stored, current) {
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
             Studio.panelsStatus = 'disconnected';
+            if (Studio.panelTemps) Studio.panelTemps.onDisconnect(); // temperatures and the PE04 confirmation belong to one connection
             if (Studio._panelsFollowUp) { clearTimeout(Studio._panelsFollowUp); Studio._panelsFollowUp = null; }
             if (Studio.updateRigIoGating) Studio.updateRigIoGating();
             if (Studio.qwiicReset) Studio.qwiicReset(); // never carry one controller's Qwiic scan into the next
@@ -19367,6 +19525,10 @@ initFromUrl();
     '.rail-btn[data-panel="io"]': 'The controller’s analog and digital input/output connectors.',
     '.rail-btn[data-panel="ai"]': 'Watch the two analog inputs live, and check the wiring by looping Analog Out back into an input.',
     '.rail-btn[data-panel="qwiic"]': 'Find and try out the small sensors plugged into the arena’s Qwiic connector: scan, pick one, watch its readings. Nothing here is saved to run logs.',
+    '.rail-btn[data-panel="ptemp"]': 'The temperature of every panel, laid out like the arena. Read it while the display is stopped. Nothing here is saved to run logs.',
+    '#cPtRead': 'Stop the display and read every panel’s temperature once. The first time, the Studio asks, because panels with older firmware show an error code when asked.',
+    '#cPtRepeat': 'Keep reading every 5 seconds while the display is stopped. It turns itself off when a pattern or a run starts.',
+    '#cPtGrid': 'One box per panel, in the same positions as on the arena. Warmer panels have a stronger tint; hover a box for that panel’s details.',
     '[data-cmd="cqwscan"]': 'Look for every device on the Qwiic connector and check each one against this rig’s list. Not available while a run is going.',
     '#cQwYaml': 'Copy ready-made rig-file lines for the devices the scan found, so they can be recorded with each run.',
     '#cQwTable': 'Everything the scan found. Click a row (or its round button) to show that device’s readings below. “Direct” means plugged into the arena’s own Qwiic chain; “undeclared” means plugged in but not listed in this rig’s file.',
