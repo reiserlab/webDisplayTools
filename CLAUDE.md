@@ -716,7 +716,8 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   arena_10-10 build cannot tell a v1 board from a v2; `parseRigIo().dio34.declared`). Rig roles for these ports are
   `off | in | out_programmable` + `edges: off|rising|falling|both`; in + out is a conflict and is not applied.
   Edges are telemetry STATE kind 15: `t_us` is the time of the EDGE and can precede the record before it, so no
-  consumer may treat `t_us` as monotonic across kinds (`trial-quality.js` skips kind 15 for its trial clock).
+  consumer may treat `t_us` as monotonic across kinds (`trial-quality.js` skips kinds 15 and 18 for its trial clock:
+  `ArenaTelemetry.isBackdated`).
   They reach the log as ordinary `cs` rows, so they follow the ack-means-stored rule: no bridge logging → not
   collected, and the Console says so (`StudioDio34.recordingState`). Pure logic lives in `js/studio-dio34.js`;
   never switch the pair to outputs without the confirm (`d34ConfirmOutputs`, rig files included; a signal source on the BNC would fight the driver), and a rig file makes them outputs only when it lists BOTH ports as `out_programmable`. Every configuration goes through `d34Configure` (checks each reply, reads back, queues the latest request). A
@@ -725,6 +726,18 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   `ArenaTelemetry.POLL_PRESETS_MS` 10/25/50/100/500, default 50; `Studio.telemetryPollMs()`). Start the poller
   with that value, never a literal. The poller ticks on the runner's Worker-backed `sleepTimer()` (a page
   `setInterval` is clamped to 1 s in a hidden or covered window); `#fmPollRow` is in `FREEZE_SELECTORS`.
+- **Active panel rows (fw 0xD2/0xD3).** Pure logic in `js/studio-active-rows.js`; state in `Studio.activeRows`.
+  Gate every send on `StudioActiveRows.supported(firmwareVersion)`. At Connect, `rigCheck(rig, state)` compares
+  the controller with the session rig: a mismatch warns and offers the fix, a run is refused while they
+  disagree, and batch programming follows the rig rows (`batchDefaultRange`, `batchCheck`). The rig is the
+  authority; never change the controller's rows without the offer.
+- **Controller load.** `js/studio-load.js` samples GET_HEALTH through `createPoller` (single-flight, direct
+  `session.send`, never `send()`), writes `cl` run-log rows and a per-run summary (`createRunRecorder`). `cl` is
+  one more string-tagged stream row: readers skip it like `cc`/`cf`/`cs`.
+- **Analog-in wire layer (no UI yet).** Calibration 0xA5–0xA7, sampler config 0x90 set / 0x91 get (decided
+  2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
+  bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`; gate each command on its bit. STATE kinds 16–19;
+  kind 18 is backdated like kind 15.
 - **Test display streams at the CONTROLLER's frame geometry** (0xCB rows × cols = fw
   `panel_count_per_frame`), not a fixed 20 panels. The mapping lives in `js/studio-stream-geometry.js`
   (Node-tested): figures are drawn on the rig's FULL arena grid (`activeArenaGeom()` = num_rows ×
