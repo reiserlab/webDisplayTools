@@ -2310,6 +2310,7 @@
     .console-view .stage>.panel[data-panel="led"]{order:4}
     .console-view .stage>.panel[data-panel="test"]{order:5}
     .console-view .stage>.panel[data-panel="io"]{order:6}
+    .console-view .stage>.panel[data-panel="io"] select[id^="cIoRole"]{width:150px}
     .console-view .stage>.panel[data-panel="fw"]{order:7}
     .console-view .stage>.panel[data-panel="ai"]{order:8}
     .console-view .stage>.panel[data-panel="fictrac"]{order:9}
@@ -2667,10 +2668,10 @@
         <!-- FicTrac bridge — same shared connection as the Console; gain/closed-loop
              config stays in the Console. Always visible (incl. during a run) so the
              closed-loop indicator can light up. -->
-        <div class="run-bridge" id="runBridge" title="FicTrac bridge — the recorded-run logger + closed-loop source. Shares ONE connection with the Console (state stays in sync between views); gain / closed-loop settings live in the Console.">
+        <div class="run-bridge" id="runBridge" title="Rig bridge: the program on the rig PC that records runs and passes FicTrac to the closed loop. This is the same connection as Console → Closed loop → rig bridge (the two stay in sync); closed-loop settings are in the Console.">
           <span class="rb-dot" id="rbDot"></span>
-          <span class="rb-lbl">bridge</span>
-          <button class="pill" id="rbConnBtn" title="Connect / disconnect the FicTrac bridge (ws://localhost:8765 by default; the URL is set in the Console)">Connect</button>
+          <span class="rb-lbl">rig bridge</span>
+          <button class="pill" id="rbConnBtn" title="Connect / disconnect the rig bridge (ws://localhost:8765 by default; the address is set in Console → Closed loop)">Connect</button>
           <span class="dim" id="rbStatus">disconnected</span>
           <span class="dim rb-count" id="rbCount"></span>
           <span class="rb-cl" id="rbClosedLoop" title="Closed-loop (FicTrac Mode 3/4) — lights green while a trial or experiment is driving the arena from FicTrac">closed-loop</span>
@@ -3056,48 +3057,6 @@
             <button class="cmenu-item" data-cmd="crowsget" id="cActiveRowsGet" disabled style="width:auto" title="Read the setting from the controller again">Get</button>
           </div>
           <div class="cmenu-row"><span class="dim" id="cActiveRowsState" title="Rows in use, rows this firmware build can drive, and where the value comes from">connect to read</span></div>
-          <div class="cmenu-sep" title="Rig-declared controller I/O roles + power-on defaults (rig YAML io: block, #135). Applied automatically at connect; the role selectors are SESSION-LOCAL overrides — they never edit the rig YAML. Greyed roles need firmware that doesn't exist yet. Names match the board's BNC silkscreen.">Rig I/O — session roles</div>
-          <div class="cmenu-row">
-            <label title="The BNC silkscreened 'Digital IO 1 (5V)' on the controller (J3; rig io: port 1 = 0xAA channel 1). It can't be the trigger input: only Digital IO 2 (5V) is wired to the panels' trigger (EINT).">Digital IO 1</label>
-            <select id="cIoRoleDio1" title="'Digital IO 1 (5V)' role — session-local override of the rig's io: declaration. No in_trigger here: only Digital IO 2 reaches the panels' trigger input (EINT).">
-              <option value="off">off</option>
-              <option value="out_programmable">out_programmable</option>
-              <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option>
-            </select>
-            <span class="dim" id="cIoDefDio1" title="rig default for this port"></span>
-          </div>
-          <div class="cmenu-row">
-            <label title="The BNC silkscreened 'Digital IO 2 (5V)' on the controller (J4; rig io: port 2 = 0xAA channel 2). With the J30 shunt installed this BNC is also the hardware trigger route to the panels' EINT net (panel display modes triggered/gated).">Digital IO 2</label>
-            <select id="cIoRoleDio2" title="'Digital IO 2 (5V)' role — session-local override of the rig's io: declaration">
-              <option value="off">off</option>
-              <option value="in_trigger" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">in_trigger</option>
-              <option value="out_programmable">out_programmable</option>
-              <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option>
-            </select>
-            <span class="dim" id="cIoDefDio2" title="rig default for this port"></span>
-          </div>
-          <div class="cmenu-row">
-            <label title="The BNC silkscreened 'Analog Out (0-5V)' on the controller (J27, MCP4725 DAC, 0xA0)">Analog Out</label>
-            <select id="cIoRoleAo" title="'Analog Out (0-5V)' role — session-local override of the rig's io: declaration">
-              <option value="off">off</option>
-              <option value="programmable">programmable</option>
-              <option value="frame_number" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">frame_number</option>
-            </select>
-            <span class="dim" id="cIoDefAo" title="rig default (volts at connect)"></span>
-          </div>
-          <div class="cmenu-row">
-            <label title="The BNCs silkscreened 'Analog In 1 (±10V)' / 'Analog In 2 (±10V)' on the controller (Mode-4 closed-loop samples Analog In 1 / AIN0)">Analog In</label>
-            <select id="cIoRoleAi" title="Analog-in role — session-local override of the rig's io: declaration">
-              <option value="off">off</option>
-              <option value="in" disabled title="Mode-4 closed-loop sampling exists and GET_ANALOG_IN (0xA4) now reads both ±10V channels (fw branch feat/dio-roles-ao-modes), but the front-end calibration is TBD — needs bench validation before the Studio drives it.">in (bench-pending)</option>
-            </select>
-            <span class="dim" id="cIoDefAi"></span>
-          </div>
-          <div class="cmenu-row">
-            <button class="cmenu-item" data-cmd="cioapply" style="width:auto" title="Send the I/O roles shown above to the controller now — the rig's power-on defaults, OR your session-local overrides if you changed a selector (roles via SET_DIO_ROLE 0xAC on io_ext firmware; DO via 0xAA, AO via 0xA0/0xA3). Runs automatically at connect; each applied value is logged. Overrides never edit the rig YAML.">Apply I/O roles</button>
-            <button class="cmenu-item" data-cmd="cioget" style="width:auto" title="GET_DIO_ROLE 0xAD — log both ports' current roles + live pin levels (the BNC level in input roles; needs io_ext firmware)">Read roles</button>
-            <span class="dim" id="cIoRigSrc"></span>
-          </div>
         </div>
       </div>
       <div class="cmenu" data-cmenu id="dbgMenu">
@@ -3159,7 +3118,7 @@
         <div class="rail-btn" data-panel="ptemp" role="checkbox" tabindex="0" aria-checked="false" title="Panel temperatures — every panel's die temperature in a grid that matches the arena (GET_PANEL_DIAG 0xD6, display stopped)">Panel temps<span class="sub" id="cPtSum">–</span></div>
         <div class="rail-btn sel" data-panel="led" role="checkbox" tabindex="0" aria-checked="true" title="Stimulus LED — set brightness % or turn off (BuckPuck on Analog Out)">LED<span class="sub">BuckPuck</span></div>
         <div class="rail-btn" data-panel="fw" role="checkbox" tabindex="0" aria-checked="false" title="Program the panels’ firmware">Panel firmware<span class="sub" id="cFwSum">flash · verify</span></div>
-        <div class="rail-btn sel" data-panel="fictrac" role="checkbox" tabindex="0" aria-checked="true" title="Closed loop from the FicTrac bridge">FicTrac<span class="sub" id="cFtSum">ws · idle</span></div>
+        <div class="rail-btn sel" data-panel="fictrac" role="checkbox" tabindex="0" aria-checked="true" title="Closed loop: the fly’s walking (FicTrac, through the rig bridge) steers the pattern">Closed loop<span class="sub" id="cFtSum">ws · idle</span></div>
       </div>
       <div class="stage" id="cStage">
 
@@ -3271,22 +3230,32 @@
         </section>
 
         <section class="panel" data-panel="io">
-          <div class="panel-h"><span class="panel-title" title="analog out 0xA0/0xA1 · analog in 0xA4 · digital out 0xAA/0xAB · panel mode 0x1B/0x1C (in Controller ▾)">I/O</span><span class="spacer"></span><span class="panel-x" data-close="io" role="button" title="Collapse to the rail">✕</span></div>
+          <div class="panel-h"><span class="panel-title" title="Every BNC on the controller: role, level and controls for Analog Out, Digital IO 1 to 4 and Analog In (analog out 0xA0/0xA1 · analog in 0xA4 · digital out 0xAA/0xAB · roles 0xAC/0xAD · Digital IO 3/4 0xAE/0xAF)">I/O</span><span class="spacer"></span><span class="panel-x" data-close="io" role="button" title="Collapse to the rail">✕</span></div>
           <div class="panel-b">
 
-          <div class="crow"><span class="lbl" title="The BNC silkscreened 'Analog Out (0-5V)' on the controller board (J27)">analog out</span><input id="cAoMv" type="number" value="0" style="width:64px" title="Analog Out level in millivolts (board BNC 'Analog Out (0-5V)')"><span class="dim">mV (0–5000)</span>
+          <div class="crow io-roles" title="Each connector has a role for this session. The rig file sets the roles when the rig is chosen; a selector here overrides that until the rig is chosen again or the page reloads, and never edits the rig file. A reconnect sends the roles shown here again. Greyed roles need newer controller firmware. Names match the board's BNC silkscreen.">
+            <span class="lbl">roles</span>
+            <button class="pill" data-cmd="cioapply" title="Send the rig's I/O setup to the controller again, with the roles shown here. This sets more than the roles: Analog Out and Digital IO 1/2 go back to the rig's default levels, Digital IO 3/4 go back to the rig's setup, and the rig's panel display mode is set again. Runs by itself at connect; each applied value is logged. Not available during a run.">Apply rig I/O</button>
+            <button class="pill" data-cmd="cioget" title="GET_DIO_ROLE 0xAD: log the current roles and live pin levels of Digital IO 1 and 2 (needs io_ext firmware)">Read roles</button>
+            <span class="dim" id="cIoRigSrc"></span></div>
+          <div class="crow"><span class="lbl" title="The BNC silkscreened 'Analog Out (0-5V)' on the controller board (J27, MCP4725 DAC)">analog out</span>
+            <select id="cIoRoleAo" title="'Analog Out (0-5V)' role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="programmable">programmable</option> <option value="frame_number" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">frame_number</option> </select>
+            <span class="dim" id="cIoDefAo" title="rig default (volts at connect)"></span>
+            <input id="cAoMv" type="number" value="0" style="width:64px" title="Analog Out level in millivolts (board BNC 'Analog Out (0-5V)')"><span class="dim">mV (0–5000)</span>
             <button class="pill" data-cmd="caoset" title="SET_AO_VOLTAGE 0xA0">Set</button>
             <button class="pill" data-cmd="caoget" title="GET_AO_VOLTAGE 0xA1">Get</button>
             <span class="dim" id="cAoRead"></span></div>
-          <div class="crow"><span class="lbl" title="The BNCs silkscreened 'Analog In 1 (±10V)' / 'Analog In 2 (±10V)' (J28/J29). Front-end calibration is TBD — treat readings as bench diagnostics, and note reading-vs-meter pairs for the calibration record.">analog in</span>
-            <button class="pill" data-cmd="caiget" title="GET_ANALOG_IN 0xA4 — read both ±10V inputs (needs io_ext firmware)">Read</button>
-            <span class="dim" id="cAiRead">—</span>
-            <span class="dim" style="font-size:10.5px">±10V front-end · uncalibrated</span></div>
-          <div class="crow" style="margin-bottom:0"><span class="lbl" title="The BNCs silkscreened 'Digital IO 1 (5V)' / 'Digital IO 2 (5V)' on the controller board, driven as TTL outputs (channel number == BNC label number)">digital io</span>
-            <select id="cDoCh" style="width:110px" title="Which BNC to drive — names match the board silkscreen"><option value="1">Digital IO 1</option><option value="2">Digital IO 2</option></select>
-            <span class="seg2"><button id="cDoLow" class="on" data-cmd="cdolow">LOW</button><button id="cDoHigh" data-cmd="cdohigh">HIGH</button></span>
-            <button class="pill" data-cmd="cdoset" title="SET_DIGITAL_OUT 0xAA">Set</button>
-            <button class="pill" data-cmd="cdoget" title="GET_DIGITAL_OUT 0xAB">Get</button></div>
+          <div class="crow"><span class="lbl" title="The BNC silkscreened 'Digital IO 1 (5V)' on the controller (J3; rig io: port 1 = 0xAA channel 1). It cannot be the trigger input: only Digital IO 2 is wired to the panels' trigger (EINT).">digital io 1</span>
+            <select id="cIoRoleDio1" title="'Digital IO 1 (5V)' role — session-local override of the rig's io: declaration. No in_trigger here: only Digital IO 2 reaches the panels' trigger input (EINT)."> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
+            <span class="dim" id="cIoDefDio1" title="rig default for this port"></span>
+            <span class="seg2"><button id="cDo1Low" class="on" data-cmd="cdo1low" title="Pick LOW for Digital IO 1">LOW</button><button id="cDo1High" data-cmd="cdo1high" title="Pick HIGH (5 V) for Digital IO 1">HIGH</button></span>
+            <button class="pill" data-cmd="cdo1set" title="Drive Digital IO 1 to the picked level (SET_DIGITAL_OUT 0xAA channel 1)">Set</button></div>
+          <div class="crow"><span class="lbl" title="The BNC silkscreened 'Digital IO 2 (5V)' on the controller (J4; rig io: port 2 = 0xAA channel 2). With the J30 shunt installed this BNC is also the hardware trigger route to the panels' EINT net (panel display modes triggered/gated).">digital io 2</span>
+            <select id="cIoRoleDio2" title="'Digital IO 2 (5V)' role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="in_trigger" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">in_trigger</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
+            <span class="dim" id="cIoDefDio2" title="rig default for this port"></span>
+            <span class="seg2"><button id="cDo2Low" class="on" data-cmd="cdo2low" title="Pick LOW for Digital IO 2">LOW</button><button id="cDo2High" data-cmd="cdo2high" title="Pick HIGH (5 V) for Digital IO 2">HIGH</button></span>
+            <button class="pill" data-cmd="cdo2set" title="Drive Digital IO 2 to the picked level (SET_DIGITAL_OUT 0xAA channel 2)">Set</button>
+            <button class="pill" data-cmd="cdoget" title="GET_DIGITAL_OUT 0xAB: read the output state of Digital IO 1 and 2">Get 1+2</button></div>
           <div class="crow dim" id="cDio34Hint" hidden style="margin:9px 0 0;font-size:10.5px" title="The controller firmware drives 'Digital IO 3 (5V)' and 'Digital IO 4 (5V)', but it cannot tell whether this board has those connectors. The rig file says so: list ports 3 and 4 under io: → dio: (role: in | out_programmable).">Digital IO 3/4: not listed in this rig’s file — add ports 3 and 4 to its io: block if the board has those connectors.</div>
           <div id="cDio34" hidden>
             <div class="crow"><span class="lbl" title="The BNCs silkscreened 'Digital IO 3 (5V)' / 'Digital IO 4 (5V)'. The two connectors share one direction line, so they are always both inputs or both outputs (SET_DIO34 0xAE / GET_DIO34 0xAF).">digital io 3/4</span>
@@ -3312,6 +3281,11 @@
                 <span class="seg2"><button id="cDio34O4Low" class="on" data-cmd="cd34o4low" title="Drive Digital IO 4 LOW">LOW</button><button id="cDio34O4High" data-cmd="cd34o4high" title="Drive Digital IO 4 HIGH (5 V)">HIGH</button></span></div>
             </div>
           </div>
+          <div class="crow" style="margin:9px 0 0"><span class="lbl" title="The BNCs silkscreened 'Analog In 1 (±10V)' / 'Analog In 2 (±10V)' (J28/J29). The live readout, the chart and the loopback check are in the Analog In tool.">analog in</span>
+            <select id="cIoRoleAi" title="Analog-in role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="in" disabled title="Mode-4 closed-loop sampling exists and GET_ANALOG_IN (0xA4) now reads both ±10V channels (fw branch feat/dio-roles-ao-modes), but the front-end calibration is TBD — needs bench validation before the Studio drives it.">in (bench-pending)</option> </select>
+            <span class="dim" id="cIoDefAi"></span>
+            <button class="pill" data-cmd="caiget" title="GET_ANALOG_IN 0xA4: read both ±10V inputs once (needs io_ext firmware). For a live readout open the Analog In tool.">Read</button>
+            <span class="dim" id="cAiRead">—</span></div>
           </div>
         </section>
 
@@ -3437,12 +3411,12 @@
         </section>
 
         <section class="panel open" data-panel="fictrac" id="cFtGroup">
-          <div class="panel-h"><span class="panel-title" title="SET_FRAME_POSITION 0x70 driven from FicTrac heading (via the local bridge)">FicTrac</span><span class="spacer"></span><span class="panel-x" data-close="fictrac" role="button" title="Collapse to the rail">✕</span></div>
+          <div class="panel-h"><span class="panel-title" title="Closed loop: SET_FRAME_POSITION 0x70 driven from the FicTrac heading, which arrives through the rig bridge">Closed loop</span><span class="spacer"></span><span class="panel-x" data-close="fictrac" role="button" title="Collapse to the rail">✕</span></div>
           <div class="panel-b">
 
-          <div class="crow"><span class="lbl">bridge</span>
-            <input id="cFtUrl" type="text" value="ws://localhost:8765" style="min-width:170px" title="WebSocket URL of the local FicTrac bridge (fictrac-bridge/bridge.py)">
-            <button class="pill" data-cmd="cftconn" id="cFtConnBtn">Connect</button>
+          <div class="crow"><span class="lbl" title="The rig bridge is the program on the rig PC that records runs, passes FicTrac in, and drives the camera. The Run view shows the same connection.">rig bridge</span>
+            <input id="cFtUrl" type="text" value="ws://localhost:8765" style="min-width:170px" title="WebSocket address of the rig bridge on this computer (started with `pixi run rig`, or the older `pixi run bridge`)">
+            <button class="pill" data-cmd="cftconn" id="cFtConnBtn" title="Connect / disconnect the rig bridge (the Run view has the same button)">Connect</button>
             <span class="dim" id="cFtStatus">disconnected</span>
             <span class="dim" id="cFtStat"></span></div>
           <div class="crow" style="margin-bottom:0"><span class="lbl">closed-loop</span>
@@ -3451,7 +3425,7 @@
             <label>coupling <input id="cFtCoupling" type="number" step="0.05" value="1" style="width:64px" title="Closed-loop coupling: 1 = the display follows the ball 1:1, 0.75 / 1.25 = the world moves less / more than the ball, negative = reversed, 0 = ignore the fly (bias only). Range: any finite number"></label>
             <span id="cFtPresets" class="seg2"></span>
             <span class="dim" id="cFtDpf" title="Display pitch pushed to the bridge — degrees per frame index, from the session rig (360° / azimuth pixels). A protocol's startClosedLoop deg_per_frame overrides it.">1.8°/frame</span>
-            <label title="Log FicTrac frames + arena commands to a JSONL file. For ad-hoc sessions (no protocol) — a recorded experiment run logs automatically and overrides this. Verbosity is set in ⚙ Settings → Run logging."><input type="checkbox" id="cFtLog"> log</label>
+            <label title="Record this Console session: FicTrac frames and arena commands go to a log file on the rig PC. Only for work without a protocol. A recorded experiment run logs by itself and overrides this. The format is set in ⚙ Settings → Run logging."><input type="checkbox" id="cFtLog"> log Console session</label>
             <span class="dim" id="cFtLogLevel" title="Frame-logging level (read-only here — change it in ⚙ Settings → Run logging)">behavior_v1</span></div>
           </div>
         </section>
@@ -4648,7 +4622,7 @@ function studioMarkerCurrent(stored, current) {
     // that add or delete patterns, reprogram panels/firmware, or change controller
     // config are gated. applyConsoleSafeGating() greys these; the dispatcher refuses
     // them (banner). Kept OFF the list on purpose: the analog/digital output drives
-    // (caoset/cdoset/cdohigh/cdolow), display test (callon/calloff/ctrial/frame +
+    // (caoset/cdo1set/cdo2set), display test (callon/calloff/ctrial/frame +
     // stream), all queries, connect, and cispstop (an abort — always safe).
     const SAFE_BLOCKED_CMDS = new Set([
         // add / delete patterns (SD + on-arena writes)
@@ -4659,7 +4633,9 @@ function studioMarkerCurrent(stored, current) {
         // program panels / firmware
         'cispbatch', 'cfwpick', 'cfwflash',
         // change controller / advanced settings
-        'setpanelmode', 'setrate', 'setspi', 'sysreset'
+        'setpanelmode', 'setrate', 'setspi', 'sysreset',
+        // change the role of a controller connector (the I/O tool's selectors are disabled too)
+        'cioapply'
     ]);
     // Exposed on Studio for the ConsoleView dispatcher (separate IIFE/script) —
     // referencing the bare const there threw a ReferenceError, which killed EVERY
@@ -4711,6 +4687,10 @@ function studioMarkerCurrent(stored, current) {
         const safe = !Studio.advanced;
         document.querySelectorAll('#consoleView [data-cmd]').forEach((b) => {
             b.classList.toggle('safe-blocked', safe && SAFE_BLOCKED_CMDS.has(b.dataset.cmd));
+        });
+        ['cIoRoleAo', 'cIoRoleDio1', 'cIoRoleDio2', 'cIoRoleAi'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.disabled = safe; // a connector's role is controller configuration
         });
     }
     Studio.applyConsoleSafeGating = applyConsoleSafeGating;
@@ -5490,7 +5470,7 @@ function studioMarkerCurrent(stored, current) {
                 ? 'Replay — no behavior samples in this window yet (▶ Play)'
                 : b && b.connected
                 ? 'waiting for FicTrac frames…'
-                : 'waiting for FicTrac bridge — Console → FicTrac';
+                : 'waiting for the rig bridge — connect it in the Run view or Console → Closed loop';
             if (statusEl) {
                 // Two tight stacked lines (rate above, sample count below) so it fits
                 // the header bar height without eating a row. No sphere diameter (shown
@@ -6061,7 +6041,7 @@ function studioMarkerCurrent(stored, current) {
                 (d.lastError ? ' (' + d.lastError + ')' : ''), 'err');
             showBanner('⚠ Controller stopped answering — run aborted. Post-mortem probes follow (see the run log).');
         });
-        // FicTrac bridge lost (LAB-303 S1): the socket dropped without a Disconnect.
+        // Rig bridge lost (LAB-303 S1): the socket dropped without a Disconnect.
         // The broker has already stopped the run when it needed the bridge (closed loop,
         // a FicTrac step, or a recorded run's log) — say so where nobody can miss it.
         Studio.session.on('bridgelost', (e) => {
@@ -6071,14 +6051,14 @@ function studioMarkerCurrent(stored, current) {
             const restart = ' Restart the bridge program on the rig PC before the next run.';
             let msg = null;
             if (action === 'aborted') {
-                msg = '⚠ FicTrac bridge lost mid-run (' + why + ') — the run was STOPPED (outcome BRIDGE_LOST). ' +
+                msg = '⚠ Rig bridge lost mid-run (' + why + ') — the run was STOPPED (outcome BRIDGE_LOST). ' +
                     'The display was stopped and the closed loop is off. Devices the bridge drives (camera, microscope) ' +
                     'were NOT told to stop — check them. The bridge’s log of this run ends at the loss; ' +
                     '⬇ Save keeps this browser’s record.' + restart;
             } else if (action === 'continued') {
-                msg = '⚠ FicTrac bridge lost — this test run continues, but nothing after this point is in the bridge log.' + restart;
+                msg = '⚠ Rig bridge lost — this test run continues, but nothing after this point is in the bridge log.' + restart;
             } else if (info.apply) {
-                msg = '⚠ FicTrac bridge lost — the closed loop stopped (the arena no longer follows the ball).' + restart;
+                msg = '⚠ Rig bridge lost — the closed loop stopped (the arena no longer follows the ball).' + restart;
             }
             rawLine('⚠ bridge lost' + (info.code != null ? ' (code ' + info.code + ')' : '') +
                 (action ? ' — run ' + (action === 'aborted' ? 'stopped' : action) : ''), 'err');
@@ -7694,6 +7674,12 @@ function studioMarkerCurrent(stored, current) {
     }
 
     // ---- command dispatch ----
+    // Drive Digital IO 1 or 2 to the level picked in its row of the I/O tool.
+    // "Digital IO n" = the board's BNC silkscreen; channel == label number.
+    function doSet(ch) {
+        const state = $('cDo' + ch + 'High').classList.contains('on') ? 1 : 0;
+        return send(Wire.encodeSetDigitalOut(ch, state), 'SET_DIGITAL_OUT 0xAA Digital IO ' + ch + ' ' + (state ? 'HIGH' : 'LOW'));
+    }
     const handlers = {
         // display essentials
         callon: () => guardDestructive(() => { clearAutoStop(); send(Wire.encodeAllOn(), 'ALL_ON 0xFF'); }),
@@ -7768,7 +7754,7 @@ function studioMarkerCurrent(stored, current) {
         // FicTrac bridge connect/disconnect (WebSocket to fictrac-bridge/bridge.py)
         cftconn: () => {
             const bridge = session && session.bridge;
-            if (!bridge) { clog('FicTrac bridge client unavailable', 'err'); return; }
+            if (!bridge) { clog('rig bridge client unavailable', 'err'); return; }
             if (bridge.connected) { bridge.disconnect(); }
             else { ftSendConfig(); bridge.connect(($('cFtUrl').value || 'ws://localhost:8765').trim()); }
         },
@@ -7851,14 +7837,12 @@ function studioMarkerCurrent(stored, current) {
             $('cAoRead').textContent = mv != null ? mv + ' mV' : '';
             $('cIoSum').textContent = 'AO ' + (mv != null ? mv : '–') + ' mV';
         },
-        cdolow: (e) => segPick(e, 'cDoLow', 'cDoHigh'),
-        cdohigh: (e) => segPick(e, 'cDoHigh', 'cDoLow'),
-        cdoset: () => {
-            const ch = num('cDoCh');
-            const state = $('cDoHigh').classList.contains('on') ? 1 : 0;
-            // "Digital IO n" = the board's BNC silkscreen; channel == label number.
-            send(Wire.encodeSetDigitalOut(ch, state), 'SET_DIGITAL_OUT 0xAA Digital IO ' + ch + ' ' + (state ? 'HIGH' : 'LOW'));
-        },
+        cdo1low: (e) => segPick(e, 'cDo1Low', 'cDo1High'),
+        cdo1high: (e) => segPick(e, 'cDo1High', 'cDo1Low'),
+        cdo2low: (e) => segPick(e, 'cDo2Low', 'cDo2High'),
+        cdo2high: (e) => segPick(e, 'cDo2High', 'cDo2Low'),
+        cdo1set: () => doSet(1),
+        cdo2set: () => doSet(2),
         cdoget: async () => {
             const resp = await send(Wire.encodeGetDigitalOut(), 'GET_DIGITAL_OUT 0xAB');
             const d = resp && Wire.decodeResponse(resp);
@@ -8018,7 +8002,15 @@ function studioMarkerCurrent(stored, current) {
             if (b && b.logging) b.log({ event: 'health', source: 'console', health: h });
         },
         // Rig I/O (#135) — reapply the rig's power-on defaults (module-block hook)
-        cioapply: () => { if (Studio.applyRigIo) Studio.applyRigIo({ manual: true }); else clog('rig io: module block not loaded', 'err'); },
+        cioapply: async () => {
+            if (!Studio.applyRigIo) { clog('rig io: module block not loaded', 'err'); return; }
+            // It resets output levels, Digital IO 3/4 and the panel display mode: never under a run,
+            // and one at a time (the routine reads the selectors as it goes).
+            if (session && session.running) { clog('rig io: not during a run', 'warn'); return; }
+            if (handlers.cioapply.busy) return;
+            handlers.cioapply.busy = true;
+            try { await Studio.applyRigIo({ manual: true }); } finally { handlers.cioapply.busy = false; }
+        },
         // raw hex
         crawsend: () => {
             const parts = $('cRawHex').value.trim().split(/[\s,]+/).filter(Boolean).map((h) => parseInt(h, 16));
@@ -8644,7 +8636,8 @@ function studioMarkerCurrent(stored, current) {
         applyDbgLock(true); // default locked on every load
     })();
 
-    // Controller ▾ advanced lock: panel display mode + rig I/O roles are locked
+    // Controller ▾ advanced lock: panel display mode + panel rows are locked (the connector roles
+    // moved to the I/O tool, where safe mode gates them: applyConsoleSafeGating)
     // by default so students can't change the bench's display/I/O setup. The
     // Unlock button (no data-cmd) is never disabled; the top query items (Get
     // info / IP / frames) stay usable. Same fieldset caveat as the Debug lock.
@@ -8655,7 +8648,7 @@ function studioMarkerCurrent(stored, current) {
         const label = menu.querySelector('.ctl-lockrow label');
         function applyCtlLock(locked) {
             menu.classList.toggle('ctl-locked', locked);
-            menu.querySelectorAll('#cActiveRows, [data-cmd="crowsset"], [data-cmd="crowserase"], #cPanelMode, #cIoRoleDio1, #cIoRoleDio2, #cIoRoleAo, #cIoRoleAi, [data-cmd="setpanelmode"], [data-cmd="getpanelmode"], [data-cmd="cioapply"], [data-cmd="cioget"]').forEach((el) => {
+            menu.querySelectorAll('#cActiveRows, [data-cmd="crowsset"], [data-cmd="crowserase"], #cPanelMode, [data-cmd="setpanelmode"], [data-cmd="getpanelmode"]').forEach((el) => {
                 el.disabled = locked;
             });
             lockBtn.textContent = locked ? 'Unlock' : 'Lock';
@@ -9249,7 +9242,7 @@ function updateRigIoGating() {
     gate('cIoRoleDio2', 'out_debug_framescan', 'Scope envelope: HIGH exactly while each frame\'s SPI transmission runs. NOTE: with the J30 shunt installed this also pulses the panels\' EINT net.');
     gate('cIoRoleAo', 'frame_number', 'DAC tracks the SD-pattern frame position, 0 V = frame 0 .. 5 V = last frame (bench-verified).');
 }
-// Sync the Controller ▾ "Rig I/O" rows to the session rig: role selects get
+// Sync the I/O tool's role selectors to the session rig: role selects get
 // the rig-declared roles (they stay session-local overrides until the rig
 // changes again), dim annotations show the declared power-on defaults.
 async function renderRigIoMenu() {
@@ -9270,7 +9263,7 @@ async function renderRigIoMenu() {
 }
 // Apply the rig's power-on I/O defaults over the live connection (DO via
 // SET_DIGITAL_OUT 0xAA, AO via SET_AO_VOLTAGE 0xA0), honoring session-local
-// role overrides from the Controller ▾ menu. Runs once per connection
+// role overrides from the I/O tool. Runs once per connection
 // (initFromController) and on demand ("Apply rig defaults"); every applied
 // value is logged, fw-gated roles are logged and never sent.
 Studio.applyRigIo = async function (opts) {
@@ -11490,7 +11483,7 @@ Studio.startSoak = async function (cfg) {
         try { await Studio.session.connect(); } catch (e) { Studio.showBanner('Soak: connect failed — ' + e.message); return; }
     }
     const bridge = Studio.session.bridge;
-    if (!bridge) { Studio.showBanner('Soak: the FicTrac bridge client is not loaded.'); return; }
+    if (!bridge) { Studio.showBanner('Soak: the rig bridge client is not loaded.'); return; }
     // Fail closed on the log format: a night of behavior_v1 is 4× the disk and
     // the analyzer's slow path. The runner asserts the level per run; we need the
     // ACK before the first run starts.
@@ -19478,7 +19471,7 @@ initFromUrl();
     '#btnAllOff': 'Turn every LED off.',
     '#btnLogSave': 'Download the run log as files (.json and .txt).',
     '#btnLogPush': 'Send the last run’s log to the course repo — use this if the automatic push was skipped or failed.',
-    '#runAlert': 'Something stopped your run or the closed loop (for example, the FicTrac bridge closed). The message says what happened and what to do; the run log keeps it too. ✕ hides it.',
+    '#runAlert': 'Something stopped your run or the closed loop (for example, the rig bridge closed). The message says what happened and what to do; the run log keeps it too. ✕ hides it.',
     '#btnLogClear': 'Clear the log display (saved logs are not deleted).',
     '#btnLogCopy': 'Copy the log text to the clipboard.',
     '.seqlist': 'The experiment’s sequence. Each row is a condition — ▶ on a row tests just that one on the arena.',
@@ -19486,7 +19479,7 @@ initFromUrl();
     '#mfGeno': 'The fly line you are testing — required before a recorded run.',
     '#mNotes': 'Anything worth remembering about this run — temperature, fly age, oddities.',
     '#provBox': 'Filled in automatically — which protocol, arena, and controller produced this run.',
-    '#runBridge': 'The FicTrac bridge program records runs and drives closed-loop trials. Connect it before a recorded run.',
+    '#runBridge': 'The rig bridge is the program on the rig computer that records runs and brings the fly’s walking (FicTrac) into closed-loop trials. Connect it before a recorded run. The Console’s Closed loop tool shows the same connection.',
     '#runVarsCard': 'Variables the protocol lets you adjust during a run, within the limits its author set. Type a new value and press Apply — it takes effect at the next trial and is written to the run log with your name.',
     '#runVarsApply': 'Stage the changed values. Nothing changes mid-trial; the new values start at the next trial and stay until you Apply again.',
     '#runVarsReason': 'Optional: why you changed it. Saved with the change in the run log.',
@@ -19572,7 +19565,7 @@ initFromUrl();
     '#rplLink': 'Copy a link that opens this exact replay — share it or bookmark it.',
     '#rplStop': 'End the replay and go back to running experiments.',
     '#rplProto': 'Which protocol file the replay is using, and whether it is exactly the version that ran.',
-    '.rail-btn[data-panel="fictrac"]': 'Closed loop with FicTrac: the fly’s walking steers the pattern.',
+    '.rail-btn[data-panel="fictrac"]': 'Closed loop: the fly’s walking (measured by FicTrac) steers the pattern. The rig bridge connection is here too.',
     /* Console bench strip + panels */
     '#ctlMenu > .cmenu-btn': 'Questions for the controller — firmware version, network address, frame counters — plus advanced settings (locked).',
     '#dbgMenu > .cmenu-btn': 'Advanced diagnostics and raw commands. Locked — for instructors and debugging.',
@@ -19607,7 +19600,7 @@ initFromUrl();
     '#cFps': 'Playback speed for multi-frame test files.',
     '[data-cmd="cpaste"]': 'Paste a frame (numbers or JSON) and show it on the display.',
     '[data-cmd="cloadfile"]': 'Stream a pattern file from this computer straight to the display (nothing is written to the card).',
-    '[data-cmd="cftconn"]': 'Connect to the FicTrac bridge program running on this computer.',
+    '[data-cmd="cftconn"]': 'Connect to the rig bridge, the program on this computer that records runs and brings in FicTrac. The Run view has the same button.',
     '#cFtApply': 'Start closed loop — FicTrac steers the pattern from the fly’s walking.',
     '#cFtCoupling': 'How much the pattern turns for each turn of the ball: 1 = one-to-one, 0.75 or 1.25 = less or more than the fly, negative = the opposite way, 0 = the pattern ignores the fly.',
     '#cFtDpf': 'How many degrees one frame of the pattern spans — set by the arena (360° divided by its pixels around). Nothing to change here.',
@@ -19630,10 +19623,10 @@ initFromUrl();
     trial: 'Play the selected pattern. Pick a mode, set the fields that light up, then ▶ Start. Auto-stop ends it after N seconds.',
     step: 'Load the selected pattern, then walk through it frame by frame — good for checking exactly what each frame shows.',
     test: 'Built-in test figures (full field, panel map, orientation, checker) and files streamed straight from this computer.',
-    io: 'Read the analog input, set the analog output, and drive the two digital connectors.',
+    io: 'Every connector on the controller in one place: choose what each one does (its role), set the analog output, drive the digital outputs, and log edges on Digital IO 3 and 4.',
     ai: 'Both analog inputs, live. Cable Analog Out to an input and run the loopback sweep to check the wiring end to end; polling pauses by itself during a run.',
     fw: 'Check what firmware the panels run, and program new firmware into every panel from here.',
-    fictrac: 'Closed loop: connect the bridge, load a pattern in Step frames, set the gain, then Activate — the fly steers the pattern.',
+    fictrac: 'Closed loop: connect the rig bridge, load a pattern in Step frames, set the coupling, then Activate — the fly steers the pattern.',
     qwiic: 'Sensors on the Qwiic connector. Scan, pick one device, and watch its readings in real units; the motion sensor has a bump check and the servo board a position slider. For testing only — nothing is saved to run logs.'
   };
   Object.keys(PANEL_HELP).forEach(function(k){

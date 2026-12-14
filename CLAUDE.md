@@ -541,6 +541,21 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   GOTCHA: connected SD rows carry RAW filenames in `data-name` while picker options key
   LOGICAL names — always normalize row↔option comparisons through `Studio.sdLogicalName`
   (offline mirrored rows use option values, so offline tests pass without it).
+- **I/O tool = every controller connector (2026-12-14).** One row per BNC in silkscreen order
+  (Analog Out, Digital IO 1, 2, 3/4, Analog In): the session role selector, the rig default and the
+  controls sit together. "Apply rig I/O" (top row) is `Studio.applyRigIo({manual})`: it also resets
+  default levels, Digital IO 3/4 and the rig's panel display mode, so it is refused during a run and
+  is single-flight; role `off` means "send nothing". The roles are NOT in the
+  Controller ▾ menu any more. Safe mode gates them (`cioapply` in `SAFE_BLOCKED_CMDS`, selectors
+  disabled in `applyConsoleSafeGating`). A new connector gets a row here; Analog In's live readout,
+  and later its calibration, stay in the separate Analog In tool.
+- **Naming: "rig bridge", not "FicTrac bridge".** The program on the rig PC (records runs, passes
+  FicTrac in, drives the camera) is the "rig bridge" in every user-facing string, in the Run view
+  strip and in the Console. The Console tool that holds the connection and the closed-loop settings
+  is "Closed loop" (`data-panel="fictrac"` and the `cFt*` ids are unchanged). Both views keep a
+  Connect button for the same connection (a recorded run needs the bridge, and the Run view is
+  where a run starts).
+  `tests/test-studio-shell.js` fails on the old names.
 - **Open lands in Edit:** `Studio.loadProtocol(text, name, source, opts)` switches to Edit
   after a successful load unless `opts.landIn === 'run'` (only the `initFromUrl` `?p=`/
   `?repo=` loads pass that). Never re-add an unconditional force-to-Run.

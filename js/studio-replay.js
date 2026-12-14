@@ -1129,7 +1129,7 @@
             if (s && s.running) return 'Stop the live experiment before replaying a run.';
             const b = s && s.bridge;
             if (b && b.apply)
-                return 'Turn off FicTrac closed loop (Console → FicTrac) before replaying.';
+                return 'Turn off the closed loop (Console → Closed loop) before replaying.';
             if (s && typeof s.setOutputInhibited !== 'function')
                 return 'Replay safety interlock unavailable — hard-refresh this page (stale cache).';
             if (Studio.importMode) return 'Finish or cancel the condition import first.';

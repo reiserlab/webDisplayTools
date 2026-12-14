@@ -155,6 +155,67 @@ railRows.forEach((m) => {
         /role="checkbox"/.test(attrs) && attrs.includes('aria-checked="' + sel + '"')
     );
 });
+// The I/O tool holds every controller connector: role + controls per row. The roles are no
+// longer in the Controller menu, and safe mode gates them.
+{
+    const ioTool = studio.slice(
+        studio.indexOf('<section class="panel" data-panel="io">'),
+        studio.indexOf('<section class="panel" data-panel="ai">')
+    );
+    const ctlMenu = studio.slice(
+        studio.indexOf('>Controller ▾</button>'),
+        studio.indexOf('id="dbgMenu"')
+    );
+    const roleIds = ['cIoRoleAo', 'cIoRoleDio1', 'cIoRoleDio2', 'cIoRoleAi'];
+    check(
+        'connector roles live in the I/O tool, not the Controller menu',
+        roleIds.every((id) => ioTool.includes('id="' + id + '"') && !ctlMenu.includes(id)) &&
+            ioTool.includes('data-cmd="cioapply"') &&
+            !ctlMenu.includes('cioapply')
+    );
+    check(
+        'the I/O tool rows follow the connectors: analog out, digital io 1, 2, 3/4, analog in',
+        ['>analog out<', '>digital io 1<', '>digital io 2<', 'id="cDio34"', '>analog in<']
+            .map((s) => ioTool.indexOf(s))
+            .every((i, k, a) => i > 0 && (k === 0 || i > a[k - 1]))
+    );
+    check(
+        'Digital IO 1 and 2 each have their own level buttons and Set',
+        ['cdo1low', 'cdo1high', 'cdo1set', 'cdo2low', 'cdo2high', 'cdo2set'].every((c) =>
+            ioTool.includes('data-cmd="' + c + '"')
+        ) && !studio.includes('id="cDoCh"')
+    );
+    check(
+        'Apply rig I/O says what it resets and is refused during a run, one at a time',
+        />Apply rig I\/O<\/button>/.test(ioTool) &&
+            /default levels[^"]*Digital IO 3\/4[^"]*panel display mode/.test(ioTool) &&
+            studio.includes(
+                "if (session && session.running) { clog('rig io: not during a run', 'warn'); return; }"
+            ) &&
+            studio.includes('if (handlers.cioapply.busy) return;')
+    );
+    check(
+        'safe mode refuses a role change and disables the selectors',
+        /SAFE_BLOCKED_CMDS = new Set\(\[[\s\S]*?'cioapply'[\s\S]*?\]\)/.test(studio) &&
+            studio.includes(
+                "['cIoRoleAo', 'cIoRoleDio1', 'cIoRoleDio2', 'cIoRoleAi'].forEach((id) => {"
+            ) &&
+            studio.includes('if (el) el.disabled = safe;')
+    );
+}
+// One name for the program on the rig PC: "rig bridge" in the Run view and in the Console's
+// Closed loop tool. FicTrac is the source of the closed loop, not the name of the connection.
+check(
+    'the Run view and the Console both say "rig bridge"',
+    studio.includes('<span class="rb-lbl">rig bridge</span>') &&
+        />rig bridge<\/span>\s*<input id="cFtUrl"/.test(studio) &&
+        !/FicTrac bridge lost|waiting for FicTrac bridge|Console → FicTrac/.test(studio)
+);
+check(
+    'the Console tool is named Closed loop and its log box says what it records',
+    />Closed loop<span class="sub" id="cFtSum">/.test(studio) &&
+        /id="cFtLog"> log Console session<\/label>/.test(studio)
+);
 check(
     'setOpen keeps aria-checked in sync; Space/Enter toggle a row',
     studio.includes("r.setAttribute('aria-checked',o?'true':'false')") &&
