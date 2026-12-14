@@ -376,7 +376,14 @@ control.
 ## 6. Decisions (2026-09-07)
 
 1. **Calibration storage — DECIDED: EEPROM authoritative + SD mirror** (§3 F2).
-2. **Mode 4 gain formula — OPEN, recommendation ready.** Michael recalled G3/G4 at
+2. **Mode 4 gain formula — DECIDED 2026-12-13: tenths of fps per volt** (`fps = V × gain / 10`;
+   10 = 1 fps/V, 100 = 10 fps/V, 1000 = 100 fps/V, the old G3 "unity"). The G3-faithful
+   recommendation below was NOT adopted; firmware `constants.h` § Mode 4 and the controller
+   spec are the authority. The G3 ×100 lived only on the firmware branch
+   `feat/ai-12bit-g3-gain` (2026-09-07 to 2026-12-13); released firmware (main before the
+   merge, the rig builds, `arena-2x10-local`) always computed `V × gain / 10`, so no rig
+   changes speed. The text below and the gain notes in §0 and §3 are history.
+   Original entry: Michael recalled G3/G4 at
    "50 or 20 frames per volt" and asked for the prior code bases to be checked. Finding
    (§0): G3 was **100 fps/V at unity gain** with the gain byte = 10× gain, so the usual
    gains 0.2–0.5 were 20–50 fps/V. Recommend implementing the G3-faithful

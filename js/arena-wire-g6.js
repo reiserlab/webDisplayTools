@@ -293,7 +293,7 @@ const ArenaWireG6 = (function () {
      *                                  plays Mode 2 in REVERSE (G4-style count-down;
      *                                  fw ee74c33+); sign ignored in Modes 3/4
      * @param {number} [p.initPos=0]    initial frame index (0-based)
-     * @param {number} [p.gain=0]       signed int16 velocity gain (×10 fps/V in Mode 4)
+     * @param {number} [p.gain=0]       signed int16 velocity gain (Mode 4: tenths of fps per volt, 10 = 1 fps/V)
      * @param {number} [p.duration=0]   controller-run trial length, in SECONDS
      *                                  (converted to AC::constants::duration_tick_ms —
      *                                  10 ms — ticks on the wire); `0` = no auto-stop,

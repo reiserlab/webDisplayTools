@@ -3219,7 +3219,7 @@
               <span class="pchip" title="The pattern this trial runs — change it in Patterns"><span class="thumb"></span><b id="cTrialPatName">—</b></span>
               <label>mode <select id="cMode"><option value="2">2 · play</option><option value="3">3 · show frame</option><option value="4">4 · closed loop</option></select></label>
               <label class="tf" data-modes="2" title="Frames per second — negative plays in reverse (mode 2)">rate (Hz) <input id="cRate" type="number" min="-32768" max="32767" value="30" style="width:56px"></label>
-              <label class="tf" data-modes="4" title="Loop gain (mode 4), ×10 — 10 = unity = 100 frames/s per volt on Analog In 1 (G3-faithful); the everyday 2–5 = 20–50 fps/V; negative reverses the coupling. Signed int16.">gain <input id="cGain" type="number" min="-32768" max="32767" value="0" style="width:62px"></label>
+              <label class="tf" data-modes="4" title="Loop gain (mode 4), in tenths of frames/s per volt on Analog In 1: 10 = 1 fps/V, 100 = 10 fps/V, 1000 = 100 fps/V; negative reverses the coupling. Signed int16 (-32768 to 32767).">gain <input id="cGain" type="number" min="-32768" max="32767" value="0" style="width:62px"></label>
               <label class="tf" data-modes="34" title="Start frame (modes 3/4) — SET_FRAME_POSITION 0x70">start <input id="cInit" type="number" value="0" style="width:50px"></label>
               <label title="Per-trial brightness override 0–255 (optional 12th TRIAL_PARAMS byte) — blank = use the pattern's stored duty">duty <input id="cTrialDuty" type="number" min="0" max="255" step="1" placeholder="pat" style="width:50px"></label>
               <label title="Trial duration in seconds — sent in TRIAL_PARAMS (controller-timed stop); the host arms a backup STOP 2 s later. 0 = run until Stop">duration (s) <input id="cDur" type="number" min="0" step="0.1" value="0" style="width:52px"></label>
@@ -19574,7 +19574,7 @@ initFromUrl();
     '.btn-benchstop': 'Stop the display. Always available.',
     '#cMode': 'How the pattern plays: 2 = fixed rate, 3 = step frames yourself (or FicTrac), 4 = analog control.',
     '#cRate': 'Frames per second (Mode 2). Negative plays backwards.',
-    '#cGain': 'Closed-loop gain (Mode 4).',
+    '#cGain': 'Closed-loop gain (Mode 4), in tenths of frames per second per volt: 10 moves the pattern 1 frame per second for each volt. A negative value reverses the direction.',
     '#cInit': 'Which frame to start on (Modes 3 and 4).',
     '#cTrialDuty': 'Brightness for this trial (0–255). Leave blank to use the pattern’s own brightness.',
     '#cDur': 'Stop automatically after this many seconds. 0 = play until Stop.',

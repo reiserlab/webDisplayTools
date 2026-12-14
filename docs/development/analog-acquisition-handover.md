@@ -62,7 +62,7 @@ Facts an acquisition format must respect (all in the plan doc's implementation n
 | Piece | Where | Status |
 |---|---|---|
 | Hardware | LAB-209 (Frank) | stage-2 divider resistors swapped on both AI channels (Will, 2026-08-27): only −10…0 V measurable until R178/R180 and R179/R181 are flipped; schematic still wrong |
-| Firmware **F1** | `LED-Display_G6_Firmware_Arena` PR #46, `feat/ai-12bit-g3-gain` | 12-bit + 16× averaging; Mode 4 `fps = V × 100 × gain/10` (G3-faithful: gain byte ×10, unity = 100 fps/V); EWMA on the input; 0xA4 reply + flags byte |
+| Firmware **F1** | `LED-Display_G6_Firmware_Arena` PR #46, `feat/ai-12bit-g3-gain` | 12-bit + 16× averaging; Mode 4 gain (as built then: `fps = V × 100 × gain/10`, G3-faithful; superseded 2026-12-13, firmware main is `fps = V × gain / 10`, tenths of fps per volt); EWMA on the input; 0xA4 reply + flags byte |
 | Firmware **F2** | branch `feat/ai-calibration` (stacked on F1; PR pending) | two-point calibration record in **EEPROM** (+ write-only SD JSON mirror `/config/analog_cal.json`), `GET_ANALOG_IN_RAW` 0xA5 / `SET_ANALOG_CAL` 0xA6 / `GET_ANALOG_CAL` 0xA7, deadband, capability bit 6 `ai_cal`; 0xA4 and Mode 4 use the calibrated volts |
 | Studio **S1** v0.74 | webDisplayTools PR #190, `feat/console-analog-in` | Console "Analog In" rail panel: 10 Hz quiet poller, strip chart, min/max, AO→AI loopback sweep; `js/studio-analog-in.js` |
 | Studio **S2** | branch `feat/console-analog-cal` (stacked on S1; in progress) | calibration UI (guided two points, deadband, clear, read), wire encoders/decoders for 0xA5 (raw) / 0xA6 (set-cal) / 0xA7 (get-cal), `ai_cal` capability name |
