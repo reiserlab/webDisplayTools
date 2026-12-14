@@ -395,6 +395,50 @@ Needs controller firmware with the `panel_diag` feature and panel firmware with 
 9. On an arena with empty positions (for example 20 panels on a 3×10 ring): the empty
    positions show ✕, the rest show temperatures, and Repeat keeps running.
 
+## Part G: I/O tool, rig bridge names, temperature read (manual, about 10 minutes)
+
+Cables: none for steps 1 to 9. Step 10 needs one BNC cable from Digital IO 1 to a scope
+or a meter and is optional. Start in advanced mode (the 🛡 chip).
+
+**I/O tool (Console → I/O)**
+
+1. Connect. Each row (Analog Out, Digital IO 1, Digital IO 2) shows "now: …" within a
+   second. The Controller ▾ menu has no I/O roles.
+2. Digital IO 1: set the role to `out_programmable`, press **Apply rig I/O**. The row shows
+   "now: out_programmable · LOW" (or the rig's default level).
+3. Press **HIGH** on Digital IO 1. The button lights and the row shows "· HIGH". Press
+   **LOW**: the same for LOW. There is no Set button.
+4. Digital IO 2: leave the role on "off (not changed)". Its "now" text shows the role the
+   controller has (for example `in_trigger`) and is not amber.
+5. Set the Digital IO 2 selector to `out_programmable` and do NOT apply. The "now" text
+   turns amber: the controller's role is not the one asked for. Set it back to "off".
+6. Analog Out: type 2500, press **Set**. The row shows "now: 2500 mV". Press **Apply rig
+   I/O**: it goes back to the rig's default (5000 mV on the lab rigs).
+6a. Console → LED: press **Set** (or **OFF**). The Analog Out row in the I/O tool changes to "was: … mV"
+   (another control changed the output). Press **Read state**: it reads "now: …" again.
+   Hover a "now" text: the tooltip ends with the time of the read.
+6b. Optional, with a protocol loaded: start a run. All three rows show "was: …" and no
+   level button is lit; LOW / HIGH are refused with a log line. A moment after the run
+   ends the rows read "now: …" again.
+7. Lock advanced mode (safe mode). The four role selectors are disabled and **Apply rig
+   I/O** is greyed; LOW / HIGH still work. Unlock again.
+
+**Names**
+
+8. Run view: the strip reads "rig bridge" with a Connect button. Console: the tool is
+   "Closed loop", its first row is "rig bridge", and the checkbox reads "log Console
+   session". Connect the bridge in one view; the other shows it connected.
+
+**Temperature read and a display command (Console → Panel temps)**
+
+9. Press **Read**. While it runs, press **All on** in the bench strip. The arena stays
+   lit, the read ends, and the log says "another display command was sent". Press **All
+   off**, then **Read** again: it completes as before (✕ on empty positions).
+
+**Optional, one cable**
+
+10. Scope or meter on Digital IO 1: HIGH reads about 5 V, LOW about 0 V.
+
 ## Results
 
 Fill in after each session (date, firmware label from the script's first line, who).

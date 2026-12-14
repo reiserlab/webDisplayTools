@@ -547,7 +547,13 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   default levels, Digital IO 3/4 and the rig's panel display mode, so it is refused during a run and
   is single-flight; role `off` means "send nothing". The roles are NOT in the
   Controller ▾ menu any more. Safe mode gates them (`cioapply` in `SAFE_BLOCKED_CMDS`, selectors
-  disabled in `applyConsoleSafeGating`). A new connector gets a row here; Analog In's live readout,
+  disabled in `applyConsoleSafeGating`). Each Digital IO 1/2 row and Analog Out shows the
+  controller's CONFIRMED state ("now: …") apart from the requested role; the reads go through
+  `StudioIo.createReader` (js/studio-io.js: one read at a time, nothing published once a run starts
+  or the link changes). Any OTHER writer of these outputs calls `Studio.ioTool.markStale('ao'|'dio')`
+  (a run does it through `onRunStatus`), which turns the reading into "was: …". LOW / HIGH / Set act
+  at once, wait while the rig I/O is being applied, and every rig I/O write is checked with
+  `StudioIo.checkReply` (a reply that arrives is not an acceptance). A new connector gets a row here; Analog In's live readout,
   and later its calibration, stay in the separate Analog In tool.
 - **Naming: "rig bridge", not "FicTrac bridge".** The program on the rig PC (records runs, passes
   FicTrac in, drives the camera) is the "rig bridge" in every user-facing string, in the Run view

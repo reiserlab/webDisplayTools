@@ -180,10 +180,67 @@ railRows.forEach((m) => {
             .every((i, k, a) => i > 0 && (k === 0 || i > a[k - 1]))
     );
     check(
-        'Digital IO 1 and 2 each have their own level buttons and Set',
-        ['cdo1low', 'cdo1high', 'cdo1set', 'cdo2low', 'cdo2high', 'cdo2set'].every((c) =>
+        'Digital IO 1 and 2 each have LOW/HIGH that act at once (no Set, no port selector)',
+        ['cdo1low', 'cdo1high', 'cdo2low', 'cdo2high'].every((c) =>
             ioTool.includes('data-cmd="' + c + '"')
-        ) && !studio.includes('id="cDoCh"')
+        ) &&
+            !/cdo1set|cdo2set|cdoget|id="cDoCh"/.test(studio) &&
+            studio.includes('cdo1low: () => doDrive(1, 0),') &&
+            studio.includes('cdo2high: () => doDrive(2, 1),')
+    );
+    check(
+        'each Digital IO 1/2 row shows what the controller reports, apart from the request',
+        ioTool.includes('id="cIoNowDio1"') &&
+            ioTool.includes('id="cIoNowDio2"') &&
+            />Read state<\/button>/.test(ioTool) &&
+            studio.includes(
+                "now.classList.toggle('differs', !!(IO && !snap.staleDio && IO.roleDiffers("
+            ) &&
+            studio.includes('const lit = IO && !snap.staleDio ? IO.litLevel(st) : null;') &&
+            studio.includes("$('cDo' + ch + 'High').classList.toggle('on', lit === 1);")
+    );
+    {
+        const a = studio.indexOf('Studio.applyRigIo = async function (opts) {');
+        const fn = studio.slice(
+            a,
+            studio.indexOf('// ---- controller settings: assert before run', a)
+        );
+        const raw = fn.split('Studio.session.send(').length - 1;
+        check(
+            'applying the rig I/O checks every reply and then reads the state back',
+            raw === 1 &&
+                fn.includes('window.StudioIo.checkReply(Wire, resp, what);') &&
+                fn.includes("if (!d || !d.ok) throw new Error(what + ': the controller refused'") &&
+                fn.includes("if (failed) clog('rig io: ' + failed + ' request'") &&
+                (fn.match(/await tx\(/g) || []).length >= 6 &&
+                fn.includes('await Studio.ioTool.readState();')
+        );
+    }
+    check(
+        'the I/O read-outs are dropped on disconnect and never read during a run',
+        studio.includes('if (Studio.ioTool) Studio.ioTool.onDisconnect();') &&
+            studio.includes(
+                "if (session.running) { if (log) clog('i/o: not read during a run', 'warn'); return null; }"
+            ) &&
+            studio.includes('const ioReader = IO ? IO.createReader({')
+    );
+    check(
+        'other writers make the I/O read-outs stale: a run, the LED controls, a sweep',
+        studio.includes(
+            'if (Studio.ioTool && Studio.ioTool.onRunStatus) Studio.ioTool.onRunStatus(s);'
+        ) &&
+            studio.split("Studio.ioTool.markStale('ao')").length - 1 >= 4 &&
+            studio.includes('} else ioReader.markStale();') &&
+            studio.includes('ioReadState(); // the sweep moved Analog Out')
+    );
+    check(
+        'Set / LOW / HIGH wait while the rig I/O is being applied (every caller of applyRigIo)',
+        studio.includes('if (t && t.applyBegin) t.applyBegin();') &&
+            studio.includes(
+                'try { return await applyRigIoInner(opts); } finally { if (t && t.applyEnd) t.applyEnd(); }'
+            ) &&
+            studio.includes("if (ioBusy('digital io')) return;") &&
+            studio.includes("caoset: async () => { if (ioBusy('analog out')) return;")
     );
     check(
         'Apply rig I/O says what it resets and is refused during a run, one at a time',

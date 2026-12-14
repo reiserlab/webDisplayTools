@@ -2311,6 +2311,7 @@
     .console-view .stage>.panel[data-panel="test"]{order:5}
     .console-view .stage>.panel[data-panel="io"]{order:6}
     .console-view .stage>.panel[data-panel="io"] select[id^="cIoRole"]{width:150px}
+    .console-view .io-now.differs{color:var(--warn)}
     .console-view .stage>.panel[data-panel="fw"]{order:7}
     .console-view .stage>.panel[data-panel="ai"]{order:8}
     .console-view .stage>.panel[data-panel="fictrac"]{order:9}
@@ -3236,7 +3237,7 @@
           <div class="crow io-roles" title="Each connector has a role for this session. The rig file sets the roles when the rig is chosen; a selector here overrides that until the rig is chosen again or the page reloads, and never edits the rig file. A reconnect sends the roles shown here again. Greyed roles need newer controller firmware. Names match the board's BNC silkscreen.">
             <span class="lbl">roles</span>
             <button class="pill" data-cmd="cioapply" title="Send the rig's I/O setup to the controller again, with the roles shown here. This sets more than the roles: Analog Out and Digital IO 1/2 go back to the rig's default levels, Digital IO 3/4 go back to the rig's setup, and the rig's panel display mode is set again. Runs by itself at connect; each applied value is logged. Not available during a run.">Apply rig I/O</button>
-            <button class="pill" data-cmd="cioget" title="GET_DIO_ROLE 0xAD: log the current roles and live pin levels of Digital IO 1 and 2 (needs io_ext firmware)">Read roles</button>
+            <button class="pill" data-cmd="cioget" title="Read from the controller what each connector is doing now: the role and level of Digital IO 1 and 2 (GET_DIO_ROLE 0xAD, or GET_DIGITAL_OUT 0xAB on older firmware) and the Analog Out level (0xA1). The answer is shown as 'now: …' on each row; the selectors are what you ask for and are not changed.">Read state</button>
             <span class="dim" id="cIoRigSrc"></span></div>
           <div class="crow"><span class="lbl" title="The BNC silkscreened 'Analog Out (0-5V)' on the controller board (J27, MCP4725 DAC)">analog out</span>
             <select id="cIoRoleAo" title="'Analog Out (0-5V)' role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="programmable">programmable</option> <option value="frame_number" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">frame_number</option> </select>
@@ -3248,14 +3249,13 @@
           <div class="crow"><span class="lbl" title="The BNC silkscreened 'Digital IO 1 (5V)' on the controller (J3; rig io: port 1 = 0xAA channel 1). It cannot be the trigger input: only Digital IO 2 is wired to the panels' trigger (EINT).">digital io 1</span>
             <select id="cIoRoleDio1" title="'Digital IO 1 (5V)' role — session-local override of the rig's io: declaration. No in_trigger here: only Digital IO 2 reaches the panels' trigger input (EINT)."> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
             <span class="dim" id="cIoDefDio1" title="rig default for this port"></span>
-            <span class="seg2"><button id="cDo1Low" class="on" data-cmd="cdo1low" title="Pick LOW for Digital IO 1">LOW</button><button id="cDo1High" data-cmd="cdo1high" title="Pick HIGH (5 V) for Digital IO 1">HIGH</button></span>
-            <button class="pill" data-cmd="cdo1set" title="Drive Digital IO 1 to the picked level (SET_DIGITAL_OUT 0xAA channel 1)">Set</button></div>
+            <span class="seg2"><button id="cDo1Low" data-cmd="cdo1low" title="Drive Digital IO 1 LOW now (SET_DIGITAL_OUT 0xAA channel 1). The button lights when the controller confirms it.">LOW</button><button id="cDo1High" data-cmd="cdo1high" title="Drive Digital IO 1 HIGH (5 V) now (SET_DIGITAL_OUT 0xAA channel 1). The button lights when the controller confirms it.">HIGH</button></span>
+            <span class="dim io-now" id="cIoNowDio1" title="What the controller reports for Digital IO 1: its role and level. Amber when the role is not the one the selector asks for."></span></div>
           <div class="crow"><span class="lbl" title="The BNC silkscreened 'Digital IO 2 (5V)' on the controller (J4; rig io: port 2 = 0xAA channel 2). With the J30 shunt installed this BNC is also the hardware trigger route to the panels' EINT net (panel display modes triggered/gated).">digital io 2</span>
             <select id="cIoRoleDio2" title="'Digital IO 2 (5V)' role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="in_trigger" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">in_trigger</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
             <span class="dim" id="cIoDefDio2" title="rig default for this port"></span>
-            <span class="seg2"><button id="cDo2Low" class="on" data-cmd="cdo2low" title="Pick LOW for Digital IO 2">LOW</button><button id="cDo2High" data-cmd="cdo2high" title="Pick HIGH (5 V) for Digital IO 2">HIGH</button></span>
-            <button class="pill" data-cmd="cdo2set" title="Drive Digital IO 2 to the picked level (SET_DIGITAL_OUT 0xAA channel 2)">Set</button>
-            <button class="pill" data-cmd="cdoget" title="GET_DIGITAL_OUT 0xAB: read the output state of Digital IO 1 and 2">Get 1+2</button></div>
+            <span class="seg2"><button id="cDo2Low" data-cmd="cdo2low" title="Drive Digital IO 2 LOW now (SET_DIGITAL_OUT 0xAA channel 2). The button lights when the controller confirms it.">LOW</button><button id="cDo2High" data-cmd="cdo2high" title="Drive Digital IO 2 HIGH (5 V) now (SET_DIGITAL_OUT 0xAA channel 2). The button lights when the controller confirms it.">HIGH</button></span>
+            <span class="dim io-now" id="cIoNowDio2" title="What the controller reports for Digital IO 2: its role and level. Amber when the role is not the one the selector asks for."></span></div>
           <div class="crow dim" id="cDio34Hint" hidden style="margin:9px 0 0;font-size:10.5px" title="The controller firmware drives 'Digital IO 3 (5V)' and 'Digital IO 4 (5V)', but it cannot tell whether this board has those connectors. The rig file says so: list ports 3 and 4 under io: → dio: (role: in | out_programmable).">Digital IO 3/4: not listed in this rig’s file — add ports 3 and 4 to its io: block if the board has those connectors.</div>
           <div id="cDio34" hidden>
             <div class="crow"><span class="lbl" title="The BNCs silkscreened 'Digital IO 3 (5V)' / 'Digital IO 4 (5V)'. The two connectors share one direction line, so they are always both inputs or both outputs (SET_DIO34 0xAE / GET_DIO34 0xAF).">digital io 3/4</span>
@@ -3509,6 +3509,7 @@
 <script src="js/qwiic-drivers.js"></script>
 <script src="js/studio-qwiic.js"></script>
 <script src="js/studio-load.js"></script> <!-- controller CPU load: live line + per-run summary (pure helpers) -->
+<script src="js/studio-io.js"></script> <!-- I/O tool: checked replies, requested vs confirmed connector state (pure helpers) -->
 <script src="js/studio-dio34.js"></script> <!-- Digital IO 3/4 pair: availability, edge readout (pure helpers) -->
 <script src="js/studio-active-rows.js"></script> <!-- controller "active panel rows" setting (pure helpers) -->
 <script src="js/studio-panel-temps.js"></script> <!-- Console "Panel temps": layout, read loop, summary (pure helpers) -->
@@ -3810,6 +3811,8 @@ function studioMarkerCurrent(stored, current) {
         if (window.Scope && window.Scope.onRunStatus) window.Scope.onRunStatus(s);
         // runtime-variables panel: applied/pending chips + "run ended with a pending Apply"
         if (Studio.runtimeVars && Studio.runtimeVars.onRunStatus) Studio.runtimeVars.onRunStatus(s);
+        // I/O tool: a run owns the outputs, so its "now" readings go stale; re-read when it ends
+        if (Studio.ioTool && Studio.ioTool.onRunStatus) Studio.ioTool.onRunStatus(s);
         // feed the recorded-run accumulator
         if (Studio.activeRunLog) {
             // A run that ended because the LINK DROPPED (watchdog self-reset re-enumerates the
@@ -4622,7 +4625,7 @@ function studioMarkerCurrent(stored, current) {
     // that add or delete patterns, reprogram panels/firmware, or change controller
     // config are gated. applyConsoleSafeGating() greys these; the dispatcher refuses
     // them (banner). Kept OFF the list on purpose: the analog/digital output drives
-    // (caoset/cdo1set/cdo2set), display test (callon/calloff/ctrial/frame +
+    // (caoset, cdo1low/cdo1high, cdo2low/cdo2high), display test (callon/calloff/ctrial/frame +
     // stream), all queries, connect, and cispstop (an abort — always safe).
     const SAFE_BLOCKED_CMDS = new Set([
         // add / delete patterns (SD + on-arena writes)
@@ -7635,6 +7638,7 @@ function studioMarkerCurrent(stored, current) {
                 // send() returns the reply frame even on an error status (it logs the
                 // firmware's reason) — decode it, or a refused step (e.g. AO in
                 // frame_number mode) would be recorded as if the level were applied.
+                Studio.ioTool.markStale('ao');
                 const r = await send(Wire.encodeSetAoVoltage(mv), 'SET_AO_VOLTAGE 0xA0 ' + mv + ' mV (sweep)');
                 const d = r && Wire.decodeResponse(r);
                 if (!d || !d.ok) {
@@ -7670,16 +7674,98 @@ function studioMarkerCurrent(stored, current) {
                 clog('loopback sweep: previous Analog Out level unknown — not restored (AO left at the last sweep step)', 'warn');
             }
             aiUser.sweeping = false;
+            ioReadState(); // the sweep moved Analog Out: show what it is now
         }
     }
 
     // ---- command dispatch ----
     // Drive Digital IO 1 or 2 to the level picked in its row of the I/O tool.
     // "Digital IO n" = the board's BNC silkscreen; channel == label number.
-    function doSet(ch) {
-        const state = $('cDo' + ch + 'High').classList.contains('on') ? 1 : 0;
-        return send(Wire.encodeSetDigitalOut(ch, state), 'SET_DIGITAL_OUT 0xAA Digital IO ' + ch + ' ' + (state ? 'HIGH' : 'LOW'));
+    // The buttons act at once, like Digital IO 3/4, and light only for a level the controller
+    // confirmed (ioReadState). send() logs a refusal with the controller's reason.
+    const IO = window.StudioIo;
+    // applying > 0 while "Apply rig I/O" runs (Studio.applyRigIo counts it): the level buttons
+    // wait, so a click cannot land between the rig's role write and its level write.
+    const io12 = { applying: 0 };
+    const ioBusy = (what) => {
+        if (session && session.running) { clog(what + ': not during a run (the protocol owns the outputs)', 'warn'); return true; }
+        if (io12.applying) { clog(what + ': wait until "Apply rig I/O" has finished', 'warn'); return true; }
+        return false;
+    };
+    async function doDrive(ch, state) {
+        if (ioBusy('digital io')) return;
+        await send(Wire.encodeSetDigitalOut(ch, state), 'SET_DIGITAL_OUT 0xAA Digital IO ' + ch + ' ' + (state ? 'HIGH' : 'LOW'));
+        await ioReadState();
     }
+    const ioAt = (el, snap) => {
+        if (!el) return;
+        if (el.dataset.t == null) el.dataset.t = el.title || '';
+        el.title = el.dataset.t + (snap.at ? ' Read at ' + new Date(snap.at).toLocaleTimeString() + '.' : '');
+    };
+    function ioRender(snap) {
+        snap = snap || (ioReader ? ioReader.snapshot() : { state: null, aoMv: null });
+        for (const ch of [1, 2]) {
+            const st = snap.state ? snap.state[ch - 1] : null;
+            const now = $('cIoNowDio' + ch);
+            if (now) {
+                now.textContent = IO ? IO.nowText(st, snap.staleDio) : '';
+                now.classList.toggle('differs', !!(IO && !snap.staleDio && IO.roleDiffers($('cIoRoleDio' + ch).value, st)));
+                ioAt(now, snap);
+            }
+            // A level button lights only for a level the controller confirmed and nothing has changed since.
+            const lit = IO && !snap.staleDio ? IO.litLevel(st) : null;
+            $('cDo' + ch + 'Low').classList.toggle('on', lit === 0);
+            $('cDo' + ch + 'High').classList.toggle('on', lit === 1);
+        }
+        const sum = [];
+        if (snap.aoMv != null) { $('cAoRead').textContent = (snap.staleAo ? 'was: ' : 'now: ') + snap.aoMv + ' mV'; if (!snap.staleAo) sum.push('AO ' + snap.aoMv + ' mV'); }
+        else $('cAoRead').textContent = '';
+        ioAt($('cAoRead'), snap);
+        if (snap.state && !snap.staleDio) sum.push('DIO ' + snap.state.map((s) => (s.level ? 'H' : 'L')).join(''));
+        $('cIoSum').textContent = sum.length ? sum.join(' · ') : 'AO – · DIO –';
+    }
+    // What the connectors are doing NOW, read from the controller (js/studio-io.js createReader:
+    // quiet sends, one read at a time, nothing published once a run starts or the link changes).
+    const ioReader = IO ? IO.createReader({
+        session,
+        Wire,
+        hasExt: () => Array.isArray(Studio.capabilities) && Studio.capabilities.includes('io_ext'),
+        onChange: ioRender
+    }) : null;
+    async function ioReadState(opts) {
+        const log = !!(opts && opts.log);
+        if (!ioReader || !session || !session.connected) return null;
+        if (session.running) { if (log) clog('i/o: not read during a run', 'warn'); return null; }
+        const got = await ioReader.read();
+        if (log) {
+            const snap = ioReader.snapshot();
+            if (!got) clog('i/o: not read (a run started or the link changed)', 'warn');
+            else clog('i/o now: ' + (got.dio ? snap.state.map((s) => 'Digital IO ' + s.port + ' ' + IO.nowText(s).replace('now: ', '')).join(' — ') : 'Digital IO 1/2 did not answer') +
+                ' — ' + (got.ao ? 'Analog Out ' + snap.aoMv + ' mV' : 'Analog Out did not answer'), got.dio && got.ao ? 'info' : 'warn');
+        }
+        return got;
+    }
+    Studio.ioTool = {
+        readState: ioReadState,
+        // Another writer changed an output (a run, the LED controls, a sweep): 'dio' | 'ao' | both.
+        markStale(which) { if (ioReader) ioReader.markStale(which); },
+        onDisconnect() { if (ioReader) ioReader.reset(); },
+        // A run owns the outputs: what was read before it is not "now". Read again when it ends.
+        onRunStatus(s) {
+            if (!s || !ioReader) return;
+            if (s.phase === 'sequence-complete' || s.phase === 'aborted') {
+                const again = (n) => setTimeout(() => {
+                    if (!session.connected) return;
+                    if (session.running) { if (n > 0) again(n - 1); return; }
+                    ioReadState();
+                }, 400);
+                again(10);
+            } else ioReader.markStale();
+        },
+        applyBegin() { io12.applying++; },
+        applyEnd() { io12.applying = Math.max(0, io12.applying - 1); }
+    };
+    for (const id of ['cIoRoleDio1', 'cIoRoleDio2']) { const el = $(id); if (el) el.addEventListener('change', () => ioRender()); }
     const handlers = {
         // display essentials
         callon: () => guardDestructive(() => { clearAutoStop(); send(Wire.encodeAllOn(), 'ALL_ON 0xFF'); }),
@@ -7818,36 +7904,26 @@ function studioMarkerCurrent(stored, current) {
             $('cFwName').textContent = v ? (v.ok ? 'panel ' + panel + ' verified (match)' : 'MISMATCH: ' + v.message) : 'verify: no match';
         },
         // hardware I/O
-        caoset: () => send(Wire.encodeSetAoVoltage(num('cAoMv')), 'SET_AO_VOLTAGE 0xA0 ' + num('cAoMv') + ' mV'),
+        caoset: async () => { if (ioBusy('analog out')) return; await send(Wire.encodeSetAoVoltage(num('cAoMv')), 'SET_AO_VOLTAGE 0xA0 ' + num('cAoMv') + ' mV'); await ioReadState(); },
         // LED bar (BuckPuck via AO): set brightness % → mV, or OFF (5000 mV dark).
         cledset: () => {
             const p = num('cLedPct');
             const conv = window.ArenaRunnerG6 && window.ArenaRunnerG6.ledPercentToMv;
             const mv = conv ? conv(p) : (p > 0 ? 5000 : 5000);
             send(Wire.encodeSetAoVoltage(mv), 'LED ' + p + '% → SET_AO_VOLTAGE 0xA0 ' + mv + ' mV');
+            Studio.ioTool.markStale('ao'); // the I/O tool's Analog Out reading is no longer "now"
         },
         cledoff: () => {
             const off = (window.ArenaRunnerG6 && window.ArenaRunnerG6.LED_OFF_MV) || 5000;
             if (Studio.applyLed) Studio.applyLed(0); // sync slider + number + readout
             send(Wire.encodeSetAoVoltage(off), 'LED OFF → SET_AO_VOLTAGE 0xA0 ' + off + ' mV');
+            Studio.ioTool.markStale('ao');
         },
-        caoget: async () => {
-            const resp = await send(Wire.encodeGetAoVoltage(), 'GET_AO_VOLTAGE 0xA1');
-            const mv = resp && Wire.decodeAoVoltage ? Wire.decodeAoVoltage(resp) : null;
-            $('cAoRead').textContent = mv != null ? mv + ' mV' : '';
-            $('cIoSum').textContent = 'AO ' + (mv != null ? mv : '–') + ' mV';
-        },
-        cdo1low: (e) => segPick(e, 'cDo1Low', 'cDo1High'),
-        cdo1high: (e) => segPick(e, 'cDo1High', 'cDo1Low'),
-        cdo2low: (e) => segPick(e, 'cDo2Low', 'cDo2High'),
-        cdo2high: (e) => segPick(e, 'cDo2High', 'cDo2Low'),
-        cdo1set: () => doSet(1),
-        cdo2set: () => doSet(2),
-        cdoget: async () => {
-            const resp = await send(Wire.encodeGetDigitalOut(), 'GET_DIGITAL_OUT 0xAB');
-            const d = resp && Wire.decodeResponse(resp);
-            if (d && d.ok && d.payload.length >= 2) $('cIoSum').textContent = 'DIO1 ' + d.payload[0] + ' · DIO2 ' + d.payload[1];
-        },
+        caoget: () => ioReadState({ log: true }),
+        cdo1low: () => doDrive(1, 0),
+        cdo1high: () => doDrive(1, 1),
+        cdo2low: () => doDrive(2, 0),
+        cdo2high: () => doDrive(2, 1),
         // Digital IO 3/4 pair (SET_DIO34 0xAE / GET_DIO34 0xAF, gated on 0xCB flags bit 7)
         cd34in: () => d34SetMode('inputs'),
         cd34out: () => d34SetMode('outputs'),
@@ -7911,16 +7987,7 @@ function studioMarkerCurrent(stored, current) {
                 clog('clipboard unavailable — sweep CSV:\n' + csv, 'warn');
             }
         },
-        cioget: async () => {
-            if (!Studio.capabilities || !Studio.capabilities.includes('io_ext')) {
-                clog('dio roles: controller lacks io_ext (0xC2 bit 5) — needs fw feat/dio-roles-ao-modes or later', 'warn');
-                return;
-            }
-            const resp = await send(Wire.encodeGetDioRole(), 'GET_DIO_ROLE 0xAD');
-            const ports = resp && Wire.decodeDioRole(resp);
-            if (ports) clog('  ' + ports.map((p) =>
-                'Digital IO ' + p.port + ': ' + p.role + ' · ' + (p.level ? 'HIGH' : 'LOW')).join(' — '), 'info');
-        },
+        cioget: () => ioReadState({ log: true }),
         // Controller ▾ menu
         info: async () => {
             const resp = await send(Wire.encodeGetControllerInfo(), 'GET_CONTROLLER_INFO 0xC2');
@@ -8572,7 +8639,7 @@ function studioMarkerCurrent(stored, current) {
     Studio.applyLed = applyLed;
     // LED power follows the slider (quiet SET_AO_VOLTAGE while dragging; one log line on release).
     const ledMvFor = (p) => { const conv = window.ArenaRunnerG6 && window.ArenaRunnerG6.ledPercentToMv; return conv ? conv(p) : 5000; };
-    const ledLive = liveSender(async (p) => { if (liveOk()) await session.send(Wire.encodeSetAoVoltage(ledMvFor(p)), { timeoutMs: 1000 }); });
+    const ledLive = liveSender(async (p) => { if (liveOk()) { Studio.ioTool.markStale('ao'); await session.send(Wire.encodeSetAoVoltage(ledMvFor(p)), { timeoutMs: 1000 }); } });
     const ledCommitLog = () => { if (liveOk()) { const p = num('cLedPct'); clog('LED ' + p + '% → SET_AO_VOLTAGE 0xA0 ' + ledMvFor(p) + ' mV', 'tx'); } };
     if ($('cLedPct')) {
         $('cLedPct').addEventListener('input', () => { applyLed($('cLedPct').value); ledLive(num('cLedPct')); });
@@ -8796,6 +8863,7 @@ function studioMarkerCurrent(stored, current) {
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
             Studio.panelsStatus = 'disconnected';
+            if (Studio.ioTool) Studio.ioTool.onDisconnect(); // the 'now' readouts belong to one connection
             if (Studio.panelTemps) Studio.panelTemps.onDisconnect(); // temperatures and the PE04 confirmation belong to one connection
             if (Studio._panelsFollowUp) { clearTimeout(Studio._panelsFollowUp); Studio._panelsFollowUp = null; }
             if (Studio.updateRigIoGating) Studio.updateRigIoGating();
@@ -9287,6 +9355,21 @@ Studio.applyRigIo = async function (opts) {
     updateRigIoGating(); // capabilities are known once connected
     const ext = hasIoExt();
     const applied = [];
+    // A reply that arrives is not an acceptance: every write is checked (js/studio-io.js), so a
+    // refusal lands in the catch below and is never listed as applied.
+    let failed = 0;
+    const tx = async (bytes, what) => {
+        try {
+            const resp = await Studio.session.send(bytes, { timeoutMs: 2000 });
+            if (window.StudioIo) window.StudioIo.checkReply(Wire, resp, what);
+            else {
+                // The helper did not load: the check is still made (never skipped).
+                const d = resp ? Wire.decodeResponse(resp) : null;
+                if (!d || !d.ok) throw new Error(what + ': the controller refused' + (d ? ' (status ' + d.status + ')' : ' (no reply)'));
+            }
+            return resp;
+        } catch (e) { failed++; throw e; }
+    };
     for (const d of io.dio) {
         const r = roleOf(d.port === 1 ? 'cIoRoleDio1' : 'cIoRoleDio2', d.role);
         const ch = d.port; // io: port == wire channel == board "Digital IO n (5V)" label
@@ -9299,9 +9382,9 @@ Studio.applyRigIo = async function (opts) {
         if (ext) {
             // Explicit role first (SET_DIO_ROLE 0xAC), then the level for outputs.
             try {
-                await Studio.session.send(Wire.encodeSetDioRole(ch, r), { timeoutMs: 2000 });
+                await tx(Wire.encodeSetDioRole(ch, r), 'role');
                 if (r === 'out_programmable') {
-                    await Studio.session.send(Wire.encodeSetDigitalOut(ch, d.default), { timeoutMs: 2000 });
+                    await tx(Wire.encodeSetDigitalOut(ch, d.default), 'level');
                     applied.push('Digital IO ' + ch + '←' + (d.default ? 'HIGH' : 'LOW'));
                 } else {
                     applied.push('Digital IO ' + ch + '→' + r);
@@ -9312,7 +9395,7 @@ Studio.applyRigIo = async function (opts) {
         } else if (r === 'out_programmable') {
             // Pre-io_ext firmware drives outputs directly (0xAA auto-promotes).
             try {
-                await Studio.session.send(Wire.encodeSetDigitalOut(ch, d.default), { timeoutMs: 2000 });
+                await tx(Wire.encodeSetDigitalOut(ch, d.default), 'level');
                 applied.push('Digital IO ' + ch + '←' + (d.default ? 'HIGH' : 'LOW'));
             } catch (e) {
                 clog('rig io: Digital IO ' + ch + ' default failed: ' + (e.message || e), 'err');
@@ -9328,7 +9411,7 @@ Studio.applyRigIo = async function (opts) {
     const aoRole = roleOf('cIoRoleAo', io.ao.role);
     if (ext && aoRole === 'frame_number') {
         try {
-            await Studio.session.send(Wire.encodeSetAoMode(1), { timeoutMs: 2000 });
+            await tx(Wire.encodeSetAoMode(1), 'mode');
             applied.push('Analog Out→frame_number');
         } catch (e) {
             clog('rig io: AO frame_number failed: ' + (e.message || e), 'err');
@@ -9340,11 +9423,10 @@ Studio.applyRigIo = async function (opts) {
         try {
             // On io_ext firmware, clear a possibly-stale frame_number mode first
             // (0xA0 is refused while it's active); idempotent when already 0.
-            if (ext) await Studio.session.send(Wire.encodeSetAoMode(0), { timeoutMs: 2000 });
-            await Studio.session.send(Wire.encodeSetAoVoltage(mv), { timeoutMs: 2000 });
+            if (ext) await tx(Wire.encodeSetAoMode(0), 'mode');
+            await tx(Wire.encodeSetAoVoltage(mv), 'level');
             applied.push('Analog Out←' + io.ao.default + ' V');
             if ($('cAoMv')) $('cAoMv').value = String(mv);
-            if ($('cIoSum')) $('cIoSum').textContent = 'AO ' + mv + ' mV';
         } catch (e) {
             clog('rig io: AO default failed: ' + (e.message || e), 'err');
         }
@@ -9364,10 +9446,23 @@ Studio.applyRigIo = async function (opts) {
     }
     if (applied.length) {
         clog('rig io defaults applied (' + (Studio.currentRig && Studio.currentRig.name) + '): ' + applied.join(' · '), 'info');
-    } else if (manual) {
+    } else if (manual && !failed) {
         clog('rig io: nothing to apply (all roles off / no defaults declared)', 'info');
     }
+    if (failed) clog('rig io: ' + failed + ' request' + (failed === 1 ? '' : 's') + ' FAILED (see above) — the rig I/O is only partly applied; the I/O tool shows what the controller reports', 'err');
+    // Show what the controller now reports beside each connector (the confirmed state).
+    if (Studio.ioTool) { try { await Studio.ioTool.readState(); } catch (_) { /* a readout only */ } }
 };
+// While the rig I/O is being applied the I/O tool's own Set / LOW / HIGH wait (applyBegin/End),
+// so a click cannot land between a role write and its level write. Every caller is covered.
+{
+    const applyRigIoInner = Studio.applyRigIo;
+    Studio.applyRigIo = async function (opts) {
+        const t = Studio.ioTool;
+        if (t && t.applyBegin) t.applyBegin();
+        try { return await applyRigIoInner(opts); } finally { if (t && t.applyEnd) t.applyEnd(); }
+    };
+}
 
 // ---- controller settings: assert before run, snapshot into the run header ----
 // docs/development/controller-settings-strategy.md. The planner (js/controller-settings.js)
@@ -19623,7 +19718,7 @@ initFromUrl();
     trial: 'Play the selected pattern. Pick a mode, set the fields that light up, then ▶ Start. Auto-stop ends it after N seconds.',
     step: 'Load the selected pattern, then walk through it frame by frame — good for checking exactly what each frame shows.',
     test: 'Built-in test figures (full field, panel map, orientation, checker) and files streamed straight from this computer.',
-    io: 'Every connector on the controller in one place: choose what each one does (its role), set the analog output, drive the digital outputs, and log edges on Digital IO 3 and 4.',
+    io: 'Every connector on the controller in one place: choose what each one does (its role), set the analog output, drive the digital outputs, and log edges on Digital IO 3 and 4. “now: …” on a row is what the controller reports; LOW and HIGH act at once.',
     ai: 'Both analog inputs, live. Cable Analog Out to an input and run the loopback sweep to check the wiring end to end; polling pauses by itself during a run.',
     fw: 'Check what firmware the panels run, and program new firmware into every panel from here.',
     fictrac: 'Closed loop: connect the rig bridge, load a pattern in Step frames, set the coupling, then Activate — the fly steers the pattern.',
