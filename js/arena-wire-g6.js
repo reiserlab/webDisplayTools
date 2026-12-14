@@ -173,7 +173,11 @@ const ArenaWireG6 = (function () {
         [4, 'mode4_input'], // trial params 13th byte (loop input) + STATE kind 19. Decided 2026-12-13: this
         // feature keeps bit 4; PSRAM duty and panel diagnostics take bits 5 and 6.
         [5, 'psram_duty'], // PSRAM replay takes [index u16, duty u8] (fw issue #40)
-        [6, 'panel_diag'] // GET_PANEL_DIAG 0xD6: one panel's diagnostics record
+        [6, 'panel_diag'], // GET_PANEL_DIAG 0xD6: one panel's diagnostics record
+        // Analog-in calibration from Analog Out: the 0xA6 commit takes a method byte and
+        // accepts points 3 V apart (methods 2 and 3). Bit 8 is set aside for the per-panel
+        // reply-tail table (decided 2026-12-14).
+        [7, 'ai_cal_short_span']
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -1669,6 +1673,13 @@ const ArenaWireG6 = (function () {
         discard: 4,
         clear: 0xff
     };
+    // How a calibration was made. The commit sends it (methods 2 and 3 need feature bit 7
+    // `ai_cal_short_span`); the record returns it in the per-channel `valid` byte, so
+    // "calibrated" is `valid !== 0`, never `=== 1`.
+    //   1 driven points (bench supply, meter reading typed): span >= 8 V, gain within 3 %
+    //   2 Analog Out loopback, meter reading typed:          span >= 3 V, gain within 3 %
+    //   3 Analog Out loopback, commanded values:             span >= 3 V, gain within 5 %
+    const ANALOG_CAL_METHODS = { driven: 1, aoMeter: 2, aoCommanded: 3 };
     function calChannel(ch) {
         requireInt(ch, 'channel');
         if (ch !== 1 && ch !== 2) throw new RangeError('channel must be 1 or 2, got ' + ch);
@@ -1694,18 +1705,26 @@ const ArenaWireG6 = (function () {
             ...u16le(mv, 'deadband mv')
         ]);
     }
-    // Commit the two held points; unixTime (seconds, u32) dates the record.
-    function encodeAnalogCalCommit(ch, unixTime) {
+    // Commit the two held points; unixTime (seconds, u32) dates the record. `method`
+    // (ANALOG_CAL_METHODS) is optional: without it the frame is the one every ai_cal
+    // firmware knows (driven points). Send 2 or 3 only to firmware with `ai_cal_short_span`.
+    function encodeAnalogCalCommit(ch, unixTime, method) {
         requireInt(unixTime, 'unixTime');
         if (unixTime < 0 || unixTime > 0xffffffff) throw new RangeError('unixTime must be a u32');
-        return frame(OPCODES.SET_ANALOG_CAL, [
+        const body = [
             calChannel(ch),
             ANALOG_CAL_ACTIONS.commit,
             unixTime & 0xff,
             (unixTime >>> 8) & 0xff,
             (unixTime >>> 16) & 0xff,
             (unixTime >>> 24) & 0xff
-        ]);
+        ];
+        if (method !== undefined && method !== null) {
+            requireInt(method, 'method');
+            if (method < 1 || method > 3) throw new RangeError('method must be 1, 2 or 3');
+            body.push(method);
+        }
+        return frame(OPCODES.SET_ANALOG_CAL, body);
     }
     // Drop the points held in RAM (start every calibration with this).
     function encodeAnalogCalDiscard(ch) {
@@ -1755,6 +1774,7 @@ const ArenaWireG6 = (function () {
             const held = (flags >> (1 + 2 * i)) & 3;
             return {
                 valid: p[o] !== 0,
+                method: p[o], // 0 none; 1-3 = ANALOG_CAL_METHODS (1 on firmware before the method byte)
                 rawA: u16(o + 1) / 16,
                 mvA: i16(o + 3),
                 rawB: u16(o + 5) / 16,
@@ -2035,6 +2055,7 @@ const ArenaWireG6 = (function () {
         encodeSetAoMode,
         encodeGetAnalogIn,
         encodeGetAnalogInRaw,
+        ANALOG_CAL_METHODS,
         encodeGetAnalogCal,
         encodeAnalogCalSample,
         encodeAnalogCalDeadband,

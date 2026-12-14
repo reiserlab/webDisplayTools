@@ -15,6 +15,10 @@
  *                       step the output 0..5000 mV, read the input, fit slope/offset)
  *   - describeFlags()   the GET_ANALOG_IN 0xA4 reply flags byte (firmware F1+)
  *   - drawStripChart()  canvas trace of both channels (browser only; guarded)
+ *   - calibration       CAL limits, calLine / calPrecheck (the controller's commit checks),
+ *                       createCalFlow() (discard → sample A → sample B → commit, with the
+ *                       Analog Out loopback variant), checkRow / checkCsv, and the saved
+ *                       calibration file (calFilePath / calFileContent)
  *
  * Volts: the controller reports millivolts of BNC input on a nominal ±10 V scale
  * (per-board calibration is firmware F2). 1 LSB is ~4.9 mV with the 12-bit F1
@@ -432,6 +436,587 @@
         return true;
     }
 
+    // ── calibration (firmware record version 2; docs/analog-calibration.md in the firmware repo) ──
+    // The controller samples each point itself (1,024 conversions over 200 ms), holds the two
+    // points in RAM and stores them only on a commit, where it checks the pair. The Studio
+    // drives that sequence and shows what the controller answers; the controller's refusal
+    // text is the authority, the checks here only spare the user a round trip.
+    //
+    // Two ways to make the points:
+    //   'supply'  a floating bench supply, about −5.5 V and +5.5 V, the meter reading typed
+    //             (method 1; the reference procedure, both polarities)
+    //   'ao'      a BNC cable from Analog Out to the input; the Studio sets 500 mV and
+    //             4500 mV. A typed meter reading is optional: with one at BOTH points the
+    //             record is method 2, otherwise method 3 ("approximate": the output follows
+    //             the 5 V panel rail and reads about 1.7 % high with panels dark). Needs the
+    //             firmware feature `ai_cal_short_span`. The negative half is never exercised.
+    const CAL = {
+        NOMINAL_MV_PER_COUNT: 19800 / 4095, // V_adc = (Vin + 10 V) / 6, 3.3 V full scale, 12 bits
+        NOMINAL_ZERO_COUNTS: (10000 / 19800) * 4095,
+        METHODS: { driven: 1, aoMeter: 2, aoCommanded: 3 },
+        LIMITS: {
+            1: { minSpanMv: 8000, gainTol: 0.03 },
+            2: { minSpanMv: 3000, gainTol: 0.03 },
+            3: { minSpanMv: 3000, gainTol: 0.05 }
+        },
+        ZERO_TOL_MV: 300,
+        SUPPLY_POINTS_MV: { A: -5500, B: 5500 },
+        AO_POINTS_MV: { A: 500, B: 4500 },
+        AO_METER_TOL_MV: 150, // a typed reading further than this from the commanded level is a typo or wrong wiring
+        AO_SETTLE_MS: 300,
+        CHECK_LIMIT_MV: 20,
+        CHECK_ZERO_LIMIT_MV: 10,
+        CHECK_READS: 50,
+        DEADBAND_MAX_MV: 2000
+    };
+
+    function calMethodText(method) {
+        return method === 1
+            ? 'bench supply, meter'
+            : method === 2
+              ? 'Analog Out, meter'
+              : method === 3
+                ? 'Analog Out, commanded (approximate)'
+                : method
+                  ? 'method ' + method
+                  : 'none';
+    }
+
+    /** '5.502' (volts, as a meter shows it) → integer mV, or null when not a voltage within ±10 V. */
+    function parseVolts(text) {
+        const t = String(text == null ? '' : text)
+            .trim()
+            .replace(',', '.');
+        if (!t) return null;
+        const v = Number(t);
+        if (!Number.isFinite(v) || Math.abs(v) > 10) return null;
+        return Math.round(v * 1000);
+    }
+
+    /**
+     * The line through two points {raw (counts), mv}: mV = mvPerCount × (raw − zeroCounts).
+     * gainPct and zeroMv are the departures from the nominal front end, the two numbers the
+     * controller checks at commit. null when the points do not define a line.
+     */
+    function calLine(a, b) {
+        if (!a || !b || !isNum(a.raw) || !isNum(b.raw) || !isNum(a.mv) || !isNum(b.mv)) return null;
+        if (a.raw === b.raw || a.mv === b.mv) return null;
+        const mvPerCount = (b.mv - a.mv) / (b.raw - a.raw);
+        const zeroCounts = a.raw - a.mv / mvPerCount;
+        return {
+            mvPerCount,
+            zeroCounts,
+            gainPct: (mvPerCount / CAL.NOMINAL_MV_PER_COUNT - 1) * 100,
+            zeroMv: (zeroCounts - CAL.NOMINAL_ZERO_COUNTS) * CAL.NOMINAL_MV_PER_COUNT
+        };
+    }
+
+    /** calLine of one channel of a decoded record (Wire.decodeAnalogCal), or null. */
+    function calLineOf(chRec) {
+        if (!chRec || !chRec.valid) return null;
+        return calLine({ raw: chRec.rawA, mv: chRec.mvA }, { raw: chRec.rawB, mv: chRec.mvB });
+    }
+
+    /**
+     * What the controller will check at commit, checked here first.
+     * @returns {{ok:boolean, problems:string[], line:object|null}}
+     */
+    function calPrecheck(method, a, b) {
+        const lim = CAL.LIMITS[method] || CAL.LIMITS[1];
+        const problems = [];
+        const line = calLine(a, b);
+        if (!a || !b || !isNum(a.mv) || !isNum(b.mv)) {
+            return { ok: false, problems: ['both points are needed'], line: null };
+        }
+        const span = Math.abs(b.mv - a.mv);
+        if (span < lim.minSpanMv) {
+            problems.push(
+                'the two voltages are ' +
+                    (span / 1000).toFixed(2) +
+                    ' V apart; this method needs at least ' +
+                    lim.minSpanMv / 1000 +
+                    ' V'
+            );
+        }
+        if (!line) problems.push('the two points do not define a line');
+        else {
+            if (Math.abs(line.gainPct) > lim.gainTol * 100) {
+                problems.push(
+                    'gain is ' +
+                        line.gainPct.toFixed(1) +
+                        ' % from nominal (limit ' +
+                        lim.gainTol * 100 +
+                        ' %): a mistyped voltage, swapped leads, or a board fault'
+                );
+            }
+            if (Math.abs(line.zeroMv) > CAL.ZERO_TOL_MV) {
+                problems.push(
+                    'zero is ' +
+                        Math.round(line.zeroMv) +
+                        ' mV from nominal (limit ' +
+                        CAL.ZERO_TOL_MV +
+                        ' mV)'
+                );
+            }
+        }
+        return { ok: problems.length === 0, problems, line };
+    }
+
+    /** Is a typed meter reading believable for an Analog Out point? */
+    function aoTypedOk(typedMv, commandedMv) {
+        return (
+            isNum(typedMv) &&
+            isNum(commandedMv) &&
+            Math.abs(typedMv - commandedMv) <= CAL.AO_METER_TOL_MV
+        );
+    }
+
+    /** Method of a finished pair: supply → 1; Analog Out → 2 only when BOTH points were typed. */
+    function calMethodFor(mode, points) {
+        if (mode !== 'ao') return CAL.METHODS.driven;
+        const typed = points && points.A && points.A.typed && points.B && points.B.typed;
+        return typed ? CAL.METHODS.aoMeter : CAL.METHODS.aoCommanded;
+    }
+
+    function isoDate(unixTime) {
+        return isNum(unixTime) && unixTime > 0
+            ? new Date(unixTime * 1000).toISOString().slice(0, 10)
+            : '';
+    }
+
+    /**
+     * Display rows of one channel of the record: [[label, text], …].
+     * @param {object} chRec  one of Wire.decodeAnalogCal(...).channels
+     */
+    function calChannelRows(chRec) {
+        if (!chRec) return [['state', '—']];
+        const rows = [];
+        const held =
+            chRec.heldA || chRec.heldB
+                ? ' · sampled, not stored: ' + (chRec.heldA ? 'A' : '') + (chRec.heldB ? 'B' : '')
+                : '';
+        if (!chRec.valid) {
+            rows.push(['state', 'not calibrated (nominal scale)' + held]);
+            rows.push(['deadband', chRec.deadbandMv + ' mV']);
+            return rows;
+        }
+        const line = calLineOf(chRec);
+        const date = isoDate(chRec.unixTime);
+        rows.push([
+            'state',
+            'calibrated' + (date ? ' ' + date : '') + ' · ' + calMethodText(chRec.method) + held
+        ]);
+        rows.push(['point A', formatMv(chRec.mvA) + ' at ' + chRec.rawA.toFixed(1) + ' counts']);
+        rows.push(['point B', formatMv(chRec.mvB) + ' at ' + chRec.rawB.toFixed(1) + ' counts']);
+        if (line) {
+            rows.push([
+                'line',
+                line.mvPerCount.toFixed(4) +
+                    ' mV/count (' +
+                    (line.gainPct >= 0 ? '+' : '') +
+                    line.gainPct.toFixed(2) +
+                    ' % from nominal) · zero ' +
+                    (line.zeroMv >= 0 ? '+' : '') +
+                    Math.round(line.zeroMv) +
+                    ' mV from nominal'
+            ]);
+        }
+        rows.push(['deadband', chRec.deadbandMv + ' mV']);
+        return rows;
+    }
+
+    /** One line for the tool's status: 'AI1 calibrated 2026-12-13 · AI2 not calibrated'. */
+    function calSummary(record) {
+        if (!record) return 'no calibration record';
+        const parts = record.channels.map((c, i) => {
+            const date = isoDate(c.unixTime);
+            return (
+                'AI' +
+                (i + 1) +
+                ' ' +
+                (c.valid
+                    ? 'calibrated' + (date ? ' ' + date : '') + (c.method === 3 ? ' (approx.)' : '')
+                    : 'not calibrated')
+            );
+        });
+        if (record.oneGoodCopy) parts.push('one good stored copy: set the deadband again');
+        return parts.join(' · ');
+    }
+
+    /**
+     * A commit replaces the stored points with no history. '' unless an Analog Out
+     * calibration would replace a bench-supply one (the more accurate record).
+     */
+    function calReplaceWarning(record, ch, mode) {
+        const c = record && record.channels && record.channels[ch === 2 ? 1 : 0];
+        if (mode !== 'ao' || !c || !c.valid || c.method !== CAL.METHODS.driven) return '';
+        const date = isoDate(c.unixTime);
+        return (
+            'Analog In ' +
+            (ch === 2 ? 2 : 1) +
+            ' has a bench-supply calibration' +
+            (date ? ' from ' + date : '') +
+            '. An Analog Out calibration is less accurate and will replace it.'
+        );
+    }
+
+    /**
+     * '' unless both inputs are calibrated by different methods: a commanded Analog Out
+     * gain is about 2 % low, so Mode 4 on "Analog In 1 minus 2" would see equal inputs differ.
+     */
+    function calMixedMethodNote(record) {
+        const c = record && record.channels;
+        if (!c || !c[0].valid || !c[1].valid || c[0].method === c[1].method) return '';
+        return (
+            'the two inputs were calibrated by different methods (' +
+            calMethodText(c[0].method) +
+            ' / ' +
+            calMethodText(c[1].method) +
+            '): use one method for both if Mode 4 follows Analog In 1 minus Analog In 2'
+        );
+    }
+
+    /** The record as it goes into run_metadata.analog_cal (compact, no display text). */
+    function calForRunMeta(record) {
+        if (!record) return null;
+        return {
+            version: record.version,
+            adc_bits: record.adcBits,
+            source: record.source,
+            flags: record.flags,
+            channels: record.channels.map((c, i) => ({
+                channel: i + 1,
+                valid: c.valid,
+                method: c.method,
+                raw_a: c.rawA,
+                mv_a: c.mvA,
+                raw_b: c.rawB,
+                mv_b: c.mvB,
+                deadband_mv: c.deadbandMv,
+                unix_time: c.unixTime
+            }))
+        };
+    }
+
+    // ── check (verification against a known voltage) ──
+    /** Mean of the chosen channel over decoded GET_ANALOG_IN replies. */
+    function meanOfReads(reads, ch) {
+        const key = ch === 2 ? 'ain2Mv' : 'ain1Mv';
+        const v = (reads || []).map((r) => r && r[key]).filter(isNum);
+        if (!v.length) return NaN;
+        return v.reduce((a, b) => a + b, 0) / v.length;
+    }
+
+    /** One check row: the residual and whether it is inside the limit (±10 mV at 0 V, ±20 mV elsewhere). */
+    function checkRow(ch, trueMv, readMv) {
+        const limitMv = trueMv === 0 ? CAL.CHECK_ZERO_LIMIT_MV : CAL.CHECK_LIMIT_MV;
+        const errMv = isNum(readMv) && isNum(trueMv) ? readMv - trueMv : NaN;
+        return {
+            ch: ch === 2 ? 2 : 1,
+            trueMv,
+            readMv,
+            errMv,
+            limitMv,
+            pass: isNum(errMv) && Math.abs(errMv) <= limitMv
+        };
+    }
+
+    function checkCsv(rows) {
+        const lines = ['channel,true_mv,read_mv,err_mv,limit_mv,pass'];
+        for (const r of rows || []) {
+            lines.push(
+                [
+                    r.ch,
+                    r.trueMv,
+                    isNum(r.readMv) ? r.readMv.toFixed(1) : '',
+                    isNum(r.errMv) ? r.errMv.toFixed(1) : '',
+                    r.limitMv,
+                    r.pass ? 'yes' : 'no'
+                ].join(',')
+            );
+        }
+        return lines.join('\n') + '\n';
+    }
+
+    // ── the saved calibration file (data repo, rigs/<rig-id>/calibration/) ──
+    /** rigs/<rig-id>/calibration/analog_in_<mac>_<YYYY-MM-DDTHHMMZ>.json, or null without a rig id / MAC. */
+    function calFilePath(rigId, mac, date) {
+        const rig = String(rigId || '').trim();
+        const m = String(mac || '')
+            .trim()
+            .toLowerCase()
+            .replace(/[^0-9a-f]/g, '');
+        if (!/^[A-Za-z0-9._-]+$/.test(rig) || rig.includes('..') || m.length !== 12) return null;
+        const d = date instanceof Date ? date : new Date(date);
+        if (Number.isNaN(d.getTime())) return null;
+        const stamp = d.toISOString().slice(0, 16).replace(':', '') + 'Z'; // 2026-12-14T1532Z
+        return 'rigs/' + rig + '/calibration/analog_in_' + m + '_' + stamp + '.json';
+    }
+
+    /**
+     * The file's content. `a`: {rigId, mac, firmware, toolVersion, date, record, sessions, checks}
+     * — `sessions` = what this Studio session did per channel ({channel, mode, method, points});
+     * the controller's record alone does not hold the meter readings' provenance.
+     */
+    function calFileContent(a) {
+        const d = a.date instanceof Date ? a.date : new Date(a.date);
+        const doc = {
+            schema: 'analog_in_calibration_v1',
+            saved_at: d.toISOString(),
+            rig_id: a.rigId || null,
+            controller_mac: a.mac || null,
+            firmware: a.firmware || null,
+            tool: a.toolVersion || null,
+            note:
+                'The calibration belongs to this arena board and its Teensy as a pair. ' +
+                'The newest file for a controller is the one in force.',
+            record: calForRunMeta(a.record),
+            channels: (a.record ? a.record.channels : []).map((c, i) => {
+                const line = calLineOf(c);
+                return {
+                    channel: i + 1,
+                    calibrated: !!c.valid,
+                    method: c.method,
+                    method_text: calMethodText(c.method),
+                    approximate: c.method === 3,
+                    calibrated_on: isoDate(c.unixTime) || null,
+                    mv_per_count: line ? line.mvPerCount : null,
+                    zero_counts: line ? line.zeroCounts : null,
+                    gain_pct_from_nominal: line ? line.gainPct : null,
+                    zero_mv_from_nominal: line ? line.zeroMv : null,
+                    deadband_mv: c.deadbandMv
+                };
+            }),
+            sessions: a.sessions || [],
+            checks: a.checks || []
+        };
+        return JSON.stringify(doc, null, 2) + '\n';
+    }
+
+    // ── the calibration sequence ──
+    /**
+     * Drives one channel's calibration on the controller. DOM-free; all I/O is injected:
+     * @param {object} io
+     * @param {object} io.wire                     js/arena-wire-g6.js
+     * @param {function(Uint8Array,string):Promise<{ok:boolean,payload?:Uint8Array,text?:string,resp?:*}>} io.send
+     *        one logged round trip; `text` = the controller's reason on a refusal
+     * @param {function():boolean} io.shortSpan    firmware has `ai_cal_short_span`
+     * @param {function():Promise<number|null>} io.getAo     current Analog Out level, mV
+     * @param {function(number):Promise<boolean>} io.setAo   true when the controller accepted it
+     * @param {function(number):Promise<void>} [io.sleep]
+     * @param {function():number} [io.nowUnix]
+     *
+     * Steps: 'idle' → start() → 'A' → sample() → 'B' → sample() → 'ready' → commit() → 'idle'.
+     * cancel() from any step discards the held points and restores Analog Out. Every method
+     * resolves to {ok, text?, …}; nothing here throws for a controller refusal.
+     */
+    function createCalFlow(io) {
+        const W = io.wire;
+        const sleep = io.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+        const nowUnix = io.nowUnix || (() => Math.floor(Date.now() / 1000));
+        let st = fresh();
+        let busy = false;
+
+        function fresh() {
+            return { step: 'idle', ch: null, mode: null, points: {}, prevAoMv: null };
+        }
+        function view() {
+            return {
+                step: st.step,
+                ch: st.ch,
+                mode: st.mode,
+                points: Object.assign({}, st.points),
+                targetMv:
+                    st.step === 'A' || st.step === 'B'
+                        ? (st.mode === 'ao' ? CAL.AO_POINTS_MV : CAL.SUPPLY_POINTS_MV)[st.step]
+                        : null,
+                method: st.step === 'ready' ? calMethodFor(st.mode, st.points) : null,
+                busy
+            };
+        }
+        async function restoreAo() {
+            if (st.mode !== 'ao' || st.prevAoMv == null) return true;
+            return !!(await io.setAo(st.prevAoMv));
+        }
+        async function driveAo(point) {
+            const ok = await io.setAo(CAL.AO_POINTS_MV[point]);
+            if (ok) await sleep(CAL.AO_SETTLE_MS);
+            return !!ok;
+        }
+        // Leave the sequence: best-effort discard, Analog Out back where it was.
+        async function leave(text) {
+            let restored = true;
+            try {
+                if (st.ch) await io.send(W.encodeAnalogCalDiscard(st.ch), 'discard held points');
+                restored = await restoreAo();
+            } catch (_) {
+                restored = false;
+            }
+            const wasAo = st.mode === 'ao';
+            st = fresh();
+            return { ok: false, text, aoRestored: !wasAo || restored };
+        }
+        async function guarded(fn) {
+            if (busy) return { ok: false, text: 'the previous step is still running' };
+            busy = true;
+            try {
+                return await fn();
+            } finally {
+                busy = false;
+            }
+        }
+
+        return {
+            view,
+            get step() {
+                return st.step;
+            },
+            start(ch, mode) {
+                return guarded(async () => {
+                    if (st.step !== 'idle')
+                        return { ok: false, text: 'a calibration is in progress' };
+                    const c = ch === 2 ? 2 : 1;
+                    const m = mode === 'ao' ? 'ao' : 'supply';
+                    if (m === 'ao' && !io.shortSpan()) {
+                        return {
+                            ok: false,
+                            text: 'this firmware cannot calibrate from Analog Out (it needs points 8 V apart): use the bench supply method, or update the controller firmware'
+                        };
+                    }
+                    st = fresh();
+                    st.ch = c;
+                    st.mode = m;
+                    if (m === 'ao') {
+                        st.prevAoMv = await io.getAo();
+                        if (st.prevAoMv == null) {
+                            st = fresh();
+                            return { ok: false, text: 'could not read the Analog Out level' };
+                        }
+                    }
+                    // A point left by an abandoned attempt must never pair with a new one.
+                    const r = await io.send(W.encodeAnalogCalDiscard(c), 'discard held points');
+                    if (!r || !r.ok) {
+                        const t = (r && r.text) || 'the controller refused to start';
+                        st = fresh();
+                        return { ok: false, text: t };
+                    }
+                    st.step = 'A';
+                    if (m === 'ao' && !(await driveAo('A'))) {
+                        return leave(
+                            'Analog Out refused the level: set its role to programmable in the I/O tool and start again'
+                        );
+                    }
+                    return { ok: true, view: view() };
+                });
+            },
+            /**
+             * Sample the current point. typedMv: the meter reading (required for 'supply',
+             * optional for 'ao' — null/undefined means "use the commanded level").
+             */
+            sample(typedMv) {
+                return guarded(async () => {
+                    if (st.step !== 'A' && st.step !== 'B') {
+                        return { ok: false, text: 'no point is waiting to be sampled' };
+                    }
+                    const point = st.step;
+                    const typed = isNum(typedMv);
+                    let mv;
+                    if (st.mode === 'ao') {
+                        const cmd = CAL.AO_POINTS_MV[point];
+                        if (typed && !aoTypedOk(typedMv, cmd)) {
+                            return {
+                                ok: false,
+                                text:
+                                    'the typed reading is more than ' +
+                                    CAL.AO_METER_TOL_MV +
+                                    ' mV from the ' +
+                                    cmd +
+                                    ' mV that Analog Out was set to: check the reading and the cable'
+                            };
+                        }
+                        mv = typed ? Math.round(typedMv) : cmd;
+                    } else {
+                        if (!typed) return { ok: false, text: 'type the meter reading first' };
+                        if (Math.abs(typedMv) > 10000) {
+                            return { ok: false, text: 'the voltage must be within ±10 V' };
+                        }
+                        mv = Math.round(typedMv);
+                    }
+                    const r = await io.send(
+                        W.encodeAnalogCalSample(st.ch, point, mv),
+                        'sample point ' + point + ' at ' + mv + ' mV'
+                    );
+                    if (!r || !r.ok) {
+                        return {
+                            ok: false,
+                            text: (r && r.text) || 'the controller refused the point'
+                        };
+                    }
+                    const stats = W.decodeAnalogCalSample(r.resp);
+                    if (!stats) return { ok: false, text: 'unreadable sample reply' };
+                    st.points[point] = { mv, typed, raw: stats.mean, stats };
+                    if (point === 'A') {
+                        st.step = 'B';
+                        if (st.mode === 'ao' && !(await driveAo('B'))) {
+                            return leave(
+                                'Analog Out refused the level for point B: calibration cancelled'
+                            );
+                        }
+                    } else {
+                        st.step = 'ready';
+                    }
+                    const out = { ok: true, point, mv, stats, view: view() };
+                    if (st.step === 'ready') {
+                        out.precheck = calPrecheck(
+                            calMethodFor(st.mode, st.points),
+                            st.points.A,
+                            st.points.B
+                        );
+                    }
+                    return out;
+                });
+            },
+            commit() {
+                return guarded(async () => {
+                    if (st.step !== 'ready') return { ok: false, text: 'sample both points first' };
+                    const method = calMethodFor(st.mode, st.points);
+                    // Method 1 goes without the method byte: the frame every ai_cal firmware knows.
+                    const bytes =
+                        method === CAL.METHODS.driven
+                            ? W.encodeAnalogCalCommit(st.ch, nowUnix())
+                            : W.encodeAnalogCalCommit(st.ch, nowUnix(), method);
+                    const r = await io.send(bytes, 'commit (' + calMethodText(method) + ')');
+                    if (!r || !r.ok) {
+                        // The points stay held on the controller: the user cancels or commits again.
+                        return {
+                            ok: false,
+                            text: (r && r.text) || 'the controller refused the commit'
+                        };
+                    }
+                    const record = W.decodeAnalogCal(r.resp);
+                    const done = {
+                        ok: true,
+                        channel: st.ch,
+                        mode: st.mode,
+                        method,
+                        points: st.points,
+                        record
+                    };
+                    done.aoRestored = await restoreAo();
+                    st = fresh();
+                    return done;
+                });
+            },
+            cancel() {
+                return guarded(async () => {
+                    if (st.step === 'idle') return { ok: true, aoRestored: true };
+                    const r = await leave('cancelled');
+                    return { ok: true, aoRestored: r.aoRestored };
+                });
+            }
+        };
+    }
+
     const StudioAnalogIn = {
         FULL_SCALE_MV,
         AO_MAX_MV,
@@ -446,7 +1031,26 @@
         fitLinear,
         summarizeSweep,
         sweepCsv,
-        drawStripChart
+        drawStripChart,
+        CAL,
+        calMethodText,
+        parseVolts,
+        calLine,
+        calLineOf,
+        calPrecheck,
+        aoTypedOk,
+        calMethodFor,
+        calChannelRows,
+        calSummary,
+        calReplaceWarning,
+        calMixedMethodNote,
+        calForRunMeta,
+        meanOfReads,
+        checkRow,
+        checkCsv,
+        calFilePath,
+        calFileContent,
+        createCalFlow
     };
 
     if (typeof module !== 'undefined' && module.exports) module.exports = StudioAnalogIn;

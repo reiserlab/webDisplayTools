@@ -1063,7 +1063,7 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span'
     );
 
     checkBytes('panel-inventory-scan presence', Wire.encodePanelInventoryScan(0), '02 d0 00');
@@ -1459,6 +1459,14 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
         Wire.encodeAnalogCalCommit(2, 0x675a1234),
         '07 a6 02 03 34 12 5a 67'
     );
+    checkBytes(
+        'commit with method 3 (Analog Out, commanded values)',
+        Wire.encodeAnalogCalCommit(1, 0x675a1234, Wire.ANALOG_CAL_METHODS.aoCommanded),
+        '08 a6 01 03 34 12 5a 67 03'
+    );
+    checkThrows('method 0 refused', () => Wire.encodeAnalogCalCommit(1, 0, 0));
+    checkThrows('method 4 refused', () => Wire.encodeAnalogCalCommit(1, 0, 4));
+    check('methods', J(Wire.ANALOG_CAL_METHODS), J({ driven: 1, aoMeter: 2, aoCommanded: 3 }));
     checkBytes('discard', Wire.encodeAnalogCalDiscard(1), '03 a6 01 04');
     checkBytes('clear', Wire.encodeAnalogCalClear(2), '03 a6 02 ff');
     checkThrows('channel 0 refused', () => Wire.encodeAnalogCalDiscard(0));
@@ -1509,6 +1517,7 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
         J(cal.channels[0]),
         J({
             valid: true,
+            method: 1,
             rawA: 400,
             mvA: -5000,
             rawB: 3700.25,
@@ -1532,6 +1541,16 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
             )
         ),
         J([false, true])
+    );
+    // The valid byte carries the method (ai_cal_short_span firmware): nonzero = calibrated.
+    const rec3 = [2, 12, 1, 0].concat(
+        chan(3, 2171 * 16, 500, 2999 * 16, 4500, 20, 1765000000),
+        chan(0, 0, 0, 0, 0, 0, 0)
+    );
+    check(
+        'method 3 record: valid, method 3',
+        J(((c) => [c.valid, c.method])(Wire.decodeAnalogCal(reply(0xa7, 0, rec3)).channels[0])),
+        J([true, 3])
     );
     check('version 1 record → null', Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(1, 0))), null);
     check(

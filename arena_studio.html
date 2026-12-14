@@ -3307,7 +3307,33 @@
             <button class="pill" id="cAiSweepCsv" data-cmd="caisweepcsv" disabled title="Copy the last sweep (ao_mv, ai1_mv, ai2_mv) to the clipboard as CSV">Copy CSV</button>
             <span class="dim" id="cAiSweepSum"></span></div>
           <div class="crow" id="cAiSweepRow" style="display:none"><table class="ai-table" id="cAiSweepTable"></table></div>
-          <div class="crow" style="margin-bottom:0"><span class="dim" style="font-size:10.5px" title="Status of the analog-input path (docs/development/analog-input-plan.md)">±10 V front end · nominal scale, per-board calibration not yet applied · a board without the LAB-209 resistor rework reads ≈ +10 V for any input above 0 V · needs io_ext firmware</span></div>
+          <div class="crow"><span class="lbl" title="The calibration stored on the controller (GET_ANALOG_CAL 0xA7). It belongs to this arena board and its Teensy as a pair: calibrate again after swapping either.">calibration</span>
+            <span class="dim" id="cAiCalState" title="What the controller's calibration record says for each input">connect to read</span>
+            <button class="pill" data-cmd="caicalread" title="Read the calibration record from the controller and show both inputs: date, method, the two points, gain and zero against the nominal front end, and the Mode 4 deadband">Read</button>
+            <button class="pill" id="cAiCalCopy" data-cmd="caicalcopy" disabled title="Copy the calibration record, this session's calibration steps and check results to the clipboard as JSON">Copy record</button>
+            <button class="pill" id="cAiCalSave" data-cmd="caicalsave" disabled title="Commit the calibration record as a dated file to this rig's folder in the data repo (rigs/&lt;rig id&gt;/calibration/). Needs a GitHub sign-in, a repo and a rig id in ⚙ Settings.">Save to repo</button></div>
+          <div class="crow" id="cAiCalRecRow" style="display:none"><table class="ai-table" id="cAiCalTable"></table></div>
+          <div class="crow"><span class="lbl" title="Make a new calibration for one input: two known voltages, sampled by the controller and stored on it. Advanced mode only; the display is stopped first.">calibrate</span>
+            <label title="Which input to calibrate">input <select id="cAiCalCh"><option value="1">Analog In 1</option><option value="2">Analog In 2</option></select></label>
+            <label title="Bench supply + meter: about −5.5 V and +5.5 V from a floating supply, the meter reading typed (the reference method, both polarities). Analog Out loopback: a BNC cable from Analog Out to the input, the Studio sets 500 mV and 4500 mV; a meter reading is optional, and without one the calibration is marked approximate.">method <select id="cAiCalMode"><option value="supply">Bench supply + meter</option><option value="ao">Analog Out loopback</option></select></label>
+            <button class="pill" id="cAiCalStart" data-cmd="caicalstart" title="Start: stops the display, drops any point left by an earlier attempt, then asks for point A. Nothing is stored until Commit.">Start</button>
+            <button class="pill" id="cAiCalCancel" data-cmd="caicalcancel" disabled title="Cancel: drops the sampled points (the stored calibration stays as it was) and, for the Analog Out method, restores the previous Analog Out level">Cancel</button></div>
+          <div class="crow" id="cAiCalStepRow" style="display:none"><span class="lbl" id="cAiCalStepLbl" title="The point the controller will sample next">point A</span>
+            <label title="The voltage at the BNC, in volts, as the meter shows it (−10 to +10). For the Analog Out method it is filled in with the level the Studio set: leave it, or replace it with a meter reading.">voltage <input type="number" id="cAiCalV" step="0.001" min="-10" max="10" style="width:84px"> V</label>
+            <button class="pill" id="cAiCalSample" data-cmd="caicalsample" title="Sample this point: the controller averages 1,024 conversions over 200 ms and holds the result. It refuses a point near either end of its range ('input clipped').">Sample</button>
+            <button class="pill" id="cAiCalCommit" data-cmd="caicalcommit" disabled title="Commit: the controller checks the two points (distance apart, gain and zero against nominal) and stores them. A refusal leaves the old calibration in force.">Commit</button></div>
+          <div class="crow" id="cAiCalMsgRow" style="display:none"><span class="lbl"></span><span class="dim" id="cAiCalMsg" title="What the calibration is waiting for, or why the controller refused the last step"></span></div>
+          <div class="crow"><span class="lbl" title="Mode 4 treats an input closer to 0 V than this as 0 V, so a still input does not drift the pattern">deadband</span>
+            <label title="Deadband for the input chosen above: 0 to 2000 mV (stored at once)"><input type="number" id="cAiCalDb" min="0" max="2000" step="1" value="20" style="width:64px"> mV</label>
+            <button class="pill" data-cmd="caicaldb" title="Store this deadband on the controller for the input chosen above (takes effect at once; not undone by Cancel)">Set</button>
+            <button class="pill" data-cmd="caicalclear" title="Erase the stored calibration of the input chosen above: it goes back to the nominal scale. Asks first.">Clear calibration</button></div>
+          <div class="crow"><span class="lbl" title="Check the readings against a voltage you know: apply it, type it, and the Studio averages 50 reads. Limit ±20 mV (±10 mV at 0 V with a ground cap). For the Analog Out method, set the level in the I/O tool.">check</span>
+            <label title="The voltage now at the BNC of the input chosen above, in volts (meter reading; 0 with a ground cap)">true voltage <input type="number" id="cAiChkV" step="0.001" min="-10" max="10" style="width:84px"> V</label>
+            <button class="pill" data-cmd="caicheck" title="Average 50 reads of the input chosen above and compare with the typed voltage">Check</button>
+            <button class="pill" id="cAiChkCsv" data-cmd="caicheckcsv" disabled title="Copy the check results (channel, true, read, error, limit, pass) to the clipboard as CSV">Copy CSV</button>
+            <span class="dim" id="cAiChkSum"></span></div>
+          <div class="crow" id="cAiChkRow" style="display:none"><table class="ai-table" id="cAiChkTable"></table></div>
+          <div class="crow" style="margin-bottom:0"><span class="dim" style="font-size:10.5px" title="Limits of the analog-input path (docs/development/analog-input-plan.md)">±10 V front end · the input clips at about +9.8 V, so an open input reads over range · a board without the LAB-209 resistor rework reads ≈ +10 V for any input above 0 V · needs io_ext firmware</span></div>
           </div>
         </section>
 
@@ -3502,7 +3528,7 @@
 <!-- ============================================================ -->
 <!-- (1) CLASSIC SUBSTRATE — window globals, dodges ES-import gotcha -->
 <!-- ============================================================ -->
-<script src="js/arena-wire-g6.js?v=20261211-rows"></script> <!-- ?v=: the Digital IO 3/4 and Panel rows controls need their encoders (and the Qwiic panel 0xB0/0xB1) -->
+<script src="js/arena-wire-g6.js?v=20261214-aical"></script> <!-- ?v=: the Digital IO 3/4 and Panel rows controls need their encoders (and the Qwiic panel 0xB0/0xB1) -->
 <script src="js/controller-settings.js"></script>
 <script src="js/studio-analog-in.js"></script>
 <script src="js/studio-panel-inventory.js"></script>
@@ -3544,7 +3570,7 @@ function studioMarkerCurrent(stored, current) {
 <script src="js/arena-telemetry.js?v=20261211-dio34"></script> <!-- ?v=: dio_edge records + the drain-interval presets -->
 <script src="js/trial-quality.js"></script>
 <script src="js/kinematics.js"></script> <!-- shared scope/dashboard kinematic derivations -->
-<script src="js/studio-github.js?v=20260924-replay"></script>
+<script src="js/studio-github.js?v=20261214-aical"></script>
 <script src="js/runlog-format.js?v=20260906-1829"></script>
 <script src="js/runlog-replay.js?v=20260906-1829"></script>
 <script src="js/runtime-controls.js"></script>
@@ -4433,6 +4459,9 @@ function studioMarkerCurrent(stored, current) {
     };
     Studio.refreshFirmwareVersion = async function () {
         if (!Studio.session || !Studio.session.connected) return null;
+        // Every link-up also reads the analog-in calibration record (background lane, not awaited)
+        // so each run's metadata carries the calibration that was in force.
+        if (Studio.refreshAnalogCal) Studio.refreshAnalogCal({ background: true }).catch(() => {});
         const caps = Studio.capabilities || [];
         if (!caps.includes('health') || !Wire.encodeGetFirmwareVersion) {
             Studio.firmwareVersion = null;
@@ -4638,7 +4667,9 @@ function studioMarkerCurrent(stored, current) {
         // change controller / advanced settings
         'setpanelmode', 'setrate', 'setspi', 'sysreset',
         // change the role of a controller connector (the I/O tool's selectors are disabled too)
-        'cioapply'
+        'cioapply',
+        // analog input calibration: writes to the controller's stored calibration
+        'caicalstart', 'caicalsample', 'caicalcommit', 'caicaldb', 'caicalclear'
     ]);
     // Exposed on Studio for the ConsoleView dispatcher (separate IIFE/script) —
     // referencing the bare const there threw a ReferenceError, which killed EVERY
@@ -6222,6 +6253,7 @@ function studioMarkerCurrent(stored, current) {
         const br = Studio.session && Studio.session.bridge;
         if (br && br.apply) return { ok: false, reason: 'paused — FicTrac closed loop active' };
         if (aiUser.sweeping) return { ok: false, reason: 'sweep running' };
+        if (aiUser.calBusy) return { ok: false, reason: 'calibration step running' };
         return { ok: true };
     }
     async function aiRead() {
@@ -7678,6 +7710,337 @@ function studioMarkerCurrent(stored, current) {
         }
     }
 
+
+    // ---- Analog In calibration (firmware record version 2; js/studio-analog-in.js) ----
+    // The controller samples the two points and stores them on Commit; the Studio drives the
+    // sequence (AI.createCalFlow) and shows the controller's own refusal text. Gates: the
+    // `ai_cal` capability AND a version-2 record on THIS connection (older firmware gives the
+    // same action numbers other meanings); the Analog Out method also needs the feature
+    // `ai_cal_short_span`. Writes are advanced-mode only (SAFE_BLOCKED_CMDS) and refused
+    // during a run; the display is stopped first (the firmware requires it). The record is
+    // read on every link-up (Studio.refreshAnalogCal) → run_metadata.analog_cal.
+    const aiCal = { record: null, sessions: [], checks: [], flow: null };
+    Studio.analogCal = null;
+    const aiCalEsc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+    function aiCalCh() { return Number(($('cAiCalCh') || {}).value) === 2 ? 2 : 1; }
+    function aiCalHasFw() { return Array.isArray(Studio.capabilities) && Studio.capabilities.includes('ai_cal'); }
+    function aiCalShortSpan() { return Array.isArray(Studio.features) && Studio.features.includes('ai_cal_short_span'); }
+    // '' when a calibration write may go out now, else the reason it may not.
+    function aiCalBlocked() {
+        if (!AI || !session || !session.connected) return 'not connected';
+        if (!aiCalHasFw()) return 'this controller firmware has no analog input calibration';
+        if (!aiCal.record) return 'the calibration record could not be read (press Read): the firmware may be too old';
+        if (session.running) return 'a run is active';
+        if (Studio._activePostmortem) return 'a post-mortem owns the link';
+        if (Studio.ispBatchRunning && Studio.ispBatchRunning()) return 'a batch program is running';
+        if (aiUser.sweeping) return 'a loopback sweep is running';
+        return '';
+    }
+    const aiCalRun = (fn) => () => Promise.resolve().then(fn).catch((e) => { clog('analog cal: ' + (e && e.message ? e.message : e), 'err'); aiCalMsg('error: ' + (e && e.message ? e.message : e)); });
+    function aiCalMsg(t) {
+        const el = $('cAiCalMsg');
+        if (el) el.textContent = t || '';
+        if ($('cAiCalMsgRow')) $('cAiCalMsgRow').style.display = t ? '' : 'none'; // its own row: a refusal shows even when no calibration is in progress
+    }
+    function aiCalLogEvent(action, extra) {
+        const bridge = Studio.session && Studio.session.bridge;
+        if (bridge && bridge.log) bridge.log(Object.assign({ event: 'analog_cal', action: action }, extra || {}));
+    }
+    // One logged round trip; `text` = the controller's reason when it refuses.
+    async function aiCalSend(bytes, label) {
+        const resp = await send(bytes, 'SET_ANALOG_CAL 0xA6 ' + label);
+        const d = resp && Wire.decodeResponse(resp);
+        let text = '';
+        if (d && !d.ok && d.payload && d.payload.length) text = new TextDecoder().decode(d.payload).replace(/\0+$/, '').trim();
+        return { ok: !!(d && d.ok), resp: resp, text: text || (d ? 'refused (status ' + d.status + ')' : 'no reply') };
+    }
+    function aiCalRender() {
+        const rec = aiCal.record;
+        const st = $('cAiCalState');
+        if (st) st.textContent = !session || !session.connected ? 'connect to read' : !aiCalHasFw() ? 'needs firmware with analog input calibration' : rec ? AI.calSummary(rec) : 'not read';
+        const row = $('cAiCalRecRow'), tbl = $('cAiCalTable');
+        if (row && tbl) {
+            if (!rec) row.style.display = 'none';
+            else {
+                const cols = rec.channels.map((c) => new Map(AI.calChannelRows(c)));
+                let html = '<tr><th></th><th style="text-align:left">Analog In 1</th><th style="text-align:left">Analog In 2</th></tr>';
+                for (const label of ['state', 'point A', 'point B', 'line', 'deadband']) {
+                    if (!cols.some((m) => m.has(label))) continue;
+                    html += '<tr><th>' + label + '</th>' + cols.map((m) => '<td style="text-align:left">' + aiCalEsc(m.get(label) || '') + '</td>').join('') + '</tr>';
+                }
+                tbl.innerHTML = html;
+                row.style.display = '';
+            }
+        }
+        const db = $('cAiCalDb');
+        if (db && rec && document.activeElement !== db) db.value = rec.channels[aiCalCh() - 1].deadbandMv;
+        if ($('cAiCalCopy')) $('cAiCalCopy').disabled = !rec;
+        if ($('cAiCalSave')) $('cAiCalSave').disabled = !rec;
+        const ao = $('cAiCalMode') && $('cAiCalMode').querySelector('option[value="ao"]');
+        if (ao) {
+            const can = !session || !session.connected || aiCalShortSpan();
+            ao.disabled = !can;
+            ao.textContent = 'Analog Out loopback' + (can ? '' : ' (needs newer firmware)');
+            if (!can && $('cAiCalMode').value === 'ao') $('cAiCalMode').value = 'supply';
+        }
+    }
+    function aiCalRenderStep() {
+        const v = aiCal.flow ? aiCal.flow.view() : { step: 'idle' };
+        const active = v.step !== 'idle';
+        if ($('cAiCalStepRow')) $('cAiCalStepRow').style.display = active ? '' : 'none';
+        if ($('cAiCalStart')) $('cAiCalStart').disabled = active;
+        if ($('cAiCalCancel')) $('cAiCalCancel').disabled = !active;
+        for (const id of ['cAiCalCh', 'cAiCalMode']) if ($(id)) $(id).disabled = active;
+        if (!active) return;
+        const sampling = v.step === 'A' || v.step === 'B';
+        if ($('cAiCalSample')) $('cAiCalSample').disabled = !sampling;
+        if ($('cAiCalCommit')) $('cAiCalCommit').disabled = v.step !== 'ready';
+        const inp = $('cAiCalV');
+        if (inp) inp.disabled = !sampling;
+        const lbl = $('cAiCalStepLbl');
+        if (lbl) lbl.textContent = sampling ? 'AI' + v.ch + ' point ' + v.step : 'AI' + v.ch + ' ready';
+        if (sampling && inp) {
+            if (v.mode === 'ao') { inp.value = (v.targetMv / 1000).toFixed(3); inp.dataset.edited = ''; }
+            else { inp.value = ''; inp.placeholder = (v.targetMv / 1000).toFixed(3); }
+        }
+    }
+    async function aiCalRead(opts) {
+        const o = opts || {};
+        if (!AI || !session || !session.connected || !aiCalHasFw() || !Wire.encodeGetAnalogCal) {
+            aiCal.record = null; Studio.analogCal = null; aiCalRender();
+            if (o.log) clog('analog cal: ' + (session && session.connected ? 'this controller firmware has no analog input calibration' : 'not connected'), 'warn');
+            return null;
+        }
+        if (session.running && !o.background) { clog('analog cal: not read during a run', 'warn'); return aiCal.record; }
+        const resp = await session.send(Wire.encodeGetAnalogCal(), { timeoutMs: 2000, background: !!o.background });
+        const rec = Wire.decodeAnalogCal(resp);
+        aiCal.record = rec; Studio.analogCal = rec;
+        aiCalRender();
+        if (o.log || o.background) Studio.rawLog('‹ analog in calibration: ' + (rec ? AI.calSummary(rec) : 'record not readable (firmware too old for this Studio)'), rec ? 'info' : 'warn');
+        return rec;
+    }
+    Studio.refreshAnalogCal = aiCalRead;
+    Studio.analogCalOnDisconnect = () => {
+        aiCal.record = null; Studio.analogCal = null;
+        aiCal.flow = null; // the held points lived in the controller's RAM on that connection
+        aiCalRender(); aiCalRenderStep(); aiCalMsg('');
+    };
+    function aiCalFlow() {
+        if (!aiCal.flow) {
+            aiCal.flow = AI.createCalFlow({
+                wire: Wire,
+                send: aiCalSend,
+                shortSpan: aiCalShortSpan,
+                getAo: async () => {
+                    const r = await send(Wire.encodeGetAoVoltage(), 'GET_AO_VOLTAGE 0xA1 (before calibration)');
+                    return r ? Wire.decodeAoVoltage(r) : null;
+                },
+                setAo: async (mv) => {
+                    Studio.ioTool.markStale('ao');
+                    const r = await send(Wire.encodeSetAoVoltage(mv), 'SET_AO_VOLTAGE 0xA0 ' + mv + ' mV (calibration)');
+                    const d = r && Wire.decodeResponse(r);
+                    return !!(d && d.ok);
+                }
+            });
+        }
+        return aiCal.flow;
+    }
+    async function aiCalStart() {
+        const why = aiCalBlocked();
+        if (why) { clog('analog cal: not started — ' + why, 'warn'); aiCalMsg(why); return; }
+        const ch = aiCalCh();
+        const mode = $('cAiCalMode').value === 'ao' ? 'ao' : 'supply';
+        if (mode === 'ao' && !confirm('Analog Out loopback calibration of Analog In ' + ch + '.\n\n1. Unplug the LED driver (or anything else) from the Analog Out BNC.\n2. Connect a BNC cable from Analog Out to Analog In ' + ch + '.\n\nThe Studio will set Analog Out to 500 mV and 4500 mV and restore its level afterward. Continue?')) return;
+        const replace = AI.calReplaceWarning(aiCal.record, ch, mode);
+        if (replace && !confirm(replace + '\n\nReplace it?')) return;
+        await quiesceDisplay(); // the firmware calibrates only with the display stopped
+        aiUser.calBusy = true;
+        let r;
+        try { r = await aiCalFlow().start(ch, mode); } finally { aiUser.calBusy = false; }
+        aiCalRenderStep();
+        if (!r.ok) { clog('analog cal: ' + r.text, 'err'); aiCalMsg(r.text); if (mode === 'ao') ioReadState(); return; }
+        aiCalMsg(mode === 'ao'
+            ? 'Analog Out is at 500 mV. Press Sample, or type a meter reading first.'
+            : 'Apply about −5.5 V, wait for the meter to settle, type its reading, press Sample.');
+        clog('analog cal: started Analog In ' + ch + ' (' + (mode === 'ao' ? 'Analog Out loopback' : 'bench supply + meter') + ')', 'info');
+    }
+    async function aiCalSample() {
+        const flow = aiCalFlow();
+        const v = flow.view();
+        if (v.step !== 'A' && v.step !== 'B') return;
+        const why = aiCalBlocked();
+        if (why) { aiCalMsg(why); return; }
+        const inp = $('cAiCalV');
+        let typed = null;
+        if (v.mode === 'supply' || inp.dataset.edited === '1') {
+            typed = AI.parseVolts(inp.value);
+            if (typed === null) { aiCalMsg('type the voltage in volts, between −10 and +10'); return; }
+        }
+        aiUser.calBusy = true;
+        let r;
+        try { r = await flow.sample(typed); } finally { aiUser.calBusy = false; }
+        aiCalRenderStep();
+        if (!r.ok) { clog('analog cal: point not taken — ' + r.text, 'err'); aiCalMsg(r.text); if (flow.step === 'idle') ioReadState(); return; }
+        const s = r.stats;
+        const line = 'point ' + r.point + ' ' + AI.formatMv(r.mv) + ': mean ' + s.mean.toFixed(1) + ' counts · sd ' + s.sd.toFixed(2) + ' · min ' + s.min + ' · max ' + s.max + ' · n ' + s.n;
+        clog('analog cal: ' + line, 'info');
+        aiCalLogEvent('sample', { channel: v.ch, mode: v.mode, point: r.point, mv: r.mv, typed: typed !== null, stats: s });
+        if (r.view.step === 'B') {
+            aiCalMsg(line + (v.mode === 'ao' ? ' — Analog Out is now at 4500 mV: Sample, or type a meter reading first.' : ' — now apply about +5.5 V (swap the supply leads), type the reading, Sample.'));
+        } else {
+            const pc = r.precheck;
+            aiCalMsg(line + ' — ' + (pc.ok
+                ? 'gain ' + pc.line.gainPct.toFixed(2) + ' %, zero ' + Math.round(pc.line.zeroMv) + ' mV from nominal (' + AI.calMethodText(r.view.method) + '). Press Commit to store.'
+                : 'the controller will probably refuse this pair: ' + pc.problems.join('; ') + '. Commit to try, or Cancel.'));
+        }
+    }
+    async function aiCalCommit() {
+        const flow = aiCalFlow();
+        if (flow.step !== 'ready') return;
+        const why = aiCalBlocked();
+        if (why) { aiCalMsg(why); return; }
+        aiUser.calBusy = true;
+        let r;
+        try { r = await flow.commit(); } finally { aiUser.calBusy = false; }
+        aiCalRenderStep();
+        if (!r.ok) { clog('analog cal: not stored — ' + r.text, 'err'); aiCalMsg('not stored: ' + r.text.replace(/[.\s]+$/, '') + '. The old calibration is still in force. Cancel, or start again.'); return; }
+        const pts = {};
+        for (const k of ['A', 'B']) pts[k] = { mv: r.points[k].mv, typed: r.points[k].typed, mean_counts: r.points[k].stats.mean, sd_counts: r.points[k].stats.sd, min: r.points[k].stats.min, max: r.points[k].stats.max, n: r.points[k].stats.n };
+        const entry = { channel: r.channel, mode: r.mode, method: r.method, method_text: AI.calMethodText(r.method), points: pts, at: new Date().toISOString() };
+        aiCal.sessions.push(entry);
+        if (r.record) { aiCal.record = r.record; Studio.analogCal = r.record; aiCalRender(); }
+        else await aiCalRead({});
+        aiCalLogEvent('commit', Object.assign({ record: AI.calForRunMeta(aiCal.record) }, entry));
+        clog('analog cal: Analog In ' + r.channel + ' calibrated and stored (' + AI.calMethodText(r.method) + ')', 'info');
+        aiCalMsg('');
+        if ($('cAiCalState')) $('cAiCalState').textContent = AI.calSummary(aiCal.record) + ' — stored; use Check, then Save to repo';
+        const mixed = AI.calMixedMethodNote(aiCal.record);
+        if (mixed) { clog('analog cal: ' + mixed, 'warn'); aiCalMsg('Note: ' + mixed + '.'); }
+        if (r.mode === 'ao') {
+            if (!r.aoRestored) clog('analog cal: could not restore Analog Out to its previous level — set it from the I/O or LED tool', 'err');
+            ioReadState();
+        }
+    }
+    async function aiCalCancel() {
+        if (!aiCal.flow || aiCal.flow.step === 'idle') return;
+        const wasAo = aiCal.flow.view().mode === 'ao';
+        const r = await aiCal.flow.cancel();
+        aiCalRenderStep();
+        aiCalMsg('cancelled: the stored calibration is unchanged');
+        clog('analog cal: cancelled (held points dropped)', 'info');
+        if (wasAo) {
+            if (!r.aoRestored) clog('analog cal: could not restore Analog Out to its previous level — set it from the I/O or LED tool', 'err');
+            ioReadState();
+        }
+    }
+    async function aiCalDeadband() {
+        const why = aiCalBlocked();
+        if (why) { clog('analog cal: deadband not set — ' + why, 'warn'); return; }
+        const mv = Math.round(Number($('cAiCalDb').value));
+        if (!Number.isFinite(mv) || mv < 0 || mv > AI.CAL.DEADBAND_MAX_MV) { clog('analog cal: deadband must be 0 to ' + AI.CAL.DEADBAND_MAX_MV + ' mV', 'err'); return; }
+        const ch = aiCalCh();
+        const r = await aiCalSend(Wire.encodeAnalogCalDeadband(ch, mv), 'deadband ' + mv + ' mV, Analog In ' + ch);
+        if (!r.ok) { clog('analog cal: deadband not set — ' + r.text, 'err'); return; }
+        const rec = Wire.decodeAnalogCal(r.resp);
+        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCalRender(); } else await aiCalRead({});
+        aiCalLogEvent('deadband', { channel: ch, deadband_mv: mv });
+    }
+    async function aiCalClear() {
+        const why = aiCalBlocked();
+        if (why) { clog('analog cal: not cleared — ' + why, 'warn'); return; }
+        const ch = aiCalCh();
+        if (!confirm('Erase the stored calibration of Analog In ' + ch + '?\n\nIts readings go back to the nominal scale until it is calibrated again.')) return;
+        const r = await aiCalSend(Wire.encodeAnalogCalClear(ch), 'clear Analog In ' + ch);
+        if (!r.ok) { clog('analog cal: not cleared — ' + r.text, 'err'); return; }
+        const rec = Wire.decodeAnalogCal(r.resp);
+        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCalRender(); } else await aiCalRead({});
+        aiCalLogEvent('clear', { channel: ch });
+        clog('analog cal: Analog In ' + ch + ' calibration erased', 'warn');
+    }
+    function aiCalRenderChecks() {
+        const row = $('cAiChkRow'), tbl = $('cAiChkTable');
+        if (!row || !tbl) return;
+        let html = '<tr><th>input</th><th>true mV</th><th>read mV</th><th>err mV</th><th>limit</th><th></th></tr>';
+        for (const c of aiCal.checks) {
+            html += '<tr><td>AI' + c.ch + '</td><td>' + c.trueMv + '</td><td>' + c.readMv.toFixed(1) + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + c.errMv.toFixed(1) + '</td><td>±' + c.limitMv + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + (c.pass ? 'pass' : 'outside') + '</td></tr>';
+        }
+        tbl.innerHTML = html;
+        row.style.display = aiCal.checks.length ? '' : 'none';
+        if ($('cAiChkCsv')) $('cAiChkCsv').disabled = !aiCal.checks.length;
+    }
+    async function aiCalCheck() {
+        if (!AI || !session || !session.connected) { clog('analog check: not connected', 'err'); return; }
+        if (session.running) { clog('analog check: not during a run', 'warn'); return; }
+        const trueMv = AI.parseVolts($('cAiChkV').value);
+        if (trueMv === null) { $('cAiChkSum').textContent = 'type the true voltage in volts, between −10 and +10'; return; }
+        const ch = aiCalCh();
+        const reads = [];
+        aiUser.calBusy = true;
+        $('cAiChkSum').textContent = 'reading…';
+        try { for (let i = 0; i < AI.CAL.CHECK_READS; i++) reads.push(await aiRead()); } finally { aiUser.calBusy = false; }
+        const last = reads[reads.length - 1];
+        const row = AI.checkRow(ch, trueMv, AI.meanOfReads(reads, ch));
+        row.at = new Date().toISOString();
+        row.overRange = !!(ch === 1 ? last.over1 : last.over2);
+        row.calibrated = !!(ch === 1 ? last.cal1 : last.cal2);
+        aiCal.checks.push(row);
+        aiCalRenderChecks();
+        const text = 'AI' + ch + ' at ' + AI.formatMv(trueMv) + ': read ' + row.readMv.toFixed(1) + ' mV, error ' + row.errMv.toFixed(1) + ' mV (limit ±' + row.limitMv + ') — ' + (row.pass ? 'pass' : 'outside the limit') + (row.overRange ? ' · input over range' : '') + (row.calibrated ? '' : ' · this input is not calibrated');
+        $('cAiChkSum').textContent = text;
+        clog('analog check: ' + text, row.pass ? 'info' : 'warn');
+        const bridge = Studio.session && Studio.session.bridge;
+        if (bridge && bridge.log) bridge.log({ event: 'analog_cal_check', channel: ch, true_mv: trueMv, read_mv: row.readMv, err_mv: row.errMv, limit_mv: row.limitMv, pass: row.pass });
+    }
+    async function aiCalCheckCsv() {
+        if (!aiCal.checks.length) return;
+        await navigator.clipboard.writeText(AI.checkCsv(aiCal.checks));
+        clog('analog check: CSV copied (' + aiCal.checks.length + ' rows)', 'info');
+    }
+    function aiCalFile() {
+        const now = new Date();
+        return {
+            path: AI.calFilePath(Studio.rigId, Studio.controllerId, now),
+            text: AI.calFileContent({
+                rigId: Studio.rigId, mac: Studio.controllerId, firmware: Studio.firmware, toolVersion: Studio.TOOL_VERSION, date: now,
+                record: aiCal.record, sessions: aiCal.sessions,
+                checks: aiCal.checks.map((c) => ({ channel: c.ch, true_mv: c.trueMv, read_mv: c.readMv, err_mv: c.errMv, limit_mv: c.limitMv, pass: c.pass, at: c.at }))
+            })
+        };
+    }
+    async function aiCalCopy() {
+        if (!aiCal.record) return;
+        await navigator.clipboard.writeText(aiCalFile().text);
+        clog('analog cal: record copied to the clipboard', 'info');
+    }
+    async function aiCalSave() {
+        if (!aiCal.record) return;
+        const GH = window.StudioGitHub;
+        const token = Studio.ghToken();
+        const cs = Studio.courseSettings();
+        if (!token) { Studio.showBanner('Sign in to GitHub first (⚙ Settings).'); return; }
+        if (!cs.repo) { Studio.showBanner('Set the data repo (owner/name) in ⚙ Settings first.'); return; }
+        if (!cs.benchId) { Studio.showBanner('Set the rig id in ⚙ Settings first: the calibration is saved in that rig’s folder.'); return; }
+        if (!Studio.controllerId) { Studio.showBanner('The controller did not report its MAC address, so the calibration file cannot be named.'); return; }
+        const f = aiCalFile();
+        if (!f.path) { Studio.showBanner('Could not build the file name from rig id “' + cs.benchId + '”.'); return; }
+        clog('analog cal: committing ' + f.path + ' to ' + cs.repo.full + '…', 'info');
+        const res = await GH.directCommit(fetch, {
+            owner: cs.repo.owner, repo: cs.repo.name, token: token, path: f.path,
+            message: 'analog in calibration: ' + cs.benchId + ' controller ' + Studio.controllerId + ' via Arena Studio',
+            contentText: f.text
+        });
+        if (!res.ok) throw new Error('save failed: ' + (res.error || 'HTTP ' + res.status) + (res.status === 401 ? ' — token invalid' : ''));
+        clog('analog cal: ✓ saved ' + f.path + ' → ' + cs.repo.full, 'info');
+        Studio.showBanner('✓ Calibration saved to ' + cs.repo.full + ' — ' + f.path);
+    }
+    (function aiCalWire() {
+        const inp = $('cAiCalV');
+        if (inp) inp.addEventListener('input', () => { inp.dataset.edited = '1'; });
+        const ch = $('cAiCalCh');
+        if (ch) ch.addEventListener('change', aiCalRender);
+        aiCalRender();
+    })();
+
     // ---- command dispatch ----
     // Drive Digital IO 1 or 2 to the level picked in its row of the I/O tool.
     // "Digital IO n" = the board's BNC silkscreen; channel == label number.
@@ -7977,6 +8340,18 @@ function studioMarkerCurrent(stored, current) {
             aiRender(null);
         },
         caisweep: () => guardDestructive(() => { aiRunSweep(); }),
+        // Analog In calibration (two points per input, stored on the controller)
+        caicalread: aiCalRun(() => aiCalRead({ log: true })),
+        caicalstart: () => guardDestructive(aiCalRun(aiCalStart)),
+        caicalsample: aiCalRun(aiCalSample),
+        caicalcommit: aiCalRun(aiCalCommit),
+        caicalcancel: aiCalRun(aiCalCancel),
+        caicaldb: aiCalRun(aiCalDeadband),
+        caicalclear: aiCalRun(aiCalClear),
+        caicheck: aiCalRun(aiCalCheck),
+        caicheckcsv: aiCalRun(aiCalCheckCsv),
+        caicalcopy: aiCalRun(aiCalCopy),
+        caicalsave: aiCalRun(aiCalSave),
         caisweepcsv: async () => {
             if (!aiUser.lastSweep || !AI) return;
             const csv = AI.sweepCsv(aiUser.lastSweep.rows);
@@ -8860,6 +9235,7 @@ function studioMarkerCurrent(stored, current) {
             Studio.capabilities = null;
             if (Studio.load) Studio.load.onDisconnect(); // the load line belongs to one connection
             if (Studio.dio34) Studio.dio34.onDisconnect(); // hides the Digital IO 3/4 controls until the next build read
+            if (Studio.analogCalOnDisconnect) Studio.analogCalOnDisconnect(); // the calibration record belongs to one controller
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
             Studio.panelsStatus = 'disconnected';
@@ -11999,6 +12375,7 @@ function startRunLog(isExperiment) {
         session: {
             firmware: Studio.firmware,
             controllerId: Studio.controllerId,
+            analogCal: window.StudioAnalogIn && Studio.analogCal ? window.StudioAnalogIn.calForRunMeta(Studio.analogCal) : null,
             panels: window.StudioPanelInventory ? window.StudioPanelInventory.toRunMeta(Studio.panels, Studio.panelsStatus) : null
         },
         rig: doc.rig,
@@ -19624,7 +20001,11 @@ initFromUrl();
     '.rail-btn[data-panel="step"]': 'Show the selected pattern one frame at a time.',
     '.rail-btn[data-panel="test"]': 'Test figures the browser draws and streams to the display — no memory card needed.',
     '.rail-btn[data-panel="io"]': 'The controller’s analog and digital input/output connectors.',
-    '.rail-btn[data-panel="ai"]': 'Watch the two analog inputs live, and check the wiring by looping Analog Out back into an input.',
+    '.rail-btn[data-panel="ai"]': 'Watch the two analog inputs live, check the wiring by looping Analog Out back into an input, and calibrate the inputs.',
+    '#cAiCalState': 'Whether each analog input has a calibration stored on the controller, and when it was made.',
+    '#cAiCalMode': 'How to make the two calibration voltages. A bench supply with a meter is the most accurate. The Analog Out loopback needs only a BNC cable; add a meter reading if you have one.',
+    '#cAiCalStart': 'Begin a calibration of the chosen input. You sample two voltages, then Commit stores them. Until Commit, the old calibration stays in force.',
+    '#cAiCalSave': 'Keep a dated copy of the calibration in this rig’s folder in the data repo.',
     '.rail-btn[data-panel="qwiic"]': 'Find and try out the small sensors plugged into the arena’s Qwiic connector: scan, pick one, watch its readings. Nothing here is saved to run logs.',
     '.rail-btn[data-panel="ptemp"]': 'The temperature of every panel, laid out like the arena. Read it while the display is stopped. Nothing here is saved to run logs.',
     '#cPtRead': 'Stop the display and read every panel’s temperature once. The first time, the Studio asks, because panels with older firmware show an error code when asked.',

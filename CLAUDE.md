@@ -762,10 +762,21 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   never does. A position that gives no valid reply is drawn as ✕ and the read goes on (bench arenas are often
   not fully populated); Repeat leaves out the positions that gave no reply to the last Read (`pt.skip`; only a Read decides, a panel that fails later is asked again and logged). After a failed query the loop sends STOP before the
   next one, but only after re-checking the gate (a run may have started). A multi-step Console operation that sends a STOP of its own makes `PT.displayGuard(session)` BEFORE its first request and sends its own requests inside `guard.own()`: the session counts display requests from every sender (`displayCommandCount`, `Wire.isDisplayCommand`; add a new display opcode there), and the STOP is skipped when anyone else moved the count or the page cannot count. Not written to run logs.
-- **Analog-in wire layer (no UI yet).** Calibration 0xA5–0xA7, sampler config 0x90 set / 0x91 get (decided
+- **Analog In calibration (Console → Analog In tool).** The controller samples and stores the two points
+  (0xA6, record version 2); `StudioAnalogIn.createCalFlow` drives discard → sample A → sample B → commit and
+  shows the controller's own refusal text. Gate every calibration write on the `ai_cal` capability AND a
+  version-2 record read on THIS connection; the Analog Out loopback method also needs feature bit 7
+  `ai_cal_short_span` (commit with a method byte; driven-point commits go WITHOUT it, the frame every
+  firmware knows). "Calibrated" is `valid !== 0` (the byte holds the method 1–3). Writes are advanced-only
+  (`SAFE_BLOCKED_CMDS`), refused during a run, and Start stops the display first. Any Analog Out write
+  restores the previous level (5000 mV = LED dark) and calls `Studio.ioTool.markStale('ao')`. The record is
+  read on every link-up (`Studio.refreshAnalogCal`, background lane) → `run_metadata.analog_cal`. "Save to
+  repo" writes `rigs/<rig-id>/calibration/*.json`, the ONLY writable path under `rigs/`
+  (`RIG_CALIBRATION_PATH` in js/studio-github.js).
+- **Analog-in wire layer (sampler and Mode 4 input: no UI yet).** Sampler config 0x90 set / 0x91 get (decided
   2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
-  bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`; gate each command on its bit. STATE kinds 16–19;
-  kind 18 is backdated like kind 15.
+  bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`, 7 `ai_cal_short_span` (8 is set aside for the
+  per-panel reply table); gate each command on its bit. STATE kinds 16–19; kind 18 is backdated like kind 15.
 - **Test display streams at the CONTROLLER's frame geometry** (0xCB rows × cols = fw
   `panel_count_per_frame`), not a fixed 20 panels. The mapping lives in `js/studio-stream-geometry.js`
   (Node-tested): figures are drawn on the rig's FULL arena grid (`activeArenaGeom()` = num_rows ×
