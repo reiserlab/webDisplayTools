@@ -338,6 +338,39 @@ Hardware questions for Will/Frank: which rail and return feed the analog front e
 return. Firmware/host mitigations only paper over item 1; item 2 argues for spreading the averaging
 samples over ≥ one ripple period rather than 32× back-to-back.
 
+**Follow-up 2026-12-13: the same check on the arena 10-14 v1.0, which has the analog ground island.**
+First 10-14 board, Teensy 21605560, firmware `b092016` (Arena-Firmware pull 79: 12-bit ADC, two-point
+calibration, background 1 kHz sampler), controller set to 3 rows. Ground cap on Analog In 1, 600 reads
+of `0xA4` per state, two rounds; supply current read from an inline meter.
+
+| Display | Analog In 1 mean | Analog In 1 std | Supply current |
+|---|---|---|---|
+| dark (6 readings) | 34 to 38 mV | 2 to 5 mV | 0.872 A |
+| `ALL_ON` (0xFF: level 15, duty 255) | 39, 47, 45 mV | 10 to 12 mV | 3.055 A |
+| grating pattern, 30 fps | 42, 45 mV | 9 to 10 mV | not read |
+
+- **Offset: +5 to +10 mV from dark to all-on for a 2.18 A step, about 4.8 mV per ampere**, against
+  +33 mV on the 12-18 in September. The September current was not recorded; that arena had one row of
+  12 panels running the production panel build, which by Michael's estimate drew about twice the
+  per-panel current of these. On that estimate the September figure is about 19 mV per ampere, so the
+  island reduced the shift roughly four-fold per ampere and three-fold in absolute terms. Better, not
+  zero: a full 40-panel arena at maximum brightness would still move the input by about 20 mV, the
+  size of the default Mode 4 deadband.
+- **Ripple:** the two-level 20 mV noise at dark is gone on this board (2 to 5 mV std dark). Noise now
+  rises with load instead of falling.
+- **Analog In 2 open is no longer a usable second channel for this check:** on the 10-14 an open input
+  clips at ADC full scale (hardware issue 10).
+- **An instrument ground changes the result.** With an AD3 driving both inputs (its ground on a BNC
+  shell, its USB on the same computer as the Teensy) the dark to all-on shift was +18 to +20 mV on both
+  channels at every level from −5 V to +5 V; with the AD3 unplugged from the inputs it halved. Use a
+  ground cap or an isolated source for this measurement.
+- The mean raw count moved less than one count (2077.2 to 2077.8, one count ≈ 5 mV) while the calibrated
+  reading moved up to 10 mV; not explained, so 10 mV is the upper bound.
+- Not done: the differential measurement between a Teensy ground pin and the island (hardware issue 19).
+
+Logs: Arena-Firmware branch `feat/ai-sampler`, `bench-ai/logs/island_20261213.jsonl` and
+`driven_20261213.jsonl` (local to the bench computer, not committed).
+
 ### 5.2 Calibration (needs F2)
 
 - C1 Two-point procedure per channel; then DMM-verified −5 V and +5 V → error target
