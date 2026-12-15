@@ -755,7 +755,20 @@ fix flows to every page automatically; two hand-written HTML pages never will.
 - **Controller load.** `js/studio-load.js` samples GET_HEALTH through `createPoller` (single-flight, direct
   `session.send`, never `send()`), writes `cl` run-log rows and a per-run summary (`createRunRecorder`). `cl` is
   one more string-tagged stream row: readers skip it like `cc`/`cf`/`cs`.
-- **Panel temps (Console tool, fw GET_PANEL_DIAG 0xD6).** Pure logic + the read loop in `js/studio-panel-temps.js`.
+- **Panels info (Console tool; it replaced "Panel temps", and its `data-panel` is still `ptemp`).** One cell per
+  panel, laid out like the arena: temperature, health, the error code a panel shows, a ≠ mark when its firmware
+  differs. Pure logic in `js/studio-panels-info.js` (`cellInfo` decides a cell from every source; add a new
+  source there, never in the page). Three sources, each behind its own 0xC2 feature: live values
+  `GET_PANEL_TAIL` 0xD8 (`panel_tail`, bit 8) and reply counts `GET_PANEL_REPLY_STATS` 0xD4
+  (`panel_reply_check`, bit 3), and the stopped read below (`panel_diag`). The live poller (`piPoller`, 1 Hz)
+  is the second poller that keeps reading DURING a run (the controller load line is the first): the panels
+  report only while a pattern runs. It sends with `{ silent, background }`, only while the tool is open and
+  the Console is visible, and yields to a post-mortem, a replay, a batch program and a stopped read. Status
+  flags have no age of their own: a newer stopped read that the panel answered outranks them. "Program…"
+  (advanced only) turns the grid into the target selector for panel firmware and calls the batch programmer
+  with a set (`Studio.ispBatchRun({ panels, verify })`, `Studio.ispVerifySet(panels)`); the old "Panel firmware"
+  tool stays until this one is checked on a real arena. The stopped read: pure logic + the read loop in
+  `js/studio-panel-temps.js`.
   Gate on the 0xC2 feature `panel_diag` (bit 6; bit 5 is `psram_duty`). A panel on firmware without the query
   shows PE04 and the controller cannot tell, so the first read for a set of panel firmware asks (`ptPanelsKey`);
   positions the inventory reports empty are never asked. The display must be stopped: Read stops it, Repeat

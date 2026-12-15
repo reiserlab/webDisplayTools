@@ -111,6 +111,8 @@ const ArenaWireG6 = (function () {
         // Active panel rows (fw src/ArenaRows.h): how many of the build's panel rows the controller
         // drives, stored in its EEPROM. Gate BOTH on GET_FIRMWARE_VERSION ver >= 2 (`rowsSetting`).
         GET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.get, // [01 D2] returns [active rows, rows of this build, cols, source]
+        GET_PANEL_REPLY_STATS: 0xd4, // [01 D4] summary | [02 D4 panel] one panel (1-based). Allowed while the display runs. Gate: feature bit 3
+        GET_PANEL_TAIL: 0xd8, // [01 D8] table of every panel | [02 D8 panel] one panel (1-based). Controller memory only, allowed while the display runs. Gate: feature bit 8
         GET_PANEL_DIAG: 0xd6, // [02 D6 panel] 1-based; ONE panel's diagnostics record (temperature, counters). Display stopped. Gate: feature bit 6
         SET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.set, // [02 D3 rows] rows 1..build rows, 0 = erase the setting; display must be stopped; same 4-byte reply
         // Qwiic / STEMMA QT I2C bridge (feature bit 1, arena_12-18 jack J2 = Wire1). Sensor-agnostic:
@@ -175,9 +177,9 @@ const ArenaWireG6 = (function () {
         [5, 'psram_duty'], // PSRAM replay takes [index u16, duty u8] (fw issue #40)
         [6, 'panel_diag'], // GET_PANEL_DIAG 0xD6: one panel's diagnostics record
         // Analog-in calibration from Analog Out: the 0xA6 commit takes a method byte and
-        // accepts points 3 V apart (methods 2 and 3). Bit 8 is set aside for the per-panel
-        // reply-tail table (decided 2026-12-14).
-        [7, 'ai_cal_short_span']
+        // accepts points 3 V apart (methods 2 and 3).
+        [7, 'ai_cal_short_span'],
+        [8, 'panel_tail'] // GET_PANEL_TAIL 0xD8: every panel's latest temperature + status flags (decided 2026-12-14)
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -1343,6 +1345,193 @@ const ArenaWireG6 = (function () {
         };
     }
 
+    // get-panel-reply-stats (0xD4) — the controller's count of what every panel answered
+    // to every frame (firmware README "Panel reply check"). Gate on feature bit 3
+    // (`panel_reply_check`). Nothing is clear-on-read; the counters are 32-bit and wrap,
+    // so a poller takes differences. Allowed while the display runs.
+    function encodeGetPanelReplyStats(panel) {
+        if (panel === undefined || panel === null) return frame(OPCODES.GET_PANEL_REPLY_STATS); // 01 D4
+        if (!Number.isInteger(panel) || panel < 1 || panel > 255)
+            throw new Error('encodeGetPanelReplyStats: panel must be 1..255');
+        return frame(OPCODES.GET_PANEL_REPLY_STATS, [panel]); // 02 D4 panel
+    }
+    const PANEL_REPLY_CLASS_NAMES = {
+        0: 'match',
+        1: 'empty',
+        2: 'none',
+        3: 'mismatch',
+        5: 'psram_empty',
+        6: 'psram_none',
+        7: 'psram_mismatch'
+    };
+    const PANEL_REPLY_SUMMARY_FIXED_BYTES = 69;
+    const PANEL_REPLY_ONE_BYTES = 43;
+    const hexBytes = (p, o, n) =>
+        Array.from(p.subarray(o, o + n), (b) => b.toString(16).padStart(2, '0')).join(' ');
+    // Summary: 69 + 2 × panels_max bytes. → null unless ok, version 1 and the exact length.
+    // `badPerPanel[i]` = empty + none + mismatch of panel i + 1, saturating at 65535.
+    function decodePanelReplySummary(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < PANEL_REPLY_SUMMARY_FIXED_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1 || p.length !== PANEL_REPLY_SUMMARY_FIXED_BYTES + 2 * p[3]) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const u = (o) => dv.getUint32(o, true);
+        const badPerPanel = [];
+        for (let i = 0; i < p[3]; i++)
+            badPerPanel.push(dv.getUint16(PANEL_REPLY_SUMMARY_FIXED_BYTES + 2 * i, true));
+        return {
+            ver: p[0],
+            checkOn: !!(p[1] & 1),
+            panels: p[2],
+            panelsMax: p[3],
+            checked: u(4),
+            match: u(8),
+            empty: u(12),
+            none: u(16),
+            mismatch: u(20),
+            psramEmpty: u(24),
+            psramNone: u(28),
+            psramMismatch: u(32),
+            absent: u(36),
+            unchecked: u(40),
+            shift: [u(44), u(48), u(52)],
+            lastBadPanel: p[56] === 0xff ? null : p[56] + 1, // 1-based here; 0-based on the wire
+            lastBadClass: p[57] === 0xff ? null : p[57],
+            lastBadRawHex: hexBytes(p, 58, 4),
+            lastBadExpHex: hexBytes(p, 62, 3),
+            lastBadMs: u(65),
+            badPerPanel
+        };
+    }
+    // One panel, 43 bytes. → null unless ok, version 1 and 43 bytes.
+    function decodePanelReplyOne(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length !== PANEL_REPLY_ONE_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const u = (o) => dv.getUint32(o, true);
+        return {
+            ver: p[0],
+            panel: p[1],
+            addressed: !!(p[2] & 1),
+            known: !!(p[2] & 2),
+            inventoryAbsent: !!(p[2] & 4),
+            lastClass: p[3] === 0xff ? null : p[3],
+            lastClassName: p[3] === 0xff ? null : PANEL_REPLY_CLASS_NAMES[p[3]] || 'class ' + p[3],
+            match: u(4),
+            empty: u(8),
+            none: u(12),
+            mismatch: u(16),
+            psramEmpty: u(20),
+            psramNone: u(24),
+            psramMismatch: u(28),
+            absent: u(32),
+            lastRawHex: hexBytes(p, 36, 4),
+            lastExpHex: hexBytes(p, 40, 3)
+        };
+    }
+
+    // get-panel-tail (0xD8) — the latest values every panel sent in its reply tail:
+    // temperature, status flags, error events (firmware README "GET_PANEL_TAIL"). Gate on
+    // feature bit 8 (`panel_tail`). The controller answers from memory: no panel traffic,
+    // allowed while the display runs. The values are current only while the display runs
+    // with the reply check on, so read the age. Every request writes a CMD record to the
+    // telemetry ring: poll about once a second, not faster.
+    function encodeGetPanelTail(panel) {
+        if (panel === undefined || panel === null) return frame(OPCODES.GET_PANEL_TAIL); // 01 D8
+        if (!Number.isInteger(panel) || panel < 1 || panel > 255)
+            throw new Error('encodeGetPanelTail: panel must be 1..255');
+        return frame(OPCODES.GET_PANEL_TAIL, [panel]); // 02 D8 panel
+    }
+    // Status flags a panel reports (bit → name), in bit order.
+    const PANEL_TAIL_FLAGS = [
+        [0x01, 'restarted'],
+        [0x02, 'error_showing'],
+        [0x04, 'error_event'],
+        [0x08, 'queue_drop'],
+        [0x10, 'scan_fault'],
+        [0x20, 'psram_missing']
+    ];
+    const panelTailFlagNames = (flags) =>
+        PANEL_TAIL_FLAGS.filter(([bit]) => flags & bit).map(([, name]) => name);
+    // The glyph a panel shows for an error event code (null = no event).
+    function panelErrorName(code) {
+        if (code === null || code === undefined) return null;
+        if (code === 0) return 'ERR';
+        return code < 100 ? 'PE' + String(code).padStart(2, '0') : 'CE';
+    }
+    const PANEL_TAIL_ONE_BYTES = 41;
+    // Table: 4-byte header + 4 bytes per panel of the build. → null unless ok, version 1
+    // and a whole number of records. A row's tempC / flags / tempAgeS are null while the
+    // panel has not sent that value; tempAgeS 25.4 means 25.4 s or more.
+    function decodePanelTailTable(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < 4) return null;
+        const p = r.payload;
+        if (p[0] !== 1 || (p.length - 4) % 4) return null;
+        const panelsMax = (p.length - 4) / 4;
+        if (p[3] > panelsMax) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const rows = [];
+        for (let i = 0; i < panelsMax; i++) {
+            const temp = dv.getUint16(4 + 4 * i, true);
+            const status = p[6 + 4 * i];
+            const age = p[7 + 4 * i];
+            if ((temp === 0xffff) !== (age === 0xff)) return null;
+            rows.push({
+                panel: i + 1,
+                tempC: temp === 0xffff ? null : temp / 10,
+                flags: status === 0xff ? null : status,
+                flagNames: status === 0xff ? [] : panelTailFlagNames(status),
+                tempAgeS: age === 0xff ? null : age / 10
+            });
+        }
+        return {
+            ver: p[0],
+            checkOn: !!(p[1] & 1),
+            logging: !!(p[1] & 2),
+            tempPeriod: p[2],
+            panels: p[3],
+            panelsMax,
+            rows
+        };
+    }
+    // One panel, 41 bytes. Ages are milliseconds, null = never. → null unless ok,
+    // version 1 and 41 bytes.
+    function decodePanelTailOne(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length !== PANEL_TAIL_ONE_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const u = (o) => dv.getUint32(o, true);
+        const age = (o) => (u(o) === 0xffffffff ? null : u(o));
+        const temp = dv.getUint16(3, true);
+        const err = p[6] === 0xff ? null : p[6];
+        return {
+            ver: p[0],
+            panel: p[1],
+            addressed: !!(p[2] & 1),
+            inventoryAbsent: !!(p[2] & 2),
+            tempC: temp === 0xffff ? null : temp / 10,
+            flags: p[5] === 0xff ? null : p[5],
+            flagNames: p[5] === 0xff ? [] : panelTailFlagNames(p[5]),
+            lastError: err,
+            lastErrorName: panelErrorName(err),
+            tempAgeMs: age(7),
+            statusAgeMs: age(11),
+            errorAgeMs: age(15),
+            accepted: u(19),
+            rejected: u(23),
+            stale: u(27),
+            unknown: u(31),
+            errorEvents: dv.getUint16(35, true),
+            match: u(37)
+        };
+    }
+
     // get-panel-diag (0xD6) — ONE panel's diagnostics record: die temperature and
     // counters. Gate on 0xC2 feature bit 6 (`panel_diag`). Two more rules the
     // controller cannot enforce for the host:
@@ -2081,6 +2270,16 @@ const ArenaWireG6 = (function () {
         isDisplayCommand,
         encodeGetPanelDiag,
         decodePanelDiag,
+        encodeGetPanelReplyStats,
+        decodePanelReplySummary,
+        decodePanelReplyOne,
+        PANEL_REPLY_CLASS_NAMES,
+        encodeGetPanelTail,
+        decodePanelTailTable,
+        decodePanelTailOne,
+        PANEL_TAIL_FLAGS,
+        panelTailFlagNames,
+        panelErrorName,
         PANEL_DIAG_PAYLOAD_BYTES,
         ACTIVE_ROWS_SOURCE_NAMES,
         decodeSdInfo,
