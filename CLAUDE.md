@@ -743,6 +743,13 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   collected, and the Console says so (`StudioDio34.recordingState`). Pure logic lives in `js/studio-dio34.js`;
   never switch the pair to outputs without the confirm (`d34ConfirmOutputs`, rig files included; a signal source on the BNC would fight the driver), and a rig file makes them outputs only when it lists BOTH ports as `out_programmable`. Every configuration goes through `d34Configure` (checks each reply, reads back, queues the latest request). A
   later per-port "trigger" action sits BESIDE edge logging (edges-byte bits 7:4, rig key `trigger:`, both reserved).
+  **PWM (0x93 get / 0x92 set, Console only):** gate on the 0xC2 feature `dio34_pwm` (bit 9) AND the `present` flag
+  of the 0x93 reply, and show the controls only in output mode. Duty is in thousandths (0 = LOW, 1000 = HIGH); the
+  period (100 µs to 1 s) is shared by both ports. The controller drops a duty when it gets no command for its
+  host timeout (10 s after a reset; the 14-byte reply of the first build has none → `timeoutS: null`), so
+  `d34PwmKeepAlive` reads 0x93 at a third of that timeout (`pwmKeepAliveMs`, 5 s at most) while a duty is set (Worker timer, background lane, also during a run)
+  and shows a drop (`timedOut`). `Studio.dio34.stopPwm()` still sets a switching port to 0 % before Disconnect
+  (call it from any new path that lets go of the link). Not in rig YAML and not in run metadata.
 - **Telemetry drain interval** = ⚙ Settings → Run logging → Controller events (`studio_telemetry_poll_ms`,
   `ArenaTelemetry.POLL_PRESETS_MS` 10/25/50/100/500, default 50; `Studio.telemetryPollMs()`). Start the poller
   with that value, never a literal. The poller ticks on the runner's Worker-backed `sleepTimer()` (a page

@@ -98,6 +98,8 @@ const ArenaWireG6 = (function () {
         SET_DIO_ROLE: 0xac, // [03 AC port role] "Digital IO 1/2 (5V)" role (io_ext fw)
         GET_DIO_ROLE: 0xad, // [01 AD] returns [role1, level1, role2, level2] (io_ext fw)
         SET_DIO34: 0xae, // [03 AE mode edges] "Digital IO 3/4 (5V)" pair: mode 0 inputs / 1 outputs; edges bits 1:0 port 3, 3:2 port 4 (gate on 0xCB flags bit 7)
+        GET_DIO34_PWM: 0x93, // [01 93] returns [ver, flags, duty3 u16, duty4 u16, period_us u32, periods u32, timeout_s u8, timeouts u8] (gate: feature bit 9)
+        SET_DIO34_PWM: 0x92, // [04 92 ch duty u16] | [05 92 period_us u32] | [08 92 ch duty u16 period_us u32]; same reply (gate: feature bit 9, pair in output mode)
         GET_DIO34: 0xaf, // [01 AF] returns [flags, mode, edges, level3, level4, overflow_episodes u16 LE] (gate on 0xCB flags bit 7)
         SET_FRAME_POSITION: 0x70, // Mode 3: host-commanded frame index
         GET_FRAME_POSITION: 0x72, // [01 72] returns cur_frame_index + frame_count, both uint16 LE
@@ -179,7 +181,8 @@ const ArenaWireG6 = (function () {
         // Analog-in calibration from Analog Out: the 0xA6 commit takes a method byte and
         // accepts points 3 V apart (methods 2 and 3).
         [7, 'ai_cal_short_span'],
-        [8, 'panel_tail'] // GET_PANEL_TAIL 0xD8: every panel's latest temperature + status flags (decided 2026-12-14)
+        [8, 'panel_tail'], // GET_PANEL_TAIL 0xD8: every panel's latest temperature + status flags (decided 2026-12-14)
+        [9, 'dio34_pwm'] // GET_DIO34_PWM 0x93 / SET_DIO34_PWM 0x92: PWM on Digital IO 3/4 in output mode
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -775,6 +778,76 @@ const ArenaWireG6 = (function () {
         if (m === 1 && edges !== 0)
             throw new RangeError('edge logging needs input mode (outputs take edges off/off)');
         return frame(OPCODES.SET_DIO34, [m, edges]); // 03 AE mode edges
+    }
+    // PWM on Digital IO 3/4 (firmware README "PWM on Digital IO 3/4", src/DioPair.h). Gate on
+    // 0xC2 feature bit 9 (`dio34_pwm`) AND the reply's `present` flag (arena_12-18 has no such
+    // ports). The pair must be in output mode (SET_DIO34 mode 1), else 0x92 is refused with
+    // status 1 and a text. Duty is in thousandths (0 = static LOW, 1000 = static HIGH); the
+    // period (100..1,000,000 us) is shared by both ports. Nothing is stored: a controller
+    // reset gives 1000 us, duty 0, inputs. THE FIRMWARE HAS NO HOST TIMEOUT: an output keeps
+    // its duty when the host goes away. SET_DIGITAL_OUT 0xAA on channel 3|4 is duty 0 / 1000.
+    const DIO34_PWM_DUTY_MAX = 1000;
+    const DIO34_PWM_PERIOD_MIN_US = 100;
+    const DIO34_PWM_PERIOD_MAX_US = 1000000;
+    const DIO34_PWM_PAYLOAD_BYTES = 14; // first PWM build: no host timeout
+    const DIO34_PWM_PAYLOAD_BYTES_TIMEOUT = 16; // + timeout_s u8, timeouts u8
+    function pwmChannel(ch) {
+        if (ch !== 3 && ch !== 4) throw new RangeError('PWM channel must be 3 or 4, got ' + ch);
+        return ch;
+    }
+    function pwmDuty(duty) {
+        if (!Number.isInteger(duty) || duty < 0 || duty > DIO34_PWM_DUTY_MAX)
+            throw new RangeError('PWM duty must be 0..1000 thousandths, got ' + duty);
+        return [duty & 0xff, duty >> 8];
+    }
+    function pwmPeriod(us) {
+        if (!Number.isInteger(us) || us < DIO34_PWM_PERIOD_MIN_US || us > DIO34_PWM_PERIOD_MAX_US)
+            throw new RangeError('PWM period must be 100..1000000 us, got ' + us);
+        return [us & 0xff, (us >>> 8) & 0xff, (us >>> 16) & 0xff, (us >>> 24) & 0xff];
+    }
+    function encodeGetDio34Pwm() {
+        return frame(OPCODES.GET_DIO34_PWM); // 01 93
+    }
+    /** Duty of one port: [04 92 ch duty_lo duty_hi]. */
+    function encodeSetDio34PwmDuty(ch, duty) {
+        return frame(OPCODES.SET_DIO34_PWM, [pwmChannel(ch)].concat(pwmDuty(duty)));
+    }
+    /** Period of BOTH ports: [05 92 period_us u32]. */
+    function encodeSetDio34PwmPeriod(us) {
+        return frame(OPCODES.SET_DIO34_PWM, pwmPeriod(us));
+    }
+    /** Duty of one port and the shared period in one step: [08 92 ch duty u16 period_us u32]. */
+    function encodeSetDio34Pwm(ch, duty, us) {
+        return frame(OPCODES.SET_DIO34_PWM, [pwmChannel(ch)].concat(pwmDuty(duty), pwmPeriod(us)));
+    }
+    // → null unless ok, version 1 and 14 bytes.
+    // Host timeout: a duty set with 0x92 drops to 0 when the controller gets no command
+    // for this many seconds (0 = off, 0..255). Allowed in every mode; not stored.
+    function encodeSetDio34PwmTimeout(seconds) {
+        if (!Number.isInteger(seconds) || seconds < 0 || seconds > 255)
+            throw new RangeError('PWM host timeout must be 0..255 s (got ' + seconds + ')');
+        return frame(OPCODES.SET_DIO34_PWM, [seconds]); // 02 92 s
+    }
+    function decodeDio34Pwm(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < DIO34_PWM_PAYLOAD_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        return {
+            ver: p[0],
+            present: !!(p[1] & 0x01), // this board has the ports
+            outputs: !!(p[1] & 0x02), // the pair is in output mode
+            running: !!(p[1] & 0x04), // the PWM timer is running
+            duty3: dv.getUint16(2, true),
+            duty4: dv.getUint16(4, true),
+            periodUs: dv.getUint32(6, true),
+            periods: dv.getUint32(10, true), // periods started since boot (diagnostic)
+            // Host timeout (16-byte reply). null = a build without it: outputs keep running.
+            timedOut: !!(p[1] & 0x08), // a duty was dropped by the timeout and none was set since
+            timeoutS: p.length >= DIO34_PWM_PAYLOAD_BYTES_TIMEOUT ? p[14] : null, // 0 = off
+            timeouts: p.length >= DIO34_PWM_PAYLOAD_BYTES_TIMEOUT ? p[15] : null // drops since boot (stops at 255)
+        };
     }
     function encodeGetDio34() {
         return frame(OPCODES.GET_DIO34); // 01 AF
@@ -2231,6 +2304,15 @@ const ArenaWireG6 = (function () {
         DIO_ROLE_NAMES,
         encodeSetDioRole,
         encodeGetDioRole,
+        encodeGetDio34Pwm,
+        encodeSetDio34PwmDuty,
+        encodeSetDio34PwmPeriod,
+        encodeSetDio34Pwm,
+        encodeSetDio34PwmTimeout,
+        decodeDio34Pwm,
+        DIO34_PWM_DUTY_MAX,
+        DIO34_PWM_PERIOD_MIN_US,
+        DIO34_PWM_PERIOD_MAX_US,
         DIO34_MODE_CODES,
         DIO34_MODE_NAMES,
         DIO34_EDGE_CODES,

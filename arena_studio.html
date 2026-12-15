@@ -3293,9 +3293,21 @@
             </div>
             <div id="cDio34OutRows" hidden>
               <div class="crow"><span class="lbl" title="BNC 'Digital IO 3 (5V)' as a TTL output (SET_DIGITAL_OUT 0xAA channel 3)">digital io 3</span>
-                <span class="seg2"><button id="cDio34O3Low" class="on" data-cmd="cd34o3low" title="Drive Digital IO 3 LOW">LOW</button><button id="cDio34O3High" data-cmd="cd34o3high" title="Drive Digital IO 3 HIGH (5 V)">HIGH</button></span></div>
+                <span class="seg2"><button id="cDio34O3Low" class="on" data-cmd="cd34o3low" title="Drive Digital IO 3 LOW">LOW</button><button id="cDio34O3High" data-cmd="cd34o3high" title="Drive Digital IO 3 HIGH (5 V)">HIGH</button></span>
+                <span id="cDio34Pwm3" hidden><input id="cDio34Duty3" type="number" min="0" max="100" step="0.1" value="0" style="width:62px" title="PWM duty of Digital IO 3: 0 to 100 % in steps of 0.1 (0 = LOW, 100 = HIGH)"><span class="dim">%</span>
+                <button class="pill" data-cmd="cd34pwm3" title="Switch Digital IO 3 at this duty (SET_DIO34_PWM 0x92). Takes effect at once. The output keeps this duty until you change it, even when the Studio closes.">Set PWM</button></span>
+                <span class="dim io-now" id="cDio34Now3" title="What the controller reports for Digital IO 3: LOW, HIGH, or its PWM duty and frequency (GET_DIO34_PWM 0x93)"></span></div>
               <div class="crow" style="margin-bottom:0"><span class="lbl" title="BNC 'Digital IO 4 (5V)' as a TTL output (SET_DIGITAL_OUT 0xAA channel 4)">digital io 4</span>
-                <span class="seg2"><button id="cDio34O4Low" class="on" data-cmd="cd34o4low" title="Drive Digital IO 4 LOW">LOW</button><button id="cDio34O4High" data-cmd="cd34o4high" title="Drive Digital IO 4 HIGH (5 V)">HIGH</button></span></div>
+                <span class="seg2"><button id="cDio34O4Low" class="on" data-cmd="cd34o4low" title="Drive Digital IO 4 LOW">LOW</button><button id="cDio34O4High" data-cmd="cd34o4high" title="Drive Digital IO 4 HIGH (5 V)">HIGH</button></span>
+                <span id="cDio34Pwm4" hidden><input id="cDio34Duty4" type="number" min="0" max="100" step="0.1" value="0" style="width:62px" title="PWM duty of Digital IO 4: 0 to 100 % in steps of 0.1 (0 = LOW, 100 = HIGH)"><span class="dim">%</span>
+                <button class="pill" data-cmd="cd34pwm4" title="Switch Digital IO 4 at this duty (SET_DIO34_PWM 0x92). Takes effect at once. The output keeps this duty until you change it, even when the Studio closes.">Set PWM</button></span>
+                <span class="dim io-now" id="cDio34Now4" title="What the controller reports for Digital IO 4: LOW, HIGH, or its PWM duty and frequency (GET_DIO34_PWM 0x93)"></span></div>
+              <div class="crow" id="cDio34PwmRow" hidden style="margin:9px 0 0"><span class="lbl" title="The PWM frequency, shared by Digital IO 3 and 4 (period 100 to 1,000,000 µs). Not stored: 1 kHz after a controller reset.">pwm frequency</span>
+                <input id="cDio34Hz" type="number" min="1" max="10000" step="1" value="1000" style="width:76px" title="PWM frequency of both ports: 1 to 10000 Hz. A new frequency restarts the period."><span class="dim">Hz</span>
+                <button class="pill" data-cmd="cd34pwmhz" title="Set the PWM frequency of both ports (SET_DIO34_PWM 0x92, period form)">Set</button>
+                <button class="pill" data-cmd="cd34pwmoff" title="Set Digital IO 3 and 4 to 0 % (LOW)">Both off</button>
+                <span class="dim dio-note" id="cDio34PwmNote" title="A caution about the accuracy of the duty at this frequency"></span></div>
+              <div class="crow dim" id="cDio34PwmWarn" hidden style="margin:6px 0 0;font-size:10.5px" title="What happens to these outputs when the Studio stops talking to the controller"></div>
             </div>
           </div>
           <div class="crow" style="margin:9px 0 0"><span class="lbl" title="The BNCs silkscreened 'Analog In 1 (±10V)' / 'Analog In 2 (±10V)' (J28/J29). The live readout, the chart and the loopback check are in the Analog In tool.">analog in</span>
@@ -4612,6 +4624,7 @@ function studioMarkerCurrent(stored, current) {
             return;
         }
         if (Studio.session.connected) {
+            if (Studio.dio34 && Studio.dio34.stopPwm) { try { await Studio.dio34.stopPwm(); } catch (_) { /* best-effort */ } } // faster than the controller's host timeout
             if (Studio.qwiicReleaseServos) { try { await Studio.qwiicReleaseServos(); } catch (_) { /* best-effort */ } }
             try { await Studio.session.disconnect(); } catch (e) { /* ignore */ }
             return;
@@ -6394,6 +6407,7 @@ function studioMarkerCurrent(stored, current) {
         avail: { state: 'hidden', reason: 'not connected' },
         rigIo: null,
         log: D34 ? D34.createEdgeLog({ max: 8 }) : null,
+        pwm: null, // last decodeDio34Pwm(); null = not read, or firmware without PWM
         busy: false,
         // The firmware build was read on THIS connection (0xCB). A build identity kept
         // from an earlier connection must never open the gate: the controller may have
@@ -6927,8 +6941,26 @@ function studioMarkerCurrent(stored, current) {
                 const sel = $('cDio34Edge' + port);
                 const edge = port === 3 ? st.edge3 : st.edge4;
                 if (document.activeElement !== sel && sel.value !== edge) sel.value = edge;
-                $('cDio34O' + port + 'High').classList.toggle('on', !!level);
-                $('cDio34O' + port + 'Low').classList.toggle('on', !level);
+                // With PWM the controller's duty decides: neither button is lit while the port switches.
+                const pw = d34PwmShown() ? d34.pwm : null;
+                const duty = pw ? (port === 3 ? pw.duty3 : pw.duty4) : null;
+                $('cDio34O' + port + 'High').classList.toggle('on', pw ? duty >= D34.PWM.DUTY_MAX : !!level);
+                $('cDio34O' + port + 'Low').classList.toggle('on', pw ? duty <= 0 : !level);
+                $('cDio34Pwm' + port).hidden = !pw;
+                $('cDio34Now' + port).textContent = pw ? 'now: ' + D34.pwmPortText(pw, port) : '';
+                const dutyEl = $('cDio34Duty' + port);
+                if (pw && document.activeElement !== dutyEl && D34.pctToDuty(dutyEl.value) !== duty) dutyEl.value = String(D34.dutyToPct(duty));
+            }
+            const pw = d34PwmShown() ? d34.pwm : null;
+            $('cDio34PwmRow').hidden = !pw;
+            $('cDio34PwmWarn').hidden = !pw;
+            if (pw) $('cDio34PwmWarn').textContent = D34.pwmHoldText(pw);
+            if (pw) {
+                const hzEl = $('cDio34Hz');
+                if (document.activeElement !== hzEl && D34.hzToPeriodUs(hzEl.value) !== pw.periodUs) hzEl.value = String(Number((1e6 / pw.periodUs).toPrecision(6)));
+                const note = D34.pwmTimeoutText(pw) || D34.pwmCaution(pw.duty3, pw.periodUs) || D34.pwmCaution(pw.duty4, pw.periodUs);
+                $('cDio34PwmNote').textContent = note;
+                $('cDio34PwmNote').classList.toggle('warn', !!note);
             }
         }
         const t = Studio.telemetry;
@@ -6945,6 +6977,88 @@ function studioMarkerCurrent(stored, current) {
         $('cDio34Edges').textContent = recent.length ? recent.map(D34.formatEdge).join('\n') : 'no edges yet';
         $('cDio34Stats').textContent = D34.formatStats(d34.log, st);
     }
+    // ── PWM on Digital IO 3/4 (pure logic: js/studio-dio34.js). Gate: the 0xC2 feature
+    // `dio34_pwm`, the `present` flag of the 0x93 reply, and the pair in output mode. The
+    // controller drops a duty when it gets no command for its host timeout (10 s after a
+    // reset; older builds have none), so d34PwmKeepAlive reads 0x93 at a third of that timeout (5 s at most) while a duty
+    // is set, and Disconnect sets a switching output to 0 % at once (d34StopPwm).
+    function d34PwmHas() {
+        return !!(D34 && D34.pwmSupported && D34.pwmSupported(Studio.features) && Wire.encodeGetDio34Pwm && d34.avail.state === 'ready');
+    }
+    function d34PwmShown() {
+        return !!(d34.pwm && d34.pwm.present && d34.status && d34.status.mode === 'outputs' && d34PwmHas());
+    }
+    // Every PWM reply goes through here: a drop by the controller's timeout is logged once.
+    function d34PwmAccept(pw) {
+        const was = d34.pwm;
+        d34.pwm = pw;
+        if (pw && pw.timedOut && !(was && was.timedOut)) clog('digital io 3/4: ' + D34.pwmTimeoutText(pw), 'warn');
+    }
+    async function d34PwmRead(opts) {
+        if (!d34PwmHas()) { d34.pwm = null; return null; }
+        const gen = d34.gen;
+        try {
+            const pw = Wire.decodeDio34Pwm(await session.send(Wire.encodeGetDio34Pwm(), Object.assign({ timeoutMs: 2000, silent: true }, opts || {})));
+            if (gen === d34.gen) d34PwmAccept(pw);
+        } catch (_) {
+            if (gen === d34.gen) d34.pwm = null;
+        }
+        return d34.pwm;
+    }
+    // One PWM request. The reply is the controller's state after it; a refusal is logged by send().
+    async function d34PwmSet(bytes, label) {
+        if (!d34PwmShown()) return false;
+        const gen = d34.gen;
+        const resp = await send(bytes, label);
+        const pw = resp ? Wire.decodeDio34Pwm(resp) : null;
+        if (gen !== d34.gen) return false;
+        if (pw) d34PwmAccept(pw); else await d34PwmRead();
+        d34Render();
+        return !!pw;
+    }
+    function d34PwmDuty(port) {
+        const duty = D34.pctToDuty($('cDio34Duty' + port).value);
+        if (duty === null) { clog('digital io ' + port + ' PWM: the duty must be 0 to 100 %', 'err'); return; }
+        return d34PwmSet(Wire.encodeSetDio34PwmDuty(port, duty), 'SET_DIO34_PWM 0x92 Digital IO ' + port + ' ' + D34.dutyToPct(duty).toFixed(1) + ' %');
+    }
+    function d34PwmHz() {
+        const us = D34.hzToPeriodUs($('cDio34Hz').value);
+        if (us === null) { clog('digital io 3/4 PWM: the frequency must be 1 Hz to 10 kHz', 'err'); return; }
+        return d34PwmSet(Wire.encodeSetDio34PwmPeriod(us), 'SET_DIO34_PWM 0x92 period ' + us + ' µs (' + D34.formatHz(us) + ')');
+    }
+    async function d34PwmOff() {
+        for (const port of [3, 4]) await d34PwmSet(Wire.encodeSetDio34PwmDuty(port, 0), 'SET_DIO34_PWM 0x92 Digital IO ' + port + ' 0 %');
+    }
+    // Before the Studio lets go of the controller: a port that switches goes to 0 %.
+    // Static LOW / HIGH levels are left as they are, as before PWM existed.
+    async function d34StopPwm() {
+        if (!session || !session.connected || !d34.pwm || !D34 || !D34.pwmPortsToStop) return;
+        for (const port of D34.pwmPortsToStop(d34.pwm)) {
+            try { await send(Wire.encodeSetDio34PwmDuty(port, 0), 'SET_DIO34_PWM 0x92 Digital IO ' + port + ' 0 % (disconnecting)'); } catch (_) { /* best effort */ }
+        }
+    }
+    // Keep-alive: while a duty is set, one quiet 0x93 read at a third of the controller's
+    // timeout, 5 s at most (D34.pwmKeepAliveMs; background lane, also
+    // during a run; the Worker-backed timer keeps going in a hidden window). The same read
+    // shows a drop by the controller's timeout. Not while a post-mortem or a replay owns the link.
+    const D34_KEEPALIVE_TICK_MS = 500;
+    const d34KaTimer = window.ArenaRunnerG6 && window.ArenaRunnerG6.sleepTimer ? window.ArenaRunnerG6.sleepTimer() : { set: (ms, cb) => setTimeout(cb, ms), clear: clearTimeout };
+    async function d34PwmKeepAlive() {
+        try {
+            if (d34.kaBusy || !session || !session.connected || !D34 || !D34.pwmNeedsKeepAlive || !D34.pwmNeedsKeepAlive(d34.pwm)) return;
+            if (Studio._activePostmortem || session.outputInhibited) return;
+            if (Date.now() - (d34.kaAt || 0) < D34.pwmKeepAliveMs(d34.pwm)) return;
+            d34.kaBusy = true;
+            d34.kaAt = Date.now();
+            await d34PwmRead({ background: true });
+            d34Render();
+        } catch (_) { /* the next tick tries again */ } finally {
+            d34.kaBusy = false;
+        }
+    }
+    (function d34KaLoop() { d34KaTimer.set(D34_KEEPALIVE_TICK_MS, () => { d34PwmKeepAlive(); d34KaLoop(); }); })();
+    // Best effort only: a page that is closing may not get the bytes out.
+    window.addEventListener('pagehide', () => { d34StopPwm(); });
     // Read the pair's state. Quiet by default (the level poller calls it 4×/s).
     async function d34Read() {
         const resp = await session.send(Wire.encodeGetDio34(), { timeoutMs: 2000, silent: true });
@@ -6974,6 +7088,7 @@ function studioMarkerCurrent(stored, current) {
         if (opts.rigIo !== undefined) d34.rigIo = opts.rigIo;
         else if (Studio.fetchRigIoParsed) { try { d34.rigIo = await Studio.fetchRigIoParsed(); } catch (_) { d34.rigIo = null; } }
         d34.avail = D34.availability({ firmwareVersion: Studio.firmwareVersion, status: d34.status, rigIo: d34.rigIo });
+        await d34PwmRead(); // null on firmware without PWM
         d34Render();
         const st = d34.status;
         if (opts.log && st) clog('  Digital IO 3/4: ' + st.mode + (st.mode === 'inputs' ? ' · edges ' + st.edge3 + ' / ' + st.edge4 : '') + ' · IO 3 ' + (st.level3 ? 'HIGH' : 'LOW') + ' · IO 4 ' + (st.level4 ? 'HIGH' : 'LOW') + ' · overflows ' + st.overflowEpisodes + (st.recording ? '' : ' · edges NOT recorded (controller events off)'), 'info');
@@ -7062,7 +7177,15 @@ function studioMarkerCurrent(stored, current) {
     const d34Poller = AI && D34 ? AI.createPoller({
         read: d34Read,
         canPoll: d34CanPoll,
-        onSample: (st) => { d34.status = st; d34Render(); },
+        onSample: (st) => {
+            d34.status = st;
+            d34Render();
+            // The feature list can arrive after the first read of the pair: read PWM once it is known.
+            if (!d34.pwm && !d34.pwmAsking && st.mode === 'outputs' && d34PwmHas()) {
+                d34.pwmAsking = true;
+                d34PwmRead().then(() => { d34.pwmAsking = false; d34Render(); });
+            }
+        },
         onState: (state, reason) => { if (state === 'error') clog('digital io 3/4: ' + reason, 'err'); }
     }) : null;
     if (d34Poller) d34Poller.start(250);
@@ -7108,6 +7231,7 @@ function studioMarkerCurrent(stored, current) {
             d34.queued = null;
             d34.fwFresh = false;
             d34.pendingRig = null;
+            d34.pwm = null;
             d34.log.reset();
             d34Refresh();
         },
@@ -7128,6 +7252,8 @@ function studioMarkerCurrent(stored, current) {
         },
         refresh: d34Refresh,
         render: d34Render,
+        stopPwm: d34StopPwm,
+        get pwm() { return d34.pwm; },
         applyRig: d34ApplyRig,
         logConfig: d34LogConfig,
         // Telemetry drain → the recent-edges readout (called for every drained block).
@@ -8543,6 +8669,10 @@ function studioMarkerCurrent(stored, current) {
         cd34o3high: () => d34Drive(3, 1),
         cd34o4low: () => d34Drive(4, 0),
         cd34o4high: () => d34Drive(4, 1),
+        cd34pwm3: () => d34PwmDuty(3),
+        cd34pwm4: () => d34PwmDuty(4),
+        cd34pwmhz: () => d34PwmHz(),
+        cd34pwmoff: () => d34PwmOff(),
         // io_ext reads (0xA4 / 0xAD) — guarded: pre-io_ext firmware treats
         // unknown opcodes as errors AND raises a CE glyph on the arena.
         caiget: async () => {
@@ -20258,6 +20388,13 @@ initFromUrl();
     '#fmPollMs': 'How often the Studio collects the controller’s event records while a log is being written. Shorter means events (such as Digital IO edges) show up sooner; the recorded times are the controller’s own and do not change.',
     '#cDio34In': 'Use Digital IO 3 and 4 as inputs. The two connectors always switch together.',
     '#cDio34Out': 'Use Digital IO 3 and 4 as outputs. The two connectors always switch together; unplug anything that drives them first.',
+    '#cDio34Duty3': 'How much of the time Digital IO 3 is HIGH, in percent. Press Set PWM to apply it.',
+    '#cDio34Duty4': 'How much of the time Digital IO 4 is HIGH, in percent. Press Set PWM to apply it.',
+    '[data-cmd="cd34pwm3"]': 'Switch Digital IO 3 on and off at this duty. It keeps going until you change it, even if the Studio is closed.',
+    '[data-cmd="cd34pwm4"]': 'Switch Digital IO 4 on and off at this duty. It keeps going until you change it, even if the Studio is closed.',
+    '#cDio34Hz': 'How many times a second the two outputs switch. Both connectors share this frequency.',
+    '[data-cmd="cd34pwmhz"]': 'Apply the frequency to Digital IO 3 and 4.',
+    '[data-cmd="cd34pwmoff"]': 'Set Digital IO 3 and 4 to LOW.',
     '#cDio34Edge3': 'Log every rising edge, falling edge, or both on Digital IO 3, each with the controller’s timestamp.',
     '#cDio34Edge4': 'Log every rising edge, falling edge, or both on Digital IO 4, each with the controller’s timestamp.',
     '#cLoad': 'How busy the controller is: an estimate of the share of each second its main loop spends working instead of idling, with the highest value since it started. The bar shows where the time goes (receiving, commands, display, background, replies). Waiting for the panels or for the SD card counts as busy. It is not a frame-timing check: use the stimulus quality result for that. Shown only with controller firmware that reports it.',

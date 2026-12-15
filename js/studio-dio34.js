@@ -288,6 +288,123 @@
         };
     }
 
+    // ── PWM on Digital IO 3/4 (outputs only) ────────────────────────────────────
+    const PWM = { DUTY_MAX: 1000, PERIOD_MIN_US: 100, PERIOD_MAX_US: 1000000 };
+
+    /** The ONE feature gate for 0x93 / 0x92: the 0xC2 feature `dio34_pwm`. */
+    function pwmSupported(features) {
+        return Array.isArray(features) && features.includes('dio34_pwm');
+    }
+
+    /** Percent (0..100, one decimal) → thousandths, or null when it is not a number in range. */
+    function pctToDuty(pct) {
+        const v = typeof pct === 'string' ? Number(pct.trim()) : pct;
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 100) return null;
+        return Math.round(v * 10);
+    }
+    const dutyToPct = (duty) => duty / 10;
+
+    /** Hz → whole microseconds, or null when the period is outside 100..1,000,000 us (10 kHz..1 Hz). */
+    function hzToPeriodUs(hz) {
+        const v = typeof hz === 'string' ? Number(hz.trim()) : hz;
+        if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return null;
+        const us = Math.round(1e6 / v);
+        return us < PWM.PERIOD_MIN_US || us > PWM.PERIOD_MAX_US ? null : us;
+    }
+    /** 1000 → "1 kHz", 20000 → "50 Hz", 1000000 → "1 Hz" */
+    function formatHz(periodUs) {
+        const hz = 1e6 / periodUs;
+        const r = (x) => String(Number(x.toPrecision(3)));
+        return hz >= 1000 ? r(hz / 1000) + ' kHz' : r(hz) + ' Hz';
+    }
+
+    /** What one port does: "LOW", "HIGH" or "PWM 25.0 % at 1 kHz". st = Wire.decodeDio34Pwm(). */
+    function pwmPortText(st, port) {
+        if (!st) return '';
+        const duty = port === 3 ? st.duty3 : st.duty4;
+        if (duty <= 0) return 'LOW';
+        if (duty >= PWM.DUTY_MAX) return 'HIGH';
+        return 'PWM ' + dutyToPct(duty).toFixed(1) + ' % at ' + formatHz(st.periodUs);
+    }
+    /** True while the port switches (a duty strictly between 0 and 100 %). */
+    function pwmActive(st, port) {
+        if (!st) return false;
+        const duty = port === 3 ? st.duty3 : st.duty4;
+        return duty > 0 && duty < PWM.DUTY_MAX;
+    }
+
+    /**
+     * A caution for a duty at a period, or ''. One step is 1 us, and the edges are written
+     * in a timer interrupt, so an on- or off-time of 1 to 2 us is not accurate.
+     */
+    function pwmCaution(duty, periodUs) {
+        if (!(duty > 0 && duty < PWM.DUTY_MAX) || !(periodUs > 0)) return '';
+        const onUs = (duty * periodUs) / PWM.DUTY_MAX;
+        const offUs = periodUs - onUs;
+        if (Math.min(onUs, offUs) < 3)
+            return (
+                'The ' +
+                (onUs < offUs ? 'on' : 'off') +
+                ' time is under 3 µs at this frequency, so this duty is not accurate.'
+            );
+        if (periodUs < PWM.DUTY_MAX)
+            return (
+                'At ' +
+                formatHz(periodUs) +
+                ' one step is ' +
+                Number((100 / periodUs).toPrecision(2)) +
+                ' % of the period.'
+            );
+        return '';
+    }
+
+    /**
+     * True while the Studio must keep a command going: the controller drops a duty set
+     * with 0x92 when it gets no command for `timeoutS`. A HIGH can come from 0x92 too, so
+     * every duty above 0 counts.
+     */
+    function pwmNeedsKeepAlive(st) {
+        return !!(st && st.timeoutS > 0 && (st.duty3 > 0 || st.duty4 > 0));
+    }
+
+    /** How often the keep-alive reads: a third of the controller's timeout, 0.5 to 5 s. */
+    function pwmKeepAliveMs(st) {
+        const s = st && st.timeoutS > 0 ? st.timeoutS : 15;
+        return Math.max(500, Math.min(5000, Math.floor((s * 1000) / 3)));
+    }
+
+    /** The line shown after the controller dropped a duty, or ''. */
+    function pwmTimeoutText(st) {
+        if (!st || !st.timedOut) return '';
+        return (
+            'The controller set the PWM outputs to 0 %: it got no command for ' +
+            (st.timeoutS > 0 ? st.timeoutS + ' s' : 'its timeout') +
+            '. Set the duty again to restart.'
+        );
+    }
+
+    /** What happens to an output when the Studio goes away (the line under the controls). */
+    function pwmHoldText(st) {
+        if (st && st.timeoutS > 0)
+            return (
+                'The controller sets a PWM duty to 0 % when it gets no command for ' +
+                st.timeoutS +
+                ' s (Studio closed, cable pulled). Disconnect sets a switching output to 0 % at once. ' +
+                'A level set with LOW or HIGH stays.'
+            );
+        return (
+            (st && st.timeoutS === 0 ? 'The controller timeout is off. ' : '') +
+            'A PWM output keeps running when the Studio closes or the cable is pulled. ' +
+            'Disconnect sets a switching output to 0 % first; before you close the page or ' +
+            'pull the cable, set it to 0 % yourself.'
+        );
+    }
+
+    /** The ports the Studio sets to 0 % when it lets go of the controller: those that switch. */
+    function pwmPortsToStop(st) {
+        return [3, 4].filter((port) => pwmActive(st, port));
+    }
+
     const StudioDio34 = {
         EDGE_CHOICES,
         availability,
@@ -297,7 +414,21 @@
         fmtInterval,
         formatEdge,
         formatStats,
-        configEvent
+        configEvent,
+        PWM,
+        pwmSupported,
+        pctToDuty,
+        dutyToPct,
+        hzToPeriodUs,
+        formatHz,
+        pwmPortText,
+        pwmActive,
+        pwmCaution,
+        pwmPortsToStop,
+        pwmNeedsKeepAlive,
+        pwmKeepAliveMs,
+        pwmTimeoutText,
+        pwmHoldText
     };
 
     if (typeof module !== 'undefined' && module.exports) module.exports = StudioDio34;

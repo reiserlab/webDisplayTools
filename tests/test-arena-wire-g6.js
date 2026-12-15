@@ -1063,7 +1063,7 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span,panel_tail'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span,panel_tail,dio34_pwm'
     );
 
     checkBytes('panel-inventory-scan presence', Wire.encodePanelInventoryScan(0), '02 d0 00');
@@ -1913,6 +1913,94 @@ console.log('\n=== panel diagnostics query (GET_PANEL_DIAG 0xD6) ===');
         ])
     );
     check('0xC2 feature bits 3 and 8', info.features.join(','), 'panel_reply_check,panel_tail');
+}
+
+// ── PWM on Digital IO 3/4 (0x93 / 0x92) ──
+{
+    const eq = (name, got, expected) =>
+        checkBool(name, JSON.stringify(got) === JSON.stringify(expected), JSON.stringify(got));
+    const throws = (fn) => {
+        try {
+            fn();
+            return false;
+        } catch (_) {
+            return true;
+        }
+    };
+    eq('get', Array.from(Wire.encodeGetDio34Pwm()), [1, 0x93]);
+    eq('duty of port 3', Array.from(Wire.encodeSetDio34PwmDuty(3, 250)), [4, 0x92, 3, 250, 0]);
+    eq(
+        'duty 100 % of port 4',
+        Array.from(Wire.encodeSetDio34PwmDuty(4, 1000)),
+        [4, 0x92, 4, 0xe8, 3]
+    );
+    eq(
+        'period of both',
+        Array.from(Wire.encodeSetDio34PwmPeriod(20000)),
+        [5, 0x92, 0x20, 0x4e, 0, 0]
+    );
+    eq(
+        'duty and period in one step',
+        Array.from(Wire.encodeSetDio34Pwm(3, 500, 1000000)),
+        [8, 0x92, 3, 0xf4, 1, 0x40, 0x42, 0x0f, 0]
+    );
+    eq(
+        'out-of-range values are refused before they are sent',
+        [
+            throws(() => Wire.encodeSetDio34PwmDuty(2, 10)),
+            throws(() => Wire.encodeSetDio34PwmDuty(3, 1001)),
+            throws(() => Wire.encodeSetDio34PwmDuty(3, 2.5)),
+            throws(() => Wire.encodeSetDio34PwmPeriod(99)),
+            throws(() => Wire.encodeSetDio34PwmPeriod(1000001)),
+            throws(() => Wire.encodeSetDio34Pwm(4, 500, 50))
+        ],
+        [true, true, true, true, true, true]
+    );
+    const rep = (status, p) => Uint8Array.from([p.length + 2, status, 0x93].concat(p));
+    const st = [1, 0x07, 250, 0, 0xe8, 3, 0xe8, 3, 0, 0, 0x10, 0x27, 0, 0];
+    eq('state', Wire.decodeDio34Pwm(rep(0, st)), {
+        ver: 1,
+        present: true,
+        outputs: true,
+        running: true,
+        duty3: 250,
+        duty4: 1000,
+        periodUs: 1000,
+        periods: 10000,
+        timedOut: false,
+        timeoutS: null,
+        timeouts: null
+    });
+    const st16 = [1, 0x0b].concat(st.slice(2, 14), [30, 2]);
+    eq(
+        'host timeout fields of the 16-byte reply',
+        (({ timedOut, timeoutS, timeouts, running }) => [timedOut, timeoutS, timeouts, running])(
+            Wire.decodeDio34Pwm(rep(0, st16))
+        ),
+        [true, 30, 2, false]
+    );
+    eq('host timeout request', Array.from(Wire.encodeSetDio34PwmTimeout(30)), [2, 0x92, 30]);
+    eq(
+        'a bad host timeout is refused before it is sent',
+        [
+            throws(() => Wire.encodeSetDio34PwmTimeout(256)),
+            throws(() => Wire.encodeSetDio34PwmTimeout(-1))
+        ],
+        [true, true]
+    );
+    eq(
+        'a board without the ports',
+        Wire.decodeDio34Pwm(rep(0, [1, 0].concat(st.slice(2)))).present,
+        false
+    );
+    eq('refused → null', Wire.decodeDio34Pwm(rep(1, st)), null);
+    eq('short → null', Wire.decodeDio34Pwm(rep(0, st.slice(0, 13))), null);
+    eq('unknown version → null', Wire.decodeDio34Pwm(rep(0, [2].concat(st.slice(1)))), null);
+    eq(
+        'limits',
+        [Wire.DIO34_PWM_DUTY_MAX, Wire.DIO34_PWM_PERIOD_MIN_US, Wire.DIO34_PWM_PERIOD_MAX_US],
+        [1000, 100, 1000000]
+    );
 }
 
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
