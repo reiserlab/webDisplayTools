@@ -55,6 +55,27 @@ io:
     role: programmable # off | programmable (0xA0) | frame_number (bench-pending)
     default: 5.0 # volts at connect — this hardware idles at 5 V
 
+# Devices cabled to the controller's connectors (js/studio-devices.js). This rig file has no
+# devices: section, so the Studio drives the stimulus LED with its built-in BuckPuck curve.
+# To describe the LED here instead, uncomment and edit (Console → LED → Calibrate… writes
+# this entry, with a measured curve when a Qwiic light sensor is used):
+#
+# devices:
+#   - name: stim_led
+#     kind: led
+#     connectors: [analog_out] # a list: later devices use several connectors
+#     driver: 'BuckPuck 3021'
+#     wavelength_nm: 617
+#     off_mv: 5000 # Analog Out level for 0 %
+#     full_mv: 1650 # Analog Out level for 100 %
+#     # curve: # measured: [percent of maximum, mV]; without it: a straight line (entered, not measured)
+#     #   - [1, 4075]
+#     #   - [50, 2954]
+#     #   - [100, 1650]
+#
+# A devices: section WITHOUT an LED entry means "this rig has no stimulus LED": the Studio
+# then hides the LED tool and the TURN OFF LED button.
+
 # Sticky controller default, asserted at connect and before every run (docs/development/controller-settings-strategy.md).
 # A protocol may override it with its own controller: block; a 2P (line-sync) protocol refuses to run here.
 defaults:

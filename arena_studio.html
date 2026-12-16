@@ -483,6 +483,7 @@
   .rpl-proto.ok{color:var(--accent)}
   .rpl-proto.warn{color:var(--warn)}
   .rpl-seqnote{font-size:11px;margin:0 0 6px}
+  body.rig-no-led [data-panel="led"],body.rig-no-led #btnLedOff{display:none!important} /* the rig file declares devices: without an LED */
   body.replay-active .launch-card,body.replay-active #runVarsCard{display:none}
   body.replay-active .meta-panel{opacity:.4}
   body.replay-active .seqrow .play{display:none}
@@ -3496,14 +3497,41 @@
           </div>
         </section>
         <section class="panel open" data-panel="led">
-          <div class="panel-h"><span class="panel-title" title="Stimulus LED via the BuckPuck driver on the 'Analog Out (0-5V)' BNC (0xA0). Power % maps to control voltage (mV); OFF = 5000 mV dark.">LED</span><span class="spacer"></span><span class="panel-x" data-close="led" role="button" title="Collapse to the rail">✕</span></div>
+          <div class="panel-h"><span class="panel-title" title="Stimulus LED on the 'Analog Out (0-5V)' BNC (0xA0). Power % maps to the level in mV through the rig's LED curve (rig file devices: section), or the built-in BuckPuck curve when the rig file has none.">LED</span><span class="spacer"></span><span class="panel-x" data-close="led" role="button" title="Collapse to the rail">✕</span></div>
           <div class="panel-b">
           <div class="crow" style="margin-bottom:0"><span class="lbl" title="LED power — % of max brightness (0 = off)">power</span>
             <input id="cLedPct" type="range" min="0" max="100" step="0.1" value="50" style="width:110px" title="LED power (% of max brightness; 0 = off)">
             <input id="cLedNum" type="number" min="0" max="100" step="0.1" value="50" style="width:58px" title="LED power % — type a value 0.0–100.0 (0.1 steps); clamped"><span class="dim">%</span>
             <span class="dim" id="cLedVal" style="min-width:56px">3000 mV</span>
-            <button class="pill" data-cmd="cledset" title="Set LED power — SET_AO_VOLTAGE 0xA0 to the BuckPuck level for this %">Set</button>
-            <button class="pill led-off" data-cmd="cledoff" title="Turn the LED off — Analog Out 5000 mV (BuckPuck dark)">OFF</button></div>
+            <button class="pill" data-cmd="cledset" title="Set LED power — SET_AO_VOLTAGE 0xA0 to the level for this % on this rig's LED curve">Set</button>
+            <button class="pill led-off" data-cmd="cledoff" title="Turn the LED off — Analog Out at this rig's off level (5000 mV for a BuckPuck)">OFF</button></div>
+          <div class="crow dim" id="cLedDev" style="margin:6px 0 0;font-size:10.5px" title="Which LED curve this rig uses: the LED in the rig file's devices: section, or the built-in BuckPuck curve"></div>
+          <div class="crow" style="margin:6px 0 0"><label class="dim" title="Show the controls that measure this LED's curve with the Qwiic light sensor, or write its entry for the rig file"><input type="checkbox" id="cLedCalShow" title="Show or hide the LED calibration controls"> Calibrate…</label></div>
+          <div id="cLedCalBox" hidden>
+          <div class="crow" style="margin:6px 0 0"><span class="lbl" title="The LED's name in the rig file (letters, digits, _ and -)">name</span>
+            <input id="cLedCalName" type="text" value="stim_led" style="width:90px" title="Device name for the rig file: letters, digits, _ and -">
+            <span class="lbl" title="The LED driver, free text (for example BuckPuck 3021)">driver</span>
+            <input id="cLedCalDriver" type="text" style="width:120px" title="LED driver, free text (optional)">
+            <span class="lbl" title="The LED's peak wavelength in nm (optional)">nm</span>
+            <input id="cLedCalNm" type="number" min="200" max="1100" step="1" style="width:62px" title="Peak wavelength: 200 to 1100 nm (optional)"></div>
+          <div class="crow" style="margin:6px 0 0"><span class="lbl" title="The Analog Out level at which the LED is dark (0 %)">off</span>
+            <input id="cLedCalOff" type="number" min="0" max="5000" step="1" value="5000" style="width:66px" title="Analog Out level for 0 %: 0 to 5000 mV"><span class="dim">mV</span>
+            <span class="lbl" title="The Analog Out level at which the LED is at its maximum (100 %)">full</span>
+            <input id="cLedCalFull" type="number" min="0" max="5000" step="1" value="1650" style="width:66px" title="Analog Out level for 100 %: 0 to 5000 mV"><span class="dim">mV</span>
+            <button class="pill" data-cmd="cledcalstart" id="cLedCalStart" title="Measure the curve with the Qwiic light sensor (TSL2591): stops the display, steps Analog Out from the off level to the full level, then checks the result. The LED goes to full brightness. Not during a run.">Measure</button>
+            <button class="pill" data-cmd="cledcalcancel" id="cLedCalCancel" disabled title="Stop the measurement and turn the LED off">Cancel</button></div>
+          <div class="crow" style="margin:6px 0 0"><span class="lbl" title="Optional: the intensity at 100 % measured with another instrument. Stored in the calibration record only.">at 100 %</span>
+            <input id="cLedCalAbs" type="number" min="0" step="any" style="width:70px" title="Intensity at 100 % from another instrument (optional; any positive number)">
+            <input id="cLedCalAbsUnit" type="text" placeholder="unit" style="width:70px" title="Unit of that intensity, for example mW/mm² (optional)">
+            <span class="lbl" title="Optional: if the light sensor itself was calibrated, the factor from its counts (above dark) to a physical unit. Stored in the calibration record only.">sensor scale</span>
+            <input id="cLedCalScale" type="number" min="0" step="any" style="width:70px" title="Multiply sensor counts above dark by this to get the unit (optional)">
+            <input id="cLedCalScaleUnit" type="text" placeholder="unit / count" style="width:84px" title="Unit of the sensor scale, for example µW/cm² per count (optional)"></div>
+          <div class="crow dim" id="cLedCalMsg" style="margin:6px 0 0;font-size:10.5px" title="Progress and result of the LED measurement">No light sensor? Type the off and full levels and copy the rig YAML: the Studio then draws a straight line between them (entered, not measured).</div>
+          <div class="crow" style="margin:6px 0 0">
+            <button class="pill" data-cmd="cledcalyaml" title="Copy this LED's devices: entry for the rig file. With a measurement it holds the measured curve; without one, only the off and full levels.">Copy as rig YAML</button>
+            <button class="pill" data-cmd="cledcalcopy" id="cLedCalCopy" disabled title="Copy the calibration record (raw sensor counts per step) to the clipboard">Copy record</button>
+            <button class="pill" data-cmd="cledcalsave" id="cLedCalSave" disabled title="Commit the calibration record as a dated file to this rig's folder in the data repo (rigs/&lt;rig id&gt;/calibration/)">Save record to repo</button></div>
+          </div>
           </div>
         </section>
 
@@ -3637,6 +3665,8 @@
 <script src="js/arena-wire-g6.js?v=20261214-panels"></script> <!-- ?v=: the Digital IO 3/4 and Panel rows controls need their encoders (and the Qwiic panel 0xB0/0xB1) -->
 <script src="js/controller-settings.js"></script>
 <script src="js/studio-analog-in.js"></script>
+<script src="js/studio-devices.js"></script> <!-- rig YAML devices: section + the LED percent → Analog Out level (pure) -->
+<script src="js/studio-led-cal.js"></script> <!-- LED calibration with the Qwiic light sensor: sweep, checks, curve, record (pure + injected I/O) -->
 <script src="js/studio-panel-inventory.js"></script>
 <script src="js/qwiic-drivers.js"></script>
 <script src="js/studio-qwiic.js"></script>
@@ -4795,7 +4825,9 @@ function studioMarkerCurrent(stored, current) {
         // change the role of a controller connector (the I/O tool's selectors are disabled too)
         'cioapply',
         // analog input calibration: writes to the controller's stored calibration
-        'caicalstart', 'caicalsample', 'caicalcommit', 'caicaldb', 'caicalclear'
+        'caicalstart', 'caicalsample', 'caicalcommit', 'caicaldb', 'caicalclear',
+        // LED calibration: drives the LED to full brightness
+        'cledcalstart'
     ]);
     // Exposed on Studio for the ConsoleView dispatcher (separate IIFE/script) —
     // referencing the bare const there threw a ReferenceError, which killed EVERY
@@ -5016,7 +5048,8 @@ function studioMarkerCurrent(stored, current) {
     // BuckPuck "off" level (5000 mV). Reachable any time (incl. mid-run).
     $('btnLedOff') && $('btnLedOff').addEventListener('click', async () => {
         if (!Studio.session || !Studio.session.connected) { showBanner('Connect first to turn off the LED.'); return; }
-        const mv = (window.ArenaRunnerG6 && window.ArenaRunnerG6.LED_OFF_MV) || 5000;
+        const R = window.ArenaRunnerG6;
+        const mv = R && R.ledOffMv ? R.ledOffMv() : (R && R.LED_OFF_MV) || 5000; // this rig's off level
         try { await Studio.session.send(Wire.encodeSetAoVoltage(mv)); rawLine('› LED OFF — SET_AO_VOLTAGE 0xA0 ' + mv + ' mV', 'info'); }
         catch (e) { rawLine('LED-off error: ' + e.message, 'err'); }
     });
@@ -5518,7 +5551,7 @@ function studioMarkerCurrent(stored, current) {
                     // emits LED_OFF_MV) correctly reads as off. Raw setAnalogOut 0 mV
                     // also reads off. Threshold comes from the runner (one source).
                     const mv = typeof s.value === 'number' ? s.value : 0;
-                    const on = mv > 0 && mv < LED_OFF_MV;
+                    const on = window.ArenaRunnerG6 && window.ArenaRunnerG6.ledIsOn ? window.ArenaRunnerG6.ledIsOn(mv) : mv > 0 && mv < LED_OFF_MV; // the rig's LED decides
                     // Label the box with the commanded power: ledDrive carries the %
                     // (s.ledPercent); a raw setAnalogOut falls back to the mV.
                     const label = typeof s.ledPercent === 'number' ? s.ledPercent + '%' : mv + ' mV';
@@ -8605,6 +8638,175 @@ function studioMarkerCurrent(stored, current) {
         aiCalRender();
     })();
 
+    // ---- LED calibration (Console → LED tool → Calibrate…) ----
+    // Measures the LED's percent → Analog Out curve with the Qwiic light sensor
+    // (js/studio-led-cal.js) for the rig file's devices: entry. The Studio does not edit
+    // the rig file: "Copy as rig YAML" gives the entry, and the dated record (raw counts)
+    // goes to rigs/<rig-id>/calibration/. Advanced only, never during a run; the display
+    // is stopped first and the LED always goes back to its off level.
+    const LC = window.StudioLedCal;
+    const SDV = window.StudioDevices;
+    const lc = { busy: false, cancel: false, result: null };
+    function ledCalMsg(t, warn) {
+        const el = $('cLedCalMsg');
+        if (!el) return;
+        el.textContent = t || '';
+        el.classList.toggle('warn', !!warn);
+    }
+    function ledCalInputs() {
+        const int = (id) => { const v = Number($(id).value); return Number.isInteger(v) ? v : NaN; };
+        const pos = (id) => { const v = Number($(id).value); return $(id).value.trim() !== '' && v > 0 ? v : null; };
+        return {
+            name: $('cLedCalName').value.trim() || 'stim_led',
+            driver: $('cLedCalDriver').value.trim() || null,
+            wavelengthNm: pos('cLedCalNm'),
+            offMv: int('cLedCalOff'),
+            fullMv: int('cLedCalFull'),
+            absoluteAtFull: pos('cLedCalAbs') ? { value: pos('cLedCalAbs'), unit: $('cLedCalAbsUnit').value.trim() || null } : null,
+            sensorScale: pos('cLedCalScale') ? { value: pos('cLedCalScale'), unit: $('cLedCalScaleUnit').value.trim() || null, wavelength_nm: pos('cLedCalNm') } : null
+        };
+    }
+    function ledCalRender() {
+        if ($('cLedCalStart')) $('cLedCalStart').disabled = lc.busy;
+        if ($('cLedCalCancel')) $('cLedCalCancel').disabled = !lc.busy;
+        const has = !!(lc.result && lc.result.curve);
+        if ($('cLedCalCopy')) $('cLedCalCopy').disabled = !has || lc.busy;
+        if ($('cLedCalSave')) $('cLedCalSave').disabled = !has || lc.busy;
+    }
+    // The rig's LED fills the form (called when the session rig's devices: are known).
+    Studio.onRigDevices = function (parsed) {
+        if ($('cLedDev') && SDV) $('cLedDev').textContent = SDV.ledSummary(parsed);
+        const led = parsed && parsed.led;
+        if (led && !lc.busy && $('cLedCalName')) {
+            $('cLedCalName').value = led.name;
+            $('cLedCalDriver').value = led.driver || '';
+            $('cLedCalNm').value = led.wavelengthNm || '';
+            $('cLedCalOff').value = led.offMv;
+            $('cLedCalFull').value = led.fullMv;
+        }
+        if (Studio.applyLed && $('cLedPct')) Studio.applyLed($('cLedPct').value); // the mV readout follows the curve
+    };
+    function ledCalSensor() {
+        return qw.discovery && qw.discovery.devices.find((d) => d.kind === 'tsl2591' && !d.shadow);
+    }
+    async function ledCalStart() {
+        if (lc.busy) return;
+        if (!LC || !SDV) { ledCalMsg('The LED calibration module did not load (hard refresh).', true); return; }
+        const inp = ledCalInputs();
+        if (!/^[A-Za-z0-9_-]+$/.test(inp.name)) { ledCalMsg('The name may hold letters, digits, _ and - only.', true); return; }
+        try { LC.planLevels(inp.offMv, inp.fullMv); } catch (e) { ledCalMsg(e.message, true); return; }
+        const g = qwGate('read');
+        if (!g.ok) { ledCalMsg('Cannot measure: ' + g.reason + '.', true); return; }
+        if (ioBusy('LED calibration')) return;
+        const item = ledCalSensor();
+        if (!item) { ledCalMsg('No TSL2591 light sensor found. Plug it into the Qwiic jack, press Scan in the Qwiic tool, then Measure again.', true); return; }
+        if (!confirm('The display stops and the LED goes to FULL brightness for the measurement.\n\nPoint the light sensor at the LED and shield it from room light. Continue?')) return;
+        const K = QD.KINDS[item.kind];
+        lc.busy = true; lc.cancel = false; lc.result = null;
+        ledCalRender();
+        qwStopLive('LED calibration');
+        Studio.ioTool.markStale('ao');
+        const setAo = async (mv) => {
+            const d = Wire.decodeResponse(await session.send(Wire.encodeSetAoVoltage(mv), { timeoutMs: 2000, silent: true }));
+            if (!d || !d.ok) throw new Error('the controller refused Analog Out ' + mv + ' mV');
+        };
+        const io = {
+            setAo: setAo,
+            configure: (cfg) => QD.withDevice(qwBus(), item.dev, () => K.setup(item.driver, cfg, { armBump: false })),
+            read: () => K.read(qwBus(), item.dev, item.driver),
+            sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+            cancelled: () => lc.cancel || !session.connected || session.running || !!Studio._activePostmortem,
+            onProgress: (p) => ledCalMsg(p.phase === 'gain' ? 'Choosing the sensor gain (' + p.gain + ')…' : p.phase === 'dark' ? 'Dark reading…' : (p.phase === 'verify' ? 'Checking ' : 'Measuring ') + p.i + ' of ' + p.n + ' (' + p.mv + ' mV)…')
+        };
+        clog('led cal: measuring ' + inp.name + ' from ' + inp.offMv + ' mV (off) to ' + inp.fullMv + ' mV (full) with the TSL2591 at ' + qwHex(item.dev.addr), 'info');
+        try {
+            await quiesceDisplay();
+            const sw = await LC.sweep(io, { offMv: inp.offMv, fullMv: inp.fullMv });
+            const an = LC.analyze(sw);
+            if (!an.ok) {
+                ledCalMsg('Not usable: ' + an.problems.join(' '), true);
+                an.problems.forEach((t) => clog('led cal: ' + t, 'err'));
+                return;
+            }
+            const curve = LC.buildCurve(an);
+            const spec = { offMv: inp.offMv, fullMv: inp.fullMv, curve: curve };
+            const ver = await LC.verify(io, sw, an, (p) => SDV.ledPercentToMv(spec, p));
+            lc.result = { inputs: inp, sweep: sw, analysis: an, curve: curve, verify: ver, date: new Date(), day: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10), // local day for the rig file
+                sensor: { address: qwHex(item.dev.addr), location: item.key } };
+            ledCalMsg((ver.pass ? '✓ Measured and checked' : '✗ Measured, but the check is outside ±' + ver.limit + ' %') + ' (gain ' + sw.gain + ', ' + Math.round(an.maxSignal) + ' counts at full, channel ' + an.channel + '). ' + LC.verifyText(ver) + '. Copy the rig YAML into the rig file to use this curve.', !ver.pass);
+            clog('led cal: ' + (ver.pass ? '✓' : '✗') + ' ' + inp.name + ' · ' + LC.verifyText(ver), ver.pass ? 'info' : 'warn');
+            const bridge = Studio.session && Studio.session.bridge;
+            if (bridge && bridge.log) bridge.log({ event: 'led_calibration', name: inp.name, off_mv: inp.offMv, full_mv: inp.fullMv, gain: sw.gain, max_signal: an.maxSignal, curve: curve, verify_pass: ver.pass });
+        } catch (e) {
+            const why = e && e.code === 'CANCELLED' ? (lc.cancel ? 'Cancelled.' : 'Stopped: the link dropped or a run started.') : (e && e.message) || String(e);
+            ledCalMsg(why + ' The LED is off.', true);
+            clog('led cal: ' + why, e && e.code === 'CANCELLED' ? 'warn' : 'err');
+        } finally {
+            lc.busy = false;
+            delete qw.configured[item.key]; // the Qwiic tool sets its own gain again
+            Studio.ioTool.markStale('ao');
+            ledCalRender();
+        }
+    }
+    function ledCalYamlText() {
+        const inp = ledCalInputs();
+        const r = lc.result;
+        const measured = !!(r && r.inputs.offMv === inp.offMv && r.inputs.fullMv === inp.fullMv);
+        return {
+            measured: measured,
+            text: LC.rigYaml({ name: inp.name, driver: inp.driver, wavelengthNm: inp.wavelengthNm, offMv: inp.offMv, fullMv: inp.fullMv, curve: measured ? r.curve : null, date: measured ? r.day : null })
+        };
+    }
+    async function ledCalYaml() {
+        if (!LC) return;
+        const inp = ledCalInputs();
+        try { LC.planLevels(inp.offMv, inp.fullMv); } catch (e) { ledCalMsg(e.message, true); return; }
+        const y = ledCalYamlText();
+        await navigator.clipboard.writeText(y.text);
+        ledCalMsg('Rig YAML copied (' + (y.measured ? 'measured curve' : 'entered levels, not measured') + '). Paste it into the rig file; it replaces an existing devices: LED entry.');
+        clog('led cal: rig YAML copied (' + (y.measured ? 'measured curve' : 'entered levels') + ')', 'info');
+    }
+    function ledCalFile() {
+        const r = lc.result;
+        const inp = ledCalInputs(); // the optional absolute value and sensor scale may be typed after the sweep
+        return {
+            path: LC.recordPath(Studio.rigId, r.inputs.name, r.date),
+            text: LC.recordContent({
+                rigId: Studio.rigId, mac: Studio.controllerId, firmware: Studio.firmware, toolVersion: Studio.TOOL_VERSION, date: r.date,
+                led: r.inputs, sensor: r.sensor, sweep: r.sweep, analysis: r.analysis, curve: r.curve, verify: r.verify,
+                sensorScale: inp.sensorScale, absoluteAtFull: inp.absoluteAtFull
+            })
+        };
+    }
+    async function ledCalCopy() {
+        if (!lc.result) return;
+        await navigator.clipboard.writeText(ledCalFile().text);
+        clog('led cal: record copied to the clipboard', 'info');
+    }
+    async function ledCalSave() {
+        if (!lc.result) return;
+        const GH = window.StudioGitHub;
+        const token = Studio.ghToken();
+        const cs = Studio.courseSettings();
+        if (!token) { Studio.showBanner('Sign in to GitHub first (⚙ Settings).'); return; }
+        if (!cs.repo) { Studio.showBanner('Set the data repo (owner/name) in ⚙ Settings first.'); return; }
+        if (!cs.benchId) { Studio.showBanner('Set the rig id in ⚙ Settings first: the calibration is saved in that rig’s folder.'); return; }
+        const f = ledCalFile();
+        if (!f.path) { Studio.showBanner('Could not build the file name from rig id “' + cs.benchId + '”.'); return; }
+        clog('led cal: committing ' + f.path + ' to ' + cs.repo.full + '…', 'info');
+        const res = await GH.directCommit(fetch, {
+            owner: cs.repo.owner, repo: cs.repo.name, token: token, path: f.path,
+            message: 'LED calibration: ' + cs.benchId + ' ' + lc.result.inputs.name + ' via Arena Studio',
+            contentText: f.text
+        });
+        if (!res.ok) throw new Error('save failed: ' + (res.error || 'HTTP ' + res.status) + (res.status === 401 ? ' — token invalid' : ''));
+        clog('led cal: ✓ saved ' + f.path + ' → ' + cs.repo.full, 'info');
+        Studio.showBanner('✓ LED calibration saved to ' + cs.repo.full + ' — ' + f.path);
+    }
+    const ledCalRun = (fn) => () => Promise.resolve().then(fn).catch((e) => { clog('led cal: ' + (e && e.message ? e.message : e), 'err'); ledCalMsg('error: ' + (e && e.message ? e.message : e), true); });
+    if ($('cLedCalShow')) $('cLedCalShow').addEventListener('change', () => { $('cLedCalBox').hidden = !$('cLedCalShow').checked; });
+    if (Studio.rigDevices !== undefined && Studio.onRigDevices) Studio.onRigDevices(Studio.rigDevices || null);
+
     // ---- command dispatch ----
     // Drive Digital IO 1 or 2 to the level picked in its row of the I/O tool.
     // "Digital IO n" = the board's BNC silkscreen; channel == label number.
@@ -8870,7 +9072,8 @@ function studioMarkerCurrent(stored, current) {
             Studio.ioTool.markStale('ao'); // the I/O tool's Analog Out reading is no longer "now"
         },
         cledoff: () => {
-            const off = (window.ArenaRunnerG6 && window.ArenaRunnerG6.LED_OFF_MV) || 5000;
+            const R = window.ArenaRunnerG6;
+            const off = R && R.ledOffMv ? R.ledOffMv() : (R && R.LED_OFF_MV) || 5000; // this rig's off level
             if (Studio.applyLed) Studio.applyLed(0); // sync slider + number + readout
             send(Wire.encodeSetAoVoltage(off), 'LED OFF → SET_AO_VOLTAGE 0xA0 ' + off + ' mV');
             Studio.ioTool.markStale('ao');
@@ -8955,6 +9158,11 @@ function studioMarkerCurrent(stored, current) {
         caicheckcsv: aiCalRun(aiCalCheckCsv),
         caicalcopy: aiCalRun(aiCalCopy),
         caicalsave: aiCalRun(aiCalSave),
+        cledcalstart: () => guardDestructive(ledCalRun(ledCalStart)),
+        cledcalcancel: () => { lc.cancel = true; },
+        cledcalyaml: ledCalRun(ledCalYaml),
+        cledcalcopy: ledCalRun(ledCalCopy),
+        cledcalsave: ledCalRun(ledCalSave),
         caisweepcsv: async () => {
             if (!aiUser.lastSweep || !AI) return;
             const csv = AI.sweepCsv(aiUser.lastSweep.rows);
@@ -10728,6 +10936,7 @@ function setSessionRig(rigName, opts) {
         explicit: o.explicit ? true : !!(cur && cur.explicit)
     };
     invalidateRigIo();
+    if (Studio.refreshRigDevices) Studio.refreshRigDevices(); // the rig's LED curve (devices:) follows the session rig
     renderRigIoMenu();
     Studio._controllerGate = null; // rig changed → the sticky-state verdict must be recomputed
     if (Studio.qwiicRecheck) Studio.qwiicRecheck(); // re-compare the last Qwiic scan with the new rig's peripherals:
@@ -10845,6 +11054,7 @@ function fetchRigSections() {
             const SQ = window.StudioQwiic;
             return {
                 io: parseRigIo(data),
+                devices: window.StudioDevices ? window.StudioDevices.parseRigDevices(data) : null,
                 peripherals: SQ ? SQ.parseRigPeripherals(data) : { list: [], warnings: ['js/studio-qwiic.js not loaded'] }
             };
         } catch (_) {
@@ -10854,6 +11064,35 @@ function fetchRigSections() {
     rigIo = { name: name, promise: p };
     return p;
 }
+// Rig `devices:` (js/studio-devices.js): install the session rig's LED in the runner, so
+// ledDrive, the conditional-LED activator and the Console LED tool use ONE curve. A rig
+// file without the section (or one that cannot be read) keeps the built-in BuckPuck curve.
+Studio.rigDevices = null;
+Studio.refreshRigDevices = async function () {
+    const SD = window.StudioDevices;
+    const R = window.ArenaRunnerG6;
+    const name = Studio.currentRig && Studio.currentRig.name;
+    let parsed = null;
+    try {
+        const r = await fetchRigSections();
+        parsed = r ? r.devices : null;
+    } catch (_) {
+        parsed = null;
+    }
+    if (name !== (Studio.currentRig && Studio.currentRig.name)) return; // the rig changed meanwhile: its own call decides
+    Studio.rigDevices = parsed;
+    const mode = SD ? SD.ledMode(parsed) : 'builtin';
+    if (R && R.setLedDevice) {
+        const led = mode === 'rig' ? parsed.led : null;
+        R.setLedDevice(led ? { offMv: led.offMv, toMv: (p) => SD.ledPercentToMv(led, p), isOn: (mv) => SD.ledIsOn(led, mv) } : null);
+    }
+    document.body.classList.toggle('rig-no-led', mode === 'none');
+    if (Studio.onRigDevices) Studio.onRigDevices(parsed, mode); // classic ConsoleView: LED tool readout
+    if (parsed && parsed.warnings.length && Studio.clog && Studio._rigDevicesWarned !== name) {
+        Studio._rigDevicesWarned = name;
+        parsed.warnings.forEach((w) => Studio.clog('rig ' + w, 'warn'));
+    }
+};
 function fetchRigIo() {
     return fetchRigSections().then((r) => (r ? r.io : null));
 }
@@ -13708,6 +13947,7 @@ function startRunLog(isExperiment) {
             firmware: Studio.firmware,
             controllerId: Studio.controllerId,
             analogCal: window.StudioAnalogIn && Studio.analogCal ? window.StudioAnalogIn.calForRunMeta(Studio.analogCal) : null,
+            devices: window.StudioDevices ? window.StudioDevices.toRunMeta(Studio.rigDevices) : null, // what the rig declares + which LED curve this run used
             panels: window.StudioPanelInventory ? window.StudioPanelInventory.toRunMeta(Studio.panels, Studio.panelsStatus) : null
         },
         rig: doc.rig,
@@ -21353,6 +21593,13 @@ initFromUrl();
     '.rail-btn[data-panel="io"]': 'The controller’s analog and digital input/output connectors.',
     '.rail-btn[data-panel="ai"]': 'Watch the two analog inputs live, check the wiring by looping Analog Out back into an input, and calibrate the inputs.',
     '#cAiCalState': 'Whether each analog input has a calibration stored on the controller, and when it was made.',
+    '#cLedDev': 'Which LED this rig has. The rig file lists it under devices: with the Analog Out levels for off and full, and a measured curve if one was made. A rig file without that section uses the built-in BuckPuck curve.',
+    '#cLedCalShow': 'Measure how bright the LED is at each Analog Out level, so that a power in percent means percent of the maximum light. You need the Qwiic light sensor (TSL2591) pointed at the LED. Without a sensor, type the off and full levels and copy the rig YAML.',
+    '#cLedCalStart': 'Stops the display, steps the LED from off to full, reads the light sensor at each level, then checks a few powers again. The LED goes to full brightness. When it ends, copy the rig YAML into the rig file and save the record.',
+    '#cLedCalOff': 'The Analog Out level at which the LED is dark. A BuckPuck driver is dark at 5000 mV.',
+    '#cLedCalFull': 'The Analog Out level at which the LED is at its maximum. A BuckPuck driver is at full current at about 1650 mV.',
+    '#cLedCalAbs': 'Optional. If you measured the intensity at 100 % with a power meter, type it here. It is saved in the calibration record, so absolute intensity can be worked out later.',
+    '#cLedCalScale': 'Optional. If the light sensor itself was calibrated, the factor from its counts to a physical unit. It is saved in the calibration record only.',
     '#cAiCalMode': 'How to make the two calibration voltages. A bench supply with a meter is the most accurate. The Analog Out loopback needs only a BNC cable; add a meter reading if you have one.',
     '#cAiCalStart': 'Begin a calibration of the chosen input. You sample two voltages, then Commit stores them. Until Commit, the old calibration stays in force.',
     '#cAiCalSave': 'Keep a dated copy of the calibration in this rig’s folder in the data repo.',

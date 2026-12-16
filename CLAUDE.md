@@ -713,6 +713,21 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   read on every link-up (`Studio.refreshAnalogCal`, background lane) → `run_metadata.analog_cal`. "Save to
   repo" writes `rigs/<rig-id>/calibration/*.json`, the ONLY writable path under `rigs/`
   (`RIG_CALIBRATION_PATH` in js/studio-github.js).
+- **Rig `devices:` and the LED curve.** `js/studio-devices.js` parses the rig file's `devices:` list (tolerant,
+  like `parseRigIo`; each entry has a LIST of `connectors`; an unknown `kind` is kept with a warning and has no
+  behavior). Only `kind: led` acts today: `Studio.refreshRigDevices()` (on every session-rig change) installs it
+  with `ArenaRunnerG6.setLedDevice({offMv, toMv, isOn})`, and EVERY percent → mV goes through the runner's
+  `ledPercentToMv` (ledDrive, the conditional-LED activator, the Console LED tool), the off level through
+  `ledOffMv()`, "is it lit" through `ledIsOn(mv)`: never compare with `LED_OFF_MV` in new code (a driver need not
+  be inverted). Three cases: no `devices:` section = legacy rig, built-in BuckPuck curve, byte for byte the old
+  mV; a section without an LED = no LED (`body.rig-no-led` hides the LED tool and TURN OFF LED); an LED entry
+  = `off_mv` / `full_mv` plus an optional measured `curve` of `[percent, mV]` (without it: a straight line,
+  "entered, not measured"). The rig file holds only normalized points; sensor counts and absolute units live in
+  the record `rigs/<rig-id>/calibration/led_*.json`. Calibration: `js/studio-led-cal.js` (sweep with the Qwiic
+  TSL2591, dark subtraction, saturation / signal / monotonic checks, verification pass; hardware is injected,
+  so Node tests run it on a simulated LED). The Studio never edits the rig file ("Copy as rig YAML").
+  `run_metadata.devices.led.curve_source` = `measured | entered | builtin`. Replay still uses the 5000 mV
+  threshold for old logs.
 - **Analog-in wire layer (sampler and Mode 4 input: no UI yet).** Sampler config 0x90 set / 0x91 get (decided
   2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
   bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`, 7 `ai_cal_short_span` (8 is set aside for the

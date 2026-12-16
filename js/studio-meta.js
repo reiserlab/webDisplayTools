@@ -79,6 +79,10 @@
             // The analog-in calibration record read at link-up (StudioAnalogIn.calForRunMeta);
             // null when the firmware has none or it was not read.
             analog_cal: session.analogCal || null,
+            // The rig file's `devices:` and the LED curve this run used (StudioDevices.toRunMeta):
+            // led.curve_source = 'measured' | 'entered' (levels typed, not measured) | 'builtin'
+            // (rig file without the section: the built-in BuckPuck curve). null = module missing.
+            devices: session.devices || null,
             // Which panels answered at RUN START and the firmware fingerprint each
             // runs (GET_PANEL_INVENTORY 0xD1, fw #59), StudioPanelInventory.toRunMeta():
             // {schema: 1, status: 'ok'|'pending'|'failed'|'unsupported'|'disconnected',

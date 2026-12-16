@@ -234,8 +234,40 @@ var ArenaRunnerG6 = (function () {
     // Documented in configs/calibration/buckpuck_g6.json; see issue #156 for driving
     // this from the rig config. ledDrive (protocol intensity) shares this function.
     const LED_ON_FLOOR_PCT = 5;
+    // The session rig's LED (rig YAML `devices:`, js/studio-devices.js), or null for the
+    // built-in BuckPuck curve above. ONE per page, like the session rig: the Studio sets
+    // it whenever the rig changes (setLedDevice), and every percent → mV in this module
+    // (ledDrive, the conditional-LED activator, the Console LED tool) goes through
+    // ledPercentToMv, so they cannot disagree. `toMv(percent)` → integer mV 0..5000.
+    let _ledDevice = null;
+    function setLedDevice(dev) {
+        if (dev == null) {
+            _ledDevice = null;
+            return null;
+        }
+        const offMv = Number(dev.offMv);
+        if (typeof dev.toMv !== 'function' || !Number.isInteger(offMv) || offMv < 0 || offMv > 5000)
+            throw new Error('setLedDevice: need { offMv: 0..5000, toMv(percent) }');
+        _ledDevice = { offMv: offMv, toMv: dev.toMv, isOn: dev.isOn || null };
+        return _ledDevice;
+    }
+    /** The Analog Out level that means "LED dark" on this rig (5000 mV for the built-in curve). */
+    function ledOffMv() {
+        return _ledDevice ? _ledDevice.offMv : LED_OFF_MV;
+    }
+    /** True when this Analog Out level lights the LED on this rig. */
+    function ledIsOn(mv) {
+        if (!Number.isFinite(mv)) return false;
+        if (_ledDevice) return _ledDevice.isOn ? !!_ledDevice.isOn(mv) : mv !== _ledDevice.offMv;
+        return mv > 0 && mv < LED_OFF_MV;
+    }
     function ledPercentToMv(percent) {
         const p = Number(percent);
+        if (_ledDevice) {
+            if (!Number.isFinite(p) || p <= 0) return _ledDevice.offMv;
+            const mv = Math.round(Number(_ledDevice.toMv(Math.min(100, p))));
+            return Number.isFinite(mv) ? Math.max(0, Math.min(5000, mv)) : _ledDevice.offMv;
+        }
         if (!Number.isFinite(p) || p <= 0) return LED_OFF_MV;
         // Remap 1..100 % → raw ON_FLOOR..100 % (linear), so the dead zone is gone.
         const inPct = Math.min(100, p);
@@ -571,7 +603,7 @@ var ArenaRunnerG6 = (function () {
                 return vec.slice();
             },
             get on() {
-                return lastMv != null && lastMv !== LED_OFF_MV;
+                return lastMv != null && lastMv !== ledOffMv();
             },
             // Re-size to the controller-resolved frame count (zones re-unroll).
             setModulus(n) {
@@ -590,7 +622,7 @@ var ArenaRunnerG6 = (function () {
                 const mv = ledPercentToMv(level);
                 let changed;
                 if (lastMv == null) changed = true;
-                else if ((mv === LED_OFF_MV) !== (lastMv === LED_OFF_MV)) changed = true;
+                else if ((mv === ledOffMv()) !== (lastMv === ledOffMv())) changed = true;
                 else changed = Math.abs(mv - lastMv) >= LED_MIN_STEP_MV;
                 if (changed) lastMv = mv;
                 return { level, mv, on: level > 0, changed };
@@ -2569,7 +2601,10 @@ var ArenaRunnerG6 = (function () {
         hostSideTrialEnd,
         RUNNABLE_CONTROLLER_COMMANDS,
         LED_OFF_MV, // BuckPuck "LED dark" analog level (mV) — the scope's on/off threshold
-        ledPercentToMv, // BuckPuck brightness % → AO control voltage (mV); 0% → LED_OFF_MV
+        ledPercentToMv, // brightness % → AO control voltage (mV) on the rig's LED (built-in BuckPuck curve by default)
+        setLedDevice, // install the session rig's LED ({offMv, toMv, isOn}) or null for the built-in curve
+        ledOffMv, // the rig's "LED dark" level (LED_OFF_MV for the built-in curve)
+        ledIsOn, // does this AO level light the LED on this rig?
         normalizeLedActivation, // validate/normalize a trialParams led_activation spec (throws on bad)
         buildLedLevelVector, // per-frame LED level (%) vector from a normalized spec + frame count
         snapLedLevel, // 0 stays dark, (0, LED_MIN_LEVEL_PCT) → LED_MIN_LEVEL_PCT, cap 100
