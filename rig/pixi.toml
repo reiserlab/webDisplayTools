@@ -119,6 +119,12 @@ ZENOH_SESSION_CONFIG_URI = '%CONDA_PREFIX%\Lib\site-packages\rig_nodes\config\ze
 # from the rig-nodes git source (`main`, pinned to one commit in pixi.lock like `dev`; rig-nodes#8
 # merged 2026-11-05). What the rehearsal found and what still blocks a migration: rig-nodes
 # docs/ros-distro-switch.md.
+# 2026-12-17: the lock moved from rig-nodes f7bb3fd to 2a39456 (`pixi update -e lyrical -e lyrical-viz
+# rig_nodes rig_interfaces`). f7bb3fd declared its build backend `version = "*"`; the pixi-build-ros
+# nightlies from 2026-11-17 on write their own mutex requirement, so the locked rig_interfaces build
+# no longer matched and `pixi install --locked -e lyrical` failed. rig-nodes `main` pins the backend
+# exactly and spells the mutex itself. `main` is Lyrical-only since 2026-11-18, so the Jazzy `dev`
+# environment cannot follow it: its lock entry stays at f7bb3fd until the move to Lyrical (LAB-355).
 [feature.lyrical]
 channels = [{ channel = "robostack-lyrical", priority = -1 }]
 
