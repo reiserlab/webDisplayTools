@@ -3497,14 +3497,14 @@
           </div>
         </section>
         <section class="panel open" data-panel="led">
-          <div class="panel-h"><span class="panel-title" title="Stimulus LED on the 'Analog Out (0-5V)' BNC (0xA0). Power % maps to the level in mV through the rig's LED curve (rig file devices: section), or the built-in BuckPuck curve when the rig file has none.">LED</span><span class="spacer"></span><span class="panel-x" data-close="led" role="button" title="Collapse to the rail">✕</span></div>
+          <div class="panel-h"><span class="panel-title" title="Stimulus LED. The rig file's devices: section says how it is driven: a level on the 'Analog Out (0-5V)' BNC (0xA0), or PWM on Digital IO 3 or 4 (0x92). Power % maps to that level through the rig's LED curve, or the built-in BuckPuck curve when the rig file has no devices: section.">LED</span><span class="spacer"></span><span class="panel-x" data-close="led" role="button" title="Collapse to the rail">✕</span></div>
           <div class="panel-b">
           <div class="crow" style="margin-bottom:0"><span class="lbl" title="LED power — % of max brightness (0 = off)">power</span>
             <input id="cLedPct" type="range" min="0" max="100" step="0.1" value="50" style="width:110px" title="LED power (% of max brightness; 0 = off)">
             <input id="cLedNum" type="number" min="0" max="100" step="0.1" value="50" style="width:58px" title="LED power % — type a value 0.0–100.0 (0.1 steps); clamped"><span class="dim">%</span>
             <span class="dim" id="cLedVal" style="min-width:56px">3000 mV</span>
-            <button class="pill" data-cmd="cledset" title="Set LED power — SET_AO_VOLTAGE 0xA0 to the level for this % on this rig's LED curve">Set</button>
-            <button class="pill led-off" data-cmd="cledoff" title="Turn the LED off — Analog Out at this rig's off level (5000 mV for a BuckPuck)">OFF</button></div>
+            <button class="pill" data-cmd="cledset" title="Set LED power: the level for this % on this rig's LED curve, sent to Analog Out (0xA0) or as a PWM duty on Digital IO 3 or 4 (0x92)">Set</button>
+            <button class="pill led-off" data-cmd="cledoff" title="Turn the LED off: this rig's off level (5000 mV on Analog Out for a BuckPuck, 0 % duty on PWM)">OFF</button></div>
           <div class="crow dim" id="cLedDev" style="margin:6px 0 0;font-size:10.5px" title="Which LED curve this rig uses: the LED in the rig file's devices: section, or the built-in BuckPuck curve"></div>
           <div class="crow" style="margin:6px 0 0"><label class="dim" title="Show the controls that measure this LED's curve with the Qwiic light sensor, or write its entry for the rig file"><input type="checkbox" id="cLedCalShow" title="Show or hide the LED calibration controls"> Calibrate…</label></div>
           <div id="cLedCalBox" hidden>
@@ -3514,11 +3514,19 @@
             <input id="cLedCalDriver" type="text" style="width:120px" title="LED driver, free text (optional)">
             <span class="lbl" title="The LED's peak wavelength in nm (optional)">nm</span>
             <input id="cLedCalNm" type="number" min="200" max="1100" step="1" style="width:62px" title="Peak wavelength: 200 to 1100 nm (optional)"></div>
-          <div class="crow" style="margin:6px 0 0"><span class="lbl" title="The Analog Out level at which the LED is dark (0 %)">off</span>
-            <input id="cLedCalOff" type="number" min="0" max="5000" step="1" value="5000" style="width:66px" title="Analog Out level for 0 %: 0 to 5000 mV"><span class="dim">mV</span>
-            <span class="lbl" title="The Analog Out level at which the LED is at its maximum (100 %)">full</span>
-            <input id="cLedCalFull" type="number" min="0" max="5000" step="1" value="1650" style="width:66px" title="Analog Out level for 100 %: 0 to 5000 mV"><span class="dim">mV</span>
-            <button class="pill" data-cmd="cledcalstart" id="cLedCalStart" title="Measure the curve with the Qwiic light sensor (TSL2591): stops the display, steps Analog Out from the off level to the full level, then checks the result. The LED goes to full brightness. Not during a run.">Measure</button>
+          <div class="crow" style="margin:6px 0 0"><span class="lbl" title="How the LED is driven: a level on Analog Out, or PWM on Digital IO 3 or Digital IO 4">drive</span>
+            <select id="cLedCalDrive" style="width:150px" title="The connector the LED driver is cabled to. PWM needs Digital IO 3 and 4 set to outputs.">
+              <option value="analog_out">Analog Out (level)</option>
+              <option value="digital_io_3">Digital IO 3 (PWM)</option>
+              <option value="digital_io_4">Digital IO 4 (PWM)</option>
+            </select>
+            <span id="cLedCalPeriodBox" hidden><span class="lbl" title="The PWM period. Digital IO 3 and 4 share it.">period</span>
+            <input id="cLedCalPeriod" type="number" min="100" max="1000000" step="1" value="1000" style="width:74px" title="PWM period: 100 to 1000000 µs (1000 µs = 1 kHz). For a measurement with the light sensor: 20000 µs at most."><span class="dim">µs</span></span></div>
+          <div class="crow" style="margin:6px 0 0"><span class="lbl" title="The level at which the LED is dark (0 %): mV on Analog Out, thousandths of duty on PWM">off</span>
+            <input id="cLedCalOff" type="number" min="0" max="5000" step="1" value="5000" style="width:66px" title="Level for 0 %: 0 to 5000 mV on Analog Out, 0 to 1000 thousandths of duty on PWM"><span class="dim" id="cLedCalOffUnit">mV</span>
+            <span class="lbl" title="The level at which the LED is at its maximum (100 %): mV on Analog Out, thousandths of duty on PWM">full</span>
+            <input id="cLedCalFull" type="number" min="0" max="5000" step="1" value="1650" style="width:66px" title="Level for 100 %: 0 to 5000 mV on Analog Out, 0 to 1000 thousandths of duty on PWM"><span class="dim" id="cLedCalFullUnit">mV</span>
+            <button class="pill" data-cmd="cledcalstart" id="cLedCalStart" title="Measure the curve with the Qwiic light sensor (TSL2591): stops the display, steps the LED from the off level to the full level on the chosen drive, then checks the result. The LED goes to full brightness. Not during a run.">Measure</button>
             <button class="pill" data-cmd="cledcalcancel" id="cLedCalCancel" disabled title="Stop the measurement and turn the LED off">Cancel</button></div>
           <div class="crow" style="margin:6px 0 0"><span class="lbl" title="Optional: the intensity at 100 % measured with another instrument. Stored in the calibration record only.">at 100 %</span>
             <input id="cLedCalAbs" type="number" min="0" step="any" style="width:70px" title="Intensity at 100 % from another instrument (optional; any positive number)">
@@ -5050,7 +5058,9 @@ function studioMarkerCurrent(stored, current) {
         if (!Studio.session || !Studio.session.connected) { showBanner('Connect first to turn off the LED.'); return; }
         const R = window.ArenaRunnerG6;
         const mv = R && R.ledOffMv ? R.ledOffMv() : (R && R.LED_OFF_MV) || 5000; // this rig's off level
-        try { await Studio.session.send(Wire.encodeSetAoVoltage(mv)); rawLine('› LED OFF — SET_AO_VOLTAGE 0xA0 ' + mv + ' mV', 'info'); }
+        const led = Studio.rigDevices && Studio.rigDevices.led;
+        const pwm = !!(led && led.drive === 'pwm');
+        try { await Studio.session.send(R && R.ledEncode ? R.ledEncode(Wire, mv) : Wire.encodeSetAoVoltage(mv)); rawLine(pwm ? '› LED OFF — SET_DIO34_PWM 0x92 Digital IO ' + led.channel + ' ' + (mv / 10).toFixed(1) + ' % duty' : '› LED OFF — SET_AO_VOLTAGE 0xA0 ' + mv + ' mV', 'info'); }
         catch (e) { rawLine('LED-off error: ' + e.message, 'err'); }
     });
 
@@ -7074,6 +7084,7 @@ function studioMarkerCurrent(stored, current) {
         return !!d34.drainErrAt && Date.now() - d34.drainErrAt < 2000;
     }
     function d34Render() {
+        if (Studio.ledProblemShow) Studio.ledProblemShow(); // a PWM LED's "usable now" line follows the pair's mode
         const box = $('cDio34'), hint = $('cDio34Hint');
         if (!box || !D34) return;
         const state = d34.avail.state;
@@ -7211,7 +7222,9 @@ function studioMarkerCurrent(stored, current) {
     const D34_KEEPALIVE_TICK_MS = 500;
     const d34KaTimer = window.ArenaRunnerG6 && window.ArenaRunnerG6.sleepTimer ? window.ArenaRunnerG6.sleepTimer() : { set: (ms, cb) => setTimeout(cb, ms), clear: clearTimeout };
     const d34Ka = D34 && D34.createPwmKeepAlive ? D34.createPwmKeepAlive({
-        needed: () => !!(session && session.connected && D34.pwmNeedsKeepAlive(d34.pwm)),
+        // A rig LED on PWM is set by the runner, not through this tool: read on, so the
+        // controller's timeout never drops it and the state shown here stays true.
+        needed: () => !!(session && session.connected && (D34.pwmNeedsKeepAlive(d34.pwm) || (d34PwmHas() && Studio.rigDevices && Studio.rigDevices.led && Studio.rigDevices.led.drive === 'pwm'))),
         intervalMs: () => D34.pwmKeepAliveMs(d34.pwm),
         blocked: () => !!(Studio._activePostmortem || session.outputInhibited),
         read: async () => { await d34PwmRead({ background: true }); return !d34.pwmReadFailed; }
@@ -7423,6 +7436,8 @@ function studioMarkerCurrent(stored, current) {
         render: d34Render,
         stopPwm: d34StopPwm,
         get pwm() { return d34.pwm; },
+        get status() { return d34.status; },
+        readPwm: async () => { const pw = await d34PwmRead(); d34Render(); return pw; },
         applyRig: d34ApplyRig,
         logConfig: d34LogConfig,
         // Telemetry drain → the recent-edges readout (called for every drained block).
@@ -8662,9 +8677,30 @@ function studioMarkerCurrent(stored, current) {
             wavelengthNm: pos('cLedCalNm'),
             offMv: int('cLedCalOff'),
             fullMv: int('cLedCalFull'),
+            drive: ledCalDrive().drive,
+            channel: ledCalDrive().channel,
+            periodUs: ledCalDrive().drive === 'pwm' ? int('cLedCalPeriod') : null,
+            maxLevel: ledCalDrive().drive === 'pwm' ? 1000 : 5000,
             absoluteAtFull: pos('cLedCalAbs') ? { value: pos('cLedCalAbs'), unit: $('cLedCalAbsUnit').value.trim() || null } : null,
             sensorScale: pos('cLedCalScale') ? { value: pos('cLedCalScale'), unit: $('cLedCalScaleUnit').value.trim() || null, wavelength_nm: pos('cLedCalNm') } : null
         };
+    }
+    // The drive chosen in the form: Analog Out, or PWM on Digital IO 3 or 4.
+    function ledCalDrive() {
+        const v = $('cLedCalDrive') ? $('cLedCalDrive').value : 'analog_out';
+        return v === 'digital_io_3' || v === 'digital_io_4' ? { drive: 'pwm', channel: Number(v.slice(-1)), connector: v } : { drive: 'analog', channel: null, connector: 'analog_out' };
+    }
+    // The form follows the drive: the unit and range of the two levels, the period field.
+    function ledCalDriveUi(setDefaults) {
+        const pwm = ledCalDrive().drive === 'pwm';
+        if ($('cLedCalPeriodBox')) $('cLedCalPeriodBox').hidden = !pwm;
+        ['cLedCalOff', 'cLedCalFull'].forEach((id) => { if ($(id)) $(id).max = pwm ? 1000 : 5000; });
+        ['cLedCalOffUnit', 'cLedCalFullUnit'].forEach((id) => { if ($(id)) $(id).textContent = pwm ? '‰ duty' : 'mV'; });
+        if (setDefaults && $('cLedCalOff')) { $('cLedCalOff').value = pwm ? 0 : 5000; $('cLedCalFull').value = pwm ? 1000 : 1650; }
+    }
+    // The bytes that set a level on a drive ({drive, channel}); the rig's installed LED is not asked.
+    function ledCalBytes(d, level) {
+        return d.drive === 'pwm' ? Wire.encodeSetDio34PwmDuty(d.channel, level) : Wire.encodeSetAoVoltage(level);
     }
     function ledCalRender() {
         if ($('cLedCalStart')) $('cLedCalStart').disabled = lc.busy;
@@ -8681,9 +8717,13 @@ function studioMarkerCurrent(stored, current) {
             $('cLedCalName').value = led.name;
             $('cLedCalDriver').value = led.driver || '';
             $('cLedCalNm').value = led.wavelengthNm || '';
-            $('cLedCalOff').value = led.offMv;
-            $('cLedCalFull').value = led.fullMv;
+            if ($('cLedCalDrive')) $('cLedCalDrive').value = led.connector || 'analog_out';
+            ledCalDriveUi(false);
+            if (led.periodUs && $('cLedCalPeriod')) $('cLedCalPeriod').value = led.periodUs;
+            $('cLedCalOff').value = led.offLevel;
+            $('cLedCalFull').value = led.fullLevel;
         }
+        ledProblemShow();
         if (Studio.applyLed && $('cLedPct')) Studio.applyLed($('cLedPct').value); // the mV readout follows the curve
     };
     function ledCalSensor() {
@@ -8694,7 +8734,12 @@ function studioMarkerCurrent(stored, current) {
         if (!LC || !SDV) { ledCalMsg('The LED calibration module did not load (hard refresh).', true); return; }
         const inp = ledCalInputs();
         if (!/^[A-Za-z0-9_-]+$/.test(inp.name)) { ledCalMsg('The name may hold letters, digits, _ and - only.', true); return; }
-        try { LC.planLevels(inp.offMv, inp.fullMv); } catch (e) { ledCalMsg(e.message, true); return; }
+        try { LC.planLevels(inp.offMv, inp.fullMv, null, inp.maxLevel); } catch (e) { ledCalMsg(e.message, true); return; }
+        if (inp.drive === 'pwm') {
+            if (!(Number.isInteger(inp.periodUs) && inp.periodUs >= 100 && inp.periodUs <= 1000000)) { ledCalMsg('The PWM period must be a whole number, 100 to 1000000 µs.', true); return; }
+            const why = LC.pwmPeriodProblem(inp.periodUs) || SDV.ledDriveProblem({ drive: 'pwm' }, ledController());
+            if (why) { ledCalMsg('Cannot measure on PWM: ' + why + '.', true); return; }
+        }
         const g = qwGate('read');
         if (!g.ok) { ledCalMsg('Cannot measure: ' + g.reason + '.', true); return; }
         if (ioBusy('LED calibration')) return;
@@ -8707,8 +8752,8 @@ function studioMarkerCurrent(stored, current) {
         qwStopLive('LED calibration');
         Studio.ioTool.markStale('ao');
         const setAo = async (mv) => {
-            const d = Wire.decodeResponse(await session.send(Wire.encodeSetAoVoltage(mv), { timeoutMs: 2000, silent: true }));
-            if (!d || !d.ok) throw new Error('the controller refused Analog Out ' + mv + ' mV');
+            const d = Wire.decodeResponse(await session.send(ledCalBytes(inp, mv), { timeoutMs: 2000, silent: true }));
+            if (!d || !d.ok) throw new Error('the controller refused ' + (inp.drive === 'pwm' ? 'Digital IO ' + inp.channel + ' duty ' + mv + ' thousandths' : 'Analog Out ' + mv + ' mV'));
         };
         const io = {
             setAo: setAo,
@@ -8716,12 +8761,16 @@ function studioMarkerCurrent(stored, current) {
             read: () => K.read(qwBus(), item.dev, item.driver),
             sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
             cancelled: () => lc.cancel || !session.connected || session.running || !!Studio._activePostmortem,
-            onProgress: (p) => ledCalMsg(p.phase === 'gain' ? 'Choosing the sensor gain (' + p.gain + ')…' : p.phase === 'dark' ? 'Dark reading…' : (p.phase === 'verify' ? 'Checking ' : 'Measuring ') + p.i + ' of ' + p.n + ' (' + p.mv + ' mV)…')
+            onProgress: (p) => ledCalMsg(p.phase === 'gain' ? 'Choosing the sensor gain (' + p.gain + ')…' : p.phase === 'dark' ? 'Dark reading…' : (p.phase === 'verify' ? 'Checking ' : 'Measuring ') + p.i + ' of ' + p.n + ' (' + SDV.ledLevelText(inp, p.mv) + ')…')
         };
-        clog('led cal: measuring ' + inp.name + ' from ' + inp.offMv + ' mV (off) to ' + inp.fullMv + ' mV (full) with the TSL2591 at ' + qwHex(item.dev.addr), 'info');
+        clog('led cal: measuring ' + inp.name + ' on ' + (inp.drive === 'pwm' ? 'PWM, Digital IO ' + inp.channel + ', period ' + inp.periodUs + ' µs' : 'Analog Out') + ' from ' + SDV.ledLevelText(inp, inp.offMv) + ' (off) to ' + SDV.ledLevelText(inp, inp.fullMv) + ' (full) with the TSL2591 at ' + qwHex(item.dev.addr), 'info');
         try {
             await quiesceDisplay();
-            const sw = await LC.sweep(io, { offMv: inp.offMv, fullMv: inp.fullMv });
+            if (inp.drive === 'pwm') {
+                const d = Wire.decodeResponse(await session.send(Wire.encodeSetDio34PwmPeriod(inp.periodUs), { timeoutMs: 2000, silent: true }));
+                if (!d || !d.ok) throw new Error('the controller refused the PWM period ' + inp.periodUs + ' µs');
+            }
+            const sw = await LC.sweep(io, { offMv: inp.offMv, fullMv: inp.fullMv, maxLevel: inp.maxLevel });
             const an = LC.analyze(sw);
             if (!an.ok) {
                 ledCalMsg('Not usable: ' + an.problems.join(' '), true);
@@ -8729,14 +8778,14 @@ function studioMarkerCurrent(stored, current) {
                 return;
             }
             const curve = LC.buildCurve(an);
-            const spec = { offMv: inp.offMv, fullMv: inp.fullMv, curve: curve };
+            const spec = { offLevel: inp.offMv, fullLevel: inp.fullMv, curve: curve };
             const ver = await LC.verify(io, sw, an, (p) => SDV.ledPercentToMv(spec, p));
             lc.result = { inputs: inp, sweep: sw, analysis: an, curve: curve, verify: ver, date: new Date(), day: new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10), // local day for the rig file
                 sensor: { address: qwHex(item.dev.addr), location: item.key } };
             ledCalMsg((ver.pass ? '✓ Measured and checked' : '✗ Measured, but the check is outside ±' + ver.limit + ' %') + ' (gain ' + sw.gain + ', ' + Math.round(an.maxSignal) + ' counts at full, channel ' + an.channel + '). ' + LC.verifyText(ver) + '. Copy the rig YAML into the rig file to use this curve.', !ver.pass);
             clog('led cal: ' + (ver.pass ? '✓' : '✗') + ' ' + inp.name + ' · ' + LC.verifyText(ver), ver.pass ? 'info' : 'warn');
             const bridge = Studio.session && Studio.session.bridge;
-            if (bridge && bridge.log) bridge.log({ event: 'led_calibration', name: inp.name, off_mv: inp.offMv, full_mv: inp.fullMv, gain: sw.gain, max_signal: an.maxSignal, curve: curve, verify_pass: ver.pass });
+            if (bridge && bridge.log) bridge.log({ event: 'led_calibration', name: inp.name, drive: inp.drive, connector: ledCalDrive().connector, period_us: inp.periodUs, level_unit: inp.drive === 'pwm' ? 'duty_thousandths' : 'mV', off_level: inp.offMv, full_level: inp.fullMv, off_mv: inp.drive === 'pwm' ? null : inp.offMv, full_mv: inp.drive === 'pwm' ? null : inp.fullMv, gain: sw.gain, max_signal: an.maxSignal, curve: curve, verify_pass: ver.pass });
         } catch (e) {
             const why = e && e.code === 'CANCELLED' ? (lc.cancel ? 'Cancelled.' : 'Stopped: the link dropped or a run started.') : (e && e.message) || String(e);
             ledCalMsg(why + ' The LED is off.', true);
@@ -8745,22 +8794,24 @@ function studioMarkerCurrent(stored, current) {
             lc.busy = false;
             delete qw.configured[item.key]; // the Qwiic tool sets its own gain again
             Studio.ioTool.markStale('ao');
+            if (inp.drive === 'pwm') Studio.dio34.readPwm().catch(() => {}); // the Digital IO 3/4 row shows the duty and period now set
             ledCalRender();
         }
     }
     function ledCalYamlText() {
         const inp = ledCalInputs();
         const r = lc.result;
-        const measured = !!(r && r.inputs.offMv === inp.offMv && r.inputs.fullMv === inp.fullMv);
+        const measured = !!(r && r.inputs.offMv === inp.offMv && r.inputs.fullMv === inp.fullMv && r.inputs.drive === inp.drive && r.inputs.channel === inp.channel && r.inputs.periodUs === inp.periodUs);
         return {
             measured: measured,
-            text: LC.rigYaml({ name: inp.name, driver: inp.driver, wavelengthNm: inp.wavelengthNm, offMv: inp.offMv, fullMv: inp.fullMv, curve: measured ? r.curve : null, date: measured ? r.day : null })
+            text: LC.rigYaml({ name: inp.name, driver: inp.driver, wavelengthNm: inp.wavelengthNm, offMv: inp.offMv, fullMv: inp.fullMv, drive: inp.drive, channel: inp.channel, periodUs: inp.periodUs, curve: measured ? r.curve : null, date: measured ? r.day : null })
         };
     }
     async function ledCalYaml() {
         if (!LC) return;
         const inp = ledCalInputs();
-        try { LC.planLevels(inp.offMv, inp.fullMv); } catch (e) { ledCalMsg(e.message, true); return; }
+        try { LC.planLevels(inp.offMv, inp.fullMv, null, inp.maxLevel); } catch (e) { ledCalMsg(e.message, true); return; }
+        if (inp.drive === 'pwm' && !(Number.isInteger(inp.periodUs) && inp.periodUs >= 100 && inp.periodUs <= 1000000)) { ledCalMsg('The PWM period must be a whole number, 100 to 1000000 µs.', true); return; }
         const y = ledCalYamlText();
         await navigator.clipboard.writeText(y.text);
         ledCalMsg('Rig YAML copied (' + (y.measured ? 'measured curve' : 'entered levels, not measured') + '). Paste it into the rig file; it replaces an existing devices: LED entry.');
@@ -8805,6 +8856,33 @@ function studioMarkerCurrent(stored, current) {
     }
     const ledCalRun = (fn) => () => Promise.resolve().then(fn).catch((e) => { clog('led cal: ' + (e && e.message ? e.message : e), 'err'); ledCalMsg('error: ' + (e && e.message ? e.message : e), true); });
     if ($('cLedCalShow')) $('cLedCalShow').addEventListener('change', () => { $('cLedCalBox').hidden = !$('cLedCalShow').checked; });
+    if ($('cLedCalDrive')) $('cLedCalDrive').addEventListener('change', () => ledCalDriveUi(true));
+
+    // ---- the rig's LED on the controller (Console LED tool) ----
+    // One LED per rig, on Analog Out or on PWM (Digital IO 3 or 4): the runner's ledEncode
+    // gives the bytes. A PWM LED needs the pair in output mode and its period set once per
+    // connection (Studio.ledDeviceReady, module block).
+    function ledSpec() { return (Studio.rigDevices && Studio.rigDevices.led) || null; }
+    function ledIsPwm() { const l = ledSpec(); return !!(l && l.drive === 'pwm'); }
+    function ledController() {
+        const st = Studio.dio34 && Studio.dio34.status;
+        return { features: Studio.features, dio34: st ? { present: !!st.present, mode: st.mode } : null };
+    }
+    Studio.ledController = ledController;
+    function ledBytes(level) { const R = window.ArenaRunnerG6; return R && R.ledEncode ? R.ledEncode(Wire, level) : Wire.encodeSetAoVoltage(level); }
+    function ledText(level) { return SDV && SDV.ledLevelText ? SDV.ledLevelText(ledSpec(), level) : level + ' mV'; }
+    function ledCmdText(level) { return (ledIsPwm() ? 'SET_DIO34_PWM 0x92 Digital IO ' + ledSpec().channel + ' ' : 'SET_AO_VOLTAGE 0xA0 ') + ledText(level); }
+    function ledSent() { if (ledIsPwm()) Studio.dio34.readPwm().catch(() => {}); else Studio.ioTool.markStale('ao'); }
+    // Why the LED cannot be set now, or '' (and, for a PWM LED, its period is on the controller).
+    async function ledReady() { return Studio.ledDeviceReady ? await Studio.ledDeviceReady() : ''; }
+    function ledProblemShow() {
+        const el = $('cLedDev');
+        if (!el || !SDV) return;
+        const why = session && session.connected ? SDV.ledDriveProblem(ledSpec(), ledController()) : '';
+        el.textContent = SDV.ledSummary(Studio.rigDevices || null) + (why ? ' · NOT usable now: ' + why + '.' : '');
+        el.classList.toggle('warn', !!why);
+    }
+    Studio.ledProblemShow = ledProblemShow;
     if (Studio.rigDevices !== undefined && Studio.onRigDevices) Studio.onRigDevices(Studio.rigDevices || null);
 
     // ---- command dispatch ----
@@ -9064,19 +9142,21 @@ function studioMarkerCurrent(stored, current) {
         // hardware I/O
         caoset: async () => { if (ioBusy('analog out')) return; await send(Wire.encodeSetAoVoltage(num('cAoMv')), 'SET_AO_VOLTAGE 0xA0 ' + num('cAoMv') + ' mV'); await ioReadState(); },
         // LED bar (BuckPuck via AO): set brightness % → mV, or OFF (5000 mV dark).
-        cledset: () => {
+        cledset: async () => {
             const p = num('cLedPct');
             const conv = window.ArenaRunnerG6 && window.ArenaRunnerG6.ledPercentToMv;
             const mv = conv ? conv(p) : (p > 0 ? 5000 : 5000);
-            send(Wire.encodeSetAoVoltage(mv), 'LED ' + p + '% → SET_AO_VOLTAGE 0xA0 ' + mv + ' mV');
-            Studio.ioTool.markStale('ao'); // the I/O tool's Analog Out reading is no longer "now"
+            const why = await ledReady();
+            if (why) { clog('LED not set: ' + why, 'err'); ledProblemShow(); return; }
+            await send(ledBytes(mv), 'LED ' + p + '% → ' + ledCmdText(mv));
+            ledSent(); // the I/O tool's reading of that output is no longer "now"
         },
-        cledoff: () => {
+        cledoff: async () => {
             const R = window.ArenaRunnerG6;
             const off = R && R.ledOffMv ? R.ledOffMv() : (R && R.LED_OFF_MV) || 5000; // this rig's off level
             if (Studio.applyLed) Studio.applyLed(0); // sync slider + number + readout
-            send(Wire.encodeSetAoVoltage(off), 'LED OFF → SET_AO_VOLTAGE 0xA0 ' + off + ' mV');
-            Studio.ioTool.markStale('ao');
+            await send(ledBytes(off), 'LED OFF → ' + ledCmdText(off)); // OFF is sent even when the drive has a problem: the reply says why
+            ledSent();
         },
         caoget: () => ioReadState({ log: true }),
         cdo1low: () => doDrive(1, 0),
@@ -9843,13 +9923,13 @@ function studioMarkerCurrent(stored, current) {
         if ($('cLedNum')) $('cLedNum').value = n;
         const conv = window.ArenaRunnerG6 && window.ArenaRunnerG6.ledPercentToMv;
         const el = $('cLedVal');
-        if (el) el.textContent = conv ? conv(n) + ' mV' : '';
+        if (el) el.textContent = conv ? ledText(conv(n)) : '';
     }
     Studio.applyLed = applyLed;
     // LED power follows the slider (quiet SET_AO_VOLTAGE while dragging; one log line on release).
     const ledMvFor = (p) => { const conv = window.ArenaRunnerG6 && window.ArenaRunnerG6.ledPercentToMv; return conv ? conv(p) : 5000; };
-    const ledLive = liveSender(async (p) => { if (liveOk()) { Studio.ioTool.markStale('ao'); await session.send(Wire.encodeSetAoVoltage(ledMvFor(p)), { timeoutMs: 1000 }); } });
-    const ledCommitLog = () => { if (liveOk()) { const p = num('cLedPct'); clog('LED ' + p + '% → SET_AO_VOLTAGE 0xA0 ' + ledMvFor(p) + ' mV', 'tx'); } };
+    const ledLive = liveSender(async (p) => { if (liveOk() && !(await ledReady())) { if (!ledIsPwm()) Studio.ioTool.markStale('ao'); await session.send(ledBytes(ledMvFor(p)), { timeoutMs: 1000 }); } });
+    const ledCommitLog = () => { if (liveOk()) { const p = num('cLedPct'); const why = session.connected && SDV ? SDV.ledDriveProblem(ledSpec(), ledController()) : ''; if (why) { clog('LED not set: ' + why, 'err'); return; } clog('LED ' + p + '% → ' + ledCmdText(ledMvFor(p)), 'tx'); if (ledIsPwm()) ledSent(); } };
     if ($('cLedPct')) {
         $('cLedPct').addEventListener('input', () => { applyLed($('cLedPct').value); ledLive(num('cLedPct')); });
         $('cLedPct').addEventListener('change', ledCommitLog);
@@ -10070,6 +10150,7 @@ function studioMarkerCurrent(stored, current) {
             if (Studio.rigApply) Studio.rigApply.reset(); // a rig change still waiting: the next Connect applies the rig
             if (Studio.load) Studio.load.onDisconnect(); // the load line belongs to one connection
             if (Studio.dio34) Studio.dio34.onDisconnect(); // hides the Digital IO 3/4 controls until the next build read
+            Studio._ledPwmSet = null; // a PWM LED's period belongs to one connection
             if (Studio.analogCalOnDisconnect) Studio.analogCalOnDisconnect(); // the calibration record belongs to one controller
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
@@ -11064,6 +11145,47 @@ function fetchRigSections() {
     rigIo = { name: name, promise: p };
     return p;
 }
+// A rig LED on PWM (devices: with digital_io_3 or digital_io_4): why it cannot be driven
+// now, or ''. On '' the LED's period is on the controller and its duty was set to the off
+// level once for this connection and this LED. Called before every Console LED send and at
+// run start; an Analog Out LED and the built-in curve always give ''. Never during a run.
+Studio._ledPwmSet = null;
+Studio.ledDeviceReady = async function () {
+    const SD = window.StudioDevices;
+    const led = Studio.rigDevices && Studio.rigDevices.led;
+    if (!SD || !led || led.drive !== 'pwm') return '';
+    const s = Studio.session;
+    if (!s || !s.connected) return 'not connected';
+    const why = SD.ledDriveProblem(led, Studio.ledController ? Studio.ledController() : null);
+    if (why) return why;
+    const key = String(Studio.controllerId || '') + '|' + led.channel + '|' + led.periodUs;
+    if (Studio._ledPwmSet === key) return '';
+    if (s.running) return ''; // a run set it up at its start
+    try {
+        const W = ArenaWireG6;
+        const r = W.decodeResponse(await s.send(W.encodeSetDio34Pwm(led.channel, led.offLevel, led.periodUs), { timeoutMs: 2000 }));
+        if (!r || !r.ok) return 'the controller refused the PWM period ' + led.periodUs + ' µs on Digital IO ' + led.channel;
+    } catch (e) {
+        return 'the PWM period could not be set (' + (e && e.message ? e.message : e) + ')';
+    }
+    Studio._ledPwmSet = key;
+    if (Studio.clog) Studio.clog('LED ' + led.name + ': PWM on Digital IO ' + led.channel + ', period ' + led.periodUs + ' µs, off', 'info');
+    if (Studio.dio34 && Studio.dio34.readPwm) Studio.dio34.readPwm().catch(() => {});
+    return '';
+};
+// A run whose protocol sets the LED is refused when the rig's PWM LED cannot be driven.
+function refuseLedDrive(exp) {
+    const SD = window.StudioDevices;
+    const led = Studio.rigDevices && Studio.rigDevices.led;
+    if (!SD || !led || led.drive !== 'pwm' || !exp || !exp._doc) return false;
+    if (!/\bledDrive\b|\bled_activation\b/.test(exp._doc.toString())) return false;
+    const why = SD.ledDriveProblem(led, Studio.ledController ? Studio.ledController() : null);
+    if (!why) return false;
+    const msg = 'This protocol sets the LED, and this rig\'s LED is on PWM (Digital IO ' + led.channel + '): ' + why + '. Run refused.';
+    Studio.showBanner(msg);
+    if (Studio.rawLog) Studio.rawLog(msg, 'err');
+    return true;
+}
 // Rig `devices:` (js/studio-devices.js): install the session rig's LED in the runner, so
 // ledDrive, the conditional-LED activator and the Console LED tool use ONE curve. A rig
 // file without the section (or one that cannot be read) keeps the built-in BuckPuck curve.
@@ -11084,8 +11206,16 @@ Studio.refreshRigDevices = async function () {
     const mode = SD ? SD.ledMode(parsed) : 'builtin';
     if (R && R.setLedDevice) {
         const led = mode === 'rig' ? parsed.led : null;
-        R.setLedDevice(led ? { offMv: led.offMv, toMv: (p) => SD.ledPercentToMv(led, p), isOn: (mv) => SD.ledIsOn(led, mv) } : null);
+        const pwm = !!(led && led.drive === 'pwm');
+        R.setLedDevice(led ? {
+            offMv: led.offLevel, maxLevel: led.maxLevel,
+            toMv: (p) => SD.ledPercentToLevel(led, p), isOn: (mv) => SD.ledIsOn(led, mv),
+            // PWM on Digital IO 3 or 4: the level is a duty in thousandths (0x92). Analog Out: null → 0xA0.
+            encode: pwm ? (W, level) => W.encodeSetDio34PwmDuty(led.channel, level) : null,
+            minStep: pwm ? 1 : null
+        } : null);
     }
+    Studio._ledPwmSet = null; // another LED: its period has to be sent again
     document.body.classList.toggle('rig-no-led', mode === 'none');
     if (Studio.onRigDevices) Studio.onRigDevices(parsed, mode); // classic ConsoleView: LED tool readout
     if (parsed && parsed.warnings.length && Studio.clog && Studio._rigDevicesWarned !== name) {
@@ -13920,6 +14050,7 @@ function refuseOpenCalibration() {
 function refuseUnsupportedRequires(exp) {
     if (refuseOpenCalibration()) return true;
     if (refuseRetiredGain(exp)) return true;
+    if (refuseLedDrive(exp)) return true;
     const missing = unsupportedRequires(exp);
     if (!missing.length) return false;
     const msg = 'This protocol requires ' + missing.map((t) => '"' + t + '"').join(', ') +
@@ -14120,6 +14251,8 @@ async function runSteps(steps, conditionsByName, exp, isExperiment) {
     // this one's trials — bench 2026-09-13: an overlapping start let the old run's finalize close the new
     // run's trials one second in, and the real stall went unjudged.
     Studio._tqRunId = (Studio.activeRunLog && Studio.activeRunLog.meta && Studio.activeRunLog.meta.run_id) || ('run-' + Date.now());
+    // A rig LED on PWM: its period goes to the controller before the first trial.
+    if (Studio.ledDeviceReady) { const why = await Studio.ledDeviceReady(); if (why && Studio.rawLog) Studio.rawLog('LED on PWM not set up: ' + why, 'warn'); }
     try {
         // The preflight above awaited: a calibration may have been started meanwhile. This
         // check and runSequence() are one synchronous step, so nothing can come between.
@@ -21593,11 +21726,13 @@ initFromUrl();
     '.rail-btn[data-panel="io"]': 'The controller’s analog and digital input/output connectors.',
     '.rail-btn[data-panel="ai"]': 'Watch the two analog inputs live, check the wiring by looping Analog Out back into an input, and calibrate the inputs.',
     '#cAiCalState': 'Whether each analog input has a calibration stored on the controller, and when it was made.',
-    '#cLedDev': 'Which LED this rig has. The rig file lists it under devices: with the Analog Out levels for off and full, and a measured curve if one was made. A rig file without that section uses the built-in BuckPuck curve.',
+    '#cLedDev': 'Which LED this rig has and how it is driven. The rig file lists it under devices: on Analog Out or on PWM (Digital IO 3 or 4), with the levels for off and full, and a measured curve if one was made. A rig file without that section uses the built-in BuckPuck curve on Analog Out.',
+    '#cLedCalDrive': 'The connector the LED driver is cabled to. On Analog Out the brightness follows a voltage. On Digital IO 3 or 4 the LED is switched on and off quickly (PWM), and the brightness follows the share of the time it is on. PWM needs Digital IO 3 and 4 set to outputs.',
+    '#cLedCalPeriod': 'How long one on-off cycle of the PWM lasts. 1000 µs is 1 kHz. Digital IO 3 and 4 share this value.',
     '#cLedCalShow': 'Measure how bright the LED is at each Analog Out level, so that a power in percent means percent of the maximum light. You need the Qwiic light sensor (TSL2591) pointed at the LED. Without a sensor, type the off and full levels and copy the rig YAML.',
     '#cLedCalStart': 'Stops the display, steps the LED from off to full, reads the light sensor at each level, then checks a few powers again. The LED goes to full brightness. When it ends, copy the rig YAML into the rig file and save the record.',
-    '#cLedCalOff': 'The Analog Out level at which the LED is dark. A BuckPuck driver is dark at 5000 mV.',
-    '#cLedCalFull': 'The Analog Out level at which the LED is at its maximum. A BuckPuck driver is at full current at about 1650 mV.',
+    '#cLedCalOff': 'The level at which the LED is dark. On Analog Out, a BuckPuck driver is dark at 5000 mV. On PWM it is normally 0.',
+    '#cLedCalFull': 'The level at which the LED is at its maximum. On Analog Out, a BuckPuck driver is at full current at about 1650 mV. On PWM it is normally 1000 (always on).',
     '#cLedCalAbs': 'Optional. If you measured the intensity at 100 % with a power meter, type it here. It is saved in the calibration record, so absolute intensity can be worked out later.',
     '#cLedCalScale': 'Optional. If the light sensor itself was calibrated, the factor from its counts to a physical unit. It is saved in the calibration record only.',
     '#cAiCalMode': 'How to make the two calibration voltages. A bench supply with a meter is the most accurate. The Analog Out loopback needs only a BNC cable; add a meter reading if you have one.',

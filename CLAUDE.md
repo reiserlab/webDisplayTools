@@ -728,6 +728,15 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   so Node tests run it on a simulated LED). The Studio never edits the rig file ("Copy as rig YAML").
   `run_metadata.devices.led.curve_source` = `measured | entered | builtin`. Replay still uses the 5000 mV
   threshold for old logs.
+  **The LED is on Analog Out OR on PWM** (`connectors: [digital_io_3]` or `[digital_io_4]`, `drive: pwm`,
+  `period_us`, `off_duty` / `full_duty` and a curve in thousandths of duty). One spec shape serves both:
+  `offLevel` / `fullLevel` / `curve` in the drive's own unit, `maxLevel` 5000 or 1000. The runner sends EVERY
+  LED level through `ledEncode(wire, level)` (0xA0, or 0x92 duty on the LED's port), so a protocol's percent
+  needs no change. Before a PWM send, `Studio.ledDeviceReady()` checks `StudioDevices.ledDriveProblem`
+  (feature `dio34_pwm`, the board has the ports, the pair is in output mode) and sends the period once per
+  connection and LED; a run that sets the LED is refused when the check fails (`refuseLedDrive`). The PWM
+  keep-alive reads on while the rig's LED is on PWM, because the runner's duty is not in the Digital IO 3/4
+  tool's state. Replay does not show a PWM LED yet.
 - **Analog-in wire layer (sampler and Mode 4 input: no UI yet).** Sampler config 0x90 set / 0x91 get (decided
   2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
   bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`, 7 `ai_cal_short_span` (8 is set aside for the

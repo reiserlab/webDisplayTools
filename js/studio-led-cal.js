@@ -19,6 +19,10 @@
  *
  * The LED always goes back to its off level, also after an error or a cancel.
  *
+ * The LED can be on Analog Out or on PWM (Digital IO 3 or 4). A "level" is in the drive's
+ * own unit: mV (0 to 5000) or thousandths of duty (0 to 1000). The code keeps the names
+ * `mv` / `setAo` from the Analog Out case; `maxLevel` and `drive` say which unit it is.
+ *
  * Classic dual-export module (window.StudioLedCal + CommonJS).
  */
 (function (root) {
@@ -44,15 +48,19 @@
         }
     }
 
-    const isMv = (v) => Number.isInteger(v) && v >= 0 && v <= 5000;
+    const PWM_MAX_PERIOD_US = 20000; // the sensor integrates 200 ms: at least 10 periods
 
-    /** The Analog Out levels of a sweep, from off to full, both ends included. */
-    function planLevels(offMv, fullMv, steps) {
+    /** The levels of a sweep, from off to full, both ends included. `maxLevel`: 5000 (mV) or 1000 (duty). */
+    function planLevels(offMv, fullMv, steps, maxLevel) {
         const n = Math.max(5, Math.min(101, Math.round(Number(steps) || DEFAULTS.steps)));
-        if (!isMv(offMv) || !isMv(fullMv) || offMv === fullMv)
+        const max = maxLevel > 0 ? Number(maxLevel) : 5000;
+        const ok = (v) => Number.isInteger(v) && v >= 0 && v <= max;
+        if (!ok(offMv) || !ok(fullMv) || offMv === fullMv)
             throw new LedCalError(
                 'BAD_RANGE',
-                'The off and full levels must be different, 0 to 5000 mV.'
+                max === 5000
+                    ? 'The off and full levels must be different, 0 to 5000 mV.'
+                    : 'The off and full duty must be different, 0 to ' + max + ' thousandths.'
             );
         const out = [];
         for (let i = 0; i < n; i++) {
@@ -83,7 +91,7 @@
      */
     async function sweep(io, opts) {
         const o = Object.assign({}, DEFAULTS, opts || {});
-        const levels = planLevels(o.offMv, o.fullMv, o.steps);
+        const levels = planLevels(o.offMv, o.fullMv, o.steps, o.maxLevel);
         const progress = io.onProgress || (() => {});
         const check = () => {
             if (io.cancelled && io.cancelled()) throw new LedCalError('CANCELLED', 'Cancelled.');
@@ -270,21 +278,51 @@
 
     const yamlText = (s) => "'" + String(s).replace(/'/g, "''") + "'";
 
-    /** The `devices:` entry for the rig file. `d`: {name, driver, wavelengthNm, offMv, fullMv, curve, date}. */
+    /**
+     * Why this PWM period cannot be calibrated with the light sensor, or ''. The sensor
+     * integrates 200 ms; a long period would beat against it.
+     */
+    function pwmPeriodProblem(periodUs) {
+        return periodUs > PWM_MAX_PERIOD_US
+            ? 'The PWM period is longer than ' +
+                  PWM_MAX_PERIOD_US / 1000 +
+                  ' ms: the light sensor cannot average it. Use a shorter period for the measurement.'
+            : '';
+    }
+
+    /**
+     * The `devices:` entry for the rig file. `d`: {name, driver, wavelengthNm, offMv, fullMv,
+     * curve, date, drive: 'analog' | 'pwm', channel: 3 | 4, periodUs}. For PWM the levels are
+     * thousandths of duty.
+     */
     function rigYaml(d) {
+        const pwm = d.drive === 'pwm';
         const lines = [
             'devices:',
             '  - name: ' + (d.name || 'stim_led'),
             '    kind: led',
-            '    connectors: [analog_out]'
+            '    connectors: [' + (pwm ? 'digital_io_' + d.channel : 'analog_out') + ']'
         ];
+        if (pwm) lines.push('    drive: pwm');
         if (d.driver) lines.push('    driver: ' + yamlText(d.driver));
         if (d.wavelengthNm) lines.push('    wavelength_nm: ' + d.wavelengthNm);
-        lines.push('    off_mv: ' + d.offMv + ' # Analog Out level for 0 %');
-        lines.push('    full_mv: ' + d.fullMv + ' # Analog Out level for 100 %');
+        if (pwm) {
+            lines.push(
+                '    period_us: ' + d.periodUs + ' # PWM period (shared by Digital IO 3 and 4)'
+            );
+            lines.push('    off_duty: ' + d.offMv + ' # duty in thousandths for 0 %');
+            lines.push('    full_duty: ' + d.fullMv + ' # duty in thousandths for 100 %');
+        } else {
+            lines.push('    off_mv: ' + d.offMv + ' # Analog Out level for 0 %');
+            lines.push('    full_mv: ' + d.fullMv + ' # Analog Out level for 100 %');
+        }
         if (d.curve && d.curve.length) {
             lines.push('    calibrated: ' + String(d.date || '').slice(0, 10));
-            lines.push('    curve: # measured: [percent of maximum, mV]');
+            lines.push(
+                '    curve: # measured: [percent of maximum, ' +
+                    (pwm ? 'duty in thousandths' : 'mV') +
+                    ']'
+            );
             for (const p of d.curve) lines.push('      - [' + p[0] + ', ' + p[1] + ']');
         }
         return lines.join('\n') + '\n';
@@ -310,6 +348,8 @@
     function recordContent(a) {
         const d = a.date instanceof Date ? a.date : new Date(a.date);
         const sw = a.sweep;
+        const pwm = !!(a.led && a.led.drive === 'pwm');
+        const levelKey = pwm ? 'duty' : 'ao_mv';
         const doc = {
             schema: 'led_calibration_v1',
             saved_at: d.toISOString(),
@@ -332,12 +372,23 @@
                 scale: a.sensorScale || null
             }),
             measured_at: sw.at,
-            off_mv: sw.offMv,
-            full_mv: sw.fullMv,
+            // How the LED is driven. level_unit says what every level below is in: 'mV' on
+            // Analog Out (keys off_mv / full_mv / ao_mv), 'duty_thousandths' on PWM (keys
+            // off_duty / full_duty / duty).
+            drive: pwm
+                ? {
+                      type: 'pwm',
+                      connector: 'digital_io_' + a.led.channel,
+                      period_us: a.led.periodUs,
+                      level_unit: 'duty_thousandths'
+                  }
+                : { type: 'analog', connector: 'analog_out', level_unit: 'mV' },
+            [pwm ? 'off_duty' : 'off_mv']: sw.offMv,
+            [pwm ? 'full_duty' : 'full_mv']: sw.fullMv,
             dark: { full: sw.dark.full, ir: sw.dark.ir },
             // RAW counts of both channels per step (not dark-subtracted).
             steps: sw.steps.map((s) => ({
-                ao_mv: s.mv,
+                [levelKey]: s.mv,
                 full: s.full,
                 ir: s.ir,
                 saturated: !!s.sat
@@ -346,14 +397,14 @@
             max_signal_counts: a.analysis.maxSignal,
             // Entered by the user from another instrument, at 100 %. null when not entered.
             absolute_at_full: a.absoluteAtFull || null,
-            curve: a.curve, // [percent of maximum, mV]: the points written to the rig file
+            curve: a.curve, // [percent of maximum, level]: the points written to the rig file
             verify: a.verify
                 ? {
                       limit_pct: a.verify.limit,
                       pass: a.verify.pass,
                       rows: a.verify.rows.map((r) => ({
                           percent: r.percent,
-                          ao_mv: r.mv,
+                          [levelKey]: r.mv,
                           measured_pct: Math.round(r.measured * 100) / 100,
                           err_pct: Math.round(r.err * 100) / 100,
                           pass: r.pass
@@ -398,6 +449,7 @@
         analyze,
         buildCurve,
         verify,
+        pwmPeriodProblem,
         rigYaml,
         recordPath,
         recordContent,

@@ -245,11 +245,42 @@ var ArenaRunnerG6 = (function () {
             _ledDevice = null;
             return null;
         }
+        // A level is in the drive's own unit: mV on Analog Out (0..5000), thousandths of duty
+        // for an LED on PWM (0..1000). `encode(wire, level)` → the bytes that set it; without
+        // one the level goes to Analog Out. The names keep "mV" for the Analog Out case.
         const offMv = Number(dev.offMv);
-        if (typeof dev.toMv !== 'function' || !Number.isInteger(offMv) || offMv < 0 || offMv > 5000)
-            throw new Error('setLedDevice: need { offMv: 0..5000, toMv(percent) }');
-        _ledDevice = { offMv: offMv, toMv: dev.toMv, isOn: dev.isOn || null };
+        const maxLevel = dev.maxLevel == null ? 5000 : Number(dev.maxLevel);
+        if (
+            typeof dev.toMv !== 'function' ||
+            !Number.isInteger(maxLevel) ||
+            maxLevel < 1 ||
+            maxLevel > 5000 ||
+            !Number.isInteger(offMv) ||
+            offMv < 0 ||
+            offMv > maxLevel
+        )
+            throw new Error('setLedDevice: need { offMv: 0..maxLevel, toMv(percent) }');
+        if (dev.encode != null && typeof dev.encode !== 'function')
+            throw new Error('setLedDevice: encode must be a function (wire, level) → bytes');
+        _ledDevice = {
+            offMv: offMv,
+            toMv: dev.toMv,
+            isOn: dev.isOn || null,
+            maxLevel: maxLevel,
+            encode: dev.encode || null,
+            minStep: dev.minStep > 0 ? Number(dev.minStep) : null
+        };
         return _ledDevice;
+    }
+    /** The bytes that set the LED to `level` on this rig (Analog Out unless the rig's LED says otherwise). */
+    function ledEncode(wire, level) {
+        return _ledDevice && _ledDevice.encode
+            ? _ledDevice.encode(wire, level)
+            : wire.encodeSetAoVoltage(level);
+    }
+    /** The smallest level change the conditional-LED activator sends on this rig. */
+    function ledMinStep() {
+        return _ledDevice && _ledDevice.minStep ? _ledDevice.minStep : LED_MIN_STEP_MV;
     }
     /** The Analog Out level that means "LED dark" on this rig (5000 mV for the built-in curve). */
     function ledOffMv() {
@@ -266,7 +297,9 @@ var ArenaRunnerG6 = (function () {
         if (_ledDevice) {
             if (!Number.isFinite(p) || p <= 0) return _ledDevice.offMv;
             const mv = Math.round(Number(_ledDevice.toMv(Math.min(100, p))));
-            return Number.isFinite(mv) ? Math.max(0, Math.min(5000, mv)) : _ledDevice.offMv;
+            return Number.isFinite(mv)
+                ? Math.max(0, Math.min(_ledDevice.maxLevel, mv))
+                : _ledDevice.offMv;
         }
         if (!Number.isFinite(p) || p <= 0) return LED_OFF_MV;
         // Remap 1..100 % → raw ON_FLOOR..100 % (linear), so the dead zone is gone.
@@ -623,7 +656,7 @@ var ArenaRunnerG6 = (function () {
                 let changed;
                 if (lastMv == null) changed = true;
                 else if ((mv === ledOffMv()) !== (lastMv === ledOffMv())) changed = true;
-                else changed = Math.abs(mv - lastMv) >= LED_MIN_STEP_MV;
+                else changed = Math.abs(mv - lastMv) >= ledMinStep();
                 if (changed) lastMv = mv;
                 return { level, mv, on: level > 0, changed };
             }
@@ -1643,7 +1676,7 @@ var ArenaRunnerG6 = (function () {
             const baseMv = ledPercentToMv(baseLevel);
             act.prime(baseMv);
             this._ledSentMv = baseMv; // what is on the wire (drain skips a no-op re-send)
-            this._sendLed(this._wire.encodeSetAoVoltage(baseMv));
+            this._sendLed(ledEncode(this._wire, baseMv));
             // A lit baseline (baseline > 0, or a zone covering every frame — e.g. the
             // course "uniform heat" baseline/probe trials) is the LED turning ON at
             // trial start. Nothing later "changes", so without this event the scope's
@@ -1691,7 +1724,7 @@ var ArenaRunnerG6 = (function () {
                     this._ledSentMv = p.mv;
                     if (this._link && this._link.connected) {
                         try {
-                            await this._link.send(this._wire.encodeSetAoVoltage(p.mv));
+                            await this._link.send(ledEncode(this._wire, p.mv));
                         } catch (_) {
                             /* best-effort: the next change re-sends */
                         }
@@ -1774,7 +1807,7 @@ var ArenaRunnerG6 = (function () {
                 const offMv = ledPercentToMv(0);
                 const wasLit = this._ledSentMv !== undefined && this._ledSentMv !== offMv;
                 this._ledSentMv = offMv;
-                this._sendLed(this._wire.encodeSetAoVoltage(offMv));
+                this._sendLed(ledEncode(this._wire, offMv));
                 // If the LED was lit when the trial ended, say so: the scope closes its
                 // LED box here and the run log gets the OFF edge (otherwise a trial that
                 // ends inside a zone leaves the box open into the next trial).
@@ -2310,7 +2343,13 @@ var ArenaRunnerG6 = (function () {
                     emit({ phase: 'command', index, step, op: ir.op, value: ir.index });
                     return;
                 case 'setAnalogOut':
-                    await this._link.send(W.encodeSetAoVoltage(ir.mv));
+                    // ledDrive carries ledPercent: its level goes to the rig's LED (Analog Out,
+                    // or PWM on Digital IO 3/4). A plain setAnalogOut is always Analog Out.
+                    await this._link.send(
+                        typeof ir.ledPercent === 'number'
+                            ? ledEncode(W, ir.mv)
+                            : W.encodeSetAoVoltage(ir.mv)
+                    );
                     emit({
                         phase: 'command',
                         index,
@@ -2605,6 +2644,7 @@ var ArenaRunnerG6 = (function () {
         setLedDevice, // install the session rig's LED ({offMv, toMv, isOn}) or null for the built-in curve
         ledOffMv, // the rig's "LED dark" level (LED_OFF_MV for the built-in curve)
         ledIsOn, // does this AO level light the LED on this rig?
+        ledEncode, // (wire, level) → the bytes that set the rig's LED (Analog Out, or PWM on Digital IO 3/4)
         normalizeLedActivation, // validate/normalize a trialParams led_activation spec (throws on bad)
         buildLedLevelVector, // per-frame LED level (%) vector from a normalized spec + frame count
         snapLedLevel, // 0 stays dark, (0, LED_MIN_LEVEL_PCT) → LED_MIN_LEVEL_PCT, cap 100

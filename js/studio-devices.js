@@ -16,6 +16,23 @@
  *         - [100, 1650]
  *       calibrated: 2026-12-14        # optional, the date of the measurement
  *
+ * The LED can also be switched by PWM on Digital IO 3 or 4 (one of the two, never both):
+ *
+ *     - name: stim_led
+ *       kind: led
+ *       connectors: [digital_io_3]    # digital_io_3 | digital_io_4 → drive: pwm
+ *       drive: pwm                    # optional: follows from the connector
+ *       period_us: 1000               # PWM period, 100 to 1000000 (shared by both ports)
+ *       off_duty: 0                   # duty in thousandths for 0 % (default 0)
+ *       full_duty: 1000               # duty in thousandths for 100 % (default 1000)
+ *       curve:                        # optional, measured: [percent of maximum, duty]
+ *         - [50, 480]
+ *         - [100, 1000]
+ *
+ * One spec shape serves both: `offLevel` / `fullLevel` / `curve` are in the drive's own
+ * unit (mV on Analog Out, thousandths of duty on PWM), `maxLevel` is the top of that unit.
+ * `offMv` / `fullMv` repeat the levels for an Analog Out LED and are null for PWM.
+ *
  * Rules:
  *  - Tolerant, like parseRigIo: never throws; a bad entry becomes a warning.
  *  - Every kind is kept (name, kind, connectors), with a warning for a kind this Studio
@@ -35,6 +52,11 @@
 
     const AO_MIN_MV = 0;
     const AO_MAX_MV = 5000;
+    const DUTY_MAX = 1000; // thousandths, the unit of the controller's PWM command
+    const PWM_PERIOD_MIN_US = 100;
+    const PWM_PERIOD_MAX_US = 1000000;
+    const PWM_PERIOD_DEFAULT_US = 1000;
+    const PWM_CONNECTORS = { digital_io_3: 3, digital_io_4: 4 };
     const KNOWN_KINDS = ['led'];
     const CONNECTORS = [
         'analog_out',
@@ -48,6 +70,7 @@
 
     const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
     const isMv = (v) => Number.isFinite(v) && v >= AO_MIN_MV && v <= AO_MAX_MV;
+    const isDuty = (v) => Number.isFinite(v) && v >= 0 && v <= DUTY_MAX;
 
     function connectorList(raw, warnings, name) {
         const list = Array.isArray(raw) ? raw : raw == null ? [] : [raw];
@@ -71,24 +94,34 @@
         return out;
     }
 
-    /** Curve points [[percent, mV], …] → sorted, checked; null when unusable. */
-    function parseCurve(raw, offMv, fullMv, warnings, name) {
+    /**
+     * Curve points [[percent, level], …] → sorted, checked; null when unusable. `unit` =
+     * {key: 'mv' | 'duty', label: 'mV' | 'duty', max, ok(v)}.
+     */
+    function parseCurve(raw, offMv, fullMv, warnings, name, unit) {
+        const u = unit || { key: 'mv', label: 'mV', max: AO_MAX_MV, ok: isMv };
         if (raw == null) return null;
         if (!Array.isArray(raw)) {
-            warnings.push('devices: ' + name + ': curve must be a list of [percent, mV] pairs');
+            warnings.push(
+                'devices: ' + name + ': curve must be a list of [percent, ' + u.label + '] pairs'
+            );
             return null;
         }
         const pts = [];
         for (const p of raw) {
             const pct = Array.isArray(p) ? Number(p[0]) : isObj(p) ? Number(p.percent) : NaN;
-            const mv = Array.isArray(p) ? Number(p[1]) : isObj(p) ? Number(p.mv) : NaN;
-            if (!(pct > 0 && pct <= 100) || !isMv(mv)) {
+            const mv = Array.isArray(p) ? Number(p[1]) : isObj(p) ? Number(p[u.key]) : NaN;
+            if (!(pct > 0 && pct <= 100) || !u.ok(mv)) {
                 warnings.push(
                     'devices: ' +
                         name +
                         ': curve point ' +
                         JSON.stringify(p) +
-                        ' ignored (percent 0–100 above 0, mV 0–5000)'
+                        ' ignored (percent 0–100 above 0, ' +
+                        u.label +
+                        ' 0–' +
+                        u.max +
+                        ')'
                 );
                 continue;
             }
@@ -141,6 +174,14 @@
         const wl = Number(entry.wavelength_nm);
         return {
             name: name,
+            drive: 'analog',
+            connector: 'analog_out',
+            channel: null,
+            periodUs: null,
+            unit: 'mV',
+            maxLevel: AO_MAX_MV,
+            offLevel: Math.round(offMv),
+            fullLevel: Math.round(fullMv),
             offMv: Math.round(offMv),
             fullMv: Math.round(fullMv),
             curve: curve,
@@ -149,6 +190,91 @@
             wavelengthNm: Number.isFinite(wl) && wl > 0 ? wl : null,
             calibrated: entry.calibrated == null ? null : String(entry.calibrated).slice(0, 10)
         };
+    }
+
+    /** An LED switched by PWM on Digital IO 3 or 4. `connector` = digital_io_3 | digital_io_4. */
+    function parseLedPwm(entry, name, connector, warnings) {
+        const offDuty = entry.off_duty == null ? 0 : Number(entry.off_duty);
+        const fullDuty = entry.full_duty == null ? DUTY_MAX : Number(entry.full_duty);
+        if (!isDuty(offDuty) || !isDuty(fullDuty) || offDuty === fullDuty) {
+            warnings.push(
+                'devices: ' +
+                    name +
+                    ': a PWM LED needs off_duty and full_duty in thousandths (0–1000, different); LED ignored'
+            );
+            return null;
+        }
+        let periodUs = entry.period_us == null ? PWM_PERIOD_DEFAULT_US : Number(entry.period_us);
+        if (
+            !Number.isInteger(periodUs) ||
+            periodUs < PWM_PERIOD_MIN_US ||
+            periodUs > PWM_PERIOD_MAX_US
+        ) {
+            warnings.push(
+                'devices: ' +
+                    name +
+                    ': period_us must be a whole number, ' +
+                    PWM_PERIOD_MIN_US +
+                    ' to ' +
+                    PWM_PERIOD_MAX_US +
+                    '; using ' +
+                    PWM_PERIOD_DEFAULT_US
+            );
+            periodUs = PWM_PERIOD_DEFAULT_US;
+        }
+        const curve = parseCurve(entry.curve, offDuty, fullDuty, warnings, name, {
+            key: 'duty',
+            label: 'duty',
+            max: DUTY_MAX,
+            ok: isDuty
+        });
+        const wl = Number(entry.wavelength_nm);
+        return {
+            name: name,
+            drive: 'pwm',
+            connector: connector,
+            channel: PWM_CONNECTORS[connector],
+            periodUs: periodUs,
+            unit: 'duty',
+            maxLevel: DUTY_MAX,
+            offLevel: Math.round(offDuty),
+            fullLevel: Math.round(fullDuty),
+            offMv: null,
+            fullMv: null,
+            curve: curve,
+            source: curve ? 'measured' : 'entered',
+            driver: entry.driver == null ? null : String(entry.driver),
+            wavelengthNm: Number.isFinite(wl) && wl > 0 ? wl : null,
+            calibrated: entry.calibrated == null ? null : String(entry.calibrated).slice(0, 10)
+        };
+    }
+
+    /**
+     * Which drive an LED entry asks for: {drive: 'analog'} | {drive: 'pwm', connector} |
+     * {error}. `drive:` is optional and must agree with the connectors.
+     */
+    function ledDriveOf(entry, connectors) {
+        const pwmPorts = connectors.filter((c) => PWM_CONNECTORS[c]);
+        const hasAo = connectors.includes('analog_out');
+        const want = String(entry.drive == null ? '' : entry.drive)
+            .trim()
+            .toLowerCase();
+        if (want && want !== 'pwm' && want !== 'analog' && want !== 'analog_out')
+            return { error: 'drive must be analog or pwm' };
+        if (hasAo && pwmPorts.length)
+            return { error: 'an LED lists analog_out OR one of digital_io_3 / digital_io_4' };
+        if (pwmPorts.length > 1)
+            return { error: 'a PWM LED uses ONE of digital_io_3 / digital_io_4' };
+        if (pwmPorts.length) {
+            if (want && want !== 'pwm')
+                return { error: 'drive: analog needs the analog_out connector' };
+            return { drive: 'pwm', connector: pwmPorts[0] };
+        }
+        if (hasAo) {
+            if (want === 'pwm') return { error: 'drive: pwm needs digital_io_3 or digital_io_4' };
+            return { drive: 'analog' };
+        }
+        return { error: 'an LED must list analog_out, digital_io_3 or digital_io_4' };
     }
 
     /**
@@ -197,38 +323,41 @@
             const connectors = connectorList(e.connectors, out.warnings, name);
             out.devices.push({ name: name, kind: kind, connectors: connectors, known: known });
             if (kind !== 'led') return;
-            if (!connectors.includes('analog_out')) {
-                out.warnings.push(
-                    'devices: ' + name + ': an LED must list the analog_out connector; LED ignored'
-                );
+            const dr = ledDriveOf(e, connectors);
+            if (dr.error) {
+                out.warnings.push('devices: ' + name + ': ' + dr.error + '; LED ignored');
                 return;
             }
             if (out.led) {
                 out.warnings.push(
-                    'devices: ' +
-                        name +
-                        ': a second LED on analog_out; only "' +
-                        out.led.name +
-                        '" is used'
+                    'devices: ' + name + ': a second LED; only "' + out.led.name + '" is used'
                 );
                 return;
             }
-            out.led = parseLed(e, name, out.warnings);
+            out.led =
+                dr.drive === 'pwm'
+                    ? parseLedPwm(e, name, dr.connector, out.warnings)
+                    : parseLed(e, name, out.warnings);
         });
         return out;
     }
 
+    const offOf = (spec) => (spec.offLevel == null ? spec.offMv : spec.offLevel);
+    const fullOf = (spec) => (spec.fullLevel == null ? spec.fullMv : spec.fullLevel);
+
     /**
-     * Percent of maximum → Analog Out mV for a rig LED spec ({offMv, fullMv, curve}).
-     * 0 % (or less, or not a number) = offMv. With a curve: straight lines between its
-     * points, and between offMv at 0 % and the first point. Without: one straight line.
+     * Percent of maximum → the level for a rig LED spec, in the drive's unit (mV on Analog
+     * Out, thousandths of duty on PWM). 0 % (or less, or not a number) = the off level.
+     * With a curve: straight lines between its points, and between the off level at 0 % and
+     * the first point. Without: one straight line.
      */
-    function ledPercentToMv(spec, percent) {
+    function ledPercentToLevel(spec, percent) {
         const p = Number(percent);
-        if (!Number.isFinite(p) || p <= 0) return spec.offMv;
+        const off = offOf(spec);
+        if (!Number.isFinite(p) || p <= 0) return off;
         const pct = Math.min(100, p);
-        const pts = [[0, spec.offMv]].concat(
-            spec.curve && spec.curve.length ? spec.curve : [[100, spec.fullMv]]
+        const pts = [[0, off]].concat(
+            spec.curve && spec.curve.length ? spec.curve : [[100, fullOf(spec)]]
         );
         for (let i = 1; i < pts.length; i++) {
             if (pct <= pts[i][0]) {
@@ -240,11 +369,37 @@
         return pts[pts.length - 1][1];
     }
 
-    /** True when `mv` on Analog Out lights the LED (any level that is not the off level). */
+    /** The older name: an Analog Out LED's level is in mV. */
+    const ledPercentToMv = ledPercentToLevel;
+
+    /** True when this level lights the LED (any level on the lit side of the off level). */
     function ledIsOn(spec, mv) {
         if (!Number.isFinite(mv)) return false;
-        const dir = Math.sign(spec.fullMv - spec.offMv);
-        return dir < 0 ? mv < spec.offMv : mv > spec.offMv;
+        const dir = Math.sign(fullOf(spec) - offOf(spec));
+        return dir < 0 ? mv < offOf(spec) : mv > offOf(spec);
+    }
+
+    /** "3000 mV" on Analog Out, "48.0 % duty" on PWM. `spec` null = the built-in curve (mV). */
+    function ledLevelText(spec, level) {
+        if (spec && spec.drive === 'pwm') return (level / 10).toFixed(1) + ' % duty';
+        return level + ' mV';
+    }
+
+    /**
+     * Why a PWM LED cannot be driven on this controller now, or ''. An Analog Out LED never
+     * has a problem here. c = {features: [names] | null, dio34: {present, mode} | null}.
+     */
+    function ledDriveProblem(spec, c) {
+        if (!spec || spec.drive !== 'pwm') return '';
+        const feats = c && Array.isArray(c.features) ? c.features : null;
+        if (!feats) return 'the controller has not reported its features yet';
+        if (!feats.includes('dio34_pwm'))
+            return 'this controller firmware has no PWM on Digital IO 3 and 4';
+        const d = c && c.dio34;
+        if (!d || !d.present) return 'this controller has no Digital IO 3 and 4';
+        if (d.mode !== 'outputs')
+            return 'Digital IO 3 and 4 are inputs: list both ports as out_programmable under io: dio: in the rig file';
+        return '';
     }
 
     /** What applies to this rig: 'rig' (declared LED), 'none' (declared, no LED), 'builtin' (legacy). */
@@ -264,12 +419,24 @@
         if (l.driver) bits.push(l.driver);
         if (l.wavelengthNm) bits.push(l.wavelengthNm + ' nm');
         bits.push(
+            l.drive === 'pwm'
+                ? 'PWM on Digital IO ' + l.channel + ', period ' + l.periodUs + ' µs'
+                : 'Analog Out'
+        );
+        const unit = l.drive === 'pwm' ? ' ‰ duty' : ' mV';
+        bits.push(
             l.source === 'measured'
                 ? 'measured curve, ' +
                       l.curve.length +
                       ' points' +
                       (l.calibrated ? ' (' + l.calibrated + ')' : '')
-                : 'entered levels, not measured: ' + l.offMv + ' mV off, ' + l.fullMv + ' mV full'
+                : 'entered levels, not measured: ' +
+                      l.offLevel +
+                      unit +
+                      ' off, ' +
+                      l.fullLevel +
+                      unit +
+                      ' full'
         );
         return bits.join(' · ');
     }
@@ -293,9 +460,15 @@
                     ? {
                           name: l.name,
                           curve_source: l.source, // 'measured' | 'entered' (entered = not measured)
-                          off_mv: l.offMv,
+                          drive: l.drive, // 'analog' (Analog Out, mV) | 'pwm' (thousandths of duty)
+                          connector: l.connector,
+                          period_us: l.periodUs,
+                          level_unit: l.unit,
+                          off_level: l.offLevel,
+                          full_level: l.fullLevel,
+                          off_mv: l.offMv, // null for a PWM LED
                           full_mv: l.fullMv,
-                          curve: l.curve,
+                          curve: l.curve, // [percent of maximum, level]
                           driver: l.driver,
                           wavelength_nm: l.wavelengthNm,
                           calibrated: l.calibrated
@@ -309,9 +482,14 @@
     const api = {
         KNOWN_KINDS,
         CONNECTORS,
+        DUTY_MAX,
+        PWM_PERIOD_DEFAULT_US,
         parseRigDevices,
+        ledPercentToLevel,
         ledPercentToMv,
         ledIsOn,
+        ledLevelText,
+        ledDriveProblem,
         ledMode,
         ledSummary,
         toRunMeta

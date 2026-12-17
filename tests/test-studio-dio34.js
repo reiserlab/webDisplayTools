@@ -476,7 +476,7 @@ console.log('\n=== Studio page wiring ===');
     );
     checkBool(
         'the rig path uses the checked configuration path, not raw sends',
-        !/session\.send\(Wire\.encodeSetDio34/.test(html) &&
+        !/session\.send\(Wire\.encodeSetDio34\(/.test(html) &&
             /await d34Configure\(plan\.mode, plan\.edge3, plan\.edge4, 'rig'/.test(html)
     );
 }
@@ -581,7 +581,12 @@ console.log('\n=== Studio page wiring ===');
     );
     checkBool(
         'every PWM request goes through one function that checks the gate and reads the reply',
-        (studio.match(/Wire\.encodeSetDio34Pwm(Duty|Period)\(/g) || []).length === 4 &&
+        // 4 in the Digital IO 3/4 controls + 2 in the LED calibration (a PWM LED, behind
+        // StudioDevices.ledDriveProblem: the same feature, board and output-mode gate)
+        (studio.match(/Wire\.encodeSetDio34Pwm(Duty|Period)\(/g) || []).length === 6 &&
+            /const why = LC\.pwmPeriodProblem\(inp\.periodUs\) \|\| SDV\.ledDriveProblem\(\{ drive: 'pwm' \}, ledController\(\)\);/.test(
+                studio
+            ) &&
             /async function d34PwmSet\(bytes, label\) \{\s*if \(!d34PwmShown\(\)\) return false;/.test(
                 studio
             ) &&

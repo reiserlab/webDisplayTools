@@ -39,5 +39,37 @@ io:
     role: programmable
     default: 5.0 # volts — this hardware idles at 5 V
 
+# Devices cabled to the controller's connectors (js/studio-devices.js). This rig file has no
+# devices: section, so the Studio drives the stimulus LED with its built-in BuckPuck curve
+# on Analog Out. A protocol sets the LED in percent (ledDrive, led_activation); this section
+# says where that percent goes. Console → LED → Calibrate… writes the entry, with a measured
+# curve when a Qwiic light sensor is used.
+#
+# An LED whose driver takes a level on Analog Out:
+#
+# devices:
+#   - name: stim_led
+#     kind: led
+#     connectors: [analog_out]
+#     driver: 'BuckPuck 3021'
+#     wavelength_nm: 617
+#     off_mv: 5000 # Analog Out level for 0 %
+#     full_mv: 1650 # Analog Out level for 100 %
+#
+# An LED switched by PWM on Digital IO 3 or 4. Ports 3 and 4 above must then both be
+# `role: out_programmable` (the two ports share one direction line):
+#
+# devices:
+#   - name: stim_led
+#     kind: led
+#     connectors: [digital_io_3] # digital_io_3 | digital_io_4
+#     drive: pwm
+#     period_us: 1000 # PWM period, 100 to 1000000 (shared by both ports)
+#     off_duty: 0 # duty in thousandths for 0 %
+#     full_duty: 1000 # duty in thousandths for 100 %
+#     # curve: # measured: [percent of maximum, duty in thousandths]
+#     #   - [50, 480]
+#     #   - [100, 1000]
+
 # Qwiic peripherals (LAB-214): none listed yet.
 peripherals: []

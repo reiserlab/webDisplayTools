@@ -56,6 +56,14 @@ console.log('\n── rig devices: parser ──');
     });
     check('entered LED', p.led, {
         name: 'stim_led',
+        drive: 'analog',
+        connector: 'analog_out',
+        channel: null,
+        periodUs: null,
+        unit: 'mV',
+        maxLevel: 5000,
+        offLevel: 5000,
+        fullLevel: 1650,
         offMv: 5000,
         fullMv: 1650,
         curve: null,
@@ -115,7 +123,7 @@ console.log('\n── rig devices: parser ──');
         [{ devices: 'led' }, /must be a list/],
         [
             { devices: [ledEntry({ connectors: ['digital_io_1'] })] },
-            /must list the analog_out connector/
+            /must list analog_out, digital_io_3 or digital_io_4/
         ],
         [{ devices: [ledEntry({ off_mv: 5000, full_mv: 5000 })] }, /needs off_mv and full_mv/],
         [{ devices: [ledEntry({ full_mv: 6000 })] }, /needs off_mv and full_mv/],
@@ -591,8 +599,12 @@ function fakeBench(o) {
     checkBool(
         'a rig change installs the LED in the runner',
         studio.includes('if (Studio.refreshRigDevices) Studio.refreshRigDevices();') &&
+            studio.includes('offMv: led.offLevel, maxLevel: led.maxLevel,') &&
             studio.includes(
-                'R.setLedDevice(led ? { offMv: led.offMv, toMv: (p) => SD.ledPercentToMv(led, p), isOn: (mv) => SD.ledIsOn(led, mv) } : null);'
+                'toMv: (p) => SD.ledPercentToLevel(led, p), isOn: (mv) => SD.ledIsOn(led, mv),'
+            ) &&
+            studio.includes(
+                'encode: pwm ? (W, level) => W.encodeSetDio34PwmDuty(led.channel, level) : null,'
             )
     );
     checkBool(
@@ -640,7 +652,10 @@ function fakeBench(o) {
     );
     checkBool(
         'every Analog Out reply is checked, and the I/O tool reading is marked stale',
-        start.includes("if (!d || !d.ok) throw new Error('the controller refused Analog Out '") &&
+        start.includes("if (!d || !d.ok) throw new Error('the controller refused '") &&
+            start.includes(
+                'session.send(ledCalBytes(inp, mv), { timeoutMs: 2000, silent: true })'
+            ) &&
             (start.match(/Studio\.ioTool\.markStale\('ao'\)/g) || []).length === 2
     );
     checkBool(
@@ -670,9 +685,378 @@ function fakeBench(o) {
         'cLedCalAbsUnit',
         'cLedCalScale',
         'cLedCalScaleUnit',
-        'cLedCalShow'
+        'cLedCalShow',
+        'cLedCalDrive',
+        'cLedCalPeriod'
     ])
         checkBool('tooltip for #' + id, new RegExp('id="' + id + '"[^>]*title="').test(studio));
+
+    // ── An LED on PWM (Digital IO 3 or 4) ──
+    console.log('\n=== LED on PWM: rig file, levels, runner, calibration, page ===');
+    {
+        const pwmEntry = (over) =>
+            Object.assign(
+                { name: 'stim_led', kind: 'led', connectors: ['digital_io_3'], period_us: 2000 },
+                over || {}
+            );
+        const p = SD.parseRigDevices({ devices: [ledEntry()] }); // an Analog Out LED, for comparison
+        const q = SD.parseRigDevices({ devices: [pwmEntry()] });
+        check(
+            'PWM LED: drive, port, period, default duty range',
+            q.led && [
+                q.led.drive,
+                q.led.connector,
+                q.led.channel,
+                q.led.periodUs,
+                q.led.offLevel,
+                q.led.fullLevel,
+                q.led.maxLevel,
+                q.led.offMv,
+                q.led.source
+            ],
+            ['pwm', 'digital_io_3', 3, 2000, 0, 1000, 1000, null, 'entered']
+        );
+        check('no warnings for it', q.warnings, []);
+        const q4 = SD.parseRigDevices({
+            devices: [
+                pwmEntry({
+                    connectors: ['digital_io_4'],
+                    drive: 'pwm',
+                    period_us: undefined,
+                    off_duty: 20,
+                    full_duty: 900,
+                    curve: [
+                        [100, 900],
+                        [50, 400]
+                    ]
+                })
+            ]
+        });
+        check(
+            'Digital IO 4, default period, measured duty curve (sorted)',
+            [q4.led.channel, q4.led.periodUs, q4.led.curve, q4.led.source],
+            [
+                4,
+                1000,
+                [
+                    [50, 400],
+                    [100, 900]
+                ],
+                'measured'
+            ]
+        );
+        check(
+            'percent → duty: straight line',
+            [0, 50, 100, 150].map((v) => SD.ledPercentToLevel(q.led, v)),
+            [0, 500, 1000, 1000]
+        );
+        check(
+            'percent → duty: through the curve',
+            [0, 25, 50, 75, 100].map((v) => SD.ledPercentToLevel(q4.led, v)),
+            [20, 210, 400, 650, 900]
+        );
+        check(
+            'lit or not, on duty',
+            [
+                SD.ledIsOn(q.led, 0),
+                SD.ledIsOn(q.led, 1),
+                SD.ledIsOn(q4.led, 20),
+                SD.ledIsOn(q4.led, 21)
+            ],
+            [false, true, false, true]
+        );
+        const inv = SD.parseRigDevices({ devices: [pwmEntry({ off_duty: 1000, full_duty: 0 })] });
+        check(
+            'an inverted driver (dark at 100 % duty)',
+            [
+                SD.ledPercentToLevel(inv.led, 0),
+                SD.ledPercentToLevel(inv.led, 25),
+                SD.ledIsOn(inv.led, 1000),
+                SD.ledIsOn(inv.led, 999)
+            ],
+            [1000, 750, false, true]
+        );
+        check(
+            'level text',
+            [
+                SD.ledLevelText(q.led, 480),
+                SD.ledLevelText(p.led, 3000),
+                SD.ledLevelText(null, 5000)
+            ],
+            ['48.0 % duty', '3000 mV', '5000 mV']
+        );
+        checkBool(
+            'summary names the drive',
+            /PWM on Digital IO 3, period 2000 µs/.test(SD.ledSummary(q)) &&
+                /Analog Out/.test(SD.ledSummary(p))
+        );
+        const meta = SD.toRunMeta(q).led;
+        check(
+            'run metadata says how the LED was driven',
+            [
+                meta.drive,
+                meta.connector,
+                meta.period_us,
+                meta.level_unit,
+                meta.off_level,
+                meta.full_level,
+                meta.off_mv
+            ],
+            ['pwm', 'digital_io_3', 2000, 'duty', 0, 1000, null]
+        );
+        check(
+            'run metadata of an Analog Out LED keeps its mV keys',
+            [SD.toRunMeta(p).led.drive, SD.toRunMeta(p).led.off_mv, SD.toRunMeta(p).led.full_mv],
+            ['analog', 5000, 1650]
+        );
+
+        const badPwm = [
+            [pwmEntry({ connectors: ['digital_io_3', 'digital_io_4'] }), /ONE of digital_io_3/],
+            [pwmEntry({ connectors: ['analog_out', 'digital_io_3'] }), /analog_out OR one of/],
+            [pwmEntry({ drive: 'analog' }), /drive: analog needs the analog_out connector/],
+            [
+                pwmEntry({ connectors: ['analog_out'], drive: 'pwm', off_mv: 5000, full_mv: 1650 }),
+                /drive: pwm needs digital_io_3 or digital_io_4/
+            ],
+            [pwmEntry({ drive: 'servo' }), /drive must be analog or pwm/],
+            [pwmEntry({ off_duty: 500, full_duty: 500 }), /needs off_duty and full_duty/],
+            [pwmEntry({ full_duty: 1001 }), /needs off_duty and full_duty/]
+        ];
+        for (const [entry, re] of badPwm) {
+            const r = SD.parseRigDevices({ devices: [entry] });
+            checkBool(
+                'refused: ' + re.source,
+                r.led === null && r.warnings.some((w) => re.test(w)),
+                r.warnings.join(' | ')
+            );
+        }
+        const per = SD.parseRigDevices({ devices: [pwmEntry({ period_us: 50 })] });
+        checkBool(
+            'a bad period falls back to the default, with a warning',
+            per.led.periodUs === 1000 && /period_us must be/.test(per.warnings[0])
+        );
+        const cv = SD.parseRigDevices({
+            devices: [
+                pwmEntry({
+                    curve: [
+                        [50, 1200],
+                        [100, 1000]
+                    ]
+                })
+            ]
+        });
+        checkBool(
+            'a curve point above 1000 is ignored',
+            cv.led.curve === null && /duty 0–1000/.test(cv.warnings[0]),
+            cv.warnings.join(' | ')
+        );
+
+        // why a PWM LED cannot be driven
+        const ok = { features: ['dio34_pwm'], dio34: { present: true, mode: 'outputs' } };
+        check(
+            'drive problem: none on a ready controller, none for Analog Out',
+            [
+                SD.ledDriveProblem(q.led, ok),
+                SD.ledDriveProblem(p.led, null),
+                SD.ledDriveProblem(null, null)
+            ],
+            ['', '', '']
+        );
+        check(
+            'drive problem: each gate',
+            [
+                /not reported/.test(SD.ledDriveProblem(q.led, { features: null })),
+                /no PWM/.test(SD.ledDriveProblem(q.led, { features: [], dio34: ok.dio34 })),
+                /no Digital IO 3 and 4/.test(
+                    SD.ledDriveProblem(q.led, { features: ['dio34_pwm'], dio34: null })
+                ),
+                /no Digital IO 3 and 4/.test(
+                    SD.ledDriveProblem(q.led, {
+                        features: ['dio34_pwm'],
+                        dio34: { present: false, mode: 'outputs' }
+                    })
+                ),
+                /are inputs/.test(
+                    SD.ledDriveProblem(q.led, {
+                        features: ['dio34_pwm'],
+                        dio34: { present: true, mode: 'inputs' }
+                    })
+                )
+            ],
+            [true, true, true, true, true]
+        );
+
+        // the runner sends a PWM LED as a duty on its port
+        const R = require('../js/arena-runner-g6.js');
+        const W = require('../js/arena-wire-g6.js');
+        try {
+            R.setLedDevice({
+                offMv: q.led.offLevel,
+                maxLevel: q.led.maxLevel,
+                toMv: (v) => SD.ledPercentToLevel(q.led, v),
+                isOn: (v) => SD.ledIsOn(q.led, v),
+                encode: (w, level) => w.encodeSetDio34PwmDuty(q.led.channel, level),
+                minStep: 1
+            });
+            check(
+                'runner: percent → duty, clamped to 1000',
+                [R.ledPercentToMv(0), R.ledPercentToMv(50), R.ledPercentToMv(100), R.ledOffMv()],
+                [0, 500, 1000, 0]
+            );
+            check(
+                'runner: the bytes are the PWM duty command',
+                Array.from(R.ledEncode(W, 500)),
+                Array.from(W.encodeSetDio34PwmDuty(3, 500))
+            );
+            R.setLedDevice(null);
+            check(
+                'runner: back to Analog Out with no device',
+                Array.from(R.ledEncode(W, 3000)),
+                Array.from(W.encodeSetAoVoltage(3000))
+            );
+            let threw = false;
+            try {
+                R.setLedDevice({ offMv: 2000, maxLevel: 1000, toMv: () => 0 });
+            } catch (_) {
+                threw = true;
+            }
+            check('runner: an off level above the top of the unit is refused', threw, true);
+        } finally {
+            R.setLedDevice(null);
+        }
+        const rsrc = fs.readFileSync(
+            path.join(__dirname, '..', 'js', 'arena-runner-g6.js'),
+            'utf8'
+        );
+        checkBool(
+            'runner: ledDrive and the conditional LED go through ledEncode',
+            (rsrc.match(/ledEncode\(this\._wire, /g) || []).length === 3 &&
+                /typeof ir\.ledPercent === 'number'\s*\? ledEncode\(W, ir\.mv\)\s*: W\.encodeSetAoVoltage\(ir\.mv\)/.test(
+                    rsrc
+                )
+        );
+
+        // calibration on duty
+        check(
+            'sweep levels on duty',
+            [LC.planLevels(0, 1000, 5, 1000), LC.planLevels(1000, 0, 5, 1000)],
+            [
+                [0, 250, 500, 750, 1000],
+                [1000, 750, 500, 250, 0]
+            ]
+        );
+        let bad = null;
+        try {
+            LC.planLevels(0, 1650, 5, 1000);
+        } catch (e) {
+            bad = e.message;
+        }
+        checkBool('a duty above 1000 is refused', /0 to 1000 thousandths/.test(bad || ''), bad);
+        check(
+            'period too long for the light sensor',
+            [LC.pwmPeriodProblem(1000), /longer than 20 ms/.test(LC.pwmPeriodProblem(50000))],
+            ['', true]
+        );
+        const y = LC.rigYaml({
+            name: 'stim_led',
+            drive: 'pwm',
+            channel: 4,
+            periodUs: 2000,
+            offMv: 0,
+            fullMv: 1000,
+            curve: [
+                [50, 400],
+                [100, 1000]
+            ],
+            date: '2026-12-17'
+        });
+        checkBool(
+            'rig YAML for a PWM LED',
+            /connectors: \[digital_io_4\]/.test(y) &&
+                /drive: pwm/.test(y) &&
+                /period_us: 2000/.test(y) &&
+                /off_duty: 0/.test(y) &&
+                /full_duty: 1000/.test(y) &&
+                !/off_mv/.test(y),
+            y
+        );
+        const back = SD.parseRigDevices(require('yaml').parse(y));
+        check(
+            'that YAML parses back to the same LED',
+            [back.warnings, back.led.drive, back.led.channel, back.led.periodUs, back.led.curve],
+            [
+                [],
+                'pwm',
+                4,
+                2000,
+                [
+                    [50, 400],
+                    [100, 1000]
+                ]
+            ]
+        );
+        const ya = LC.rigYaml({ name: 'stim_led', offMv: 5000, fullMv: 1650 });
+        checkBool(
+            'rig YAML for an Analog Out LED is unchanged',
+            /connectors: \[analog_out\]/.test(ya) && /off_mv: 5000/.test(ya) && !/drive:/.test(ya),
+            ya
+        );
+
+        // the page
+        checkBool(
+            'page: a PWM LED keeps the keep-alive reading',
+            studio.includes("Studio.rigDevices.led.drive === 'pwm'))),")
+        );
+        checkBool(
+            "page: the LED tool sends through the rig's drive",
+            studio.includes("await send(ledBytes(mv), 'LED ' + p + '% → ' + ledCmdText(mv));") &&
+                studio.includes("await send(ledBytes(off), 'LED OFF → ' + ledCmdText(off));") &&
+                studio.includes('await session.send(ledBytes(ledMvFor(p)), { timeoutMs: 1000 });')
+        );
+        checkBool(
+            'page: Set asks first whether the LED can be driven',
+            /cledset: async \(\) => \{[\s\S]{0,300}const why = await ledReady\(\);\s*if \(why\) \{ clog\('LED not set: ' \+ why, 'err'\);/.test(
+                studio
+            )
+        );
+        checkBool(
+            'page: the period is sent once per connection and LED, never during a run',
+            studio.includes(
+                "const key = String(Studio.controllerId || '') + '|' + led.channel + '|' + led.periodUs;"
+            ) &&
+                studio.includes("if (s.running) return ''; // a run set it up at its start") &&
+                studio.includes('W.encodeSetDio34Pwm(led.channel, led.offLevel, led.periodUs)') &&
+                studio.includes(
+                    "Studio._ledPwmSet = null; // a PWM LED's period belongs to one connection"
+                )
+        );
+        checkBool(
+            'page: a run that sets the LED is refused when the PWM LED cannot be driven',
+            studio.includes('if (refuseLedDrive(exp)) return true;') &&
+                /function refuseLedDrive\(exp\) \{[\s\S]{0,500}ledDriveProblem\(led, /.test(studio)
+        );
+        checkBool(
+            'page: the run start sets the PWM LED up before the first trial',
+            /const why = await Studio\.ledDeviceReady\(\); if \(why && Studio\.rawLog\)[^\n]*\n    try \{/.test(
+                studio
+            )
+        );
+        checkBool(
+            "page: TURN OFF LED uses the rig's drive",
+            studio.includes(
+                'await Studio.session.send(R && R.ledEncode ? R.ledEncode(Wire, mv) : Wire.encodeSetAoVoltage(mv));'
+            )
+        );
+        checkBool(
+            'page: the calibration sets the period first and sweeps on the chosen drive',
+            /if \(inp\.drive === 'pwm'\) \{\s*const d = Wire\.decodeResponse\(await session\.send\(Wire\.encodeSetDio34PwmPeriod\(inp\.periodUs\)/.test(
+                studio
+            ) &&
+                studio.includes(
+                    'LC.sweep(io, { offMv: inp.offMv, fullMv: inp.fullMv, maxLevel: inp.maxLevel })'
+                )
+        );
+    }
 
     console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
     process.exit(failures > 0 ? 1 : 0);
