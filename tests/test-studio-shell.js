@@ -199,6 +199,32 @@ railRows.forEach((m) => {
             studio.includes('const lit = IO && !snap.staleDio ? IO.litLevel(st) : null;') &&
             studio.includes("$('cDo' + ch + 'High').classList.toggle('on', lit === 1);")
     );
+    check(
+        'Digital IO 1/2: "leave as is" sends nothing, "off" sets the role off, a rig "off" leaves as is',
+        ['cIoRoleDio1', 'cIoRoleDio2'].every((id) => {
+            const sel = ioTool.slice(ioTool.indexOf('id="' + id + '"'));
+            const body = sel.slice(0, sel.indexOf('</select>'));
+            return (
+                />leave as is<\/option>/.test(body) &&
+                /<option value="keep"/.test(body) &&
+                /<option value="off" disabled[^>]*>off<\/option>/.test(body)
+            );
+        }) &&
+            !studio.includes('off (not changed)') &&
+            studio.includes("if (r === 'keep') continue;") &&
+            studio.includes("d.role === 'off' ? 'keep' : d.role") &&
+            studio.includes("const rigSel = (role) => (role === 'off' ? 'keep' : role);") &&
+            studio.includes("gate('cIoRoleDio1', 'off',") &&
+            studio.includes("gate('cIoRoleDio2', 'off',")
+    );
+    check(
+        'LOW / HIGH read the role fresh and act only on an output',
+        /async function doDrive\(ch, state\) \{[\s\S]{0,1200}typeof IO\.canDrive !== 'function'[\s\S]{0,300}await ioReader\.readDio\(\);[\s\S]{0,300}if \(!IO\.canDrive\(st, ioLegacy\(\)\)\) \{[\s\S]{0,400}return;[\s\S]{0,200}encodeSetDigitalOut/.test(
+            studio
+        ) &&
+            studio.includes('if (io12.driving) {') &&
+            studio.includes("b.classList.toggle('io-na', na);")
+    );
     {
         const a = studio.indexOf('Studio.applyRigIo = async function (opts) {');
         const fn = studio.slice(

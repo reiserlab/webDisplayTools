@@ -12,10 +12,12 @@ reference code, and same-origin dev artifacts committed alongside.
 - Firmware repo `reiserlab/LED-Display_G6_Firmware_Panel`, workflow `.github/workflows/release.yml`.
   Tagging `panel-fw-v*` builds every catalog entry and publishes **UF2s + footered ISP `.bin`s +
   `manifest.json`** to (a) the GitHub Release and (b) **GitHub Pages**:
-  `https://reiserlab.github.io/LED-Display_G6_Firmware_Panel/`
+  `https://reiserlab.org/LED-Display_G6_Firmware_Panel/`
 - **Fetch from Pages, never from Release assets** — release-asset downloads send no CORS headers;
-  Pages shares the `reiserlab.github.io` origin with this site, so `fetch()` is same-origin. (Same
-  pattern as `flasher/flasher.js` `FW_BASE`.)
+  Pages shares the `reiserlab.org` origin with this site, so `fetch()` is same-origin (from
+  `localhost` it is cross-origin and works because Pages sends `Access-Control-Allow-Origin: *`).
+  Never use the old `reiserlab.github.io` host: it answers with a 301 without a CORS header, which
+  browsers block (#301). (Same pattern as `flasher/flasher.js` `FW_BASE`.)
 - ISP-image publishing (firmware-repo PR #17) is live: every `panel-fw-v*` tag publishes the footered
   `.bin` next to the UF2. Since `panel-fw-v1.3.0` the catalog holds one production build (v0.3.1).
 

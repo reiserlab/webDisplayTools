@@ -67,7 +67,33 @@ eq('now text, levels only', IO.nowText({ port: 1, role: null, level: 0 }), 'now:
 eq('not read', IO.nowText(null), '');
 eq('the selector asks for another role → differs', IO.roleDiffers('out_programmable', st[1]), true);
 eq('same role', IO.roleDiffers('in_trigger', st[1]), false);
-eq('"off" asks for nothing, so it never differs', IO.roleDiffers('off', st[1]), false);
+eq(
+    '"keep" (leave as is) asks for nothing, so it never differs',
+    IO.roleDiffers('keep', st[1]),
+    false
+);
+eq('"off" is a real role: differs from in_trigger', IO.roleDiffers('off', st[1]), true);
+eq('"off" asked and off confirmed', IO.roleDiffers('off', { role: 'off', level: 0 }), false);
+eq('LOW / HIGH: an output may be driven', IO.canDrive(st[0]), true);
+eq('LOW / HIGH: not an input', IO.canDrive(st[1]), false);
+eq('LOW / HIGH: not a connector that is off', IO.canDrive({ role: 'off', level: 0 }), false);
+eq(
+    'LOW / HIGH: firmware known to have no roles drives',
+    IO.canDrive({ role: null, level: 0 }, true),
+    true
+);
+eq(
+    'LOW / HIGH: capabilities not read yet is not "no roles"',
+    [IO.canDrive({ role: null, level: 0 }, false), IO.canDrive({ role: null, level: 0 })],
+    [false, false]
+);
+eq('LOW / HIGH: a reported role wins over "legacy"', IO.canDrive({ role: 'off' }, true), false);
+eq('LOW / HIGH: no reading, no drive', IO.canDrive(null), false);
+eq(
+    'the refusal names the role',
+    IO.driveBlockedText({ role: 'off' }),
+    'the controller reports the role off for this connector.'
+);
 eq(
     'no confirmed role (older firmware) → cannot differ',
     IO.roleDiffers('out_programmable', {
@@ -258,6 +284,26 @@ const mk = (s, ext) => {
         const { r, seen } = mk(s);
         r.markStale();
         eq('nothing read yet: nothing to mark stale', seen.length, 0);
+    }
+
+    {
+        // The role check before LOW / HIGH: Digital IO only, never waits for Analog Out.
+        const s = fakeSession(std);
+        const { r } = mk(s);
+        const st = await r.readDio();
+        eq('readDio asks Digital IO only', s.sent, [0xad]);
+        eq(
+            'readDio returns the fresh roles',
+            [st[0].role, st[1].role],
+            ['out_programmable', 'in_trigger']
+        );
+        eq('readDio publishes the reading', r.snapshot().state[0].role, 'out_programmable');
+        s.running = true;
+        eq('readDio during a run: no answer', await r.readDio(), null);
+        s.running = false;
+        const s2 = fakeSession((op) => (op === 0xad ? null : std(op)));
+        const r2 = mk(s2).r;
+        eq('readDio with no reply: null (no drive)', await r2.readDio(), null);
     }
 
     console.log('\n=== rigChangeBlocked: when a session rig may be changed by hand ===');
