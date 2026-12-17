@@ -784,8 +784,10 @@ const ArenaWireG6 = (function () {
     // ports). The pair must be in output mode (SET_DIO34 mode 1), else 0x92 is refused with
     // status 1 and a text. Duty is in thousandths (0 = static LOW, 1000 = static HIGH); the
     // period (100..1,000,000 us) is shared by both ports. Nothing is stored: a controller
-    // reset gives 1000 us, duty 0, inputs. THE FIRMWARE HAS NO HOST TIMEOUT: an output keeps
-    // its duty when the host goes away. SET_DIGITAL_OUT 0xAA on channel 3|4 is duty 0 / 1000.
+    // reset gives 1000 us, duty 0, inputs. HOST TIMEOUT: a duty set with 0x92 drops to 0 when
+    // the controller gets no command for `timeout_s` (10 s after a reset; the 14-byte reply of
+    // the first PWM build has no timeout and keeps the duty). A level set with
+    // SET_DIGITAL_OUT 0xAA on channel 3|4 (duty 0 / 1000) is not subject to the timeout.
     const DIO34_PWM_DUTY_MAX = 1000;
     const DIO34_PWM_PERIOD_MIN_US = 100;
     const DIO34_PWM_PERIOD_MAX_US = 1000000;
@@ -820,7 +822,6 @@ const ArenaWireG6 = (function () {
     function encodeSetDio34Pwm(ch, duty, us) {
         return frame(OPCODES.SET_DIO34_PWM, [pwmChannel(ch)].concat(pwmDuty(duty), pwmPeriod(us)));
     }
-    // → null unless ok, version 1 and 14 bytes.
     // Host timeout: a duty set with 0x92 drops to 0 when the controller gets no command
     // for this many seconds (0 = off, 0..255). Allowed in every mode; not stored.
     function encodeSetDio34PwmTimeout(seconds) {

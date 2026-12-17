@@ -609,18 +609,34 @@ console.log('\n=== Studio page wiring ===');
         studio.indexOf('async function d34PwmKeepAlive()'),
         studio.indexOf('(function d34KaLoop()')
     );
-    checkBool(
-        'the keep-alive is single-flight, quiet, on the background lane, and yields to a post-mortem and a replay',
-        ka.includes('d34.kaBusy') &&
-            ka.includes('D34.pwmNeedsKeepAlive(d34.pwm)') &&
-            ka.includes('d34PwmRead({ background: true })') &&
-            ka.includes('Studio._activePostmortem || session.outputInhibited')
+    const kaMake = studio.slice(
+        studio.indexOf('const d34Ka = '),
+        studio.indexOf('async function d34PwmKeepAlive()')
     );
     checkBool(
-        'the keep-alive runs on the Worker-backed timer, at the interval the timeout asks for',
+        'the page keep-alive is the tested ticker: quiet read on the background lane, yields to a post-mortem and a replay',
+        kaMake.includes('D34.createPwmKeepAlive({') &&
+            kaMake.includes('D34.pwmNeedsKeepAlive(d34.pwm)') &&
+            kaMake.includes('D34.pwmKeepAliveMs(d34.pwm)') &&
+            kaMake.includes('d34PwmRead({ background: true })') &&
+            kaMake.includes('Studio._activePostmortem || session.outputInhibited') &&
+            ka.includes('d34Ka.tick()')
+    );
+    checkBool(
+        'the keep-alive runs on the Worker-backed timer',
         studio.includes('const D34_KEEPALIVE_TICK_MS = 500;') &&
-            ka.includes('Date.now() - (d34.kaAt || 0) < D34.pwmKeepAliveMs(d34.pwm)') &&
             studio.includes('window.ArenaRunnerG6.sleepTimer()')
+    );
+    const readFn = studio.slice(
+        studio.indexOf('async function d34PwmRead(opts)'),
+        studio.indexOf('// One PWM request.')
+    );
+    checkBool(
+        'a failed PWM read keeps the last state (only firmware without PWM clears it)',
+        (readFn.match(/d34\.pwm = null/g) || []).length === 2 &&
+            readFn.includes('if (!d34PwmHas()) { d34.pwm = null; return null; }') &&
+            readFn.includes('else d34.pwm = null;') &&
+            readFn.includes('if (gen === d34.gen && d34.pwm) d34.pwmReadFailed = true;')
     );
     checkBool(
         'a drop is logged once, where every PWM reply is accepted',
@@ -641,5 +657,102 @@ console.log('\n=== Studio page wiring ===');
         );
 }
 
-console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
-process.exit(failures > 0 ? 1 : 0);
+// The keep-alive ticker, against a clock and a read the test controls.
+async function keepAliveTests() {
+    console.log('\n=== PWM keep-alive (behavior) ===');
+    const mk = (over) => {
+        const c = { t: 0, reads: 0, needed: true, blocked: false, result: true, gate: null };
+        c.ka = D.createPwmKeepAlive(
+            Object.assign(
+                {
+                    now: () => c.t,
+                    needed: () => c.needed,
+                    blocked: () => c.blocked,
+                    intervalMs: () => 3333,
+                    read: async () => {
+                        c.reads++;
+                        if (c.gate) await c.gate;
+                        if (c.result === 'throw') throw new Error('timeout');
+                        return c.result;
+                    }
+                },
+                over || {}
+            )
+        );
+        return c;
+    };
+    let c = mk();
+    check('first tick reads at once', [await c.ka.tick(), c.reads], ['read', 1]);
+    c.t = 3000;
+    check('not again before the interval', [await c.ka.tick(), c.reads], ['wait', 1]);
+    c.t = 3400;
+    check('again after the interval', [await c.ka.tick(), c.reads], ['read', 2]);
+    c.needed = false;
+    c.t = 99999;
+    check('no duty set: nothing is read', [await c.ka.tick(), c.reads], ['idle', 2]);
+    c.needed = true;
+    c.blocked = true;
+    check(
+        'a post-mortem or replay owns the link: nothing is read',
+        [await c.ka.tick(), c.reads],
+        ['blocked', 2]
+    );
+
+    // A failed read does not end the keep-alive: it retries soon, and keeps retrying.
+    c = mk();
+    c.result = false;
+    check('a failed read is reported', [await c.ka.tick(), c.ka.failures], ['failed', 1]);
+    c.t = 500;
+    check('no retry storm', await c.ka.tick(), 'wait');
+    c.t = D.PWM_KEEPALIVE_RETRY_MS;
+    c.result = 'throw';
+    check(
+        'retried after 1 s, not after the full interval',
+        [await c.ka.tick(), c.reads, c.ka.failures],
+        ['failed', 2, 2]
+    );
+    c.t = 2 * D.PWM_KEEPALIVE_RETRY_MS;
+    c.result = true;
+    check(
+        'still retrying; a good read clears the failure',
+        [await c.ka.tick(), c.reads, c.ka.failures],
+        ['read', 3, 0]
+    );
+    check(
+        'three tries fit inside the 10 s host timeout after one lost reply',
+        2 * D.PWM_KEEPALIVE_RETRY_MS + D.pwmKeepAliveMs({ timeoutS: 10 }) < 10000,
+        true
+    );
+
+    // The lock: a tick that did not take it must not release it.
+    c = mk();
+    let release;
+    c.gate = new Promise((r) => (release = r));
+    const first = c.ka.tick();
+    await Promise.resolve();
+    check('a second tick during a read is turned away', [await c.ka.tick(), c.reads], ['busy', 1]);
+    c.t = 99999;
+    check(
+        '… and did not release the lock: a third is turned away too',
+        [await c.ka.tick(), c.reads, c.ka.busy],
+        ['busy', 1, true]
+    );
+    release();
+    check('the first read completes', [await first, c.ka.busy], ['read', false]);
+
+    check(
+        'unconfirmed note only after a failure',
+        [D.pwmUnconfirmedText(0), /last one read/.test(D.pwmUnconfirmedText(1))],
+        ['', true]
+    );
+    check(
+        'the hold text does not promise that 100 % as a duty stays',
+        /100 % set as a duty is dropped/.test(D.pwmHoldText({ timeoutS: 10 })),
+        true
+    );
+}
+
+keepAliveTests().then(() => {
+    console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
+    process.exit(failures > 0 ? 1 : 0);
+});

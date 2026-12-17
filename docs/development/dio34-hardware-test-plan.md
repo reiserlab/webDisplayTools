@@ -439,6 +439,80 @@ or a meter and is optional. Start in advanced mode (the 🛡 chip).
 
 10. Scope or meter on Digital IO 1: HIGH reads about 5 V, LOW about 0 V.
 
+## Part H: Analog In calibration, Panels info, PWM on Digital IO 3/4 (manual, about 15 minutes)
+
+Arena: arena_10-14 with all 20 panels, controller firmware with feature bits 7 to 10
+(`ai_cal_short_span`, `panel_tail`, `dio34_pwm`). Start in advanced mode (the 🛡 chip).
+Cables: none for steps 1 to 6 and 11 to 15. Steps 7 to 10 need one BNC cable from Analog
+Out to Analog In 1 (unplug the LED driver from Analog Out first). Step 16 needs a scope or
+a meter on Digital IO 3 and is optional. Have one short protocol loaded for steps 4, 5 and 9
+(any open-loop protocol of a few trials).
+
+**Panels info (Console → Panels info)**
+
+1. Connect and open the tool. Press **Read**. All 20 cells show a temperature; the status
+   reads "read hh:mm:ss". No cell shows ✕.
+2. Press **All on** in the bench strip (or start a pattern in the Trial tool at 10 frames a
+   second or more). Within a few seconds the line under the grid reads "Live: 20 panels
+   reporting while the display runs." Click a cell: its details show a temperature age
+   under 3 s.
+3. Press **All off**. Within about 5 s the line changes to "Not live: …" and the cells
+   look dimmed (old values). They must not stay "Live".
+4. Start the protocol in the Run view and come back to the Console. The grid still
+   updates, but only about every 5 s. The Console log shows no line from this tool.
+5. If a closed-loop protocol and the rig bridge are at hand (optional): during a
+   closed-loop trial the line reads "Live values paused: the closed loop is on." and
+   continues by itself after the trial.
+6. Advanced: press **Program…**. The grid becomes a selector; **Differ from image**,
+   **All present** and **None** change the selection and the count text. Leave without
+   programming.
+
+**Analog In calibration (Console → Analog In)**
+
+7. With the loopback cable in place: method **Analog Out loopback**, channel Analog In 1,
+   press **Start** and confirm both questions. The message reads "Analog Out is at 500 mV
+   …". Press **Sample** twice (second point at 4500 mV), then **Commit**. The state line
+   ends with "stored". Then set Analog Out to 2500 mV in the I/O tool, type `2.5` in the
+   "true voltage" field and press **Check**: the row says "pass".
+8. Cancel restores the output: in the I/O tool set Analog Out to 1800 mV. **Start** the
+   loopback method again, then **Cancel**. The message reads "cancelled: the stored
+   calibration is unchanged" and the I/O tool's Analog Out row reads 1800 mV after **Read
+   state**.
+9. A run is refused while a calibration is open: **Start** again, then go to the Run view
+   and press Run. A banner reads "An Analog In calibration is open in the Console. Commit
+   or Cancel it, then run." Nothing starts. Go back and press **Cancel**.
+10. Disconnect during a calibration: **Start** again (Analog Out goes to 500 mV), then
+    press **Disconnect** in the top bar. The log shows "analog cal: cancelled (held points
+    dropped)" before the link closes. Connect again: the I/O tool reads Analog Out at the
+    level it had before Start and **Start** is enabled. The Check rows of this controller
+    are still listed (they are kept per controller address).
+11. No cable needed: press **Read** in the calibration row. The table shows the record;
+    **Copy record** puts the JSON on the clipboard. Its `note` says the file is a copy
+    and the controller holds the calibration in force.
+12. Lock advanced mode (safe mode): **Start**, **Sample**, **Commit**, the deadband **Set**
+    and **Clear calibration** are refused; **Read**, **Check** and **Cancel** still work.
+    Unlock again.
+
+**PWM on Digital IO 3/4 (Console → I/O, Digital IO 3/4 rows; the session rig must list ports 3 and 4)**
+
+13. Press **Outputs** and confirm. Each port shows a duty field and **Set PWM**; the line
+    under the controls says the controller sets a duty to 0 % after 10 s without a
+    command.
+14. Type 25 for Digital IO 3, press **Set PWM**. The row reads "now: PWM 25.0 % at 1 kHz".
+    Wait 30 s: it still reads 25 % (the Studio keeps the controller awake) and the log
+    shows no line per read.
+15. Press **Disconnect**. The log shows "Digital IO 3 0 % (disconnecting)" before the link
+    closes. Connect again: Digital IO 3 reads LOW.
+16. Optional, with a scope on Digital IO 3: set 25 % at 1000 Hz and check the waveform
+    (250 µs HIGH per 1 ms). Set the frequency field to 100, press **Set**: 2.5 ms HIGH per
+    10 ms. Then close the browser tab instead of disconnecting: the output goes LOW within
+    about 10 s.
+
+What these steps check from the 2026-12-16 review: step 3 (a stalled live table goes stale
+on the screen), steps 4 and 5 (the live read slows during a run and stops during the
+closed loop), steps 8 to 10 (Cancel, a run and Disconnect with an open calibration),
+steps 14 to 16 (keep-alive, Disconnect and the controller's host timeout).
+
 ## Results
 
 Fill in after each session (date, firmware label from the script's first line, who).

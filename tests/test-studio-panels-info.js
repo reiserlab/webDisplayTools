@@ -181,7 +181,7 @@ eq(
         [i.main, i.tempC, i.stale, i.level],
         ['✕', null, false, 'bad']
     );
-    const old = { tempC: 31, flags: 0x02, tempAgeS: 25.4 };
+    const old = { tempC: 31, flags: 0x02, tempAgeS: 20 };
     const j = info({
         reading: goodRead,
         readAgeS: 2,
@@ -191,6 +191,16 @@ eq(
     eq('a newer read that answered outranks old status flags', [j.level, j.badge], ['ok', '']);
     const k = info({ reading: goodRead, readAgeS: 60, tail: old });
     eq('old status flags count while nothing newer exists', k.level, 'bad');
+    // The age byte at its limit means "25.4 s or more": such a value has no known age.
+    const sat = { tempC: 44, flags: 0x02, tempAgeS: 25.4 };
+    const m = info({ reading: goodRead, readAgeS: 60, tail: sat });
+    eq(
+        'a live value of unknown age never replaces a stopped read (temperature and flags)',
+        [m.tempC, m.level, m.live],
+        [goodRead.tempAvgC, 'ok', false]
+    );
+    const n = info({ tail: sat });
+    eq('with no read at all it is shown, as old', [n.tempC, n.stale, n.level], [44, true, 'bad']);
     const d = PI.detailLines({
         cell: cellOf(3),
         cols: 10,
@@ -370,6 +380,90 @@ console.log('=== live state ===');
     eq('replyDelta without data', PI.replyDelta([1], null), null);
 }
 
+console.log('=== live values: aging and the plan of a pass ===');
+{
+    const live = PI.createLive();
+    const rows = [1, 2, 3].map((panel) => ({ panel, tempC: 30, flags: 0, tempAgeS: 0.5 }));
+    rows[2].tempAgeS = 25.4;
+    live.acceptTable({ rows, checkOn: true }, 1000);
+    eq('fresh table: two panels live', live.liveCount(null, 1000), 2);
+    eq('row age without a clock is the controller age', live.row(1).tempAgeS, 0.5);
+    eq('row age grows with the time since the table arrived', live.row(1, 5000).tempAgeS, 4.5);
+    eq('a table that stopped arriving has no live panel', live.liveCount(null, 6000), 0);
+    eq(
+        'an age at the limit is marked unknown; an age that only grew past it is not',
+        [
+            live.row(3, 1000).tempAgeUnknown,
+            live.row(1, 40000).tempAgeUnknown,
+            live.row(1, 40000).tempAgeS
+        ],
+        [true, false, 39.5]
+    );
+    // Through the page path (the aged row), not a hand-made one.
+    const satCell = info({ tail: live.row(3, 1000) });
+    eq(
+        'a panel whose age is unknown still shows its last temperature, as old',
+        [satCell.tempC, satCell.stale, satCell.live],
+        [30, true, false]
+    );
+    const faultRows = [1, 2, 3].map((panel) => ({ panel, tempC: 44, flags: 0x02, tempAgeS: 0.5 }));
+    const live2 = PI.createLive();
+    live2.acceptTable({ rows: faultRows, checkOn: true }, 1000);
+    const later = info({ reading: goodRead, readAgeS: 60, tail: live2.row(3, 27000) });
+    eq(
+        'a fault seen 26 s ago still outranks a read made 60 s ago (the age is known)',
+        [later.tempC, later.level],
+        [44, 'bad']
+    );
+    const aged = info({ tail: live.row(1, 6000) });
+    eq('the cell of a stalled table is not live', [aged.live, aged.stale], [false, true]);
+
+    const plan = (o) =>
+        PI.livePlan(Object.assign({ running: false, closedLoop: false, now: 100000 }, o));
+    eq('idle: read with the one-panel extras', [plan({}).read, plan({}).extras], [true, true]);
+    eq(
+        'closed loop: nothing is sent',
+        [plan({ closedLoop: true }).read, plan({ closedLoop: true, running: true }).read],
+        [false, false]
+    );
+    eq(
+        'run: one pass every 5 s, no extras, short timeout',
+        [
+            plan({ running: true, lastAt: 100000 - 1000 }).read,
+            plan({ running: true, lastAt: 100000 - PI.LIVE_RUN_INTERVAL_MS }).read,
+            plan({ running: true }).read,
+            plan({ running: true }).extras,
+            plan({ running: true }).timeoutMs < plan({}).timeoutMs
+        ],
+        [false, true, true, false, true]
+    );
+    ok(
+        'status line names a failing live read instead of "Live"',
+        /^Not updating: the controller did not answer/.test(
+            PI.statusLine({
+                supported: true,
+                table: { checkOn: true },
+                liveCount: 3,
+                problem: 'the controller did not answer the live read (timeout)'
+            })
+        )
+    );
+    ok(
+        'status line names a pause',
+        PI.statusLine({
+            supported: true,
+            table: { checkOn: true },
+            liveCount: 3,
+            paused: 'the closed loop is on'
+        }) === 'Live values paused: the closed loop is on.'
+    );
+    eq(
+        'a reply counter at its limit is shown, not zero',
+        PI.replyDelta([65535, 10], [65535, 12]),
+        [65535, 2]
+    );
+}
+
 console.log('=== selection for programming ===');
 {
     const partial = PT.layout({
@@ -431,8 +525,36 @@ console.log('=== page wiring ===');
     ok(
         'live reads are quiet and on the background lane',
         studio.includes(
-            'const piAsk = (bytes, cmd) => session.send(bytes, { timeoutMs: 1500, expectedCmd: cmd, silent: true, background: true });'
+            'const piAsk = (bytes, cmd) => session.send(bytes, { timeoutMs: piTimeoutMs, expectedCmd: cmd, silent: true, background: true });'
         )
+    );
+    const liveGate = studio.slice(
+        studio.indexOf('function piLiveGate()'),
+        studio.indexOf('let piTimeoutMs')
+    );
+    ok(
+        'the live read yields to the closed loop',
+        liveGate.includes("if (br && br.apply) return 'the closed loop is on';")
+    );
+    ok(
+        'a pass follows the tested plan (run: slow, no extras, short timeout)',
+        studio.includes(
+            'const plan = PI.livePlan({ running: !!session.running, closedLoop: !!(br && br.apply), lastAt: pi.liveAt, now: Date.now() });'
+        ) &&
+            studio.includes('if (!plan.read) return AI.POLL_SKIPPED;') &&
+            studio.includes('piTimeoutMs = plan.timeoutMs;') &&
+            studio.includes('const need = plan.extras ? piLive.needOne() : null;')
+    );
+    ok(
+        'the poller state reaches the status line, and a parked poller starts again by itself',
+        studio.includes('onState: piLiveState') &&
+            studio.includes("paused: pi.livePaused || '', problem: pi.liveProblem || ''") &&
+            studio.includes('piPoller.resume(); }, PI.LIVE_RETRY_MS);')
+    );
+    ok(
+        'cells and the live count are aged by the time since the table arrived',
+        studio.includes('piLive.row(cell.panel, Date.now())') &&
+            studio.includes('piLive.liveCount(asked, Date.now())')
     );
     const read = studio.slice(
         studio.indexOf('async function piLiveRead()'),

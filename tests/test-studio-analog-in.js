@@ -677,6 +677,7 @@ async function main() {
                     : [0].concat(new Array(14).fill(0));
             return [2, 12, 1, 0].concat(ch(c.stored), ch(null));
         };
+        c.readRecord = async () => Wire.decodeAnalogCal(ok(recordBytes()).resp);
         c.io = {
             wire: Wire,
             shortSpan: () => c.shortSpan,
@@ -977,6 +978,282 @@ async function main() {
         check('the first call completes', (await p1).ok, true);
     }
 
+    console.log('\n=== poller: a skipped pass is neither a sample nor a recovery ===');
+    {
+        let mode = 'fail';
+        let reads = 0;
+        const states = [];
+        const samples = [];
+        const p = AI.createPoller({
+            read: async () => {
+                if (mode === 'skip') return AI.POLL_SKIPPED;
+                reads++;
+                if (mode === 'fail') throw new Error('timeout');
+                return 1;
+            },
+            onSample: (v) => samples.push(v),
+            onState: (st) => states.push(st),
+            maxConsecutiveErrors: 3
+        });
+        await p.tick();
+        mode = 'skip';
+        await p.tick();
+        await p.tick();
+        check(
+            'skipped passes keep the error state',
+            [p.state, p.errors, samples.length],
+            ['error', 1, 0]
+        );
+        mode = 'fail';
+        await p.tick();
+        mode = 'skip';
+        await p.tick();
+        mode = 'fail';
+        await p.tick();
+        check('failures between skipped passes add up to the park threshold', p.errors, 3);
+        await p.tick();
+        check('parked: no further read', [reads, /paused/.test(p.reason)], [3, true]);
+        p.resume();
+        mode = 'ok';
+        await p.tick();
+        check('only a real read recovers', [p.state, samples.length], ['polling', 1]);
+    }
+
+    console.log('\n=== calibration: safety paths (behavior) ===');
+    // Cancel while a step is in flight cancels NOTHING and says so.
+    {
+        const c = fakeController();
+        const flow = AI.createCalFlow(c.io);
+        await flow.start(1, 'supply');
+        let release;
+        const gate = new Promise((r) => (release = r));
+        const send0 = c.io.send;
+        c.io.send = async (b, l) => {
+            await gate;
+            return send0(b, l);
+        };
+        const sampling = flow.sample(-5500);
+        const sentBefore = c.sent.length;
+        const r = await flow.cancel();
+        check(
+            'cancel during a running step: not ok, nothing sent, the step stays',
+            [r.ok, /still running/.test(r.text), c.sent.length, flow.step],
+            [false, true, sentBefore, 'A']
+        );
+        release();
+        await sampling;
+        c.io.send = send0;
+        const r2 = await flow.cancel();
+        check('cancel after the step finished works', [r2.ok, flow.step], [true, 'idle']);
+    }
+    // Cancel restores Analog Out; with keepAo (a run owns the output) it writes nothing.
+    {
+        const c = fakeController({ loopback: true, shortSpan: true });
+        c.ao = 1800;
+        const flow = AI.createCalFlow(c.io);
+        await flow.start(1, 'ao');
+        const r = await flow.cancel();
+        check(
+            'cancel puts Analog Out back',
+            [r.ok, r.aoRestored, r.aoKept, c.ao, c.aoLog],
+            [true, true, false, 1800, [500, 1800]]
+        );
+    }
+    {
+        const c = fakeController({ loopback: true, shortSpan: true });
+        c.ao = 1800;
+        const flow = AI.createCalFlow(c.io);
+        await flow.start(1, 'ao');
+        c.ao = 3210; // a run set the output meanwhile
+        const writes = c.aoLog.length;
+        const r = await flow.cancel({ keepAo: true });
+        check(
+            'cancel with keepAo: held points dropped, Analog Out not written',
+            [r.ok, r.aoKept, c.ao, c.aoLog.length, flow.step, c.sent[c.sent.length - 1].bytes[3]],
+            [true, true, 3210, writes, 'idle', 4]
+        );
+        check(
+            'keepAo means nothing for the supply method',
+            (
+                await (async () => {
+                    const c2 = fakeController();
+                    const f2 = AI.createCalFlow(c2.io);
+                    await f2.start(1, 'supply');
+                    return f2.cancel({ keepAo: true });
+                })()
+            ).aoKept,
+            false
+        );
+    }
+    // A commit whose reply is lost: the record is read back.
+    {
+        const lostReply = (c) => {
+            const send0 = c.io.send;
+            c.io.send = async (b, l) => {
+                const r = await send0(b, l); // the controller acts on it
+                return Array.from(b)[3] === 3 ? { ok: false, noReply: true, text: 'no reply' } : r;
+            };
+        };
+        const ready = async (c) => {
+            const flow = AI.createCalFlow(c.io);
+            await flow.start(1, 'supply');
+            await flow.sample(-5500);
+            await flow.sample(5500);
+            return flow;
+        };
+        let c = fakeController();
+        c.io.readRecord = c.readRecord;
+        let flow = await ready(c);
+        lostReply(c);
+        let r = await flow.commit();
+        check(
+            'lost reply, record read back carries this commit: stored',
+            [r.ok, r.confirmedByReadBack, r.record.channels[0].valid, flow.step],
+            [true, true, true, 'idle']
+        );
+
+        c = fakeController();
+        c.io.readRecord = c.readRecord;
+        flow = await ready(c);
+        c.io.send = async () => ({ ok: false, noReply: true, text: 'no reply' }); // never reached the controller
+        r = await flow.commit();
+        check(
+            'lost request, record unchanged: not stored, points still held',
+            [r.ok, !!r.unknown, /unchanged/.test(r.text), flow.step],
+            [false, false, true, 'ready']
+        );
+
+        // The same second, other voltages (an earlier calibration): not this commit.
+        c = fakeController();
+        flow = await ready(c);
+        c.io.readRecord = async () => {
+            const rec = await c.readRecord();
+            return rec;
+        };
+        c.stored = {
+            method: 1,
+            A: { raw: 300, mv: -5400 },
+            B: { raw: 3700, mv: 5400 },
+            t: 1765700000
+        };
+        c.io.send = async () => ({ ok: false, noReply: true, text: 'no reply' });
+        r = await flow.commit();
+        check(
+            'a stored record with the same time stamp but other voltages is not taken for this commit',
+            [r.ok, /unchanged/.test(r.text)],
+            [false, true]
+        );
+
+        c = fakeController();
+        c.io.readRecord = async () => {
+            throw new Error('timeout');
+        };
+        flow = await ready(c);
+        lostReply(c);
+        r = await flow.commit();
+        check(
+            'lost reply and no read-back: reported as not known, never as "not stored"',
+            [r.ok, r.unknown, /not known/.test(r.text)],
+            [false, true, true]
+        );
+
+        c = fakeController();
+        c.io.readRecord = c.readRecord;
+        c.refuseCommit = 'points too close';
+        flow = await ready(c);
+        r = await flow.commit();
+        check(
+            'a refusal is a refusal: no read-back, the controller text is shown',
+            [r.ok, r.text, !!r.unknown],
+            [false, 'points too close', false]
+        );
+    }
+    // The gates, as functions of the page state.
+    {
+        const base = {
+            connected: true,
+            hasCal: true,
+            hasAnalogIn: true,
+            hasRecord: true,
+            running: false,
+            postmortem: false,
+            closedLoop: false,
+            batch: false,
+            sweeping: false,
+            calBusy: false
+        };
+        const w = (f, over) => f(Object.assign({}, base, over));
+        check('a write may go out when nothing is in the way', w(AI.calBlocked, {}), '');
+        check(
+            'writes are refused: no link, no firmware, no record, run, post-mortem, batch, sweep',
+            [
+                { connected: false },
+                { hasCal: false },
+                { hasRecord: false },
+                { running: true },
+                { postmortem: true },
+                { batch: true },
+                { sweeping: true }
+            ].map((o) => w(AI.calBlocked, o) !== ''),
+            [true, true, true, true, true, true, true]
+        );
+        check('a Check may read when nothing is in the way', w(AI.checkBlocked, {}), '');
+        check(
+            'Check is refused: no link, no analog-in firmware, run, post-mortem, closed loop, batch, sweep, step',
+            [
+                { connected: false },
+                { hasAnalogIn: false },
+                { running: true },
+                { postmortem: true },
+                { closedLoop: true },
+                { batch: true },
+                { sweeping: true },
+                { calBusy: true }
+            ].map((o) => w(AI.checkBlocked, o) !== ''),
+            [true, true, true, true, true, true, true, true]
+        );
+        check(
+            'Check without the analog-in capability names the firmware',
+            /firmware/.test(w(AI.checkBlocked, { hasAnalogIn: false })),
+            true
+        );
+        check(
+            'Cancel plan: Analog Out is left alone during a run or the closed loop, loopback method only',
+            [
+                AI.cancelPlan({ mode: 'ao' }, base).keepAo,
+                AI.cancelPlan({ mode: 'ao' }, Object.assign({}, base, { running: true })).keepAo,
+                AI.cancelPlan({ mode: 'ao' }, Object.assign({}, base, { closedLoop: true })).keepAo,
+                AI.cancelPlan({ mode: 'supply' }, Object.assign({}, base, { running: true })).keepAo
+            ],
+            [false, true, true, false]
+        );
+        check(
+            'Cancel after a commit of unknown outcome does not claim "unchanged"',
+            [
+                /unchanged/.test(
+                    AI.cancelPlan(
+                        { mode: 'supply' },
+                        Object.assign({}, base, { commitUnknown: true })
+                    ).text
+                ),
+                /NOT known/.test(
+                    AI.cancelPlan(
+                        { mode: 'supply' },
+                        Object.assign({}, base, { commitUnknown: true })
+                    ).text
+                )
+            ],
+            [false, true]
+        );
+        check(
+            'Cancel plan says that Analog Out was left',
+            /Analog Out was left/.test(
+                AI.cancelPlan({ mode: 'ao' }, Object.assign({}, base, { running: true })).text
+            ),
+            true
+        );
+    }
+
     console.log('\n=== calibration: Studio wiring ===');
     for (const id of [
         'cAiCalState',
@@ -1034,8 +1311,54 @@ async function main() {
         /Studio\.features\.includes\('ai_cal_short_span'\)/.test(studioHtml)
     );
     checkBool(
-        'writes are refused during a run',
-        /if \(session\.running\) return 'a run is active';/.test(studioHtml)
+        'the page asks the tested gates, with the live page state',
+        studioHtml.includes(
+            "function aiCalBlocked() { return AI ? AI.calBlocked(aiCalGateState()) : 'not connected'; }"
+        ) &&
+            studioHtml.includes('AI.checkBlocked(aiCalGateState())') &&
+            studioHtml.includes('AI.cancelPlan(aiCal.flow.view(), aiCalGateState())') &&
+            studioHtml.includes('aiCal.flow.cancel({ keepAo: plan.keepAo })')
+    );
+    checkBool(
+        'a run is refused while a calibration is open (both run entry points pass this gate)',
+        /function refuseUnsupportedRequires\(exp\) \{\s*if \(refuseOpenCalibration\(\)\) return true;/.test(
+            studioHtml
+        ) && (studioHtml.match(/refuseUnsupportedRequires\(/g) || []).length >= 3
+    );
+    checkBool(
+        'a Cancel that did nothing is not reported as cancelled',
+        /if \(!r\.ok\) \{[^}]*not cancelled yet/.test(studioHtml)
+    );
+    checkBool(
+        'Disconnect closes an open calibration before it lets go of the link',
+        /Studio\.analogCalClose\(\);[^\n]*\n\s*if \(Studio\.dio34 && Studio\.dio34\.stopPwm\)[\s\S]{0,400}Studio\.session\.disconnect\(\)/.test(
+            studioHtml
+        )
+    );
+    checkBool(
+        'sessions and checks are stamped with their controller; only the connected one is shown and saved',
+        studioHtml.includes('const entry = { mac: Studio.controllerId || null,') &&
+            studioHtml.includes('row.mac = Studio.controllerId || null;') &&
+            studioHtml.includes('sessions: aiCalMine(aiCal.sessions)') &&
+            studioHtml.includes('checks: aiCalMine(aiCal.checks).map(') &&
+            studioHtml.includes('const mine = aiCalMine(aiCal.checks);')
+    );
+    checkBool(
+        'a calibration counts as open from the first moment of Start, and the run checks again right before it begins',
+        studioHtml.includes('aiCal.starting = true; // a run is refused from here on') &&
+            studioHtml.includes('return !!(aiCal.starting || (aiCal.flow &&') &&
+            /if \(refuseOpenCalibration\(\)\) throw new Error\('an Analog In calibration is open'\);[\s\S]{0,400}summary = await Studio\.session\.runSequence\(/.test(
+                studioHtml
+            ) &&
+            /await quiesceDisplay\(\);[^\n]*\n[^\n]*\n\s*const late = aiCalBlocked\(\);/.test(
+                studioHtml
+            )
+    );
+    checkBool(
+        'a reply that does not decode keeps the record read earlier',
+        studioHtml.includes(
+            'if (rec || !aiCal.record) { aiCal.record = rec; Studio.analogCal = rec; }'
+        )
     );
     checkBool(
         'Start stops the display first',

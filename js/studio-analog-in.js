@@ -168,6 +168,7 @@
      * @param {number} [a.maxConsecutiveErrors=5]  after this many failed reads in a row the
      *        poller parks itself ('error' state) until the gate flips or resume() is called
      */
+    const POLL_SKIPPED = Object.freeze({ skipped: true });
     function createPoller(a) {
         const read = a.read;
         const canPoll = a.canPoll || (() => ({ ok: true }));
@@ -216,6 +217,9 @@
             inFlight = true;
             try {
                 const r = await read();
+                // The read chose not to ask this time (its own slower cadence): that is
+                // neither a sample nor a recovery. The error count and the state stay.
+                if (r === POLL_SKIPPED) return false;
                 errors = 0;
                 onSample(r);
                 setState('polling', '');
@@ -769,7 +773,7 @@
             tool: a.toolVersion || null,
             note:
                 'The calibration belongs to this arena board and its Teensy as a pair. ' +
-                'The newest file for a controller is the one in force.',
+                'This file is a copy made at the time above: the calibration in force is the one stored on the controller.',
             record: calForRunMeta(a.record),
             channels: (a.record ? a.record.channels : []).map((c, i) => {
                 const line = calLineOf(c);
@@ -803,13 +807,68 @@
      * @param {function():boolean} io.shortSpan    firmware has `ai_cal_short_span`
      * @param {function():Promise<number|null>} io.getAo     current Analog Out level, mV
      * @param {function(number):Promise<boolean>} io.setAo   true when the controller accepted it
+     * @param {function():Promise<object|null>} [io.readRecord]  the stored record (decodeAnalogCal),
+     *        read after a commit that got no reply, to learn whether it was stored
      * @param {function(number):Promise<void>} [io.sleep]
      * @param {function():number} [io.nowUnix]
      *
      * Steps: 'idle' → start() → 'A' → sample() → 'B' → sample() → 'ready' → commit() → 'idle'.
-     * cancel() from any step discards the held points and restores Analog Out. Every method
-     * resolves to {ok, text?, …}; nothing here throws for a controller refusal.
+     * cancel() from any step discards the held points and restores Analog Out;
+     * cancel({ keepAo: true }) leaves Analog Out alone (something else, a run, owns it now).
+     * While a step is in flight every method, cancel() included, resolves to {ok:false}: nothing
+     * was done, and the caller must say so. Every method resolves to {ok, text?, …}; nothing
+     * here throws for a controller refusal.
      */
+    /**
+     * '' when a calibration WRITE may go out now, else the reason it may not.
+     * s: { connected, hasCal, hasRecord, running, postmortem, batch, sweeping }
+     */
+    function calBlocked(s) {
+        if (!s || !s.connected) return 'not connected';
+        if (!s.hasCal) return 'this controller firmware has no analog input calibration';
+        if (!s.hasRecord)
+            return 'the calibration record could not be read (press Read): the firmware may be too old';
+        if (s.running) return 'a run is active';
+        if (s.postmortem) return 'a post-mortem owns the link';
+        if (s.batch) return 'a batch program is running';
+        if (s.sweeping) return 'a loopback sweep is running';
+        return '';
+    }
+    /**
+     * '' when the Check reads (GET_ANALOG_IN) may go out now. A controller without the
+     * analog inputs answers the opcode with an error on the arena, so the capability gates it.
+     * s: { connected, hasAnalogIn, running, postmortem, closedLoop, batch, sweeping, calBusy }
+     */
+    function checkBlocked(s) {
+        if (!s || !s.connected) return 'not connected';
+        if (!s.hasAnalogIn) return 'this controller firmware cannot read the analog inputs';
+        if (s.running) return 'a run is active';
+        if (s.postmortem) return 'a post-mortem owns the link';
+        if (s.closedLoop) return 'the closed loop is on: turn it off first';
+        if (s.batch) return 'a batch program is running';
+        if (s.sweeping) return 'a loopback sweep is running';
+        if (s.calBusy) return 'a calibration step is running';
+        return '';
+    }
+    /**
+     * What Cancel may do now. A run owns Analog Out, so a cancel during one drops the held
+     * points and leaves the output alone. → { keepAo, text }
+     */
+    function cancelPlan(view, s) {
+        const ao = !!view && view.mode === 'ao';
+        const owned = !!s && (!!s.running || !!s.closedLoop);
+        // After a commit whose outcome is not known, Cancel only drops the held points: it
+        // says nothing about what is stored.
+        const stored =
+            s && s.commitUnknown
+                ? 'cancelled. It is NOT known whether the last commit was stored: press Read'
+                : 'cancelled: the stored calibration is unchanged';
+        return {
+            keepAo: ao && owned,
+            text: ao && owned ? stored + '. Analog Out was left as the run has it' : stored
+        };
+    }
+
     function createCalFlow(io) {
         const W = io.wire;
         const sleep = io.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -981,37 +1040,73 @@
                     if (st.step !== 'ready') return { ok: false, text: 'sample both points first' };
                     const method = calMethodFor(st.mode, st.points);
                     // Method 1 goes without the method byte: the frame every ai_cal firmware knows.
+                    const stamp = nowUnix();
                     const bytes =
                         method === CAL.METHODS.driven
-                            ? W.encodeAnalogCalCommit(st.ch, nowUnix())
-                            : W.encodeAnalogCalCommit(st.ch, nowUnix(), method);
+                            ? W.encodeAnalogCalCommit(st.ch, stamp)
+                            : W.encodeAnalogCalCommit(st.ch, stamp, method);
                     const r = await io.send(bytes, 'commit (' + calMethodText(method) + ')');
-                    if (!r || !r.ok) {
+                    let record = null;
+                    if (r && r.ok) {
+                        record = W.decodeAnalogCal(r.resp);
+                    } else if (r && r.noReply && io.readRecord) {
+                        // No reply is not a refusal: the controller may have stored the record
+                        // and the reply was lost. The stored time stamp is this commit's own.
+                        let back = null;
+                        try {
+                            back = await io.readRecord();
+                        } catch (_) {
+                            back = null;
+                        }
+                        const c = back && back.channels && back.channels[st.ch - 1];
+                        if (!c) {
+                            return {
+                                ok: false,
+                                unknown: true,
+                                text: 'no reply to the commit, and the record could not be read back: it is not known whether the calibration was stored. Press Read, then Cancel'
+                            };
+                        }
+                        // This commit's own record: its time stamp AND both of its voltages.
+                        const mine =
+                            c.valid &&
+                            c.unixTime === stamp >>> 0 &&
+                            c.mvA === st.points.A.mv &&
+                            c.mvB === st.points.B.mv;
+                        if (!mine) {
+                            return {
+                                ok: false,
+                                text: 'no reply to the commit; the record read back afterward is unchanged'
+                            };
+                        }
+                        record = back;
+                    } else {
                         // The points stay held on the controller: the user cancels or commits again.
                         return {
                             ok: false,
                             text: (r && r.text) || 'the controller refused the commit'
                         };
                     }
-                    const record = W.decodeAnalogCal(r.resp);
                     const done = {
                         ok: true,
                         channel: st.ch,
                         mode: st.mode,
                         method,
                         points: st.points,
-                        record
+                        record,
+                        confirmedByReadBack: !(r && r.ok)
                     };
                     done.aoRestored = await restoreAo();
                     st = fresh();
                     return done;
                 });
             },
-            cancel() {
+            cancel(opts) {
                 return guarded(async () => {
-                    if (st.step === 'idle') return { ok: true, aoRestored: true };
+                    if (st.step === 'idle') return { ok: true, aoRestored: true, aoKept: false };
+                    const keepAo = !!(opts && opts.keepAo) && st.mode === 'ao';
+                    if (keepAo) st.prevAoMv = null; // restoreAo() then leaves the output alone
                     const r = await leave('cancelled');
-                    return { ok: true, aoRestored: r.aoRestored };
+                    return { ok: true, aoRestored: r.aoRestored, aoKept: keepAo };
                 });
             }
         };
@@ -1027,6 +1122,7 @@
         median,
         createMonitor,
         createPoller,
+        POLL_SKIPPED,
         sweepPlan,
         fitLinear,
         summarizeSweep,
@@ -1038,6 +1134,9 @@
         calLine,
         calLineOf,
         calPrecheck,
+        calBlocked,
+        checkBlocked,
+        cancelPlan,
         aoTypedOk,
         calMethodFor,
         calChannelRows,

@@ -28,6 +28,45 @@
 
     /** A tail temperature older than this is not "live" (a panel reports about 10 times a second). */
     const LIVE_STALE_S = 3;
+    // The controller's age byte stops at 25.4 s: "25.4 s or more". Such a value has no known
+    // age, so it never counts as newer than anything.
+    const TAIL_AGE_SATURATED_S = 25.4;
+    // A row straight from the decoder carries the controller's age; a row from
+    // createLive().row(panel, now) carries the elapsed age and says itself whether the
+    // controller's age was at its limit (tempAgeUnknown). → the age to compare with, or Infinity.
+    const ageUnknown = (row) =>
+        typeof row.tempAgeUnknown === 'boolean'
+            ? row.tempAgeUnknown
+            : row.tempAgeS >= TAIL_AGE_SATURATED_S;
+    const comparableAge = (row) => (ageUnknown(row) ? Infinity : row.tempAgeS);
+    // During a run the live read is one table and one count summary this often, with a
+    // short reply timeout; nothing while the closed loop steps the display.
+    const LIVE_RUN_INTERVAL_MS = 5000;
+    const LIVE_TIMEOUT_MS = 1500;
+    const LIVE_RUN_TIMEOUT_MS = 400;
+    const LIVE_RETRY_MS = 10000;
+
+    /**
+     * What the live pass may do now.
+     * @param {object} s { running, closedLoop, lastAt (ms of the last pass that read), now (ms) }
+     * → { read, extras, timeoutMs, reason }
+     *   read    send the table / count requests on this pass
+     *   extras  also the one-panel requests (error code, the clicked panel)
+     */
+    function livePlan(s) {
+        if (s.closedLoop)
+            return {
+                read: false,
+                extras: false,
+                timeoutMs: 0,
+                reason: 'the closed loop is on'
+            };
+        if (s.running) {
+            const due = !isNum(s.lastAt) || s.now - s.lastAt >= LIVE_RUN_INTERVAL_MS;
+            return { read: due, extras: false, timeoutMs: LIVE_RUN_TIMEOUT_MS, reason: '' };
+        }
+        return { read: true, extras: true, timeoutMs: LIVE_TIMEOUT_MS, reason: '' };
+    }
 
     // Status flag → [level, words]. Order = bit order.
     const FLAGS = [
@@ -75,11 +114,15 @@
     /**
      * Bad replies per panel since `base` (both = decodePanelReplySummary().badPerPanel).
      * A counter that went down was cleared on the controller: count from zero again.
+     * A counter at its limit (65,535) cannot count further: it is shown as it is, never as
+     * "no new bad replies".
      * → array (index = panel − 1) or null without data.
      */
+    const REPLY_COUNT_MAX = 0xffff;
     function replyDelta(base, now) {
         if (!Array.isArray(now)) return null;
         return now.map((v, i) => {
+            if (v >= REPLY_COUNT_MAX) return v;
             const b = Array.isArray(base) && isNum(base[i]) ? base[i] : 0;
             return v >= b ? v - b : v;
         });
@@ -138,8 +181,12 @@
             if (why) out.reasons.push(why);
         };
 
-        // Temperature: the newest of the live value and the stopped read.
-        const liveT = tail && isNum(tail.tempC) && isNum(tail.tempAgeS) ? tail : null;
+        // Temperature: the newest of the live value and the stopped read. A live value whose
+        // age is not known (the age byte is at its limit) never outranks a stopped read.
+        const liveT =
+            tail && isNum(tail.tempC) && isNum(tail.tempAgeS)
+                ? Object.assign({}, tail, { tempAgeS: comparableAge(tail) })
+                : null;
         const readT =
             r && r.ok
                 ? isNum(r.tempAvgC)
@@ -409,7 +456,9 @@
 
     /**
      * One line that says how current the grid is.
-     * @param {object} o { supported, table, tableAgeS, liveCount, readAt (ms)|null, now (ms) }
+     * @param {object} o { supported, table, liveCount, readAt (ms)|null, now (ms),
+     *                     paused (why the live read is paused, or ''),
+     *                     problem (why the live read fails, or '') }
      */
     function statusLine(o) {
         const read =
@@ -423,6 +472,14 @@
                 read ||
                 'This controller firmware reports panel values only on a Read, with the display stopped.'
             );
+        if (o.problem)
+            return (
+                'Not updating: ' +
+                o.problem +
+                '. The values shown are the last ones read.' +
+                (read ? ' ' + read : '')
+            );
+        if (o.paused) return 'Live values paused: ' + o.paused + '.' + (read ? ' ' + read : '');
         if (!o.table) return read || 'Waiting for the controller.';
         if (!o.table.checkOn)
             return (
@@ -482,8 +539,18 @@
             replyBad() {
                 return st.reply ? replyDelta(st.replyBase, st.reply.badPerPanel) : null;
             },
-            row(panel) {
-                return st.table && st.table.rows[panel - 1] ? st.table.rows[panel - 1] : null;
+            /**
+             * The panel's row. With `now` (ms) the temperature age includes the time since
+             * the table arrived, so a table that stops arriving goes stale by itself.
+             */
+            row(panel, now) {
+                const row = st.table && st.table.rows[panel - 1] ? st.table.rows[panel - 1] : null;
+                if (!row || !isNum(now) || !isNum(row.tempAgeS)) return row;
+                const waited = Math.max(0, (now - st.at) / 1000);
+                return Object.assign({}, row, {
+                    tempAgeS: row.tempAgeS + waited,
+                    tempAgeUnknown: row.tempAgeS >= TAIL_AGE_SATURATED_S
+                });
             },
             one(panel) {
                 return st.one[panel] || null;
@@ -503,13 +570,14 @@
                 }
                 return null;
             },
-            liveCount(panels) {
+            liveCount(panels, now) {
                 if (!st.table) return 0;
+                const waited = isNum(now) ? Math.max(0, (now - st.at) / 1000) : 0;
                 return st.table.rows.filter(
                     (r) =>
                         (!panels || panels.includes(r.panel)) &&
                         isNum(r.tempAgeS) &&
-                        r.tempAgeS <= LIVE_STALE_S
+                        r.tempAgeS + waited <= LIVE_STALE_S
                 ).length;
             },
             clear() {
@@ -576,6 +644,10 @@
 
     const StudioPanelsInfo = {
         LIVE_STALE_S,
+        TAIL_AGE_SATURATED_S,
+        LIVE_RUN_INTERVAL_MS,
+        LIVE_RETRY_MS,
+        livePlan,
         FLAGS,
         ISP_VIEW,
         liveSupported,

@@ -747,7 +747,7 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   of the 0x93 reply, and show the controls only in output mode. Duty is in thousandths (0 = LOW, 1000 = HIGH); the
   period (100 µs to 1 s) is shared by both ports. The controller drops a duty when it gets no command for its
   host timeout (10 s after a reset; the 14-byte reply of the first build has none → `timeoutS: null`), so
-  `d34PwmKeepAlive` reads 0x93 at a third of that timeout (`pwmKeepAliveMs`, 5 s at most) while a duty is set (Worker timer, background lane, also during a run)
+  `d34PwmKeepAlive` (the tested ticker `D34.createPwmKeepAlive`; a failed read keeps the last state and retries after 1 s, never `d34.pwm = null`) reads 0x93 at a third of that timeout (`pwmKeepAliveMs`, 5 s at most) while a duty is set (Worker timer, background lane, also during a run)
   and shows a drop (`timedOut`). `Studio.dio34.stopPwm()` still sets a switching port to 0 % before Disconnect
   (call it from any new path that lets go of the link). Not in rig YAML and not in run metadata.
 - **Telemetry drain interval** = ⚙ Settings → Run logging → Controller events (`studio_telemetry_poll_ms`,
@@ -771,6 +771,11 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   is the second poller that keeps reading DURING a run (the controller load line is the first): the panels
   report only while a pattern runs. It sends with `{ silent, background }`, only while the tool is open and
   the Console is visible, and yields to a post-mortem, a replay, a batch program and a stopped read. Status
+  During a run a pass is one table + one count summary every 5 s with a 400 ms reply timeout, and nothing
+  while the closed loop is on (`PI.livePlan`); a pass that does not ask returns `AI.POLL_SKIPPED` (not a
+  sample, the poller keeps its error state). Rows are aged by the time since the table arrived
+  (`piLive.row(panel, now)`); the controller's age byte at its limit (25.4 s) means "unknown" and never
+  outranks a stopped read. Status
   flags have no age of their own: a newer stopped read that the panel answered outranks them. "Program…"
   (advanced only) turns the grid into the target selector for panel firmware and calls the batch programmer
   with a set (`Studio.ispBatchRun({ panels, verify })`, `Studio.ispVerifySet(panels)`); the old "Panel firmware"
@@ -789,7 +794,12 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   `ai_cal_short_span` (commit with a method byte; driven-point commits go WITHOUT it, the frame every
   firmware knows). "Calibrated" is `valid !== 0` (the byte holds the method 1–3). Writes are advanced-only
   (`SAFE_BLOCKED_CMDS`), refused during a run, and Start stops the display first. Any Analog Out write
-  restores the previous level (5000 mV = LED dark) and calls `Studio.ioTool.markStale('ao')`. The record is
+  restores the previous level (5000 mV = LED dark) and calls `Studio.ioTool.markStale('ao')`.
+  An open calibration (`Studio.analogCalOpen()`, true from the first moment of Start) and a run exclude
+  each other: `refuseOpenCalibration()` runs at the run entry points AND right before `runSequence`;
+  Cancel during a run leaves Analog Out alone (`AI.cancelPlan`); Disconnect calls `Studio.analogCalClose()`
+  first. The gates are pure (`AI.calBlocked` / `AI.checkBlocked`, fed by `aiCalGateState()`): add a new
+  condition there, with a test. Sessions and checks carry their controller's address (`aiCalMine`). The record is
   read on every link-up (`Studio.refreshAnalogCal`, background lane) → `run_metadata.analog_cal`. "Save to
   repo" writes `rigs/<rig-id>/calibration/*.json`, the ONLY writable path under `rigs/`
   (`RIG_CALIBRATION_PATH` in js/studio-github.js).

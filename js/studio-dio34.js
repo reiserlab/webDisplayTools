@@ -390,7 +390,7 @@
                 'The controller sets a PWM duty to 0 % when it gets no command for ' +
                 st.timeoutS +
                 ' s (Studio closed, cable pulled). Disconnect sets a switching output to 0 % at once. ' +
-                'A level set with LOW or HIGH stays.'
+                'A level set with the LOW or HIGH button stays; 100 % set as a duty is dropped like any duty.'
             );
         return (
             (st && st.timeoutS === 0 ? 'The controller timeout is off. ' : '') +
@@ -398,6 +398,70 @@
             'Disconnect sets a switching output to 0 % first; before you close the page or ' +
             'pull the cable, set it to 0 % yourself.'
         );
+    }
+
+    /** The note shown when the last read of the PWM state failed, or ''. */
+    function pwmUnconfirmedText(failures) {
+        return failures > 0
+            ? 'The controller did not answer the last PWM read: the state shown is the last one read. Reading again.'
+            : '';
+    }
+
+    /**
+     * The keep-alive as a single-flight ticker. tick() is called often (every 500 ms); it
+     * reads when a duty is set and the interval has passed. A failed read keeps the last
+     * state (the page must not drop it: the keep-alive would stop and the controller would
+     * drop the duty) and is tried again after PWM_KEEPALIVE_RETRY_MS.
+     *
+     * io.needed(): boolean        a duty is set and the controller has a timeout
+     * io.intervalMs(): number     pwmKeepAliveMs of the current state
+     * io.blocked(): boolean       something else owns the link (post-mortem, replay)
+     * io.read(): Promise<boolean> one 0x93 read; true when the reply was accepted
+     * io.now(): number            ms
+     * tick() → 'busy' | 'idle' | 'blocked' | 'wait' | 'read' | 'failed'
+     */
+    const PWM_KEEPALIVE_RETRY_MS = 1000;
+    function createPwmKeepAlive(io) {
+        const now = io.now || (() => Date.now());
+        let busy = false;
+        let lastAt = -Infinity;
+        let failures = 0;
+        return {
+            get failures() {
+                return failures;
+            },
+            get busy() {
+                return busy;
+            },
+            reset() {
+                lastAt = -Infinity;
+                failures = 0;
+            },
+            async tick() {
+                // Only the tick that took the lock may release it.
+                if (busy) return 'busy';
+                if (!io.needed()) {
+                    failures = 0;
+                    return 'idle';
+                }
+                if (io.blocked && io.blocked()) return 'blocked';
+                const every = io.intervalMs();
+                const wait = failures ? Math.min(PWM_KEEPALIVE_RETRY_MS, every) : every;
+                if (now() - lastAt < wait) return 'wait';
+                busy = true;
+                lastAt = now();
+                let ok = false;
+                try {
+                    ok = !!(await io.read());
+                } catch (_) {
+                    ok = false;
+                } finally {
+                    busy = false;
+                }
+                failures = ok ? 0 : failures + 1;
+                return ok ? 'read' : 'failed';
+            }
+        };
     }
 
     /** The ports the Studio sets to 0 % when it lets go of the controller: those that switch. */
@@ -428,7 +492,10 @@
         pwmNeedsKeepAlive,
         pwmKeepAliveMs,
         pwmTimeoutText,
-        pwmHoldText
+        pwmHoldText,
+        pwmUnconfirmedText,
+        createPwmKeepAlive,
+        PWM_KEEPALIVE_RETRY_MS
     };
 
     if (typeof module !== 'undefined' && module.exports) module.exports = StudioDio34;
