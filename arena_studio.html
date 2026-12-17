@@ -7428,7 +7428,9 @@ function studioMarkerCurrent(stored, current) {
     // a default; drop an entry once no arena runs it. (The former dev manifest
     // and its pre-release images are gone: one of them, flashed by default from
     // the flasher page, put the PE03 frame-drop bug on ten new panels.)
-    const FW_PAGES_BASE = 'https://reiserlab.github.io/LED-Display_G6_Firmware_Panel';
+    // Keep this on reiserlab.org: the old reiserlab.github.io host answers with a
+    // 301 that carries no CORS header, which browsers block (#301).
+    const FW_PAGES_BASE = 'https://reiserlab.org/LED-Display_G6_Firmware_Panel';
     // flasher/firmware/legacy-manifest.json — same schema, `default` always false,
     // sha256 + fingerprint per artifact; shared with the flasher page.
     const FW_LEGACY_MANIFEST = 'flasher/firmware/legacy-manifest.json';
