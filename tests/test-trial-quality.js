@@ -120,6 +120,26 @@ console.log(
     );
 }
 
+console.log('\n=== backdated records (dio_edge 15, ain_sample 18) never move the trial clock ===');
+{
+    seq = 300;
+    const q = TQ.createTrialQuality();
+    q.feed([S(7, 0, 36, 1_000_000), C70(1, 1_100_000)]);
+    // An analog sample whose interval started BEFORE the trial opened, and an edge likewise.
+    q.feed([S(18, 0x81, 1200, 998_000), S(15, 0x83, 1, 999_000)]);
+    check(
+        'a sample from before the trial does not wrap the duration',
+        q.finish().trials[0].duration_s,
+        0.1
+    );
+}
+{
+    seq = 350;
+    const q = TQ.createTrialQuality();
+    q.feed([S(7, 0, 36, 1_000_000), F(1, 1_200_000, 2000), S(18, 0x81, 1200, 1_190_000)]);
+    check('an ordinary record still moves the clock', q.finish().trials[0].duration_s, 0.2);
+}
+
 console.log('\n=== coverage → unknown, never pass; duplicates dropped; boot resets seq ===');
 {
     seq = 500;

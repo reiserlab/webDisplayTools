@@ -25,6 +25,15 @@
  *               isr_last before the watchdog overwrote it. kind 9 prev_isr_count: code = ISR id,
  *               arg = previous boot's entry count >> 12 (saturating). kind 10 timer_fail:
  *               IntervalTimer::begin() failed, arg = requested refresh rate.
+ *               kind 15 dio_edge (fw src/DioPair.h, 0xCB flags bit 7): one selected edge on
+ *               "Digital IO 3 (5V)" / "Digital IO 4 (5V)". t_us = the time of the EDGE (taken in
+ *               the pin interrupt), so it can be slightly EARLIER than the record before it in
+ *               the ring — never assume t_us is monotonic across kinds. code bits 2:0 = port
+ *               (3 | 4), bit 7 = level after the edge, bit 6 = overflow marker (port and level
+ *               0); arg = that port's count of accepted edges since boot (low 16 bits), or on
+ *               a marker the number of overflow episodes since boot. Over 32 edges per 10 ms
+ *               (both ports together) logging pauses on BOTH ports for 10 ms and one marker is
+ *               written: edges in the gap are lost and not counted.
  *     0 PAD   : filler at the ring's wrap point (skipped)
  *
  * Log rows (behavior_v2 companion streams, proposal § 3.3; `rx` = host receive
@@ -56,8 +65,38 @@
         11: 'sd_layout', // after sd_open: code bit0 contiguous file, bit1 exFAT; arg = sectors/cluster
         12: 'sd_slow_ctx', // follows sd_slow: code = SdFat card errorCode() (sticky), arg = errorData() >> 16 (USDHC error bits)
         13: 'sd_reads', // at STOP / next trial start: reads = arg << code (readFrame calls while that pattern was open)
-        14: 'sd_reads_ckpt' // every 30k reads while open: cumulative so far = arg << code (lower bound if the run dies)
+        14: 'sd_reads_ckpt', // every 30k reads while open: cumulative so far = arg << code (lower bound if the run dies)
+        15: 'dio_edge', // Digital IO 3/4 input edge: code bits 2:0 port, bit 7 level, bit 6 overflow marker; arg = accepted-edge count (or overflow episodes)
+        16: 'panel_reply', // panel reply check (fw PanelReply.h), rate-limited: code = panel (0-based) of the first bad reply, arg = reply class << 12 | min(4095, bad replies since the last record)
+        17: 'panel_reply_raw', // follows panel_reply: code = byte 0 of that reply as received, arg = byte 1 | byte 2 << 8
+        18: 'ain_sample', // logged analog input (fw feat/ai-sampler): code bits 1:0 channel, bit 7 calibrated, bit 6 clipped; arg = int16 mV, mean of the log interval; t_us = START of the interval
+        19: 'loop_config' // start of a closed-loop trial: code = loop input (0 Analog In 1, 1 Analog In 1 - Analog In 2), arg = gain int16 (tenths of fps per volt)
     };
+    const ST_DIO_EDGE = 15;
+    const ST_PANEL_REPLY = 16;
+    const ST_AIN_SAMPLE = 18;
+    const ST_LOOP_CONFIG = 19;
+    const AIN_SAMPLE_CALIBRATED = 0x80;
+    const AIN_SAMPLE_CLIPPED = 0x40;
+    // Records whose t_us is NOT the time the record was written (an edge, the start of a
+    // log interval): they can precede the record before them. Consumers that keep a clock
+    // (js/trial-quality.js) must skip them.
+    const isBackdated = (rec) =>
+        !!rec &&
+        rec.kind === 'state' &&
+        (rec.stateKind === ST_DIO_EDGE || rec.stateKind === ST_AIN_SAMPLE);
+    const DIO_EDGE_LEVEL = 0x80;
+    const DIO_EDGE_OVERFLOW = 0x40;
+    // Ring drain interval (ms). The delivery lag of a controller event (a Digital IO
+    // edge, a frame record) to the Studio is at most one interval plus the read; a
+    // shorter interval costs more USB round trips on the link the run also uses.
+    const POLL_PRESETS_MS = [10, 25, 50, 100, 500];
+    const DEFAULT_POLL_MS = 50;
+    /** A stored / typed value → one of POLL_PRESETS_MS (anything else → the default). */
+    function normalizePollMs(v) {
+        const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+        return POLL_PRESETS_MS.indexOf(n) !== -1 ? n : DEFAULT_POLL_MS;
+    }
     // sd_slow (kind 4) code byte, ring v2: bits 0-1 = slowest phase of the read, bit 7 = read error.
     const SD_SLOW_PHASES = ['unknown', 'seek', 'body', 'tail'];
     const ISR_NAMES = [
@@ -207,6 +246,32 @@
                     rec.reads = rec.arg * Math.pow(2, rec.code); // code = binary shift
                     rec.checkpoint = rec.stateKind === 14; // 14: cumulative so far (lower bound); 13: final for that open
                 }
+                if (rec.stateKind === ST_DIO_EDGE) {
+                    rec.overflow = !!(rec.code & DIO_EDGE_OVERFLOW);
+                    if (rec.overflow) {
+                        rec.overflowEpisodes = rec.arg; // episodes since boot (u16)
+                    } else {
+                        rec.port = rec.code & 0x07; // 3 | 4
+                        rec.level = rec.code & DIO_EDGE_LEVEL ? 1 : 0; // level AFTER the edge
+                        rec.edge = rec.level ? 'rising' : 'falling';
+                        rec.edgeCount = rec.arg; // that port's accepted edges since boot, low 16 bits
+                    }
+                }
+                if (rec.stateKind === ST_PANEL_REPLY) {
+                    rec.panel = rec.code; // 0-based
+                    rec.replyClass = rec.arg >> 12;
+                    rec.replyCount = rec.arg & 0x0fff; // saturates at 4095
+                }
+                if (rec.stateKind === ST_AIN_SAMPLE) {
+                    rec.channel = rec.code & 0x03; // 1 | 2
+                    rec.calibrated = !!(rec.code & AIN_SAMPLE_CALIBRATED);
+                    rec.clipped = !!(rec.code & AIN_SAMPLE_CLIPPED);
+                    rec.mv = rec.arg >= 0x8000 ? rec.arg - 0x10000 : rec.arg; // mean of the interval
+                }
+                if (rec.stateKind === ST_LOOP_CONFIG) {
+                    rec.loopInput = rec.code; // 0 Analog In 1, 1 Analog In 1 - Analog In 2
+                    rec.gain = rec.arg >= 0x8000 ? rec.arg - 0x10000 : rec.arg; // tenths of fps per volt
+                }
             } else {
                 rec.kind = 'unknown';
                 rec.raw = hex(m.subarray(p, p + plen));
@@ -216,6 +281,44 @@
             o += len;
         }
         return block;
+    }
+
+    /**
+     * The Digital IO 3/4 edge events of a parsed block, in ring order:
+     *   edge   {seq, tUs, port, level, edge, edgeCount, lagUs}
+     *   marker {seq, tUs, overflow: true, overflowEpisodes, lagUs}
+     * `tUs` is the controller clock at the EDGE (same clock as FRAME records). `lagUs`
+     * = block.tNowUs − tUs: how old the edge was when the controller built this reply,
+     * i.e. the delivery lag set by the poll interval (without the USB transit).
+     */
+    function dioEdges(block) {
+        const out = [];
+        if (!block || !block.records) return out;
+        for (const r of block.records) {
+            if (r.kind !== 'state' || r.stateKind !== ST_DIO_EDGE) continue;
+            const lagUs = (block.tNowUs - r.tUs) >>> 0;
+            if (r.overflow)
+                out.push({
+                    seq: r.seq,
+                    boot: block.bootCount,
+                    tUs: r.tUs,
+                    overflow: true,
+                    overflowEpisodes: r.overflowEpisodes,
+                    lagUs
+                });
+            else
+                out.push({
+                    seq: r.seq,
+                    boot: block.bootCount,
+                    tUs: r.tUs,
+                    port: r.port,
+                    level: r.level,
+                    edge: r.edge,
+                    edgeCount: r.edgeCount,
+                    lagUs
+                });
+        }
+        return out;
     }
 
     /** Compact log rows for a parsed block (proposal § 3.3). `rx` = receive epoch ms. */
@@ -265,7 +368,7 @@
      * Ack-cursor drainer. `session.send(bytes, {timeoutMs})` returns the reply
      * frame. State: `ackSeq` = last seq stored by the host (sent as the ack on
      * the next request), stats for the UI/log.
-     * @param {object} d {session, wire, timeoutMs=1500, maxBytes=180, maxChunks=40, now,
+     * @param {object} d {session, wire, timeoutMs=1500, maxBytes=178, maxChunks=40, now,
      *        onRecords(block, rows, rx) → return false to REFUSE the rows (not stored):
      *        the drainer then withholds its ack so the controller keeps them.}
      */
@@ -273,8 +376,8 @@
         const session = d.session;
         const W = d.wire || (typeof global !== 'undefined' ? global.ArenaWireG6 : null);
         const timeoutMs = d.timeoutMs || 1500;
-        const maxBytes = d.maxBytes || 180;
-        // Per-poll budget = maxChunks × ~178 B. Under Chrome's background-tab timer
+        const maxBytes = d.maxBytes || 178; // the firmware's record budget per block
+        // Per-poll budget = maxChunks × 178 B. Under Chrome's background-tab timer
         // throttling a poll may run only once per second, and Mode-3 production at
         // 200–286 Hz with 26 B FRAME records is ~6.5–10 KB/s (Codex review,
         // 2026-09-13): 40 chunks (7 KB) could not keep up and would silently lose
@@ -463,7 +566,16 @@
         const drainer = a.drainer;
         const canPoll = a.canPoll || (() => ({ ok: true }));
         const onState = a.onState || (() => {});
+        // Optional throttle-proof timer {set(ms, cb) → handle, clear(handle)} — the
+        // runner's Worker-backed ArenaRunnerG6.sleepTimer(). A page setInterval is
+        // clamped to 1 s once the tab is hidden or the window is covered (1 min after
+        // 5 min hidden), which would turn a 50 ms drain into a 1 s one exactly when
+        // the operator works in another window. With `timer`, ticks are a re-armed
+        // chain of one-shot waits instead of a setInterval.
+        const chainTimer = a.timer && typeof a.timer.set === 'function' ? a.timer : null;
         let timer = null;
+        let chain = null; // { handle } while the chained timer is armed
+        let intervalMs = 0;
         let state = 'stopped';
         let reason = '';
         let ticks = 0;
@@ -502,6 +614,21 @@
             tick,
             start(ms, setIntervalImpl, clearIntervalImpl) {
                 this.stop();
+                intervalMs = ms || DEFAULT_POLL_MS;
+                if (chainTimer && !setIntervalImpl) {
+                    const mine = { handle: null };
+                    chain = mine;
+                    const arm = () => {
+                        mine.handle = chainTimer.set(intervalMs, () => {
+                            if (chain !== mine) return; // stopped or restarted meanwhile
+                            arm(); // fixed cadence: re-arm first, the tick is single-flight
+                            tick();
+                        });
+                    };
+                    arm();
+                    setState('polling', '');
+                    return;
+                }
                 const si =
                     setIntervalImpl || (typeof setInterval === 'function' ? setInterval : null);
                 const ci =
@@ -514,12 +641,18 @@
                 if (!si) throw new Error('telemetry poller: no setInterval available');
                 timer = si(() => {
                     tick();
-                }, ms || 100);
+                }, intervalMs);
                 setState('polling', '');
             },
             stop() {
                 if (timer && this._clear) this._clear(timer);
                 timer = null;
+                if (chain) {
+                    const c = chain;
+                    chain = null;
+                    if (c.handle != null) chainTimer.clear(c.handle);
+                }
+                intervalMs = 0;
                 setState('stopped', '');
             },
             get state() {
@@ -527,6 +660,14 @@
             },
             get reason() {
                 return reason;
+            },
+            /** The interval the poller is running at (0 when stopped). */
+            get intervalMs() {
+                return intervalMs;
+            },
+            /** 'worker' | 'timeout' (the chained timer's mechanism) or 'interval' (page setInterval). */
+            get timerKind() {
+                return chainTimer ? chainTimer.kind || 'chain' : 'interval';
             },
             get counts() {
                 return { ticks, skipped };
@@ -541,9 +682,17 @@
         SD_SLOW_PHASES,
         ARENA_STATES,
         NO_ACK,
+        ST_DIO_EDGE,
+        ST_AIN_SAMPLE,
+        ST_LOOP_CONFIG,
+        isBackdated,
+        POLL_PRESETS_MS,
+        DEFAULT_POLL_MS,
+        normalizePollMs,
         STREAM_SCHEMA,
         parseBlock,
         toRows,
+        dioEdges,
         createDrainer,
         createPoller
     };

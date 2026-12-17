@@ -89,6 +89,11 @@ CTL_STATE_KINDS = {
     12: "sd_slow_ctx",  # follows sd_slow: code = SdFat card errorCode(), arg = errorData() & 0xFFFF
     13: "sd_reads",  # at STOP / next trial start: arg = readFrame calls while that pattern was open
     14: "sd_reads_ckpt",  # every 30k reads while open: cumulative so far = arg << code
+    15: "dio_edge",  # Digital IO 3/4 edge: code bits 2:0 port, bit 7 level, bit 6 overflow marker; arg = accepted-edge count / overflow episodes
+    16: "panel_reply",  # panel reply check: code = panel (0-based) of the first bad reply; arg = reply class << 12 | min(4095, count)
+    17: "panel_reply_raw",  # follows panel_reply: code = reply byte 0, arg = byte 1 | byte 2 << 8
+    18: "ain_sample",  # logged analog input: code bits 1:0 channel, bit 7 calibrated, bit 6 clipped; arg = int16 mV (interval mean); t_us = start of the interval
+    19: "loop_config",  # start of a closed-loop trial: code = loop input, arg = gain int16 (tenths of fps per volt)
 }
 ISR_NAMES = ["none", "refresh_timer", "spi_dma", "watchdog", "usb", "sdhc", "lpspi", "pit"]
 

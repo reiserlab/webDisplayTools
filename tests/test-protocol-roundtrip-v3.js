@@ -3835,7 +3835,7 @@ console.log('\n--- Suite N12io: rig io: block (#135) ---');
     check('N12io-c: unknown dio role → off', bad.dio[0].role, 'off');
     checkTrue(
         'N12io-c: 0-based port rejected, warning names the silkscreen',
-        bad.warnings.some((w) => /port "0"/.test(w) && /Digital IO 1\/2/.test(w)),
+        bad.warnings.some((w) => /port "0"/.test(w) && /Digital IO n \(5V\)/.test(w)),
         bad.warnings.join(' | ')
     );
     check('N12io-c: unknown ai role → off', bad.ai.role, 'off');
@@ -3921,6 +3921,146 @@ console.log('\n--- Suite N12io: rig io: block (#135) ---');
         !RIG_IO_ROLES.fwGated.dio.includes('out_programmable') &&
             !RIG_IO_ROLES.fwGated.ao.includes('programmable')
     );
+}
+
+// ─── Suite N12io34: rig io: ports 3/4 — the Digital IO 3/4 pair ──────────────
+console.log('\n--- Suite N12io34: rig io: Digital IO 3/4 pair ---');
+{
+    // Arrays are compared by value in this suite (the file's check() is ===).
+    const checkEq = (label, got, want) => check(label, JSON.stringify(got), JSON.stringify(want));
+    const none = parseRigIo({ io: { dio: [{ port: 1, role: 'out_programmable' }] } });
+    checkEq('N12io34: not listed → not declared', none.dio34.declared, false);
+    check("N12io34: not listed → mode null (don't touch)", none.dio34.mode, null);
+    checkEq('N12io34: dio stays exactly two entries', none.dio.length, 2);
+    checkEq('N12io34: parseRigIo(null) has the pair', parseRigIo(null).dio34.ports.length, 2);
+
+    const ins = parseRigIo({
+        io: {
+            dio: [
+                { port: 3, role: 'in', edges: 'rising' },
+                { port: 4, role: 'in', edges: 'Both' }
+            ]
+        }
+    });
+    checkEq('N12io34: both in → inputs', [ins.dio34.declared, ins.dio34.mode], [true, 'inputs']);
+    checkEq(
+        'N12io34: per-port edges',
+        ins.dio34.ports.map((p) => p.port + ':' + p.edges),
+        ['3:rising', '4:both']
+    );
+    checkEq('N12io34: no warnings', ins.warnings, []);
+
+    const oneIn = parseRigIo({ io: { dio: [{ port: 4, role: 'in', edges: 'falling' }] } });
+    checkEq('N12io34: one in + one unlisted → inputs', oneIn.dio34.mode, 'inputs');
+    checkEq('N12io34: the unlisted port logs nothing', oneIn.dio34.ports[0].edges, 'off');
+
+    const offs = parseRigIo({
+        io: {
+            dio: [
+                { port: 3, role: 'off' },
+                { port: 4, role: 'off' }
+            ]
+        }
+    });
+    checkEq(
+        'N12io34: both off → declared (the BNCs exist) but not applied',
+        [offs.dio34.declared, offs.dio34.mode],
+        [true, null]
+    );
+
+    const outs = parseRigIo({
+        io: {
+            dio: [
+                { port: 3, role: 'out_programmable', default: 1 },
+                { port: 4, role: 'out_programmable' }
+            ]
+        }
+    });
+    checkEq('N12io34: both out → outputs', outs.dio34.mode, 'outputs');
+    checkEq(
+        'N12io34: output defaults',
+        outs.dio34.ports.map((p) => p.default),
+        [1, 0]
+    );
+
+    const mixed = parseRigIo({
+        io: {
+            dio: [
+                { port: 3, role: 'in', edges: 'both' },
+                { port: 4, role: 'out_programmable' }
+            ]
+        }
+    });
+    checkEq('N12io34: in + out is a conflict → not applied', mixed.dio34.mode, null);
+    checkEq('N12io34: …and no edge logging survives it', mixed.dio34.ports[0].edges, 'off');
+    checkTrue(
+        'N12io34: …with a warning naming the shared direction line',
+        mixed.warnings.some((w) => /share one direction line/.test(w))
+    );
+
+    const bad = parseRigIo({
+        io: {
+            dio: [
+                { port: 3, role: 'in_trigger' },
+                { port: 4, role: 'out_programmable', edges: 'rising', trigger: 'stop' },
+                { port: 5, role: 'in' }
+            ]
+        }
+    });
+    checkEq('N12io34: no panel-trigger role on port 3', bad.dio34.ports[0].role, 'off');
+    checkEq('N12io34: edges on an output are ignored', bad.dio34.ports[1].edges, 'off');
+    checkTrue(
+        'N12io34: unknown role warned',
+        bad.warnings.some((w) => /unknown dio port 3 role/.test(w))
+    );
+    checkTrue(
+        'N12io34: edges-on-output warned',
+        bad.warnings.some((w) => /edge logging needs role in/.test(w))
+    );
+    checkTrue(
+        'N12io34: trigger is reserved, warned',
+        bad.warnings.some((w) => /trigger is reserved/.test(w))
+    );
+    checkTrue(
+        'N12io34: port 5 rejected with the 1-to-4 message',
+        bad.warnings.some((w) => /ports are 1 to 4/.test(w))
+    );
+
+    const badEdge = parseRigIo({ io: { dio: [{ port: 3, role: 'in', edges: 'change' }] } });
+    checkEq('N12io34: unknown edges → off', badEdge.dio34.ports[0].edges, 'off');
+    checkTrue(
+        'N12io34: …with a warning',
+        badEdge.warnings.some((w) => /unknown dio port 3 edges/.test(w))
+    );
+
+    checkEq('N12io34: role vocabulary', RIG_IO_ROLES.dio34, ['off', 'in', 'out_programmable']);
+    checkEq('N12io34: edge vocabulary matches the wire', RIG_IO_ROLES.dio34Edges, [
+        'off',
+        'rising',
+        'falling',
+        'both'
+    ]);
+
+    // The shipped 10-of-14 rig lists the ports (its controller board has them).
+    const shipped = parseRigIo(
+        parseRigYAMLText(
+            fs.readFileSync(
+                path.join(__dirname, '..', 'configs', 'rigs', 'g6_3x10of14.yaml'),
+                'utf8'
+            )
+        )
+    );
+    checkEq(
+        'N12io34: g6_3x10of14.yaml declares the pair as inputs, logging off',
+        [
+            shipped.dio34.declared,
+            shipped.dio34.mode,
+            shipped.dio34.ports[0].edges,
+            shipped.dio34.ports[1].edges
+        ],
+        [true, 'inputs', 'off', 'off']
+    );
+    checkEq('N12io34: g6_3x10of14.yaml parses without warnings', shipped.warnings, []);
 }
 
 // ─── Suite N13: D4 import binds canonical rig plugin names (#89) ─────────────

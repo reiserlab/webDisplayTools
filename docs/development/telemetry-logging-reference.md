@@ -166,14 +166,64 @@ Not recorded by the firmware: 0xA9 itself, 0x32 stream frames, 0x85/0xE0 bulk he
 | 12 | `sd_slow_ctx` | SdFat sticky `errorCode()` | USDHC `IRQSTAT` bits 16–31 | immediately after every `sd_slow` |
 | 13 | `sd_reads` | shift | reads for that open = `arg << code` | pattern close / re-open |
 | 14 | `sd_reads_ckpt` | shift | cumulative so far = `arg << code` (lower bound if the run dies) | every 30 k reads while open (fw flag bit 6) |
+| 15 | `dio_edge` | bits 2:0 port (3 \| 4) · bit 7 level **after** the edge · bit 6 = overflow marker (port and level 0) | that port's accepted-edge count since boot, low 16 bits; on a marker: overflow episodes since boot | one selected edge on "Digital IO 3/4 (5V)" (fw flag bit 7; § 2.5.1) |
+| 16 | `panel_reply` | panel (0-based) of the first bad reply | reply class << 12 \| min(4095, bad replies since the last record) | panel reply check found a bad reply (rate-limited; fw feature bit 3) |
+| 17 | `panel_reply_raw` | byte 0 of that reply as received | byte 1 \| byte 2 << 8 | follows a `panel_reply` record |
+| 18 | `ain_sample` | bits 1:0 channel (1 \| 2) · bit 7 calibrated · bit 6 clipped | int16 mV, mean of the log interval | logged analog input (fw `feat/ai-sampler`, NOT merged; `t_us` = START of the interval, so it can precede the record before it, like kind 15) |
+| 19 | `loop_config` | loop input (0 = Analog In 1, 1 = Analog In 1 − Analog In 2) | gain, int16, tenths of fps per volt | start of a closed-loop trial (fw `feat/ai-sampler`, NOT merged) |
 
 Source: fw `src/Telemetry.h:169–214` (`StateKind`, `kSdSlow*`, `kFrameFlag*`, `kSdSlowThresholdUs`),
 `CommandProcessor.cpp:2151–2178`; names mirrored in `js/arena-telemetry.js:45` `STATE_KINDS` and written into every
 file's `stream_schema` (a log from fw `3c71953` lists kinds 1–13; `488d5b9` lists 1–14).
 
+#### 2.5.1 Digital IO 3/4 edges — kind 15 (`dio_edge`)
+
+`["cs",1796997101937,4999960,101,15,131,41]` = Digital IO 3 went HIGH at controller time 4 999 960 µs; it was that
+port's 41st logged edge (`code` 131 = `0x83`). `["cs",…,15,3,42]` = Digital IO 3 went LOW. `["cs",…,15,64,2]` =
+overflow marker, second episode.
+
+- **`t_us` is the time of the edge**, taken in the pin interrupt, on the same clock as the `cf` frame rows. It is
+  not the time the record was written, so it can be slightly **earlier** than the row before it. Never assume
+  `t_us` is monotonic across `cs` kinds; sort edges by `t_us`, not by `seq`, when comparing them with frames.
+- A pulse width or a period is the difference of two `t_us` values; no host clock is involved. `rx` only says when
+  the Studio collected the row (⚙ Settings → Run logging → Controller events: every 10 / 25 / 50 / 100 / 500 ms,
+  default 50).
+- `arg` counts **accepted** edges per port. Consecutive values mean no logged edge was lost on the way to the
+  file; a jump means records left the controller's ring before they were collected. Edges that arrive during an
+  overflow gap are not counted at all.
+- **Overflow:** more than 32 edges in 10 ms (both ports together), or a full interrupt queue, pauses logging on
+  **both** ports for at least 10 ms and writes one marker. This is event logging, not waveform capture.
+- Which edges are logged (off, rising, falling, both; per port) is set with SET_DIO34 0xAE and recorded as a
+  `dio34_config` event (§ 3) and in the run-start controller snapshot (`dio34`).
+- Nothing is recorded while telemetry events are off, and the Studio collects rows only while a log is being
+  written; the Console says so next to the controls.
+- Readers: `ArenaTelemetry.dioEdges(block)` (JS), `stimulus_core.decode_dio_edge(code, arg)` (rig Python),
+  `scripts/dio34-bench/dio34_bench.py` `dio_events` (bench).
+
 **Ordering inside one dispatch:** STATE records are appended *during* a handler, the CMD record *after* it — so a
 trial's `sd_open`/`sd_layout` (`seq` 427764/765) precede the TRIAL_PARAMS `cc` (427767) while carrying a **later**
 `t_us`. Rows are in ring order in the file; **never sort controller rows by `rx` or `t_us`, order by `seq`.**
+
+### 2.6 Controller load estimate — `["cl", rx, busy, isr, input, commands, display, background, output, loops_per_s, window_ms, windows, dropped]` (13 fields)
+
+One row per completed ~1 s window, written by the Studio (`js/studio-load.js` `toRow`) from GET_HEALTH
+ver 6 (firmware `src/Health.h`, "CPU load ESTIMATE"). The Studio reads health once per second and
+writes a row only when the firmware's window counter moved, so rows are about 1 s apart.
+
+| Field | Meaning |
+|---|---|
+| `rx` | host epoch ms when the reply arrived. **There is no controller timestamp in this row**: column 2 is not `t_us`. A reader that puts every tagged row on the controller clock must skip `cl` |
+| `busy` | permille of the window the main loop spent above its idle polling floor, all sections. 1000 = no idle time |
+| `isr` | permille inside wrapped interrupts (already part of `busy`) |
+| `input` … `output` | the five sections' shares in permille; they add up to `busy`. `display` = SD frame reads + panel transfers. A host-stepped frame (0x70) reads its SD frame inside `commands` |
+| `loops_per_s` | main-loop passes in the window, scaled to 1 s |
+| `window_ms` | length of the window (1000 when healthy, longer under heavy load) |
+| `windows` | windows completed since boot (saturates at 65535); a gap of more than 1 between rows = a window the Studio did not read |
+| `dropped` | windows the firmware discarded because one section ran over 6 s (firmware upload, SD format) |
+
+What it is: an **estimate** of how much loop time is still free. Waiting inside a panel transfer or a slow SD
+read counts as busy. It reads low on a controller that has had no idle loop pass since boot. It is **not** a
+frame-timing check; use `cf` rows and `trial_quality` for that. Firmware before ver 6 produces no `cl` rows.
 
 ## 3. Event catalogue (objects)
 
@@ -182,7 +232,7 @@ Studio v0.79 (`arena_studio.html`) or the named module; the bridge only adds the
 
 | event | emitter | when | fields |
 |---|---|---|---|
-| `run_metadata` | `arena_studio.html:8719` (meta half built by `js/run-log.js:184`) | run start, after the level ack | `rig_id`, `log_format` (acked level), `run_id`, `experimenter`, `genotype`, `age`, `sex`, `fly_number`, `notes`, `protocol_filename`, `protocol_sha256` (`null` for test intent), `arena_config`, `rig`, **`firmware`** (0xCB label, e.g. `"3c719534 2x10 2026-09-13 feat/sd-fastpath-2x10 freerun sdfast"`), `controller_id` (MAC), `tool_version`, `timestamp_start` (ISO), **`telemetry`** (`"ring-10hz"` \| `"off"`), **`sd_card`** (0xCD identity `{label, manufacturer, pnm, prv, psn_hex, mdt, capacity_gb, card_type, fat, bytes_per_cluster, cid_hex, sd_diag}` or `null`), **`gap_threshold_ms`** (10), `soak` `{iteration, policy, first_fault}` (soak runs only) |
+| `run_metadata` | `arena_studio.html:8719` (meta half built by `js/run-log.js:184`) | run start, after the level ack | `rig_id`, `log_format` (acked level), `run_id`, `experimenter`, `genotype`, `age`, `sex`, `fly_number`, `notes`, `protocol_filename`, `protocol_sha256` (`null` for test intent), `arena_config`, `rig`, **`firmware`** (0xCB label, e.g. `"3c719534 2x10 2026-09-13 feat/sd-fastpath-2x10 freerun sdfast"`), `controller_id` (MAC), `tool_version`, `timestamp_start` (ISO), **`telemetry`** (`"ring-10hz"` \| `"off"`), **`sd_card`** (0xCD identity `{label, manufacturer, pnm, prv, psn_hex, mdt, capacity_gb, card_type, fat, bytes_per_cluster, cid_hex, sd_diag}` or `null`), **`gap_threshold_ms`** (10), **`controller_rows`** (the controller's active panel rows at run start: `{active, build, cols, source}` with `source` `"default"` (nothing stored, all rows) \| `"stored"` \| `"damaged"`; `null` on firmware without the setting, 0xCB `ver` < 2; `firmware`'s `RxC` is the active geometry), `soak` `{iteration, policy, first_fault}` (soak runs only) |
 | `stream_schema` | `arena_studio.html:8740` | right after `run_metadata`, when the ring is on | `streams: {cc:{cols,desc}, cf:{cols,desc}, cs:{cols,desc,kinds}}` = `ArenaTelemetry.STREAM_SCHEMA`. **`cols` omit the tag: `cols[i]` ↔ `row[i+1]`** (whereas `frame_schema.cols[0]` ↔ `row[0]`) |
 | `runner` | `js/arena-session.js:513` | every runner status | `phase` (`sequence-start`, `trial_start`, `condition-start`, …), `index`, `total`, `op`, `value`, `reason`, `message`, `level`, `durationSec`, `conditionName`, `params`, `condition`, `status`/`ok` (allow-listed by `_sanitizeRunStatus`, `:522`) |
 | `runner` with `phase:"led-activation"` | `js/arena-runner-g6.js` `_drainLed` (Studio v0.59; graded since v0.86) | every LED write during a Mode-3 trial with `led_activation` (one per ≥ 4 mV change of the zone level, after the AO ack) | `on` (level > 0), `index` (the displayed frame the level came from), `ledPercent` (the level that took effect — a ramp is a staircase of these), `mv` (commanded AO, v0.86). The trial's normalized spec (`baseline`, `zones`, sugar echo, `warning`) rides the `trial-running` event as `ledActivation` |
@@ -194,6 +244,8 @@ Studio v0.79 (`arena_studio.html`) or the named module; the bridge only adds the
 | `trial_quality` | `arena_studio.html:8264` ← `js/trial-quality.js:246` `summary()` | **once, at run end, before export** (v0.78) | `threshold_us`, `target_us`, `trials[]`, `counts {pass, fail, unknown, open}`, `worst_gap_us`, `flagged_trials[]`, `unknown_trials[]`, `duplicates_dropped`, `records`. Per trial: `trial`, `pattern`, `status` (`pass`\|`fail`\|`unknown`), `duration_s`, `cmds70`, `index_changes`, `reads`, `frames`, `slow_reads`, `stalls`, `max_read_ms`, `age_gaps`, `max_age_ms`, `over_target`, `superseded`, `coverage[]` |
 | `display_gap` | `js/trial-quality.js:101` `gapEvent` → `arena_studio.html:8479` | one per gap > threshold, as it happens | `trial`, `pattern`, `seq`, `t_us`, `ms`, `kind` ∈ `sd_slow` (+ `phase`, `read_error`) · `frame_read` (+ `idx`; a slow read seen only in the FRAME record) · `frame_age` (+ `idx`; `req_age_us` > threshold). Absent from a clean run |
 | `soak` | `arena_studio.html:8317` `logSoak` | soak driver phases | `phase` ∈ `start` · `iteration-start` · `iteration-end` · `paused` · `end`; `iteration-end` carries `iteration`, `outcome`, `fault`, `stop_acked`, `postmortem`, `applied_0x70`, `duration_s`, `telemetry` (drainer stats: `ackSeq`, `lastSeq`, `records`, `blocks`, `bytes`, `gaps`, `dropped`, `droppedSession`, `errors`, `notStored`, …). **`dropped` is the controller's lifetime evicted-record counter from the block header** (1157 with `gaps: 0` in the sample = eviction before the drainer started, not in-run loss); `droppedSession` (2026-10-29) is its growth since the drainer's first block of the ring incarnation, the in-session loss, and what the Studio's once-a-minute stats line leads with ("evicted this session N (controller lifetime M)") |
+| `dio34_config` | `js/studio-dio34.js` `configEvent` ← the Console's Digital IO 3/4 controls and the rig `io:` apply | each time the pair is configured while a log is open | `source` (`console` \| `rig`), `mode` (`inputs` \| `outputs`), `edges_3`, `edges_4` (`off` \| `rising` \| `falling` \| `both`), `level_3`, `level_4`, `recording` (GET_DIO34 flags bit 1), `overflow_episodes` |
+| `controller_load_summary` | `js/studio-load.js` `createRunRecorder().finish()` ← `Studio.load.finishRun` | once, at run end, before `trial_quality` (only when at least one `cl` sample was taken) | `samples`, `busy_pct` and `display_pct` (`mean` weighted by each window's `window_ms`, `p95` nearest rank and `max` over windows; percent), `loops_per_s_min`, `window_ms_max`, `windows_dropped` (change during the run), `windows_missed` (windows that passed between two reads), `coverage` (share of the run's windows that were sampled), `rows_not_stored` (`cl` rows the bridge did not accept), `boundary_samples`, `trials[]` (`trial` = 1-based step, `condition`, same statistics; null when no window lay wholly inside the trial), `conditions[]` (trials pooled), `source`, `estimate` (what "busy" means), `attribution` (the trial rule in words). The maximum is computed from the run's samples; the firmware's own peak is since boot. Windows carry no controller timestamp, so a sample is credited to a trial only when its window, allowing one poll interval of read delay, began after the trial started; other samples count for the run only (`boundary_samples`) |
 | `sd_diag` | `arena_studio.html:8543` | `Studio.setSdDiag()` and the v0.79 connect banner | `flags`, `in_force` (GET_SD_INFO byte 29), `label` |
 | `probe` | `js/studio-postmortem.js:112` | post-mortem after a controller fault | `name`, `phase`, `cmd`, `req`, `sd`, then `dt`, `resp`, `status`, `ok`, `decoded` — or `error`, or `skipped: "capability X absent"`. The health read appears here as `name:"health"` with `decoded` |
 | `telemetry_dump` | `arena_studio.html:8580` | post-mortem | `summary {tag, records, blocks, survivedReboot, bootCount, dropped, droppedSession, gaps, heapCollision, tail[]}`, `raw_blocks[]` (hex) |
@@ -215,11 +267,13 @@ Not log lines: `hello_ack`, `log_control_ack` (socket replies). Not implemented:
 |---|---|---|---|---|---|
 | 0xA8 | `SET_TELEMETRY` `[04 A8 flags rate_lo rate_hi]` | 0xCB bit 2 | echo | Telemetry ring | `js/arena-wire-g6.js:74` |
 | 0xA9 | `GET_TELEMETRY_BLOCK` `[08 A9 ack_seq(u32) max_bytes(u16) flags]` — frees `seq ≤ ack_seq`, returns **18-B header** `{t_now_us u32, first_seq u32, n_records u16, dropped u32, more u8, flags u8, boot_count u16}` + whole records (`len, type, seq u32, t_us u32, payload`; CMD 13–21 B · FRAME 26 B · STATE 14 B, little-endian) | bit 2 | ≤ 196 B | Telemetry ring | `js/arena-telemetry.js:103` `parseBlock`; drain loop `createDrainer` `:272` (ack = stored by the bridge; loop on `more`; 200 chunks/poll; 10 Hz poller `:445`) |
-| 0xCA | `GET_HEALTH` | 0xC2 capability bit 7 | **ver 5, 114 B** | Health + breadcrumb | `decodeHealth` `:744` |
+| 0xCA | `GET_HEALTH` | 0xC2 capability bit 7 | **ver 5, 114 B; ver 6, 140 B** (+ CPU load estimate at 114..139, `decodeHealth().load`, only when ver ≥ 6 and ≥ 140 B) | Health + breadcrumb | `decodeHealth` `:744` |
 | 0xCB | `GET_FIRMWARE_VERSION` | cap bit 7 | 46 B `{ver, rows, cols, flags, sha[8], date[10], branch[24]}`; flags: bit0 dirty · 1 debug · **2 telemetry ring · 3 crash report · 4 free-running refresh · 5 SD fast path (0xCD, FRAME v2, kinds 11–13) · 6 SD diag (0xCE, kind 14)** | Build identity | `decodeFirmwareVersion` `:942` → `run_metadata.firmware` |
 | 0xCC | `GET_CRASHREPORT` | bit 3 | 128 B raw | Watchdog | `decodeCrashReport` `:881` |
 | 0xCD | `GET_SD_INFO` | bit 5 | 30 B (CID, FAT type, cluster size, `sd_status_maint`, byte 29 = diag readback) | SD card identity | `decodeSdInfo` `:1026` → `run_metadata.sd_card` |
 | 0xCE | `SET_SD_DIAG` `[02 CE flags]` | bit 6 | echo | A/B switches | `Studio.setSdDiag` |
+| 0xAE | `SET_DIO34` `[03 AE mode edges]` — mode 0 inputs / 1 outputs; edges bits 1:0 port 3, 3:2 port 4 (0 off, 1 rising, 2 falling, 3 both), bits 7:4 reserved 0 | 0xCB **bit 7** | echo | fw `src/DioPair.h` | `encodeSetDio34` |
+| 0xAF | `GET_DIO34` | 0xCB **bit 7** | 7 B `{flags (bit0 build drives the ports, bit1 edges are recorded), mode, edges, level3, level4, overflow_episodes u16}` | fw `src/DioPair.h` | `decodeDio34` → controller snapshot `dio34` |
 
 **Gating rule:** every ring-era feature is gated on a **0xCB flag bit, never on the 0xC2 capability byte** (it is full;
 its bit 7 is `health`). An ungated opcode gets `CE_UNKNOWN_CMD` and an error glyph on the arena.

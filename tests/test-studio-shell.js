@@ -146,7 +146,7 @@ console.log('=== Console Tools checklist ===');
 const railRows = Array.from(
     studio.matchAll(/<div class="rail-btn( sel)?" data-panel="([a-z]+)"([^>]*)>/g)
 );
-check('ten rail rows', railRows.length === 10, String(railRows.length));
+check('eleven rail rows', railRows.length === 11, String(railRows.length));
 railRows.forEach((m) => {
     const sel = !!m[1];
     const attrs = m[3];
@@ -155,6 +155,150 @@ railRows.forEach((m) => {
         /role="checkbox"/.test(attrs) && attrs.includes('aria-checked="' + sel + '"')
     );
 });
+// The I/O tool holds every controller connector: role + controls per row. The roles are no
+// longer in the Controller menu, and safe mode gates them.
+{
+    const ioTool = studio.slice(
+        studio.indexOf('<section class="panel" data-panel="io">'),
+        studio.indexOf('<section class="panel" data-panel="ai">')
+    );
+    const ctlMenu = studio.slice(
+        studio.indexOf('>Controller ▾</button>'),
+        studio.indexOf('id="dbgMenu"')
+    );
+    const roleIds = ['cIoRoleAo', 'cIoRoleDio1', 'cIoRoleDio2', 'cIoRoleAi'];
+    check(
+        'connector roles live in the I/O tool, not the Controller menu',
+        roleIds.every((id) => ioTool.includes('id="' + id + '"') && !ctlMenu.includes(id)) &&
+            ioTool.includes('data-cmd="cioapply"') &&
+            !ctlMenu.includes('cioapply')
+    );
+    check(
+        'the I/O tool rows follow the connectors: analog out, digital io 1, 2, 3/4, analog in',
+        ['>analog out<', '>digital io 1<', '>digital io 2<', 'id="cDio34"', '>analog in<']
+            .map((s) => ioTool.indexOf(s))
+            .every((i, k, a) => i > 0 && (k === 0 || i > a[k - 1]))
+    );
+    check(
+        'Digital IO 1 and 2 each have LOW/HIGH that act at once (no Set, no port selector)',
+        ['cdo1low', 'cdo1high', 'cdo2low', 'cdo2high'].every((c) =>
+            ioTool.includes('data-cmd="' + c + '"')
+        ) &&
+            !/cdo1set|cdo2set|cdoget|id="cDoCh"/.test(studio) &&
+            studio.includes('cdo1low: () => doDrive(1, 0),') &&
+            studio.includes('cdo2high: () => doDrive(2, 1),')
+    );
+    check(
+        'each Digital IO 1/2 row shows what the controller reports, apart from the request',
+        ioTool.includes('id="cIoNowDio1"') &&
+            ioTool.includes('id="cIoNowDio2"') &&
+            />Read state<\/button>/.test(ioTool) &&
+            studio.includes(
+                "now.classList.toggle('differs', !!(IO && !snap.staleDio && IO.roleDiffers("
+            ) &&
+            studio.includes('const lit = IO && !snap.staleDio ? IO.litLevel(st) : null;') &&
+            studio.includes("$('cDo' + ch + 'High').classList.toggle('on', lit === 1);")
+    );
+    check(
+        'Digital IO 1/2: "leave as is" sends nothing, "off" sets the role off, a rig "off" leaves as is',
+        ['cIoRoleDio1', 'cIoRoleDio2'].every((id) => {
+            const sel = ioTool.slice(ioTool.indexOf('id="' + id + '"'));
+            const body = sel.slice(0, sel.indexOf('</select>'));
+            return (
+                />leave as is<\/option>/.test(body) &&
+                /<option value="keep"/.test(body) &&
+                /<option value="off" disabled[^>]*>off<\/option>/.test(body)
+            );
+        }) &&
+            !studio.includes('off (not changed)') &&
+            studio.includes("if (r === 'keep') continue;") &&
+            studio.includes("d.role === 'off' ? 'keep' : d.role") &&
+            studio.includes("const rigSel = (role) => (role === 'off' ? 'keep' : role);") &&
+            studio.includes("gate('cIoRoleDio1', 'off',") &&
+            studio.includes("gate('cIoRoleDio2', 'off',")
+    );
+    check(
+        'LOW / HIGH read the role fresh and act only on an output',
+        /async function doDrive\(ch, state\) \{[\s\S]{0,1200}typeof IO\.canDrive !== 'function'[\s\S]{0,300}await ioReader\.readDio\(\);[\s\S]{0,300}if \(!IO\.canDrive\(st, ioLegacy\(\)\)\) \{[\s\S]{0,400}return;[\s\S]{0,200}encodeSetDigitalOut/.test(
+            studio
+        ) &&
+            studio.includes('if (io12.driving) {') &&
+            studio.includes("b.classList.toggle('io-na', na);")
+    );
+    {
+        const a = studio.indexOf('Studio.applyRigIo = async function (opts) {');
+        const fn = studio.slice(
+            a,
+            studio.indexOf('// ---- controller settings: assert before run', a)
+        );
+        const raw = fn.split('Studio.session.send(').length - 1;
+        check(
+            'applying the rig I/O checks every reply and then reads the state back',
+            raw === 1 &&
+                fn.includes('window.StudioIo.checkReply(Wire, resp, what);') &&
+                fn.includes("if (!d || !d.ok) throw new Error(what + ': the controller refused'") &&
+                fn.includes("if (failed) clog('rig io: ' + failed + ' request'") &&
+                (fn.match(/await tx\(/g) || []).length >= 6 &&
+                fn.includes('await Studio.ioTool.readState();')
+        );
+    }
+    check(
+        'the I/O read-outs are dropped on disconnect and never read during a run',
+        studio.includes('if (Studio.ioTool) Studio.ioTool.onDisconnect();') &&
+            studio.includes(
+                "if (session.running) { if (log) clog('i/o: not read during a run', 'warn'); return null; }"
+            ) &&
+            studio.includes('const ioReader = IO ? IO.createReader({')
+    );
+    check(
+        'other writers make the I/O read-outs stale: a run, the LED controls, a sweep',
+        studio.includes(
+            'if (Studio.ioTool && Studio.ioTool.onRunStatus) Studio.ioTool.onRunStatus(s);'
+        ) &&
+            studio.split("Studio.ioTool.markStale('ao')").length - 1 >= 4 &&
+            studio.includes('} else ioReader.markStale();') &&
+            studio.includes('ioReadState(); // the sweep moved Analog Out')
+    );
+    check(
+        'Set / LOW / HIGH wait while the rig I/O is being applied (every caller of applyRigIo)',
+        studio.includes('if (t && t.applyBegin) t.applyBegin();') &&
+            studio.includes(
+                'try { return await applyRigIoInner(opts); } finally { if (t && t.applyEnd) t.applyEnd(); }'
+            ) &&
+            studio.includes("if (ioBusy('digital io')) return;") &&
+            studio.includes("caoset: async () => { if (ioBusy('analog out')) return;")
+    );
+    check(
+        'Apply rig I/O says what it resets and is refused during a run, one at a time',
+        />Apply rig I\/O<\/button>/.test(ioTool) &&
+            /default levels[^"]*Digital IO 3\/4[^"]*panel display mode/.test(ioTool) &&
+            studio.includes(
+                "if (session && session.running) { clog('rig io: not during a run', 'warn'); return; }"
+            ) &&
+            studio.includes('if (handlers.cioapply.busy) return;')
+    );
+    check(
+        'safe mode refuses a role change and disables the selectors',
+        /SAFE_BLOCKED_CMDS = new Set\(\[[\s\S]*?'cioapply'[\s\S]*?\]\)/.test(studio) &&
+            studio.includes(
+                "['cIoRoleAo', 'cIoRoleDio1', 'cIoRoleDio2', 'cIoRoleAi'].forEach((id) => {"
+            ) &&
+            studio.includes('if (el) el.disabled = safe;')
+    );
+}
+// One name for the program on the rig PC: "rig bridge" in the Run view and in the Console's
+// Closed loop tool. FicTrac is the source of the closed loop, not the name of the connection.
+check(
+    'the Run view and the Console both say "rig bridge"',
+    studio.includes('<span class="rb-lbl">rig bridge</span>') &&
+        />rig bridge<\/span>\s*<input id="cFtUrl"/.test(studio) &&
+        !/FicTrac bridge lost|waiting for FicTrac bridge|Console → FicTrac/.test(studio)
+);
+check(
+    'the Console tool is named Closed loop and its log box says what it records',
+    />Closed loop<span class="sub" id="cFtSum">/.test(studio) &&
+        /id="cFtLog"> log Console session<\/label>/.test(studio)
+);
 check(
     'setOpen keeps aria-checked in sync; Space/Enter toggle a row',
     studio.includes("r.setAttribute('aria-checked',o?'true':'false')") &&
