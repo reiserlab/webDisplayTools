@@ -513,6 +513,48 @@ on the screen), steps 4 and 5 (the live read slows during a run and stops during
 closed loop), steps 8 to 10 (Cancel, a run and Disconnect with an open calibration),
 steps 14 to 16 (keep-alive, Disconnect and the controller's host timeout).
 
+## Part I: a session rig changed while connected (manual, about 3 minutes)
+
+A rig picked in ⚙ Settings while connected is applied to the controller at once. The serial
+port stays open. Use advanced mode. No cable is needed.
+
+1. Connect. Open the Console, I/O tool. Note the "now:" readings and the Analog Out level.
+2. ⚙ Settings → unlock the rig (padlock) → pick another rig with the same arena size and a
+   different `io:` block.
+   **Expected:** the Console log shows "session rig → … applying it to the connected
+   controller", then the "rig io defaults applied" line of the new rig, then "applied to the
+   controller". The role selectors and the "now:" readings in the I/O tool match the new rig.
+   The controller stays connected.
+3. Look at the Qwiic tool (or the log).
+   **Expected:** a new scan ran; the devices are compared with the new rig's `peripherals:`.
+4. Start a test run. During the run, pick another rig.
+   **Expected:** the selector goes back to the rig in force; a banner says the rig was not
+   changed because a run owns the controller. Nothing is sent.
+5. Pick the first rig again and lock the padlock.
+   **Expected:** the I/O tool shows the first rig's roles and levels again.
+
+## Part J: the Program… selector in Panels info (manual, about 2 minutes)
+
+Advanced mode. Nothing is programmed in these steps.
+
+1. Console → Panels info → tick "Program…".
+   **Expected:** the temperatures are gone; each box shows its panel number in large type.
+2. Press "All present".
+   **Expected:** only the panels the scan found are outlined (positions 1 to 20 on a rig with
+   20 panels); no box of an empty row is outlined. The log names the count and the range.
+3. Untick "Program…".
+   **Expected:** the temperatures are back.
+
+## Part K: Digital IO 3/4 direction against the rig file (manual, about 1 minute)
+
+Advanced mode, session rig `g6_3x10of14` (its file asks for inputs). Unplug anything that
+drives Digital IO 3 or 4 first.
+
+1. Console → I/O. **Expected:** beside the Inputs / Outputs buttons: "now: Inputs", not amber.
+2. Press Outputs and confirm. **Expected:** "now: Outputs (rig: Inputs)" in amber; the hover
+   text names Apply rig I/O.
+3. Press "Apply rig I/O". **Expected:** the pair is inputs again; "now: Inputs", not amber.
+
 ## Results
 
 Fill in after each session (date, firmware label from the script's first line, who).

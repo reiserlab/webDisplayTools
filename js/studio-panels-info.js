@@ -601,12 +601,27 @@
         return inventory.mismatched.filter((p) => can.has(p));
     }
 
-    /** Every panel the inventory found; without a valid inventory, every position of the rig. */
+    /**
+     * Every panel the inventory found, among the positions of the grid. Without a usable
+     * inventory nothing is selected (presentProblem says why): the rig's positions are not
+     * evidence that a panel is fitted.
+     */
     function selectPresent(lay, inventory) {
-        const can = selectable(lay);
-        if (!inventory || !inventory.presenceValid) return can;
+        if (!inventory || !inventory.presenceValid) return [];
         const present = new Set(inventory.present);
-        return can.filter((p) => present.has(p));
+        return selectable(lay).filter((p) => present.has(p));
+    }
+
+    /**
+     * Why "All present" has nothing to go on, or '' when the inventory can be used.
+     * supported = the controller firmware has the panel inventory (0xC2 feature).
+     */
+    function presentProblem(inventory, supported) {
+        if (!supported) return 'this controller firmware has no panel inventory';
+        if (!inventory) return 'no panel inventory has been read on this connection yet';
+        if (!inventory.presenceValid) return 'the panel scan has not finished';
+        if (!inventory.present || !inventory.present.length) return 'the panel scan found no panel';
+        return '';
     }
 
     /** [1,2,3,5] → "1-3,5" (the batch programmer's range text). */
@@ -668,6 +683,7 @@
         selectable,
         selectDiffer,
         selectPresent,
+        presentProblem,
         rangeText,
         selectionText,
         ispByPanel

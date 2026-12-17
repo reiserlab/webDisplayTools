@@ -474,7 +474,40 @@ console.log('=== selection for programming ===');
     const inv = { presenceValid: true, present: [1, 2, 3, 8, 18, 19], mismatched: [2, 8, 19] };
     eq('differ: only positions of the grid', PI.selectDiffer(partial, inv), [2, 19]);
     eq('present: only positions of the grid', PI.selectPresent(partial, inv), [1, 2, 3, 19]);
-    eq('no inventory → every position', PI.selectPresent(partial, null).length, 17);
+    eq('no inventory → nothing is selected', PI.selectPresent(partial, null), []);
+    eq(
+        'a scan that has not finished → nothing is selected',
+        PI.selectPresent(partial, { presenceValid: false, present: [1, 2] }),
+        []
+    );
+    {
+        // 3 rows of 10 on the controller, panels fitted in positions 1 to 20 only
+        const lay3 = PT.layout({
+            rig: { rowCount: 3, colCount: 10, installed: null },
+            activeRows: { rows: 3, cols: 10 },
+            inventory: null
+        });
+        const present = Array.from({ length: 20 }, (_, i) => i + 1);
+        const pick = PI.selectPresent(lay3, { presenceValid: true, present, missing: [] });
+        eq('an empty row is never selected', [pick.length, Math.max(...pick)], [20, 20]);
+    }
+    eq(
+        'why "All present" has nothing to go on',
+        [
+            PI.presentProblem(null, false),
+            PI.presentProblem(null, true),
+            PI.presentProblem({ presenceValid: false, present: [] }, true),
+            PI.presentProblem({ presenceValid: true, present: [] }, true),
+            PI.presentProblem({ presenceValid: true, present: [1] }, true)
+        ],
+        [
+            'this controller firmware has no panel inventory',
+            'no panel inventory has been read on this connection yet',
+            'the panel scan has not finished',
+            'the panel scan found no panel',
+            ''
+        ]
+    );
     eq('no inventory → nothing differs', PI.selectDiffer(partial, null), []);
     eq('range text', PI.rangeText([5, 1, 2, 3, 7, 8, 3]), '1-3,5,7-8');
     eq(
@@ -667,6 +700,33 @@ console.log('=== page wiring ===');
         'decodePanelReplyOne'
     ])
         ok('wire export ' + fn, keys.includes(fn));
+}
+
+{
+    const html = fs.readFileSync(path.join(__dirname, '..', 'arena_studio.html'), 'utf8');
+    eq(
+        'Program mode shows the numbers, not the temperatures',
+        [
+            /grid\.classList\.toggle\('prog', !!pi\.prog\)/.test(html),
+            /\.pt-grid\.prog \.pt-v\{display:none\}/.test(html),
+            /el\.style\.background = !pi\.prog && byTemp/.test(html)
+        ],
+        [true, true, true]
+    );
+    eq(
+        '"All present" says why when there is no usable scan',
+        /const why = PI\.presentProblem\(Studio\.panels, \(Studio\.features \|\| \[\]\)\.includes\('panel_inventory'\)\);/.test(
+            html
+        ),
+        true
+    );
+    eq(
+        'a layout cached by a Read is dropped when the controller shape changed',
+        /function ptLay\(\) \{[\s\S]{0,260}pt\.layout\.rows !== now\.rows[\s\S]{0,80}pt\.layout = null;/.test(
+            html
+        ) && !/pt\.layout \|\| ptLayout\(\)/.test(html),
+        true
+    );
 }
 
 console.log(`\n=== Summary ===\n${total - failed} / ${total} checks passed`);

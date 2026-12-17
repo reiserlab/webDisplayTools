@@ -1347,7 +1347,7 @@ async function main() {
         'a calibration counts as open from the first moment of Start, and the run checks again right before it begins',
         studioHtml.includes('aiCal.starting = true; // a run is refused from here on') &&
             studioHtml.includes('return !!(aiCal.starting || (aiCal.flow &&') &&
-            /if \(refuseOpenCalibration\(\)\) throw new Error\('an Analog In calibration is open'\);[\s\S]{0,400}summary = await Studio\.session\.runSequence\(/.test(
+            /if \(refuseOpenCalibration\(\)\) throw new Error\('[^']*'\);[\s\S]{0,400}summary = await Studio\.session\.runSequence\(/.test(
                 studioHtml
             ) &&
             /await quiesceDisplay\(\);[^\n]*\n[^\n]*\n\s*const late = aiCalBlocked\(\);/.test(
@@ -1409,6 +1409,14 @@ async function main() {
         /'#cAiCalStart': '/.test(studioHtml) && /'#cAiCalMode': '/.test(studioHtml)
     );
 
+    check(
+        'a rig being applied blocks a calibration write and a check',
+        [
+            AI.calBlocked({ connected: true, hasCal: true, hasRecord: true, rigApplying: true }),
+            AI.checkBlocked({ connected: true, hasAnalogIn: true, rigApplying: true })
+        ],
+        Array(2).fill('a new session rig is being applied to the controller')
+    );
     console.log('\n=== Summary ===');
     console.log(`${total - failures} / ${total} checks passed`);
     process.exit(failures ? 1 : 0);

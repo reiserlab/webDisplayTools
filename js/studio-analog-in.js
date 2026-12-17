@@ -831,6 +831,7 @@
         if (s.running) return 'a run is active';
         if (s.postmortem) return 'a post-mortem owns the link';
         if (s.batch) return 'a batch program is running';
+        if (s.rigApplying) return 'a new session rig is being applied to the controller';
         if (s.sweeping) return 'a loopback sweep is running';
         return '';
     }
@@ -846,6 +847,7 @@
         if (s.postmortem) return 'a post-mortem owns the link';
         if (s.closedLoop) return 'the closed loop is on: turn it off first';
         if (s.batch) return 'a batch program is running';
+        if (s.rigApplying) return 'a new session rig is being applied to the controller';
         if (s.sweeping) return 'a loopback sweep is running';
         if (s.calBusy) return 'a calibration step is running';
         return '';

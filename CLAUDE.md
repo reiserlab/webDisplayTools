@@ -324,6 +324,22 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   equal to both the silkscreen number and the 0xAA wire channel (one number
   everywhere; `parseRigIo` rejects `port: 0` with a warning). Label new I/O UI
   with the silkscreen names, not DO1/DO2/J3/J4 refdes.
+  **A rig picked by hand while connected is applied to the controller at once** (no port
+  close): `setSessionRig` (explicit + changed + connected) asks `StudioIo.rigChangeBlocked`
+  FIRST (run, soak, post-mortem, batch program, open calibration, replay → the pick is refused
+  and the selector goes back), then `Studio.rigApply.request(name)` runs `applyRigToController`:
+  role selectors → `applyRigIo` (sets Analog Out, as Connect does) → `readControllerFields` →
+  run gate → `qwiicSetup` (a real scan). `StudioIo.createRigApply` is one-at-a-time, latest rig
+  wins; a pick during the connect-time setup waits for its end (`Studio.controllerInitBusy`,
+  `initFromController` calls `rigApply.kick()`); a run is refused while `rigApply.busy`. The
+  queue stays busy until the apply has RETURNED: the time limit and `reset()` only cancel its
+  token, and `applyRigIo({ stop })` asks before every write (never release the queue on a timer).
+  A loopback sweep, a calibration, panel programming, soak and "Apply rig I/O" also wait for it. A
+  DERIVED rig change (protocol load) is not applied. Rig-dependent connect-time setup added
+  later must also go into `applyRigToController`.
+  **Rig that follows the controller** (no rig picked by hand): `StudioIo.rigForController`.
+  The controller reports no board name; 10 columns + the `qwiic_i2c` feature = the arena_10-14
+  board → the `…of14` rig, 12 columns → `…of18`, else the full-circle rig with those rows.
 - **Controller-fault lifecycle (fw #50, v0.76) — THE fail-closed rule:** a Mode-3 controller
   wedge is detected in `js/fictrac-bridge-client.js` (`_recordApply`: ≥ `faultThreshold` (3) failed
   applies in the last `faultWindow` (10) — NOT "3 consecutive", a late same-opcode reply can satisfy
@@ -778,7 +794,9 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   outranks a stopped read. Status
   flags have no age of their own: a newer stopped read that the panel answered outranks them. "Program…"
   (advanced only) turns the grid into the target selector for panel firmware and calls the batch programmer
-  with a set (`Studio.ispBatchRun({ panels, verify })`, `Studio.ispVerifySet(panels)`); the old "Panel firmware"
+  with a set (`Studio.ispBatchRun({ panels, verify })`, `Studio.ispVerifySet(panels)`); in that mode the
+  grid shows panel numbers, not temperatures, and "All present" selects ONLY what a finished scan
+  found (`PI.selectPresent` returns nothing without one; `PI.presentProblem` says why); the old "Panel firmware"
   tool stays until this one is checked on a real arena. The stopped read: pure logic + the read loop in
   `js/studio-panel-temps.js`.
   Gate on the 0xC2 feature `panel_diag` (bit 6; bit 5 is `psram_duty`). A panel on firmware without the query

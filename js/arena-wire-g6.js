@@ -171,7 +171,7 @@ const ArenaWireG6 = (function () {
     // signalled by payload length, like the MAC (g6_03-controller.md § 0xC2).
     const FEATURE_BITS = [
         [0, 'panel_inventory'], // PANEL_INVENTORY_SCAN 0xD0 / GET_PANEL_INVENTORY 0xD1
-        [1, 'qwiic_i2c'], // GET_I2C_SCAN 0xB0 / I2C_TRANSFER 0xB1 (arena_12-18 only)
+        [1, 'qwiic_i2c'], // GET_I2C_SCAN 0xB0 / I2C_TRANSFER 0xB1 (boards with the Qwiic jack: arena_12-18, arena_10-14)
         [2, 'ai_sampler'], // background analog-in sampler: SET/GET_ANALOG_IN_CONFIG + STATE kind 18 (was reserved as ai_stream)
         [3, 'panel_reply_check'], // GET_PANEL_REPLY_STATS 0xD4 / SET_PANEL_REPLY_CHECK 0xD5 + STATE kinds 16/17
         [4, 'mode4_input'], // trial params 13th byte (loop input) + STATE kind 19. Decided 2026-12-13: this

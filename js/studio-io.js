@@ -189,7 +189,144 @@
         return { read, markStale, reset, snapshot: () => snap };
     }
 
-    const api = { checkReply, dioState, nowText, roleDiffers, litLevel, createReader };
+    /**
+     * Why the session rig cannot be changed by hand now, or null. The change is applied to the
+     * connected controller at once (createRigApply), so it is refused while something else owns
+     * the controller or holds an output. Not connected: nothing to apply, Connect does it.
+     *   s = {connected, running, soak, postmortem, batch, calOpen, sweeping, replay}
+     */
+    function rigChangeBlocked(s) {
+        if (!s || !s.connected) return null;
+        if (s.running) return 'a run owns the controller';
+        if (s.soak) return 'a soak test is running';
+        if (s.postmortem) return 'a controller check is in progress';
+        if (s.batch) return 'panel programming is in progress';
+        if (s.calOpen) return 'an Analog In calibration is open';
+        if (s.sweeping) return 'an Analog Out loopback sweep is running';
+        if (s.replay) return 'a run-log replay is open';
+        return null;
+    }
+
+    /**
+     * Applies a changed session rig to the connected controller: one at a time, the latest
+     * request wins (a rig picked while another is being applied replaces any rig still waiting).
+     *   io.connected() → bool
+     *   io.waiting()   → true while the connect-time setup still runs; it calls kick() at its end
+     *   io.blocked()   → reason | null, asked again right before each apply
+     *   io.current()   → the session rig's name now (a request for another rig is out of date)
+     *   io.apply(name, token) → Promise; the rig-dependent part of the connect-time setup. It
+     *                    stops at its next step when token.cancelled is set
+     *   io.timeoutMs   → time limit for one apply (20 s). Past it the token is cancelled, so the
+     *                    apply stops before its next write; the queue stays busy until it returns
+     * request(name) / kick() → 'idle' | 'queued' | 'waiting' | 'done'
+     */
+    function createRigApply(io) {
+        let busy = false;
+        let pending = null;
+        let active = null;
+        const limitMs = io.timeoutMs > 0 ? io.timeoutMs : 20000;
+        async function drain() {
+            if (busy) return 'queued';
+            if (pending == null) return 'idle';
+            if (!io.connected()) {
+                pending = null; // Connect applies the rig that is current then
+                return 'idle';
+            }
+            if (io.waiting && io.waiting()) return 'waiting';
+            busy = true;
+            try {
+                while (pending != null) {
+                    const name = pending;
+                    pending = null;
+                    if (!io.connected()) break;
+                    if (io.current && io.current() !== name) continue;
+                    const why = io.blocked ? io.blocked() : null;
+                    if (why) {
+                        if (io.skipped) io.skipped(name, why);
+                        continue;
+                    }
+                    // A token the apply reads before EVERY write. The time limit and reset() only
+                    // set it: the queue (and with it the refusal of runs) stays held until the
+                    // apply has really returned, so no write of it can land under a later owner.
+                    const token = { cancelled: false, reason: '' };
+                    active = token;
+                    const timer = setTimeout(() => {
+                        if (token.cancelled) return;
+                        token.cancelled = true;
+                        token.reason = 'it took longer than ' + Math.round(limitMs / 1000) + ' s';
+                    }, limitMs);
+                    try {
+                        await io.apply(name, token);
+                        if (token.cancelled && io.skipped) io.skipped(name, token.reason);
+                    } catch (e) {
+                        if (io.skipped) io.skipped(name, (e && e.message) || String(e));
+                    } finally {
+                        clearTimeout(timer);
+                        if (active === token) active = null;
+                    }
+                }
+            } finally {
+                busy = false;
+            }
+            return 'done';
+        }
+        return {
+            request(name) {
+                pending = name;
+                return drain();
+            },
+            kick: drain,
+            reset() {
+                pending = null;
+                if (active) {
+                    active.cancelled = true;
+                    active.reason = 'the connection ended';
+                }
+            },
+            get busy() {
+                return busy || pending != null;
+            }
+        };
+    }
+
+    /**
+     * The rig a controller's own answers point at, for a session with no rig picked by hand.
+     * The controller reports no board name: 10 columns WITH the Qwiic jack is the arena_10-14
+     * board (10 of a 14-column ring; the 10-10 and 2-10 boards have no jack), and 12 columns is
+     * the arena_12-18 board (12 of 18).
+     *   index = [{name, arena}] (configs/rigs/index.json), c = {rows, cols, features}
+     * Order: the rig for that board's ring ("G6_3x10of14"), else the full-circle rig
+     * ("G6_3x10"), else the first rig with these rows and columns. → index entry | null
+     */
+    function rigForController(index, c) {
+        const rows = Number(c && c.rows);
+        const cols = Number(c && c.cols);
+        if (!(rows > 0 && cols > 0) || !Array.isArray(index)) return null;
+        const feats = c && Array.isArray(c.features) ? c.features : [];
+        const ring = cols === 10 && feats.includes('qwiic_i2c') ? 14 : cols === 12 ? 18 : null;
+        const hits = [];
+        for (const r of index) {
+            const m = /^G6_(\d+)x(\d+)(?:of(\d+))?$/.exec(String((r && r.arena) || ''));
+            if (m && Number(m[1]) === rows && Number(m[2]) === cols) {
+                hits.push({ rig: r, of: m[3] ? Number(m[3]) : null });
+            }
+        }
+        const pick =
+            (ring && hits.find((h) => h.of === ring)) || hits.find((h) => h.of === null) || hits[0];
+        return pick ? pick.rig : null;
+    }
+
+    const api = {
+        rigForController,
+        checkReply,
+        dioState,
+        nowText,
+        roleDiffers,
+        litLevel,
+        createReader,
+        rigChangeBlocked,
+        createRigApply
+    };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     if (root) root.StudioIo = api;
 })(typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);

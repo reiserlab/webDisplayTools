@@ -107,6 +107,54 @@ console.log('=== availability: firmware bit, board build, rig declaration ===');
     );
 }
 
+console.log('\n=== rigDirection: the confirmed direction against the rig file ===');
+{
+    const inRig = rigWith([
+        { port: 3, role: 'in' },
+        { port: 4, role: 'in' }
+    ]);
+    const outRig = rigWith([
+        { port: 3, role: 'out_programmable' },
+        { port: 4, role: 'out_programmable' }
+    ]);
+    const d = (mode, rig) => {
+        const r = D.rigDirection(mode ? { mode } : null, rig);
+        return [r.text, r.differs];
+    };
+    check('matches the rig: not amber', d('inputs', inRig), ['now: Inputs', false]);
+    check('outputs by hand on an inputs rig: amber, names the rig', d('outputs', inRig), [
+        'now: Outputs (rig: Inputs)',
+        true
+    ]);
+    check('inputs on an outputs rig: amber', d('inputs', outRig), [
+        'now: Inputs (rig: Outputs)',
+        true
+    ]);
+    check('rig does not list the ports: never amber', d('outputs', rigWith([])), [
+        'now: Outputs',
+        false
+    ]);
+    check('rig lists them as off: never amber', d('outputs', rigWith([{ port: 3, role: 'off' }])), [
+        'now: Outputs',
+        false
+    ]);
+    check('no rig file: never amber', d('outputs', null), ['now: Outputs', false]);
+    check('nothing read from the controller: no text', d(null, inRig), ['', false]);
+    checkBool(
+        'the hover text names Apply rig I/O when they differ',
+        /Apply rig I\/O/.test(D.rigDirection({ mode: 'outputs' }, inRig).title)
+    );
+    const page = require('fs').readFileSync(
+        require('path').join(__dirname, '..', 'arena_studio.html'),
+        'utf8'
+    );
+    checkBool(
+        'the page draws it from the last confirmed status and the session rig',
+        /const dir = D34\.rigDirection\(st, d34\.rigIo\), el = \$\('cDio34NowDir'\);/.test(page) &&
+            /el\.classList\.toggle\('differs', dir\.differs\)/.test(page)
+    );
+}
+
 console.log('\n=== planFromRig: what to send at connect ===');
 {
     check('rig without the ports → nothing', D.planFromRig(rigWith([])), null);

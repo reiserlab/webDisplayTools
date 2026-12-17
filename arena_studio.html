@@ -2280,6 +2280,10 @@
   .console-view .pt-cell.lv-bad .pt-b{color:var(--danger-text)}
   .console-view .pt-cell.lv-warn .pt-b{color:var(--warn)}
   .console-view .pt-cell .pt-m{position:absolute;top:0;right:3px;font-size:9px;font-weight:700;color:var(--warn)}
+  .console-view .pt-grid.prog .pt-v{display:none}
+  .console-view .pt-grid.prog .pt-cell{padding:6px 2px 3px}
+  .console-view .pt-grid.prog .pt-cell .pt-n{position:static;display:block;font-size:14px;font-weight:700;line-height:1.2;color:var(--text)}
+  .console-view .pt-grid.prog .pt-cell.skip .pt-n{color:var(--dim);font-weight:400}
   .console-view .pt-cell.picked{outline:2px solid var(--beta);outline-offset:-2px}
   .console-view .pt-cell.shown{box-shadow:0 0 0 2px var(--edge)}
   .console-view .pi-detail{width:100%;max-width:900px;padding:6px 9px;border:1px solid var(--border);border-radius:3px;font-size:11px;line-height:1.5;color:var(--text);white-space:pre-wrap}
@@ -2505,9 +2509,9 @@
     <button class="ribbon-btn" id="settingsMenuBtn" aria-expanded="false" aria-controls="settingsMenuPanel" title="Studio settings — bench rig, GitHub, run logging, display theme (kept in this browser, not in the protocol)">⚙ Settings ▾</button>
     <div class="menu" id="settingsMenuPanel" role="group" aria-label="Studio settings">
       <div class="menu-head">Bench rig</div>
-      <label class="rigsel" title="Session (bench) rig — ONE shared selection consumed by Run, Edit, and Console (stream-frame geometry, ISP progress map, paste validation, FicTrac framing). Follows the loaded protocol's rig unless you explicitly pick one; locked against accidental change (#135).">
+      <label class="rigsel" title="Session (bench) rig — ONE shared selection consumed by Run, Edit, and Console (stream-frame geometry, ISP progress map, paste validation, FicTrac framing). Follows the loaded protocol's rig unless you explicitly pick one; locked against accidental change (#135). Picked while connected, the rig is applied to the controller at once: its I/O roles and default levels (Analog Out included) are set and its Qwiic devices are scanned. Not possible during a run, a soak test, panel programming or an open Analog In calibration.">
         <select id="sessionRig" disabled></select>
-        <button class="pill" id="sessionRigLock" title="Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware)">🔒</button>
+        <button class="pill" id="sessionRigLock" title="Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware and, while connected, sets the controller's I/O to the new rig)">🔒</button>
       </label>
       <div class="menu-head">GitHub &amp; storage</div>
       <div class="gh-block gh-locked" id="ghBlock">
@@ -3277,6 +3281,7 @@
           <div id="cDio34" hidden>
             <div class="crow"><span class="lbl" title="The BNCs silkscreened 'Digital IO 3 (5V)' / 'Digital IO 4 (5V)'. The two connectors share one direction line, so they are always both inputs or both outputs (SET_DIO34 0xAE / GET_DIO34 0xAF).">digital io 3/4</span>
               <span class="seg2"><button id="cDio34In" class="on" data-cmd="cd34in" aria-pressed="true" title="Make Digital IO 3 and 4 both inputs (the power-on state). Each input can log its edges.">Inputs</button><button id="cDio34Out" data-cmd="cd34out" aria-pressed="false" title="Make Digital IO 3 and 4 both outputs, starting LOW. Unplug anything that drives these connectors first: two outputs wired together fight each other.">Outputs</button></span>
+              <span class="dim io-now" id="cDio34NowDir" title="What the controller reports for the direction of Digital IO 3 and 4. Amber when it is not the direction the session rig file asks for."></span>
               <button class="pill" data-cmd="cd34get" title="GET_DIO34 0xAF — read the pair's mode, edge logging, live levels and overflow count">Read</button>
               <span class="dim dio-note" id="cDio34Note" title="Whether selected edges are being recorded by the controller and collected into a log"></span></div>
             <div id="cDio34InRows">
@@ -3425,7 +3430,7 @@
             <span class="dim" id="cPiSelText" title="The panels selected for programming"></span></div>
           <div class="crow" id="cPiProgRow" style="display:none"><span class="lbl" title="Shortcuts for the selection">select</span>
             <button class="pill" data-cmd="cpiseldiff" title="Select every panel whose firmware differs from the image on the card (or from most panels when the card has no image)">Differ from image</button>
-            <button class="pill" data-cmd="cpiselall" title="Select every panel the inventory found">All present</button>
+            <button class="pill" data-cmd="cpiselall" title="Select only the panels the controller's panel scan found. Without a finished scan nothing is selected and the log says why.">All present</button>
             <button class="pill" data-cmd="cpiselnone" title="Clear the selection">None</button></div>
           <div class="crow" id="cPiProgRow2" style="display:none"><span class="lbl" title="The firmware image on the controller's card (/firmware/panel.bin)">image</span>
             <button class="pill" data-cmd="cfwpick" title="Choose a panel firmware image (official builds or a local .bin) and upload it to the controller card (/firmware/panel.bin, 0xE0)">Choose image…</button>
@@ -6514,6 +6519,13 @@ function studioMarkerCurrent(stored, current) {
     const PI = window.StudioPanelsInfo;
     const piLive = PI ? PI.createLive() : null;
     const pi = { shown: null, replyOne: null, detailBusy: false, prog: false, picked: [], ispShow: false };
+    // The layout the grid is drawn with: the one of the last Read while the controller still has
+    // that shape, else the present one (the active rows may have been changed since the Read).
+    function ptLay() {
+        const now = ptLayout();
+        if (pt.layout && !pt.busy && (pt.layout.rows !== now.rows || pt.layout.cols !== now.cols)) pt.layout = null;
+        return pt.layout || now;
+    }
     function ptLayout() {
         const SG0 = window.StudioStreamGeometry;
         const arena = Studio.rigArena ? Studio.rigArena() : null; // module block; absent if it failed to load
@@ -6562,7 +6574,7 @@ function studioMarkerCurrent(stored, current) {
     function ptRender() {
         if (!PT || !$('cPtGrid')) return;
         const why = ptGate();
-        const lay = pt.layout || ptLayout();
+        const lay = ptLay();
         const grid = $('cPtGrid');
         const hard = ptHardGate();
         if (!PI) { // module not loaded: the page still says so
@@ -6590,6 +6602,7 @@ function studioMarkerCurrent(stored, current) {
         }
         const byTemp = $('cPiColor').value === 'temp';
         grid.classList.toggle('by-health', !byTemp);
+        grid.classList.toggle('prog', !!pi.prog); // Program…: the numbers, not the temperatures
         const isp = pi.ispShow && Studio.ispStates ? PI.ispByPanel(Studio.ispStates()) : null;
         const replyBad = piLive.replyBad();
         const items = lay.cells.map((cell) => ({ cell, args: piCellArgs(cell, lay, isp, replyBad) }));
@@ -6608,7 +6621,7 @@ function studioMarkerCurrent(stored, current) {
             const title = PI.detailLines(it.args).join('\n') + (pi.prog && !it.cell.skip ? '\nClick to select or unselect this panel.' : '');
             if (el.title !== title) el.title = title;
             if (!it.cell.skip) el.setAttribute('aria-pressed', pi.prog ? String(pi.picked.includes(it.cell.panel)) : String(pi.shown === it.cell.panel));
-            el.style.background = byTemp && info.tempC !== null ? 'color-mix(in srgb,var(--warn) ' + Math.round(8 + 52 * PT.heat(info.tempC, heatSum)) + '%,transparent)' : '';
+            el.style.background = !pi.prog && byTemp && info.tempC !== null ? 'color-mix(in srgb,var(--warn) ' + Math.round(8 + 52 * PT.heat(info.tempC, heatSum)) + '%,transparent)' : '';
         }
         $('cPtSummary').textContent = PI.describe(sum);
         $('cPtStatus').textContent = pt.busy ? 'reading…' : why ? why : pt.result && pt.result.aborted ? 'stopped: ' + pt.result.aborted : pt.result ? 'read ' + new Date(pt.at).toLocaleTimeString() : 'not read';
@@ -6629,6 +6642,7 @@ function studioMarkerCurrent(stored, current) {
         $('cPiProg').disabled = !Studio.advanced;
         if (!Studio.advanced && pi.prog) { pi.prog = false; $('cPiProg').checked = false; }
         $('cPiProgRow').style.display = pi.prog ? '' : 'none';
+        if ($('cPtNote')) $('cPtNote').parentElement.style.display = pi.prog ? 'none' : ''; // the note explains the temperatures
         $('cPiProgRow2').style.display = pi.prog ? '' : 'none';
         $('cPiSelText').textContent = pi.prog ? PI.selectionText(pi.picked) : Studio.advanced ? '' : 'advanced mode only';
         const batch = !!(Studio.ispBatchRunning && Studio.ispBatchRunning());
@@ -6733,7 +6747,7 @@ function studioMarkerCurrent(stored, current) {
     }, 2000);
     // A click on a cell: its details, or (Program…) in or out of the selection.
     function piCellClick(panel) {
-        const lay = pt.layout || ptLayout();
+        const lay = ptLay();
         const cell = lay.cells.find((c) => c.panel === panel);
         if (!cell || cell.skip) return;
         if (pi.prog) {
@@ -6760,13 +6774,18 @@ function studioMarkerCurrent(stored, current) {
         $('cPiProg').addEventListener('change', () => {
             pi.prog = $('cPiProg').checked && !!Studio.advanced;
             pi.ispShow = false; // a new programming session starts with a clean grid
-            if (pi.prog) { pi.shown = null; if (!pi.picked.length) pi.picked = PI.selectDiffer(pt.layout || ptLayout(), Studio.panels); }
+            if (pi.prog) { pi.shown = null; if (!pi.picked.length) pi.picked = PI.selectDiffer(ptLay(), Studio.panels); }
             ptRender();
         });
     }
     function piSelect(which) {
-        const lay = pt.layout || ptLayout();
+        const lay = ptLay();
         pi.picked = which === 'differ' ? PI.selectDiffer(lay, Studio.panels) : which === 'all' ? PI.selectPresent(lay, Studio.panels) : [];
+        if (which === 'all') {
+            const why = PI.presentProblem(Studio.panels, (Studio.features || []).includes('panel_inventory'));
+            if (why) clog('panels info: "All present" selected nothing — ' + why + '. Click the panels to select them.', 'warn');
+            else clog('panels info: selected the ' + pi.picked.length + ' panel' + (pi.picked.length === 1 ? '' : 's') + ' the scan found (' + PI.rangeText(pi.picked) + ')', 'info');
+        }
         if (which === 'differ' && !pi.picked.length) clog('panels info: no panel differs from the image' + (Studio.panels ? '' : ' (no panel inventory on this firmware)'), 'info');
         ptRender();
     }
@@ -6964,6 +6983,11 @@ function studioMarkerCurrent(stored, current) {
         $('cDio34Out').setAttribute('aria-pressed', String(outputs));
         $('cDio34InRows').hidden = outputs;
         $('cDio34OutRows').hidden = !outputs;
+        {
+            // Confirmed direction against the rig file: amber when they differ (the buttons act at once).
+            const dir = D34.rigDirection(st, d34.rigIo), el = $('cDio34NowDir');
+            if (el) { el.textContent = dir.text; el.classList.toggle('differs', dir.differs); if (dir.title && el.title !== dir.title) el.title = dir.title; }
+        }
         if (st) {
             for (const port of [3, 4]) {
                 const level = port === 3 ? st.level3 : st.level4;
@@ -7796,8 +7820,16 @@ function studioMarkerCurrent(stored, current) {
     }
     // Connect-time setup (initFromController): scan whenever the bridge exists —
     // even with nothing declared, so an attached-but-undeclared device is flagged —
-    // then configure the declared parts that are present. Never retried.
-    Studio.qwiicSetup = async function () {
+    // then configure the declared parts that are present. Never retried. Also runs when a
+    // session rig picked by hand is applied to the connected controller (applyRigToController).
+    // One setup at a time: a second call (a rig applied right after Connect) runs after the first.
+    let qwSetupChain = Promise.resolve();
+    Studio.qwiicSetup = function () {
+        const run = qwSetupChain.then(qwiicSetupInner, qwiicSetupInner);
+        qwSetupChain = run.catch(() => {});
+        return run;
+    };
+    async function qwiicSetupInner() {
         if (Studio.ensureCapabilities) { try { await Studio.ensureCapabilities(); } catch (_) { /* gate below */ } }
         let decl = { list: [], warnings: [] };
         try { if (Studio.fetchRigPeripherals) decl = await Studio.fetchRigPeripherals(); } catch (_) { /* no rig */ }
@@ -7819,6 +7851,7 @@ function studioMarkerCurrent(stored, current) {
             const names = Object.keys(res.applied);
             if (names.length) clog('qwiic: configured ' + names.map((nm) => nm + ' (' + check.entries.find((e) => e.decl.name === nm).decl.kind + ')').join(', '), 'info');
             res.errors.forEach((er) => clog('qwiic: setup of ' + er.name + ' failed — ' + er.message, 'err'));
+            Studio.qwiic.setupErrors = res.errors.length; // a caller that reports the outcome reads this
         }
         return Studio.qwiic;
     };
@@ -8048,6 +8081,7 @@ function studioMarkerCurrent(stored, current) {
         tbl.innerHTML = html;
         row.style.display = '';
     }
+    Studio.analogSweepRunning = () => !!aiUser.sweeping; // a session rig change waits for it (it holds Analog Out)
     async function aiRunSweep() {
         if (!AI || !session || !session.connected) { clog('loopback sweep: not connected', 'err'); return; }
         if (!Array.isArray(Studio.capabilities) || !Studio.capabilities.includes('io_ext')) {
@@ -8055,6 +8089,7 @@ function studioMarkerCurrent(stored, current) {
             return;
         }
         if (aiUser.sweeping) return;
+        if (Studio.rigApply && Studio.rigApply.busy) { clog('loopback sweep: a new session rig is being applied to the controller — try again in a moment', 'warn'); return; }
         const ch = Number($('cAiLoopCh').value) === 2 ? 2 : 1;
         const plan = AI.sweepPlan(0, 5000, Number($('cAiLoopStep').value) || 500);
         aiUser.sweeping = true;
@@ -8137,6 +8172,7 @@ function studioMarkerCurrent(stored, current) {
             postmortem: !!Studio._activePostmortem,
             closedLoop: !!(br && br.apply),
             batch: !!(Studio.ispBatchRunning && Studio.ispBatchRunning()),
+            rigApplying: !!(Studio.rigApply && Studio.rigApply.busy),
             sweeping: !!aiUser.sweeping,
             calBusy: !!aiUser.calBusy,
             commitUnknown: !!aiCal.commitUnknown
@@ -8918,6 +8954,7 @@ function studioMarkerCurrent(stored, current) {
             // It resets output levels, Digital IO 3/4 and the panel display mode: never under a run,
             // and one at a time (the routine reads the selectors as it goes).
             if (session && session.running) { clog('rig io: not during a run', 'warn'); return; }
+            if (Studio.rigApply && Studio.rigApply.busy) { clog('rig io: a new session rig is being applied — wait for it to end', 'warn'); return; }
             if (handlers.cioapply.busy) return;
             handlers.cioapply.busy = true;
             try { await Studio.applyRigIo({ manual: true }); } finally { handlers.cioapply.busy = false; }
@@ -8992,14 +9029,10 @@ function studioMarkerCurrent(stored, current) {
     // Bring-up: pull the controller's ACTUAL settings into the UI once per
     // connection — the hardcoded defaults (SPI 20 MHz / 1000 Hz / persist / 0 mV)
     // are guesses and can mislead the bench.
-    async function initFromController() {
-        // Rig io: power-on defaults FIRST (#135) — module-block hook; the GETs
-        // below then read back the applied values (e.g. AO shows the 5 V idle).
-        // Optional-guarded: if the module block failed to load (stale-cache
-        // gotcha), connect/bench ops must still work — defaults just don't apply.
-        if (Studio.applyRigIo) { try { await Studio.applyRigIo(); } catch (_) { /* logged inside */ } }
+    // The controller's settings the Console shows in its fields. Read at connect and again
+    // after a session rig change is applied (the rig I/O sets Analog Out and the panel mode).
+    async function readControllerFields(got) {
         const q = async (bytes) => { try { return await session.send(bytes, { timeoutMs: 2000 }); } catch (_) { return null; } };
-        const got = [];
         const rr = Wire.decodeRefreshRate(await q(Wire.encodeGetRefreshRate()));
         if (rr != null) { $('cRrHz').value = String(rr); got.push('refresh ' + rr + ' Hz'); }
         const spi = Wire.decodeSpiClock(await q(Wire.encodeGetSpiClock()));
@@ -9008,6 +9041,29 @@ function studioMarkerCurrent(stored, current) {
         if (pm != null) { $('cPanelMode').value = String(pm); got.push('panel mode ' + (Wire.PANEL_DISPLAY_MODE_NAMES[pm] || pm)); }
         const mv = Wire.decodeAoVoltage(await q(Wire.encodeGetAoVoltage()));
         if (mv != null) { $('cAoMv').value = String(mv); $('cIoSum').textContent = 'AO ' + mv + ' mV'; got.push('AO ' + mv + ' mV'); }
+        return got;
+    }
+    Studio.readControllerFields = () => readControllerFields([]);
+    // True while the connect-time setup below runs. A session rig change made in that time is
+    // applied when it ends (Studio.rigApply.kick), never in the middle of it.
+    Studio.controllerInitBusy = false;
+    async function initFromController() {
+        Studio.controllerInitBusy = true;
+        try { await initFromControllerInner(); }
+        finally {
+            Studio.controllerInitBusy = false;
+            if (Studio.rigApply) Studio.rigApply.kick();
+        }
+    }
+    async function initFromControllerInner() {
+        // Rig io: power-on defaults FIRST (#135) — module-block hook; the GETs
+        // below then read back the applied values (e.g. AO shows the 5 V idle).
+        // Optional-guarded: if the module block failed to load (stale-cache
+        // gotcha), connect/bench ops must still work — defaults just don't apply.
+        if (Studio.applyRigIo) { try { await Studio.applyRigIo(); } catch (_) { /* logged inside */ } }
+        const q = async (bytes) => { try { return await session.send(bytes, { timeoutMs: 2000 }); } catch (_) { return null; } };
+        const got = [];
+        await readControllerFields(got);
         // Persistent SD firmware state — "the arena is loaded with <release>"
         // (handoff §5); the footer version field carries the release tag.
         const fi = Wire.decodeFirmwareInfo(await q(Wire.encodeGetFirmwareInfo()));
@@ -9703,6 +9759,7 @@ function studioMarkerCurrent(stored, current) {
             // Forget the controller's capabilities so the NEXT connect re-detects
             // io_ext (avoids stale caps gating the rig-I/O roles for a swapped rig).
             Studio.capabilities = null;
+            if (Studio.rigApply) Studio.rigApply.reset(); // a rig change still waiting: the next Connect applies the rig
             if (Studio.load) Studio.load.onDisconnect(); // the load line belongs to one connection
             if (Studio.dio34) Studio.dio34.onDisconnect(); // hides the Digital IO 3/4 controls until the next build read
             if (Studio.analogCalOnDisconnect) Studio.analogCalOnDisconnect(); // the calibration record belongs to one controller
@@ -10005,7 +10062,7 @@ async function populateSessionRig() {
         sel.disabled = !sel.disabled;
         lockBtn.textContent = sel.disabled ? '🔒' : '🔓';
         lockBtn.title = sel.disabled
-            ? 'Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware)'
+            ? 'Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware and, while connected, sets the controller\'s I/O to the new rig)'
             : 'Session rig UNLOCKED — pick the bench rig, then click to re-lock';
     });
     if (rigIndex && rigIndex[0]) setSessionRig(rigIndex[0].name, { explicit: false });
@@ -10015,20 +10072,28 @@ async function populateSessionRig() {
 // the index's first entry — a fresh browser profile used to come up as g6_3x10 on a
 // 2×10 controller, which is the wrong geometry for streamed frames and the wrong rig
 // io: power-on defaults (bench 2026-09-13). First index entry whose arena is RxC wins
-// (for 2×10 that is the CSHL fly-on-ball rig). Explicit choices are never overridden.
+// (for 2×10 that is the CSHL fly-on-ball rig); a board with a ring arena gets its ring rig.
+// Explicit choices are never overridden.
 Studio.deriveRigFromController = function (rows, cols) {
     rows = Number(rows); cols = Number(cols); // decodeFirmwareVersion parses them from the label text
     if (!(rows > 0 && cols > 0) || !rigIndex) return null;
     const cur = Studio.currentRig;
     if (cur && cur.explicit) return null;
-    const hit = rigIndex.find((r) => {
-        const m = /^G6_(\d+)x(\d+)/.exec(String(r.arena || ''));
-        return m && Number(m[1]) === rows && Number(m[2]) === cols;
-    });
+    // The board decides between rigs with the same rows × columns (a 10-14 board → the
+    // 10-of-14 ring rig, not the full-circle one): StudioIo.rigForController, js/studio-io.js.
+    const SI = window.StudioIo;
+    const hit = SI && SI.rigForController
+        ? SI.rigForController(rigIndex, { rows, cols, features: Studio.features })
+        : rigIndex.find((r) => {
+            const m = /^G6_(\d+)x(\d+)/.exec(String(r.arena || ''));
+            return m && Number(m[1]) === rows && Number(m[2]) === cols;
+        });
     if (!hit || (cur && cur.name === hit.name)) return null;
     setSessionRig(hit.name, { explicit: false });
     Studio.rawLog('session rig follows the controller: ' + hit.name + ' (' + rows + '×' + cols + ')', 'info');
-    if (Studio.applyRigIo) { Studio.applyRigIo().catch(() => {}); } // the derived rig's io: defaults, not the placeholder's
+    // The derived rig's I/O and Qwiic devices, not the placeholder's: after the connect-time setup.
+    if (Studio.rigApply) Studio.rigApply.request(hit.name);
+    else if (Studio.applyRigIo) { Studio.applyRigIo().catch(() => {}); }
     return hit.name;
 };
 // Point the session rig at a rig name. `explicit` marks a user/URL choice
@@ -10044,6 +10109,20 @@ function setSessionRig(rigName, opts) {
     if (!o.explicit && cur && cur.explicit && cur.name !== rigName) {
         Studio.refreshState(); // keep the bench choice; the chip shows the disagreement
         return false;
+    }
+    // A rig picked by hand is applied to the connected controller at once (applyRigToController),
+    // so the pick is refused while something else owns the controller.
+    const changed = !cur || cur.name !== rigName;
+    const live = !!(o.explicit && changed && Studio.session && Studio.session.connected);
+    if (live) {
+        const why = rigChangeBlockedNow();
+        if (why) {
+            sel.value = cur ? cur.name : sel.value; // the selector goes back to the rig in force
+            const msg = 'Session rig not changed: ' + why + '. The rig is applied to the connected controller, so change it when that has ended.';
+            Studio.showBanner(msg);
+            if (Studio.rawLog) Studio.rawLog(msg, 'warn');
+            return false;
+        }
     }
     sel.value = rigName;
     const ballDia = parseFloat(opt.dataset.ball);
@@ -10062,8 +10141,84 @@ function setSessionRig(rigName, opts) {
     if (window.Scope && window.Scope.applyRigBallDiameter) window.Scope.applyRigBallDiameter(); // scope forward-velocity calibration
     Studio.refreshState(); // device line + mismatch chip
     Studio.updateUrl({ push: false }); // rig identity → replace, never push (#107 rules)
+    if (live && Studio.rigApply) Studio.rigApply.request(rigName);
     return true;
 }
+// ---- a session rig changed by hand, while connected: apply it to the controller ----
+// Connect applies the rig once (initFromController). Without this, a rig picked later left
+// the controller on the earlier rig's I/O roles and levels, and its Qwiic devices were never
+// scanned or configured, until a reconnect. The port stays open: the rig-dependent part of
+// the connect-time setup runs again. The gate and the one-at-a-time rule are pure
+// (StudioIo.rigChangeBlocked / createRigApply, js/studio-io.js).
+function rigChangeBlockedNow() {
+    const SI = window.StudioIo;
+    if (!SI || !SI.rigChangeBlocked) return null;
+    const ses = Studio.session;
+    return SI.rigChangeBlocked({
+        connected: !!(ses && ses.connected),
+        running: !!(ses && ses.running),
+        soak: !!Studio.soak,
+        postmortem: !!Studio._activePostmortem,
+        batch: !!(Studio.ispBatchRunning && Studio.ispBatchRunning()),
+        calOpen: !!(Studio.analogCalOpen && Studio.analogCalOpen()),
+        sweeping: !!(Studio.analogSweepRunning && Studio.analogSweepRunning()),
+        replay: document.body.classList.contains('replay-active')
+    });
+}
+async function applyRigToController(name, token) {
+    const clog = Studio.clog || Studio.rawLog;
+    const ses = Studio.session;
+    // Why the apply must stop now, or '' : the request was abandoned, the link dropped,
+    // another rig was picked, or something took the controller.
+    const stopWhy = () => (token && token.cancelled ? token.reason || 'abandoned'
+        : !(ses && ses.connected) ? 'the connection ended'
+        : !Studio.currentRig || Studio.currentRig.name !== name ? 'another rig was picked'
+        : rigChangeBlockedNow() || '');
+    const done = []; // what was carried out, for the line that reports a stop part-way
+    const stopped = () => {
+        const why = stopWhy();
+        if (!why) return false;
+        clog('session rig ' + name + ': ' + (done.length ? 'only PARTLY applied (' + why + '). Done: ' + done.join(', ') + '.' : 'not applied (' + why + ').'), 'warn');
+        return true;
+    };
+    const problems = [];
+    clog('session rig → ' + name + ': applying it to the connected controller (I/O roles and default levels, Analog Out included; Qwiic scan). The port stays open.', 'info');
+    await renderRigIoMenu(); // the role selectors hold the NEW rig's roles before they are read
+    if (stopped()) return;
+    const io = await fetchRigIo();
+    if (stopped()) return;
+    if (!io) problems.push('no rig file could be read, so no I/O settings were sent');
+    else {
+        let part = false;
+        try { const r = await Studio.applyRigIo({ stop: stopWhy, io }); part = !!(r && r.stopped); if (r && r.failed && !r.stopped) problems.push('rig I/O requests failed (see above)'); }
+        catch (e) { problems.push('rig I/O failed: ' + (e && e.message ? e.message : e)); }
+        done.push(part ? 'part of the rig I/O' : 'rig I/O');
+    }
+    if (stopped()) return;
+    if (Studio.readControllerFields) { try { await Studio.readControllerFields(); } catch (_) { /* a readout only */ } }
+    if (Studio.refreshControllerGate) { try { await Studio.refreshControllerGate(); } catch (_) { /* the gate reports its own failure */ } }
+    if (stopped()) return;
+    // A real scan (the earlier scan was compared with the earlier rig's devices), then configure.
+    if (Studio.qwiicSetup) {
+        try {
+            const q = await Studio.qwiicSetup();
+            done.push('Qwiic scan');
+            if (q && q.available && ((q.discovery && q.discovery.error) || q.setupErrors)) problems.push('the Qwiic scan or a device setup failed (see above)');
+        }
+        catch (e) { problems.push('Qwiic setup failed: ' + (e && e.message ? e.message : e)); }
+    }
+    if (stopped()) return;
+    if (problems.length) clog('session rig ' + name + ': the controller is only PARTLY on this rig: ' + problems.join('; ') + '. Console → I/O → Apply rig I/O sends the I/O part again; a reconnect repeats all of it.', 'err');
+    else clog('session rig ' + name + ': applied to the controller', 'info');
+}
+Studio.rigApply = window.StudioIo && window.StudioIo.createRigApply ? window.StudioIo.createRigApply({
+    connected: () => !!(Studio.session && Studio.session.connected),
+    waiting: () => !!Studio.controllerInitBusy,
+    blocked: rigChangeBlockedNow,
+    current: () => (Studio.currentRig ? Studio.currentRig.name : null),
+    apply: applyRigToController,
+    skipped: (name, why) => (Studio.clog || Studio.rawLog)('session rig ' + name + ': NOT applied to the controller (' + why + '). Console → I/O → Apply rig I/O sends the I/O part; a reconnect repeats all of it.', 'warn')
+}) : null;
 
 // ---- rig io: — controller I/O roles + power-on defaults (#135 addendum) ----
 // The io: block lives in the rig YAML (index.json only carries name/arena), so
@@ -10083,9 +10238,16 @@ function fetchRigSections() {
     const p = (async () => {
         if (!entry || !entry.path) return null;
         try {
-            const res = await fetch(entry.path, { cache: 'no-store' });
-            if (!res.ok) return null;
-            const data = parseRigYAMLText(await res.text());
+            // A time limit: a rig file that never arrives must not hold Connect or a rig change.
+            const ac = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ac ? setTimeout(() => ac.abort(), 10000) : null;
+            let text;
+            try {
+                const res = await fetch(entry.path, ac ? { cache: 'no-store', signal: ac.signal } : { cache: 'no-store' });
+                if (!res.ok) return null;
+                text = await res.text();
+            } finally { clearTimeout(timer); }
+            const data = parseRigYAMLText(text);
             const SQ = window.StudioQwiic;
             return {
                 io: parseRigIo(data),
@@ -10183,11 +10345,15 @@ async function renderRigIoMenu() {
 Studio.applyRigIo = async function (opts) {
     const clog = Studio.clog || Studio.rawLog;
     const manual = !!(opts && opts.manual);
+    // opts.stop() → a reason when the caller's request is out of date (a rig change that was
+    // superseded, timed out or lost its connection): asked before EVERY write, so nothing of an
+    // abandoned apply reaches the controller. opts.io = the rig I/O the caller already read.
+    const stopWhy = () => (opts && opts.stop ? opts.stop() : '');
     if (!Studio.session || !Studio.session.connected) {
         if (manual) clog('connect first', 'err');
         return;
     }
-    const io = await fetchRigIo();
+    const io = opts && opts.io ? opts.io : await fetchRigIo();
     if (!io) {
         if (manual) clog('rig io: no rig YAML readable for the session rig — nothing to apply', 'warn');
         return;
@@ -10204,7 +10370,10 @@ Studio.applyRigIo = async function (opts) {
     // A reply that arrives is not an acceptance: every write is checked (js/studio-io.js), so a
     // refusal lands in the catch below and is never listed as applied.
     let failed = 0;
+    let stopped = '';
     const tx = async (bytes, what) => {
+        const why = stopWhy();
+        if (why) { stopped = why; throw new Error('not sent (' + why + ')'); }
         try {
             const resp = await Studio.session.send(bytes, { timeoutMs: 2000 });
             if (window.StudioIo) window.StudioIo.checkReply(Wire, resp, what);
@@ -10217,6 +10386,7 @@ Studio.applyRigIo = async function (opts) {
         } catch (e) { failed++; throw e; }
     };
     for (const d of io.dio) {
+        if (stopped || stopWhy()) break;
         const r = roleOf(d.port === 1 ? 'cIoRoleDio1' : 'cIoRoleDio2', d.role);
         const ch = d.port; // io: port == wire channel == board "Digital IO n (5V)" label
         if (r === 'off') continue; // off = DON'T TOUCH (keeps fw boot roles, e.g. port 2 in_trigger)
@@ -10251,9 +10421,11 @@ Studio.applyRigIo = async function (opts) {
         }
     }
     // Digital IO 3/4 pair (0xCB flags bit 7; the classic ConsoleView owns the controls).
+    if (stopped || stopWhy()) return { applied: applied.length, failed, stopped: stopped || stopWhy() };
     if (Studio.dio34 && Studio.dio34.applyRig) {
-        try { await Studio.dio34.applyRig(io, applied); } catch (e) { clog('rig io: Digital IO 3/4 failed: ' + (e.message || e), 'err'); }
+        try { await Studio.dio34.applyRig(io, applied); } catch (e) { failed++; clog('rig io: Digital IO 3/4 failed: ' + (e.message || e), 'err'); }
     }
+    if (stopWhy()) return { applied: applied.length, failed, stopped: stopWhy() };
     const aoRole = roleOf('cIoRoleAo', io.ao.role);
     if (ext && aoRole === 'frame_number') {
         try {
@@ -10282,6 +10454,7 @@ Studio.applyRigIo = async function (opts) {
     }
     // Sticky panel display mode default (rig `defaults.panel_mode`): GET → SET → GET, logged.
     // On a strict rig a failure here blocks the run gate until it is resolved.
+    if (stopped || stopWhy()) return { applied: applied.length, failed, stopped: stopped || stopWhy() };
     const CSm = window.ControllerSettings;
     const wantMode = CSm && io.defaults ? CSm.normalizePanelMode(io.defaults.panel_mode) : null;
     Studio.rigStrictFault = null;
@@ -10298,6 +10471,7 @@ Studio.applyRigIo = async function (opts) {
     if (failed) clog('rig io: ' + failed + ' request' + (failed === 1 ? '' : 's') + ' FAILED (see above) — the rig I/O is only partly applied; the I/O tool shows what the controller reports', 'err');
     // Show what the controller now reports beside each connector (the confirmed state).
     if (Studio.ioTool) { try { await Studio.ioTool.readState(); } catch (_) { /* a readout only */ } }
+    return { applied: applied.length, failed: failed + (Studio.rigStrictFault ? 1 : 0) };
 };
 // While the rig I/O is being applied the I/O tool's own Set / LOW / HIGH wait (applyBegin/End),
 // so a click cannot land between a role write and its level write. Every caller is covered.
@@ -11702,6 +11876,7 @@ Studio.ispVerifySet = async function (panels) {
         if (Studio.panelTemps) Studio.panelTemps.render();
         return;
     }
+    if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
     isp.running = true;
     isp.abort = false;
     $('cIspBtn').disabled = true;
@@ -11751,6 +11926,7 @@ Studio.ispBatchCopy = async function () {
 // field and the "verify each" box. → { ok, stopped } | undefined when it did not start.
 Studio.ispBatchRun = async function (opts) {
     if (isp.running || !Studio.session || !Studio.session.connected) return;
+    if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
     const panels = opts && Array.isArray(opts.panels) ? opts.panels.slice() : parsePanelRange($('cIspRange').value);
     if (!panels || !panels.length) {
         ispLog('program set: enter a panel range like 1-20 or 1,3,5-8', 'err');
@@ -11783,6 +11959,7 @@ Studio.ispBatchRun = async function (opts) {
         'Each panel is reflashed over SPI and reboots (~5 s). Do NOT power off mid-flash.\n' +
         'Estimated time ~' + est + ' min.')) return;
 
+    if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
     isp.running = true;
     isp.abort = false;
     $('cIspBtn').disabled = true;
@@ -12472,6 +12649,7 @@ Studio.finalizeTrialQuality = function (runId) {
 
 Studio.startSoak = async function (cfg) {
     if (Studio.soak) return;
+    if (Studio.rigApply && Studio.rigApply.busy) { Studio.showBanner('Soak: a new session rig is being applied to the controller. Try again in a moment.'); return; }
     if (!Studio.advanced) { Studio.showBanner('Soak is an advanced-mode feature.'); return; }
     const doc = Studio.currentDoc;
     if (!doc || !Studio.session) { Studio.showBanner('Soak: open a protocol first.'); return; }
@@ -12876,6 +13054,12 @@ function refuseRetiredGain(exp) {
 // method) and needs the display stopped: a run would fight it, and its Cancel would write
 // Analog Out under the run.
 function refuseOpenCalibration() {
+    if (Studio.rigApply && Studio.rigApply.busy) {
+        const m = 'The new session rig is still being applied to the controller. Try again in a moment.';
+        Studio.showBanner(m);
+        if (Studio.rawLog) Studio.rawLog(m, 'err');
+        return true;
+    }
     if (!(Studio.analogCalOpen && Studio.analogCalOpen())) return false;
     const msg = 'An Analog In calibration is open in the Console. Commit or Cancel it, then run.';
     Studio.showBanner(msg);
@@ -13088,7 +13272,7 @@ async function runSteps(steps, conditionsByName, exp, isExperiment) {
     try {
         // The preflight above awaited: a calibration may have been started meanwhile. This
         // check and runSequence() are one synchronous step, so nothing can come between.
-        if (refuseOpenCalibration()) throw new Error('an Analog In calibration is open');
+        if (refuseOpenCalibration()) throw new Error('an Analog In calibration or a session rig change is in progress');
         // NOTE: do NOT pass onProgress — the session broadcasts 'runstatus' which
         // Studio.onRunStatus (subscribed once) consumes, so the log/highlight stay
         // live across view switches.
@@ -20498,6 +20682,7 @@ initFromUrl();
     '#uiTheme': 'How the Studio looks on this computer — Dark, Light, High contrast, Night (dim red, for darkened rigs; cuts most green and blue light) or Color-blind safe. It never changes what the Studio does.',
     '#fmLogLevel': 'How much detail recorded runs keep. Leave it on the default unless an instructor asks otherwise.',
     '#fmPollMs': 'How often the Studio collects the controller’s event records while a log is being written. Shorter means events (such as Digital IO edges) show up sooner; the recorded times are the controller’s own and do not change.',
+    '#cDio34NowDir': 'The direction the controller reports for Digital IO 3 and 4. Amber means it is not what the rig file asks for; Apply rig I/O sets it back.',
     '#cDio34In': 'Use Digital IO 3 and 4 as inputs. The two connectors always switch together.',
     '#cDio34Out': 'Use Digital IO 3 and 4 as outputs. The two connectors always switch together; unplug anything that drives them first.',
     '#cDio34Duty3': 'How much of the time Digital IO 3 is HIGH, in percent. Press Set PWM to apply it.',
@@ -20557,13 +20742,13 @@ initFromUrl();
     '.rail-btn[data-panel="ptemp"]': 'Every panel in one grid, laid out like the arena: its temperature, whether it is healthy, the error code it shows and whether its firmware differs. Nothing here is saved to run logs.',
     '#cPtRead': 'Stop the display and read every panel once. The first time, the Studio asks, because panels with older firmware show an error code when asked.',
     '#cPtRepeat': 'Keep reading every 5 seconds while the display is stopped. It turns itself off when a pattern or a run starts.',
-    '#cPtGrid': 'One box per panel, in the same positions as on the arena. The number is the temperature. A colored edge and a mark mean there is something to look at; ≠ means the firmware differs. Click a box for that panel’s details.',
+    '#cPtGrid': 'One box per panel, in the same positions as on the arena. The number is the temperature (with Program… on, the panel number). A colored edge and a mark mean there is something to look at; ≠ means the firmware differs. Click a box for that panel’s details.',
     '#cPiColor': 'Tint the boxes by health, or by temperature from the coolest to the warmest panel.',
     '#cPiCount': 'Start counting bad replies again from zero, for example before a test.',
     '#cPiLive': 'Says whether the grid is live. Panels report while a pattern is running; with the display stopped the grid shows the last Read.',
     '#cPiProg': 'Use the grid to choose panels and program their firmware. Advanced mode only.',
     '[data-cmd="cpiseldiff"]': 'Select the panels whose firmware is not the image on the controller’s card.',
-    '[data-cmd="cpiselall"]': 'Select every panel the controller found.',
+    '[data-cmd="cpiselall"]': 'Select only the panels the controller found in its scan. An empty position is never selected.',
     '[data-cmd="cpiselnone"]': 'Clear the selection.',
     '#cPiProgBtn': 'Program the selected panels with the image on the controller’s card. About 5 seconds per panel. Do not switch the arena off while it runs.',
     '#cPiVerifyBtn': 'Compare the selected panels with the image on the controller’s card. Nothing is changed.',

@@ -47,6 +47,40 @@
      * off = don't touch).
      * @returns {?{mode:string, edge3:string, edge4:string, default3:number, default4:number}}
      */
+    /**
+     * The pair's confirmed direction beside what the session rig file asks for.
+     *   status = the GET_DIO34 reply (mode 'inputs' | 'outputs'), rigIo = parseRigIo()
+     * → { text, differs, title }. `differs` only when the rig file names a direction (ports
+     * 3/4 listed and not both off) and the controller reports the other one. The buttons act
+     * at once, so this is how a direction set by hand shows against the rig.
+     */
+    function rigDirection(status, rigIo) {
+        const now =
+            status && (status.mode === 'inputs' || status.mode === 'outputs') ? status.mode : null;
+        if (!now) return { text: '', differs: false, title: '' };
+        const plan = planFromRig(rigIo);
+        const name = (m) => (m === 'outputs' ? 'Outputs' : 'Inputs');
+        const text = 'now: ' + name(now);
+        if (!plan)
+            return {
+                text,
+                differs: false,
+                title: 'What the controller reports. The session rig file names no direction for Digital IO 3 and 4.'
+            };
+        const differs = plan.mode !== now;
+        return {
+            text: differs ? text + ' (rig: ' + name(plan.mode) + ')' : text,
+            differs,
+            title: differs
+                ? 'The controller reports ' +
+                  name(now) +
+                  ', the session rig file asks for ' +
+                  name(plan.mode) +
+                  '. Apply rig I/O (top of this tool) sets the pair back to the rig file.'
+                : 'What the controller reports. It matches the session rig file.'
+        };
+    }
+
     function planFromRig(rigIo) {
         const pair = rigIo && rigIo.dio34;
         if (!pair || !pair.declared || !pair.mode) return null;
@@ -472,6 +506,7 @@
     const StudioDio34 = {
         EDGE_CHOICES,
         availability,
+        rigDirection,
         planFromRig,
         recordingState,
         createEdgeLog,
