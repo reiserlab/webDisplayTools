@@ -72,6 +72,8 @@ same on macOS, Linux and Windows (CI runs the tooling tests on all three).
 3. **Promotable** = CI green on the release PR **and on every constituent PR** (an indirect merge
    bypasses their own protections, so `release` checks them) + a validation note naming the
    **exact candidate SHA** + a confirmed release window.
+   The Lyrical rehearsal jobs are advisory (an exact list, `ADVISORY_CHECKS` in the tool): they are
+   not counted, and `status` and `release` list them when they did not pass.
 4. **Feature PRs never bump versions.** They don't touch the footer version/timestamp, the top of a
    release-notes file, or the footer tests. They put user-facing notes in the PR body (template in
    `.github/pull_request_template.md`). The release commit does all bumping.
