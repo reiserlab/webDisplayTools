@@ -171,6 +171,30 @@ check('ci green', C.ci_state({'statusCheckRollup': [{'conclusion': 'SUCCESS'}, {
 check('ci pending', C.ci_state({'statusCheckRollup': [{'conclusion': 'SUCCESS'}, {'status': 'IN_PROGRESS'}]}), 'pending')
 check('ci red', C.ci_state({'statusCheckRollup': [{'conclusion': 'FAILURE'}, {'status': 'IN_PROGRESS'}]}), 'red')
 check('ci status context', C.ci_state({'statusCheckRollup': [{'state': 'SUCCESS'}]}), 'green')
+# A job named "allowed to fail" is advisory: it never makes a candidate red or pending.
+_ADV = 'lyrical rehearsal (ubuntu-24.04, allowed to fail)'
+check('ci advisory failure ignored', C.ci_state({'statusCheckRollup': [
+    {'name': 'test', 'conclusion': 'SUCCESS'}, {'name': _ADV, 'conclusion': 'FAILURE'}]}), 'green')
+check('ci advisory pending ignored', C.ci_state({'statusCheckRollup': [
+    {'name': 'test', 'conclusion': 'SUCCESS'}, {'name': _ADV, 'status': 'IN_PROGRESS'}]}), 'green')
+check('ci required failure still red', C.ci_state({'statusCheckRollup': [
+    {'name': 'test', 'conclusion': 'FAILURE'}, {'name': _ADV, 'conclusion': 'SUCCESS'}]}), 'red')
+check('ci required pending still pending', C.ci_state({'statusCheckRollup': [
+    {'name': 'test', 'status': 'QUEUED'}, {'name': _ADV, 'conclusion': 'FAILURE'}]}), 'pending')
+check('ci only advisory checks', C.ci_state({'statusCheckRollup': [{'name': _ADV, 'conclusion': 'FAILURE'}]}), 'none')
+# The rule is an exact list (the Lyrical rehearsal jobs), not any name with the phrase.
+check('ci negated name still gates', C.ci_state({'statusCheckRollup': [
+    {'name': 'test', 'conclusion': 'SUCCESS'}, {'name': 'jazzy (not allowed to fail)', 'conclusion': 'FAILURE'}]}), 'red')
+check('ci other job with the phrase still gates', C.ci_state({'statusCheckRollup': [
+    {'name': 'test', 'conclusion': 'SUCCESS'}, {'name': 'nightly (allowed to fail)', 'conclusion': 'FAILURE'}]}), 'red')
+check('ci status context is never advisory', C.ci_state({'statusCheckRollup': [
+    {'state': 'SUCCESS'}, {'context': _ADV, 'state': 'FAILURE'}]}), 'red')
+check('ci advisory problems are listed', C.advisory_problems({'statusCheckRollup': [
+    {'name': 'test', 'conclusion': 'FAILURE'}, {'name': _ADV, 'conclusion': 'FAILURE'},
+    {'name': 'lyrical rehearsal (windows-2022, allowed to fail)', 'conclusion': 'SUCCESS'}]}), [_ADV + ': failure'])
+# The list must match the job name the rig-graph workflow really uses.
+_wf = (HERE.parent / '.github' / 'workflows' / 'rig-graph.yml').read_text(encoding='utf-8')
+check('ci advisory name matches the workflow', 'name: lyrical rehearsal (${{ matrix.os }}, allowed to fail)' in _wf, True)
 
 sha = 'abc1234def5678' + '0' * 26
 check('validation: matching sha', len(C.validation_ok([{'body': '✅ **Validated** `abc1234` on rig5'}], sha)), 1)
