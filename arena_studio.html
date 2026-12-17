@@ -2312,6 +2312,7 @@
     .console-view .stage>.panel[data-panel="io"]{order:6}
     .console-view .stage>.panel[data-panel="io"] select[id^="cIoRole"]{width:150px}
     .console-view .io-now.differs{color:var(--warn)}
+    .console-view .seg2 button.io-na{opacity:.45;cursor:not-allowed}
     .console-view .stage>.panel[data-panel="fw"]{order:7}
     .console-view .stage>.panel[data-panel="ai"]{order:8}
     .console-view .stage>.panel[data-panel="fictrac"]{order:9}
@@ -3240,21 +3241,21 @@
             <button class="pill" data-cmd="cioget" title="Read from the controller what each connector is doing now: the role and level of Digital IO 1 and 2 (GET_DIO_ROLE 0xAD, or GET_DIGITAL_OUT 0xAB on older firmware) and the Analog Out level (0xA1). The answer is shown as 'now: …' on each row; the selectors are what you ask for and are not changed.">Read state</button>
             <span class="dim" id="cIoRigSrc"></span></div>
           <div class="crow"><span class="lbl" title="The BNC silkscreened 'Analog Out (0-5V)' on the controller board (J27, MCP4725 DAC)">analog out</span>
-            <select id="cIoRoleAo" title="'Analog Out (0-5V)' role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="programmable">programmable</option> <option value="frame_number" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">frame_number</option> </select>
+            <select id="cIoRoleAo" title="'Analog Out (0-5V)' role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">leave as is</option> <option value="programmable">programmable</option> <option value="frame_number" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">frame_number</option> </select>
             <span class="dim" id="cIoDefAo" title="rig default (volts at connect)"></span>
             <input id="cAoMv" type="number" value="0" style="width:64px" title="Analog Out level in millivolts (board BNC 'Analog Out (0-5V)')"><span class="dim">mV (0–5000)</span>
             <button class="pill" data-cmd="caoset" title="SET_AO_VOLTAGE 0xA0">Set</button>
             <button class="pill" data-cmd="caoget" title="GET_AO_VOLTAGE 0xA1">Get</button>
             <span class="dim" id="cAoRead"></span></div>
           <div class="crow"><span class="lbl" title="The BNC silkscreened 'Digital IO 1 (5V)' on the controller (J3; rig io: port 1 = 0xAA channel 1). It cannot be the trigger input: only Digital IO 2 is wired to the panels' trigger (EINT).">digital io 1</span>
-            <select id="cIoRoleDio1" title="'Digital IO 1 (5V)' role — session-local override of the rig's io: declaration. No in_trigger here: only Digital IO 2 reaches the panels' trigger input (EINT)."> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
+            <select id="cIoRoleDio1" title="'Digital IO 1 (5V)' role — session-local override of the rig's io: declaration. No in_trigger here: only Digital IO 2 reaches the panels' trigger input (EINT)."> <option value="keep" title="Nothing is sent for this connector: it stays as the controller has it (a rig file that says off, or does not list the port, selects this)">leave as is</option> <option value="off" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">off</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
             <span class="dim" id="cIoDefDio1" title="rig default for this port"></span>
-            <span class="seg2"><button id="cDo1Low" data-cmd="cdo1low" title="Drive Digital IO 1 LOW now (SET_DIGITAL_OUT 0xAA channel 1). The button lights when the controller confirms it.">LOW</button><button id="cDo1High" data-cmd="cdo1high" title="Drive Digital IO 1 HIGH (5 V) now (SET_DIGITAL_OUT 0xAA channel 1). The button lights when the controller confirms it.">HIGH</button></span>
+            <span class="seg2"><button id="cDo1Low" data-cmd="cdo1low" title="Drive Digital IO 1 LOW now (SET_DIGITAL_OUT 0xAA channel 1). The button lights when the controller confirms it. Works only while the controller reports the role out_programmable for this connector.">LOW</button><button id="cDo1High" data-cmd="cdo1high" title="Drive Digital IO 1 HIGH (5 V) now (SET_DIGITAL_OUT 0xAA channel 1). The button lights when the controller confirms it. Works only while the controller reports the role out_programmable for this connector.">HIGH</button></span>
             <span class="dim io-now" id="cIoNowDio1" title="What the controller reports for Digital IO 1: its role and level. Amber when the role is not the one the selector asks for."></span></div>
           <div class="crow"><span class="lbl" title="The BNC silkscreened 'Digital IO 2 (5V)' on the controller (J4; rig io: port 2 = 0xAA channel 2). With the J30 shunt installed this BNC is also the hardware trigger route to the panels' EINT net (panel display modes triggered/gated).">digital io 2</span>
-            <select id="cIoRoleDio2" title="'Digital IO 2 (5V)' role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="in_trigger" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">in_trigger</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
+            <select id="cIoRoleDio2" title="'Digital IO 2 (5V)' role — session-local override of the rig's io: declaration"> <option value="keep" title="Nothing is sent for this connector: it stays as the controller has it (a rig file that says off, or does not list the port, selects this)">leave as is</option> <option value="off" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">off</option> <option value="in_trigger" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">in_trigger</option> <option value="out_programmable">out_programmable</option> <option value="out_debug_framescan" disabled title="Needs io_ext firmware (0xC2 capability bit 5) — enables automatically when the connected controller advertises it.">out_debug_framescan</option> </select>
             <span class="dim" id="cIoDefDio2" title="rig default for this port"></span>
-            <span class="seg2"><button id="cDo2Low" data-cmd="cdo2low" title="Drive Digital IO 2 LOW now (SET_DIGITAL_OUT 0xAA channel 2). The button lights when the controller confirms it.">LOW</button><button id="cDo2High" data-cmd="cdo2high" title="Drive Digital IO 2 HIGH (5 V) now (SET_DIGITAL_OUT 0xAA channel 2). The button lights when the controller confirms it.">HIGH</button></span>
+            <span class="seg2"><button id="cDo2Low" data-cmd="cdo2low" title="Drive Digital IO 2 LOW now (SET_DIGITAL_OUT 0xAA channel 2). The button lights when the controller confirms it. Works only while the controller reports the role out_programmable for this connector.">LOW</button><button id="cDo2High" data-cmd="cdo2high" title="Drive Digital IO 2 HIGH (5 V) now (SET_DIGITAL_OUT 0xAA channel 2). The button lights when the controller confirms it. Works only while the controller reports the role out_programmable for this connector.">HIGH</button></span>
             <span class="dim io-now" id="cIoNowDio2" title="What the controller reports for Digital IO 2: its role and level. Amber when the role is not the one the selector asks for."></span></div>
           <div class="crow dim" id="cDio34Hint" hidden style="margin:9px 0 0;font-size:10.5px" title="The controller firmware drives 'Digital IO 3 (5V)' and 'Digital IO 4 (5V)', but it cannot tell whether this board has those connectors. The rig file says so: list ports 3 and 4 under io: → dio: (role: in | out_programmable).">Digital IO 3/4: not listed in this rig’s file — add ports 3 and 4 to its io: block if the board has those connectors.</div>
           <div id="cDio34" hidden>
@@ -3282,7 +3283,7 @@
             </div>
           </div>
           <div class="crow" style="margin:9px 0 0"><span class="lbl" title="The BNCs silkscreened 'Analog In 1 (±10V)' / 'Analog In 2 (±10V)' (J28/J29). The live readout, the chart and the loopback check are in the Analog In tool.">analog in</span>
-            <select id="cIoRoleAi" title="Analog-in role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">off (not changed)</option> <option value="in" disabled title="Mode-4 closed-loop sampling exists and GET_ANALOG_IN (0xA4) now reads both ±10V channels (fw branch feat/dio-roles-ao-modes), but the front-end calibration is TBD — needs bench validation before the Studio drives it.">in (bench-pending)</option> </select>
+            <select id="cIoRoleAi" title="Analog-in role — session-local override of the rig's io: declaration"> <option value="off" title="Nothing is sent for this connector: it stays as the controller has it">leave as is</option> <option value="in" disabled title="Mode-4 closed-loop sampling exists and GET_ANALOG_IN (0xA4) now reads both ±10V channels (fw branch feat/dio-roles-ao-modes), but the front-end calibration is TBD — needs bench validation before the Studio drives it.">in (bench-pending)</option> </select>
             <span class="dim" id="cIoDefAi"></span>
             <button class="pill" data-cmd="caiget" title="GET_ANALOG_IN 0xA4: read both ±10V inputs once (needs io_ext firmware). For a live readout open the Analog In tool.">Read</button>
             <span class="dim" id="cAiRead">—</span></div>
@@ -7686,7 +7687,9 @@ function studioMarkerCurrent(stored, current) {
     const IO = window.StudioIo;
     // applying > 0 while "Apply rig I/O" runs (Studio.applyRigIo counts it): the level buttons
     // wait, so a click cannot land between the rig's role write and its level write.
-    const io12 = { applying: 0 };
+    const io12 = { applying: 0, driving: false };
+    // Firmware KNOWN to have no connector roles: the capabilities were read and lack io_ext.
+    const ioLegacy = () => Array.isArray(Studio.capabilities) && !Studio.capabilities.includes('io_ext');
     const ioBusy = (what) => {
         if (session && session.running) { clog(what + ': not during a run (the protocol owns the outputs)', 'warn'); return true; }
         if (io12.applying) { clog(what + ': wait until "Apply rig I/O" has finished', 'warn'); return true; }
@@ -7694,7 +7697,22 @@ function studioMarkerCurrent(stored, current) {
     };
     async function doDrive(ch, state) {
         if (ioBusy('digital io')) return;
-        await send(Wire.encodeSetDigitalOut(ch, state), 'SET_DIGITAL_OUT 0xAA Digital IO ' + ch + ' ' + (state ? 'HIGH' : 'LOW'));
+        // LOW / HIGH act only on an output (a Console rule: the firmware itself would make an
+        // "off" pin an output again). The role is read fresh, Digital IO only, and one click is
+        // handled at a time. Without the helper or a fresh answer nothing is sent.
+        if (io12.driving) { clog('digital io: wait, the last LOW / HIGH is still being sent', 'warn'); return; }
+        io12.driving = true;
+        try {
+            if (!ioReader || !IO || typeof IO.canDrive !== 'function') { clog('digital io ' + ch + ': not driven — the I/O helper did not load (reload the page)', 'err'); return; }
+            const fresh = await ioReader.readDio();
+            if (ioBusy('digital io')) return;
+            const st = fresh ? fresh[ch - 1] : null;
+            if (!IO.canDrive(st, ioLegacy())) {
+                clog('digital io ' + ch + ': not driven — ' + IO.driveBlockedText(st) + ' Choose out_programmable and press "Apply rig I/O" first.', 'warn');
+                return;
+            }
+            await send(Wire.encodeSetDigitalOut(ch, state), 'SET_DIGITAL_OUT 0xAA Digital IO ' + ch + ' ' + (state ? 'HIGH' : 'LOW'));
+        } finally { io12.driving = false; }
         await ioReadState();
     }
     const ioAt = (el, snap) => {
@@ -7716,6 +7734,15 @@ function studioMarkerCurrent(stored, current) {
             const lit = IO && !snap.staleDio ? IO.litLevel(st) : null;
             $('cDo' + ch + 'Low').classList.toggle('on', lit === 0);
             $('cDo' + ch + 'High').classList.toggle('on', lit === 1);
+            // LOW / HIGH are for an output: greyed while the controller reports another role.
+            const na = !!(IO && IO.canDrive && st && !snap.staleDio && !IO.canDrive(st, ioLegacy()));
+            for (const id of ['cDo' + ch + 'Low', 'cDo' + ch + 'High']) {
+                const b = $(id);
+                b.classList.toggle('io-na', na);
+                b.setAttribute('aria-disabled', na ? 'true' : 'false');
+                if (b.dataset.t == null) b.dataset.t = b.title || '';
+                b.title = na ? 'Not available: ' + IO.driveBlockedText(st) + ' Choose out_programmable and press "Apply rig I/O" first.' : b.dataset.t;
+            }
         }
         const sum = [];
         if (snap.aoMv != null) { $('cAoRead').textContent = (snap.staleAo ? 'was: ' : 'now: ') + snap.aoMv + ' mV'; if (!snap.staleAo) sum.push('AO ' + snap.aoMv + ' mV'); }
@@ -9306,6 +9333,8 @@ function updateRigIoGating() {
     // Digital IO 1 has no in_trigger option at all: that BNC has no route to the panels' EINT net
     // (#168). Only Digital IO 2 can be the trigger input.
     gate('cIoRoleDio2', 'in_trigger', 'Input role — the EINT trigger route to the panels (J30 shunt); pulse-semantics bench validation pending.');
+    gate('cIoRoleDio1', 'off', 'Turn Digital IO 1 off on the controller (SET_DIO_ROLE 0xAC, role off: the pin is an input and is not driven) at "Apply rig I/O". LOW / HIGH then do nothing until the role is out_programmable again.');
+    gate('cIoRoleDio2', 'off', 'Turn Digital IO 2 off on the controller (SET_DIO_ROLE 0xAC, role off: the pin is an input and is not driven) at "Apply rig I/O". This also ends its trigger-input role. LOW / HIGH then do nothing until the role is out_programmable again.');
     gate('cIoRoleDio1', 'out_debug_framescan', 'Scope envelope: HIGH exactly while each frame\'s SPI transmission runs (bench-verified).');
     gate('cIoRoleDio2', 'out_debug_framescan', 'Scope envelope: HIGH exactly while each frame\'s SPI transmission runs. NOTE: with the J30 shunt installed this also pulses the panels\' EINT net.');
     gate('cIoRoleAo', 'frame_number', 'DAC tracks the SD-pattern frame position, 0 V = frame 0 .. 5 V = last frame (bench-verified).');
@@ -9318,8 +9347,11 @@ async function renderRigIoMenu() {
     const forRig = Studio.currentRig && Studio.currentRig.name;
     const io = (await fetchRigIo()) || parseRigIo(null); // null fetch → all off
     if ((Studio.currentRig && Studio.currentRig.name) !== forRig) return; // superseded
-    $('cIoRoleDio1').value = io.dio[0].role;
-    $('cIoRoleDio2').value = io.dio[1].role;
+    // A rig file's "off" (or a port it does not list) means "send nothing": the selector's
+    // "leave as is". The selector's own "off" is a session choice that sets the role off.
+    const rigSel = (role) => (role === 'off' ? 'keep' : role);
+    $('cIoRoleDio1').value = rigSel(io.dio[0].role);
+    $('cIoRoleDio2').value = rigSel(io.dio[1].role);
     $('cIoRoleAo').value = io.ao.role;
     $('cIoRoleAi').value = io.ai.role;
     $('cIoDefDio1').textContent = io.dio[0].role === 'out_programmable' ? 'default ' + (io.dio[0].default ? 'HIGH' : 'LOW') : '';
@@ -9371,9 +9403,11 @@ Studio.applyRigIo = async function (opts) {
         } catch (e) { failed++; throw e; }
     };
     for (const d of io.dio) {
-        const r = roleOf(d.port === 1 ? 'cIoRoleDio1' : 'cIoRoleDio2', d.role);
+        // Selector: "keep" = leave as is (send nothing), "off" = set the role off. The rig
+        // file's own "off" means leave as is (keeps fw boot roles, e.g. port 2 in_trigger).
+        const r = roleOf(d.port === 1 ? 'cIoRoleDio1' : 'cIoRoleDio2', d.role === 'off' ? 'keep' : d.role);
         const ch = d.port; // io: port == wire channel == board "Digital IO n (5V)" label
-        if (r === 'off') continue; // off = DON'T TOUCH (keeps fw boot roles, e.g. port 2 in_trigger)
+        if (r === 'keep') continue;
         if (ch === 1 && r === 'in_trigger') {
             // Digital IO 1 has no EINT route: the trigger would be silently dead (#168).
             clog('rig io: Digital IO 1 cannot be the trigger input (only Digital IO 2 reaches the panels\' EINT) — not applied', 'warn');

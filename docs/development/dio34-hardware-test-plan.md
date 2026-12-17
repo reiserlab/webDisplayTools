@@ -408,10 +408,17 @@ or a meter and is optional. Start in advanced mode (the 🛡 chip).
    "now: out_programmable · LOW" (or the rig's default level).
 3. Press **HIGH** on Digital IO 1. The button lights and the row shows "· HIGH". Press
    **LOW**: the same for LOW. There is no Set button.
-4. Digital IO 2: leave the role on "off (not changed)". Its "now" text shows the role the
-   controller has (for example `in_trigger`) and is not amber.
+4. Digital IO 2: leave the role on "leave as is". Its "now" text shows the role the
+   controller has (for example `in_trigger`) and is not amber. While that role is not
+   `out_programmable`, its LOW / HIGH are greyed; a click is refused with a log line.
 5. Set the Digital IO 2 selector to `out_programmable` and do NOT apply. The "now" text
-   turns amber: the controller's role is not the one asked for. Set it back to "off".
+   turns amber: the controller's role is not the one asked for. Set it back to "leave as
+   is": the amber goes.
+5a. Digital IO 1 (an output from step 2): set the selector to "off" and do NOT apply. The
+   "now" text turns amber and LOW / HIGH still work (the controller is still an output).
+   Press **Apply rig I/O**: the row shows "now: off · …", not amber, LOW / HIGH are
+   greyed and a click is refused with a log line. Set the role to `out_programmable` and
+   apply: LOW / HIGH work again.
 6. Analog Out: type 2500, press **Set**. The row shows "now: 2500 mV". Press **Apply rig
    I/O**: it goes back to the rig's default (5000 mV on the lab rigs).
 6a. Console → LED: press **Set** (or **OFF**). The Analog Out row in the I/O tool changes to "was: … mV"

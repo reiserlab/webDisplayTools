@@ -69,11 +69,31 @@
 
     /**
      * True when the controller's role is not the one the selector asks for. A selector on
-     * "off" asks for nothing (nothing is sent for that connector), so it never disagrees.
+     * "keep" (leave as is) asks for nothing, so it never disagrees; "off" is a real role.
      */
     function roleDiffers(requested, st) {
-        if (!st || !st.role || !requested || requested === 'off') return false;
+        if (!st || !st.role || !requested || requested === 'keep') return false;
         return st.role !== requested;
+    }
+
+    /**
+     * LOW / HIGH act only on an output: the controller must report the role out_programmable.
+     * A reading without a role may be driven only on firmware KNOWN to have no roles (`legacy`
+     * true: the capabilities were read and lack io_ext; there SET_DIGITAL_OUT makes the pin an
+     * output itself). Capabilities not read yet are not "legacy". No reading, no drive.
+     */
+    function canDrive(st, legacy) {
+        if (!st) return false;
+        if (st.role) return st.role === 'out_programmable';
+        return legacy === true;
+    }
+
+    /** Why LOW / HIGH are refused, in the user's words. */
+    function driveBlockedText(st) {
+        if (!st) return 'the controller did not report this connector.';
+        if (!st.role)
+            return 'the controller has not been identified yet, so its role is not known.';
+        return 'the controller reports the role ' + st.role + ' for this connector.';
     }
 
     /** Which level button to light: only an output has a level the tool set. null = neither. */
@@ -118,9 +138,9 @@
                 return null;
             }
         };
-        async function once() {
-            const g = gen;
-            if (!usable(g)) return null;
+        // The Digital IO half: → the fresh state array, null (no answer), or undefined (the link
+        // changed or a run started: nothing was published).
+        async function dioPart(g) {
             let roles = null;
             let levels = null;
             if (deps.hasExt && deps.hasExt()) {
@@ -130,7 +150,7 @@
                 const d = r ? Wire.decodeResponse(r) : null;
                 if (d && d.ok && d.payload.length >= 2) levels = [d.payload[0], d.payload[1]];
             }
-            if (!usable(g)) return null;
+            if (!usable(g)) return undefined;
             const st = dioState(roles, levels);
             if (st) {
                 snap.state = st;
@@ -140,6 +160,23 @@
             }
             snap.at = now();
             publish();
+            return st;
+        }
+        /**
+         * Digital IO only, for a caller that must know the role before it writes (LOW / HIGH).
+         * It does not wait for Analog Out or for a queued refresh. → [{port, role, level} ×2],
+         * or null when there is no fresh answer.
+         */
+        async function readDio() {
+            const g = gen;
+            if (!usable(g)) return null;
+            return (await dioPart(g)) || null;
+        }
+        async function once() {
+            const g = gen;
+            if (!usable(g)) return null;
+            const st = await dioPart(g);
+            if (st === undefined) return null;
             const mv = Wire.decodeAoVoltage(await q(Wire.encodeGetAoVoltage()));
             if (!usable(g)) return null;
             if (mv != null) {
@@ -186,10 +223,19 @@
             snap.at = null;
             publish();
         }
-        return { read, markStale, reset, snapshot: () => snap };
+        return { read, readDio, markStale, reset, snapshot: () => snap };
     }
 
-    const api = { checkReply, dioState, nowText, roleDiffers, litLevel, createReader };
+    const api = {
+        checkReply,
+        dioState,
+        nowText,
+        roleDiffers,
+        canDrive,
+        driveBlockedText,
+        litLevel,
+        createReader
+    };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     if (root) root.StudioIo = api;
 })(typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);

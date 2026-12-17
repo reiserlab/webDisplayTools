@@ -545,7 +545,7 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   (Analog Out, Digital IO 1, 2, 3/4, Analog In): the session role selector, the rig default and the
   controls sit together. "Apply rig I/O" (top row) is `Studio.applyRigIo({manual})`: it also resets
   default levels, Digital IO 3/4 and the rig's panel display mode, so it is refused during a run and
-  is single-flight; role `off` means "send nothing". The roles are NOT in the
+  is single-flight; Digital IO 1/2 selector `keep` ("leave as is", also what a rig file's `off` selects) means "send nothing" and `off` sends role off (0xAC); LOW / HIGH read the role fresh and drive only when the controller reports `out_programmable` (`StudioIo.canDrive`). The roles are NOT in the
   Controller ▾ menu any more. Safe mode gates them (`cioapply` in `SAFE_BLOCKED_CMDS`, selectors
   disabled in `applyConsoleSafeGating`). Each Digital IO 1/2 row and Analog Out shows the
   controller's CONFIRMED state ("now: …") apart from the requested role; the reads go through
