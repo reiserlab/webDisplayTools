@@ -24,6 +24,15 @@ io:
     - port: 2
       role: off
       default: 0
+    # "Digital IO 3 (5V)" / "Digital IO 4 (5V)" exist on this controller board
+    # (arena_10-14). The two ports share one direction line: both `in` or both
+    # `out_programmable`. Listing them here is what tells the Studio they exist.
+    - port: 3
+      role: in # off | in | out_programmable
+      edges: off # off | rising | falling | both — log input edges with the controller's timestamp
+    - port: 4
+      role: in
+      edges: off
   ai:
     role: off
   ao:

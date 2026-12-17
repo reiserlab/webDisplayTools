@@ -468,6 +468,27 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   GOTCHA: connected SD rows carry RAW filenames in `data-name` while picker options key
   LOGICAL names — always normalize row↔option comparisons through `Studio.sdLogicalName`
   (offline mirrored rows use option values, so offline tests pass without it).
+- **I/O tool = every controller connector (2026-12-14).** One row per BNC in silkscreen order
+  (Analog Out, Digital IO 1, 2, 3/4, Analog In): the session role selector, the rig default and the
+  controls sit together. "Apply rig I/O" (top row) is `Studio.applyRigIo({manual})`: it also resets
+  default levels, Digital IO 3/4 and the rig's panel display mode, so it is refused during a run and
+  is single-flight; Digital IO 1/2 selector `keep` ("leave as is", also what a rig file's `off` selects) means "send nothing" and `off` sends role off (0xAC); LOW / HIGH read the role fresh and drive only when the controller reports `out_programmable` (`StudioIo.canDrive`). The roles are NOT in the
+  Controller ▾ menu any more. Safe mode gates them (`cioapply` in `SAFE_BLOCKED_CMDS`, selectors
+  disabled in `applyConsoleSafeGating`). Each Digital IO 1/2 row and Analog Out shows the
+  controller's CONFIRMED state ("now: …") apart from the requested role; the reads go through
+  `StudioIo.createReader` (js/studio-io.js: one read at a time, nothing published once a run starts
+  or the link changes). Any OTHER writer of these outputs calls `Studio.ioTool.markStale('ao'|'dio')`
+  (a run does it through `onRunStatus`), which turns the reading into "was: …". LOW / HIGH / Set act
+  at once, wait while the rig I/O is being applied, and every rig I/O write is checked with
+  `StudioIo.checkReply` (a reply that arrives is not an acceptance). A new connector gets a row here; Analog In's live readout,
+  and later its calibration, stay in the separate Analog In tool.
+- **Naming: "rig bridge", not "FicTrac bridge".** The program on the rig PC (records runs, passes
+  FicTrac in, drives the camera) is the "rig bridge" in every user-facing string, in the Run view
+  strip and in the Console. The Console tool that holds the connection and the closed-loop settings
+  is "Closed loop" (`data-panel="fictrac"` and the `cFt*` ids are unchanged). Both views keep a
+  Connect button for the same connection (a recorded run needs the bridge, and the Run view is
+  where a run starts).
+  `tests/test-studio-shell.js` fails on the old names.
 - **Open lands in Edit:** `Studio.loadProtocol(text, name, source, opts)` switches to Edit
   after a successful load unless `opts.landIn === 'run'` (only the `initFromUrl` `?p=`/
   `?repo=` loads pass that). Never re-add an unconditional force-to-Run.
@@ -600,6 +621,43 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   connect-time setup never arms it. (4) Bench quirks are load-bearing (SHT4x two-leg read; LIR +
   INT_CLR_ON_READ + INT1 routing; PCA9685 ALLCALL shadow at 0x70 decided from MODE1, cleared by
   configure). The rig fetch (`fetchRigSections`) parses `io:` and `peripherals:` from one read.
+- **Digital IO 3/4 (fw `src/DioPair.h`) — a PAIR with input edge logging.** "Digital IO 3 (5V)" / "Digital IO 4
+  (5V)" (arena_10-14, arena_10-10 v2) share one direction line: both inputs or both outputs (`SET_DIO34` 0xAE,
+  `GET_DIO34` 0xAF, 0xAA channel 3|4 only in output mode). THE gate is `decodeFirmwareVersion().dio34` (0xCB flags
+  bit 7) read on THIS connection (`d34.fwFresh`): never send 0xAE/0xAF blind. The controls show only when the
+  firmware has the bit, GET_DIO34 says `present`, AND the session rig lists port 3 or 4 under `io: dio:` (an
+  arena_10-10 build cannot tell a v1 board from a v2; `parseRigIo().dio34.declared`). Rig roles for these ports are
+  `off | in | out_programmable` + `edges: off|rising|falling|both`; in + out is a conflict and is not applied.
+  Edges are telemetry STATE kind 15: `t_us` is the time of the EDGE and can precede the record before it, so no
+  consumer may treat `t_us` as monotonic across kinds (`trial-quality.js` skips kinds 15 and 18 for its trial clock:
+  `ArenaTelemetry.isBackdated`).
+  They reach the log as ordinary `cs` rows, so they follow the ack-means-stored rule: no bridge logging → not
+  collected, and the Console says so (`StudioDio34.recordingState`). Pure logic lives in `js/studio-dio34.js`;
+  never switch the pair to outputs without the confirm (`d34ConfirmOutputs`, rig files included; a signal source on the BNC would fight the driver), and a rig file makes them outputs only when it lists BOTH ports as `out_programmable`. Every configuration goes through `d34Configure` (checks each reply, reads back, queues the latest request). A
+  later per-port "trigger" action sits BESIDE edge logging (edges-byte bits 7:4, rig key `trigger:`, both reserved).
+- **Telemetry drain interval** = ⚙ Settings → Run logging → Controller events (`studio_telemetry_poll_ms`,
+  `ArenaTelemetry.POLL_PRESETS_MS` 10/25/50/100/500, default 50; `Studio.telemetryPollMs()`). Start the poller
+  with that value, never a literal. The poller ticks on the runner's Worker-backed `sleepTimer()` (a page
+  `setInterval` is clamped to 1 s in a hidden or covered window); `#fmPollRow` is in `FREEZE_SELECTORS`.
+- **Active panel rows (fw 0xD2/0xD3).** Pure logic in `js/studio-active-rows.js`; state in `Studio.activeRows`.
+  Gate every send on `StudioActiveRows.supported(firmwareVersion)`. At Connect, `rigCheck(rig, state)` compares
+  the controller with the session rig: a mismatch warns and offers the fix, a run is refused while they
+  disagree, and batch programming follows the rig rows (`batchDefaultRange`, `batchCheck`). The rig is the
+  authority; never change the controller's rows without the offer.
+- **Controller load.** `js/studio-load.js` samples GET_HEALTH through `createPoller` (single-flight, direct
+  `session.send`, never `send()`), writes `cl` run-log rows and a per-run summary (`createRunRecorder`). `cl` is
+  one more string-tagged stream row: readers skip it like `cc`/`cf`/`cs`.
+- **Panel temps (Console tool, fw GET_PANEL_DIAG 0xD6).** Pure logic + the read loop in `js/studio-panel-temps.js`.
+  Gate on the 0xC2 feature `panel_diag` (bit 6; bit 5 is `psram_duty`). A panel on firmware without the query
+  shows PE04 and the controller cannot tell, so the first read for a set of panel firmware asks (`ptPanelsKey`);
+  positions the inventory reports empty are never asked. The display must be stopped: Read stops it, Repeat
+  never does. A position that gives no valid reply is drawn as ✕ and the read goes on (bench arenas are often
+  not fully populated); Repeat leaves out the positions that gave no reply to the last Read (`pt.skip`; only a Read decides, a panel that fails later is asked again and logged). After a failed query the loop sends STOP before the
+  next one, but only after re-checking the gate (a run may have started). A multi-step Console operation that sends a STOP of its own makes `PT.displayGuard(session)` BEFORE its first request and sends its own requests inside `guard.own()`: the session counts display requests from every sender (`displayCommandCount`, `Wire.isDisplayCommand`; add a new display opcode there), and the STOP is skipped when anyone else moved the count or the page cannot count. Not written to run logs.
+- **Analog-in wire layer (no UI yet).** Calibration 0xA5–0xA7, sampler config 0x90 set / 0x91 get (decided
+  2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
+  bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`; gate each command on its bit. STATE kinds 16–19;
+  kind 18 is backdated like kind 15.
 - **Test display streams at the CONTROLLER's frame geometry** (0xCB rows × cols = fw
   `panel_count_per_frame`), not a fixed 20 panels. The mapping lives in `js/studio-stream-geometry.js`
   (Node-tested): figures are drawn on the rig's FULL arena grid (`activeArenaGeom()` = num_rows ×

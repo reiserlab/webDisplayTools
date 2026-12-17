@@ -344,8 +344,10 @@ async function main() {
     );
     checkBool('HELP map: panel entry', /^\s+ai: '/m.test(studioHtml), 'help panel');
     checkBool(
-        'trial gain tooltip states the G3-faithful scale',
-        /gain \(mode 4\), ×10 — 10 = unity = 100 frames\/s per volt/.test(studioHtml),
+        'trial gain tooltip states the firmware scale (tenths of fps per volt)',
+        /gain \(mode 4\), in tenths of frames\/s per volt on Analog In 1: 10 = 1 fps\/V, 100 = 10 fps\/V/.test(
+            studioHtml
+        ) && !/unity = 100 frames\/s per volt/.test(studioHtml),
         'gain tooltip'
     );
     checkBool('footer bumped past v0.71', !/Arena Studio v0\.71 \|/.test(studioHtml), 'footer');

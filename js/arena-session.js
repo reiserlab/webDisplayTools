@@ -102,6 +102,7 @@
             // tolerates a GitHub-Pages stale-cache window where a freshly-deployed
             // arena-session.js runs against an older cached arena-runner-g6.js that
             // predates abort(). Harmless once caches catch up.
+            this._displayCommands = 0;
             this._link = new LinkClass({
                 onLog: (msg) => this._emit('log', msg),
                 onError: (err) => this._emit('error', err),
@@ -381,6 +382,15 @@
          */
         send(bytes, opts) {
             this._assertOutputAllowed('send');
+            // Counted when queued, so a caller can tell that someone else changed the display
+            // while its own request was out (see displayCommandCount).
+            // `display: true` marks a request the wire module cannot classify (raw bytes).
+            if (
+                (opts && opts.display) ||
+                (this.displayTracking && this._wire.isDisplayCommand(bytes))
+            ) {
+                this._displayCommands++;
+            }
             const p = this._link.send(bytes, opts);
             if (opts && opts.silent) return p;
             // Bridge-as-single-logger (default-on): when logging is active, post every
@@ -459,6 +469,21 @@
         /** Convenience accessor for the wire encoder set (callers may also use window.ArenaWireG6). */
         get wire() {
             return this._wire;
+        }
+
+        /**
+         * How many display-changing requests (Wire.isDisplayCommand) have been queued through
+         * send() on this page, from any sender. A multi-step Console operation notes the
+         * count and, before a follow-up STOP of its own, checks that only its own requests
+         * moved it; otherwise the STOP would cancel someone else's display.
+         */
+        get displayCommandCount() {
+            return this._displayCommands;
+        }
+
+        /** False with a cached wire module that cannot classify requests: the count means nothing. */
+        get displayTracking() {
+            return !!this._wire && typeof this._wire.isDisplayCommand === 'function';
         }
 
         // ---- run mechanism (designer: single-trial + whole-sequence + STOP) --

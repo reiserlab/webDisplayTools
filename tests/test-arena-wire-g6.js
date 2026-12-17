@@ -248,7 +248,18 @@ checkThrows('frame position 70000 throws', () => Wire.encodeSetFramePosition(700
 checkThrows('non-integer mhz throws', () => Wire.encodeSetSpiClock(20.5));
 checkThrows('ao voltage 6000 mV throws', () => Wire.encodeSetAoVoltage(6000));
 checkThrows('ao voltage -1 mV throws', () => Wire.encodeSetAoVoltage(-1));
-checkThrows('digital out channel 3 throws', () => Wire.encodeSetDigitalOut(3, 1));
+checkBytes(
+    'encodeSetDigitalOut(3,1) — Digital IO 3',
+    Wire.encodeSetDigitalOut(3, 1),
+    '03 aa 03 01'
+);
+checkBytes(
+    'encodeSetDigitalOut(4,0) — Digital IO 4',
+    Wire.encodeSetDigitalOut(4, 0),
+    '03 aa 04 00'
+);
+checkThrows('digital out channel 5 throws', () => Wire.encodeSetDigitalOut(5, 1));
+checkThrows('digital out channel 0 throws', () => Wire.encodeSetDigitalOut(0, 1));
 
 console.log('\n=== firmware domain validation (modes 2/3/4, patternId>=1, SPI 1..30) ===');
 // Firmware only accepts modes 2/3/4 — fail fast instead of emitting a bad frame.
@@ -882,6 +893,67 @@ check('FIRMWARE_VERSION_PAYLOAD_BYTES', Wire.FIRMWARE_VERSION_PAYLOAD_BYTES, 46)
         [h5.wdogCntBeforeMax, h5.wdogCntAfterMin, h5.wdogCntAfterMax, h5.wdogCntNow].join(),
         '16,0,1,7'
     );
+    // ver 6: CPU load estimate (fw src/Health.h). 26 B at fixed offsets 114..139.
+    check('v5 reply has no load (older firmware shows nothing, not zeros)', h5.load, undefined);
+    const tail6 = [].concat(
+        u16b(137), // busy
+        u16b(612), // busy max since boot
+        u16b(41), // isr
+        u16b(9),
+        u16b(20),
+        u16b(95),
+        u16b(11),
+        u16b(2), // input, commands, display, background, output
+        u32(70123), // loops/s (> 16 bit)
+        u16b(1004), // window ms
+        u16b(3600), // windows
+        u16b(1) // dropped
+    );
+    const v6 = v5.concat(tail6);
+    v6[0] = 6;
+    check('v6 payload is 140 B', v6.length, Wire.HEALTH_PAYLOAD_BYTES_V6);
+    const h6 = Wire.decodeHealth(Uint8Array.from([v6.length + 2, 0x00, 0xca].concat(v6)));
+    check(
+        'v6 load fields',
+        JSON.stringify(h6.load),
+        JSON.stringify({
+            busyPermille: 137,
+            busyPermilleMax: 612,
+            isrPermille: 41,
+            sectionPermille: { input: 9, commands: 20, display: 95, background: 11, output: 2 },
+            loopsPerS: 70123,
+            windowMs: 1004,
+            windows: 3600,
+            windowsDropped: 1
+        })
+    );
+    check('v6 keeps the v5 fields where they were', h6.wdogCntNow, 7);
+    check(
+        'section names in wire order',
+        Wire.HEALTH_LOAD_SECTIONS.join(),
+        Object.keys(h6.load.sectionPermille).join()
+    );
+    const short6 = v6.slice(0, 139);
+    check(
+        'ver 6 but one byte short → no load',
+        Wire.decodeHealth(Uint8Array.from([short6.length + 2, 0x00, 0xca].concat(short6))).load,
+        undefined
+    );
+    const long5 = v6.slice();
+    long5[0] = 5;
+    check(
+        '140 B but ver 5 → no load (the version byte is the gate)',
+        Wire.decodeHealth(Uint8Array.from([long5.length + 2, 0x00, 0xca].concat(long5))).load,
+        undefined
+    );
+    const v7 = v6.concat([1, 2, 3, 4]);
+    v7[0] = 7;
+    check(
+        'a later, longer version still decodes the load',
+        Wire.decodeHealth(Uint8Array.from([v7.length + 2, 0x00, 0xca].concat(v7))).load
+            .busyPermille,
+        137
+    );
     const h66 = Wire.decodeHealth(Uint8Array.from([66 + 2, 0x00, 0xca].concat(base)));
     check('66 B payload has no v2 fields', h66.wdogFlags, undefined);
 }
@@ -992,7 +1064,7 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_stream'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag'
     );
 
     checkBytes('panel-inventory-scan presence', Wire.encodePanelInventoryScan(0), '02 d0 00');
@@ -1171,6 +1243,517 @@ console.log('\n=== Qwiic I2C bridge (0xB0 / 0xB1) — LAB-214 ===');
     check('OPCODES.GET_I2C_SCAN', Wire.OPCODES.GET_I2C_SCAN, 0xb0);
     check('OPCODES.I2C_TRANSFER', Wire.OPCODES.I2C_TRANSFER, 0xb1);
     check('I2C_READ_MAX', Wire.I2C_READ_MAX, 64);
+}
+
+console.log('\n=== Digital IO 3/4 pair: SET_DIO34 0xAE / GET_DIO34 0xAF (fw src/DioPair.h) ===');
+{
+    check('OPCODES.SET_DIO34', Wire.OPCODES.SET_DIO34, 0xae);
+    check('OPCODES.GET_DIO34', Wire.OPCODES.GET_DIO34, 0xaf);
+    checkBytes('encodeGetDio34', Wire.encodeGetDio34(), '01 af');
+    checkBytes('inputs, no logging', Wire.encodeSetDio34('inputs'), '03 ae 00 00');
+    checkBytes('inputs, port 3 both', Wire.encodeSetDio34('inputs', 'both', 'off'), '03 ae 00 03');
+    checkBytes(
+        'inputs, port 3 both + port 4 rising (edges bits 1:0 / 3:2)',
+        Wire.encodeSetDio34('inputs', 'both', 'rising'),
+        '03 ae 00 07'
+    );
+    checkBytes(
+        'inputs, port 4 falling only',
+        Wire.encodeSetDio34(0, 'off', 'falling'),
+        '03 ae 00 08'
+    );
+    checkBytes('numeric edge codes', Wire.encodeSetDio34(0, 1, 2), '03 ae 00 09');
+    checkBytes('outputs', Wire.encodeSetDio34('outputs'), '03 ae 01 00');
+    checkBytes('outputs (numeric, edges off)', Wire.encodeSetDio34(1, 'off', 0), '03 ae 01 00');
+    check('packDio34Edges(falling, both)', Wire.packDio34Edges('falling', 'both'), 0x0e);
+    checkThrows('outputs with edge logging is refused (firmware refuses it too)', () =>
+        Wire.encodeSetDio34('outputs', 'rising', 'off')
+    );
+    checkThrows('mode 2 throws', () => Wire.encodeSetDio34(2));
+    checkThrows('unknown mode name throws', () => Wire.encodeSetDio34('input'));
+    checkThrows('unknown edge name throws', () => Wire.encodeSetDio34('inputs', 'change'));
+    checkThrows('edge code 4 throws (bits 7:4 are reserved)', () => Wire.encodeSetDio34(0, 4, 0));
+    check('edge vocabulary', Wire.DIO34_EDGE_NAMES.join(','), 'off,rising,falling,both');
+
+    // GET_DIO34 reply: flags · mode · edges · level3 · level4 · overflow_episodes u16 LE
+    const reply = (payload) => Uint8Array.from([payload.length + 2, 0x00, 0xaf].concat(payload));
+    const a = Wire.decodeDio34(reply([0x03, 0, 0x07, 1, 0, 0x34, 0x12]));
+    check(
+        'decode: inputs, recording, port 3 both / port 4 rising',
+        [a.present, a.recording, a.mode, a.edge3, a.edge4, a.level3, a.level4].join(','),
+        'true,true,inputs,both,rising,1,0'
+    );
+    check('decode: overflow episodes u16 LE', a.overflowEpisodes, 0x1234);
+    check('decode: reserved trigger bits are 0', a.reservedEdgeBits, 0);
+    const b = Wire.decodeDio34(reply([0x01, 1, 0x00, 0, 1, 0, 0]));
+    check(
+        'decode: outputs, edges not recorded (telemetry events off)',
+        [b.present, b.recording, b.mode, b.edge3, b.edge4, b.level3, b.level4].join(','),
+        'true,false,outputs,off,off,0,1'
+    );
+    const c = Wire.decodeDio34(reply([0x00, 0, 0, 0, 0, 0, 0]));
+    check('decode: a board build without the ports → present false', c.present, false);
+    check('decode: short reply → null', Wire.decodeDio34(reply([1, 0, 0, 0, 0, 0])), null);
+    check(
+        'decode: error status → null',
+        Wire.decodeDio34(Uint8Array.from([9, 0x01, 0xaf, 1, 0, 0, 0, 0, 0, 0])),
+        null
+    );
+    check('DIO34_PAYLOAD_BYTES', Wire.DIO34_PAYLOAD_BYTES, 7);
+
+    // Capability: GET_FIRMWARE_VERSION flags bit 7 is the ONLY gate for 0xAE / 0xAF.
+    const pad = (s, n) => (s + ' '.repeat(n)).slice(0, n);
+    const bytes = (s) => Array.from(s).map((ch) => ch.charCodeAt(0));
+    const fv = (flags) => {
+        const p = [1, 3, 10, flags].concat(
+            bytes(pad('b5a5fb8', 8)),
+            bytes('2026-12-11'),
+            bytes(pad('feat/dio34-edge-events', 24))
+        );
+        return Wire.decodeFirmwareVersion(Uint8Array.from([p.length + 2, 0x00, 0xcb].concat(p)));
+    };
+    check('0xCB flags bit 7 set → dio34', fv(0xfc).dio34, true);
+    check('0xCB flags 0x7c (every older bit) → no dio34', fv(0x7c).dio34, false);
+    check('bit 7 does not disturb the other flags', fv(0x80).telemetry, false);
+}
+
+// ---- Active panel rows (GET_ACTIVE_ROWS / SET_ACTIVE_ROWS, fw src/ArenaRows.h) ----
+console.log('\n=== Active panel rows ===');
+{
+    const G = Wire.OPCODES.GET_ACTIVE_ROWS;
+    const S = Wire.OPCODES.SET_ACTIVE_ROWS;
+    const hx = (n) => n.toString(16).padStart(2, '0');
+    check('opcodes are 0xD2 / 0xD3 (0xD0 / 0xD1 are panel inventory)', [G, S].join(','), '210,211');
+    check(
+        'no opcode number is used twice',
+        new Set(Object.values(Wire.OPCODES)).size,
+        Object.values(Wire.OPCODES).length
+    );
+    checkBytes('encodeGetActiveRows', Wire.encodeGetActiveRows(), '01 ' + hx(G));
+    checkBytes('encodeSetActiveRows(3)', Wire.encodeSetActiveRows(3), '02 ' + hx(S) + ' 03');
+    checkBytes(
+        'encodeSetActiveRows(0) erases',
+        Wire.encodeSetActiveRows(0, 4),
+        '02 ' + hx(S) + ' 00'
+    );
+    checkBytes(
+        'rows = build rows is allowed',
+        Wire.encodeSetActiveRows(4, 4),
+        '02 ' + hx(S) + ' 04'
+    );
+    const throws = (fn) => {
+        try {
+            fn();
+            return false;
+        } catch (_) {
+            return true;
+        }
+    };
+    check(
+        'rows above the build rows refused',
+        throws(() => Wire.encodeSetActiveRows(5, 4)),
+        true
+    );
+    check(
+        'negative rows refused',
+        throws(() => Wire.encodeSetActiveRows(-1)),
+        true
+    );
+    check(
+        'non-integer rows refused',
+        throws(() => Wire.encodeSetActiveRows(2.5)),
+        true
+    );
+    check(
+        'missing rows refused',
+        throws(() => Wire.encodeSetActiveRows()),
+        true
+    );
+    const reply = (cmd, status, p) => Uint8Array.from([p.length + 2, status, cmd].concat(p));
+    const st = Wire.decodeActiveRows(reply(G, 0, [3, 4, 10, 1]));
+    check(
+        'decode [3,4,10,1]',
+        [st.rows, st.buildRows, st.cols, st.source, st.sourceName, st.stored].join(','),
+        '3,4,10,1,stored,true'
+    );
+    check(
+        'source 0 = default',
+        Wire.decodeActiveRows(reply(S, 0, [4, 4, 10, 0])).sourceName,
+        'default'
+    );
+    check(
+        'source 2 = damaged',
+        Wire.decodeActiveRows(reply(G, 0, [4, 4, 10, 2])).sourceName,
+        'damaged'
+    );
+    check(
+        'source 2 is not "stored"',
+        Wire.decodeActiveRows(reply(G, 0, [4, 4, 10, 2])).stored,
+        false
+    );
+    check('error status → null', Wire.decodeActiveRows(reply(S, 10, [3, 4, 10, 1])), null);
+    check('short payload → null', Wire.decodeActiveRows(reply(G, 0, [3, 4, 10])), null);
+    check(
+        'active rows above build rows → null',
+        Wire.decodeActiveRows(reply(G, 0, [5, 4, 10, 1])),
+        null
+    );
+    check('zero active rows → null', Wire.decodeActiveRows(reply(G, 0, [0, 4, 10, 0])), null);
+    // The gate: GET_FIRMWARE_VERSION ver >= 2.
+    const pad = (t, n) => (t + ' '.repeat(n)).slice(0, n);
+    const bytes = (t) => Array.from(t).map((ch) => ch.charCodeAt(0));
+    const fv = (ver, rows) => {
+        const p = [ver, rows, 10, 0xfc].concat(
+            bytes(pad('76112b6', 8)),
+            bytes('2026-12-11'),
+            bytes(pad('feat/runtime-rows', 24))
+        );
+        return Wire.decodeFirmwareVersion(Uint8Array.from([p.length + 2, 0x00, 0xcb].concat(p)));
+    };
+    check('0xCB ver 1 → no row setting', fv(1, 4).rowsSetting, false);
+    check('0xCB ver 2 → row setting', fv(2, 3).rowsSetting, true);
+    check('0xCB ver 2 rows = the active rows', fv(2, 3).arena, '3x10');
+    check('a later ver keeps the gate open', fv(3, 4).rowsSetting, true);
+    check(
+        'both encoders exported',
+        typeof Wire.encodeGetActiveRows + typeof Wire.decodeActiveRows,
+        'functionfunction'
+    );
+}
+
+console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
+{
+    const hx = (n) => n.toString(16).padStart(2, '0');
+    const reply = (op, status, payload) =>
+        Uint8Array.from([payload.length + 2, status, op].concat(payload));
+    const u16 = (v) => [v & 0xff, (v >> 8) & 0xff];
+    const u32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+    const J = (v) => JSON.stringify(v);
+    check(
+        'no opcode number is used twice (with the analog-in block)',
+        new Set(Object.values(Wire.OPCODES)).size,
+        Object.values(Wire.OPCODES).length
+    );
+    check(
+        'calibration opcodes 0xA5 / 0xA6 / 0xA7',
+        [Wire.OPCODES.GET_ANALOG_IN_RAW, Wire.OPCODES.SET_ANALOG_CAL, Wire.OPCODES.GET_ANALOG_CAL]
+            .map(hx)
+            .join(','),
+        'a5,a6,a7'
+    );
+    // --- calibration ---
+    checkBytes('get-analog-in-raw', Wire.encodeGetAnalogInRaw(), '01 a5');
+    checkBytes('get-analog-cal', Wire.encodeGetAnalogCal(), '01 a7');
+    checkBytes(
+        'sample A at -5000 mV',
+        Wire.encodeAnalogCalSample(1, 'A', -5000),
+        '05 a6 01 00 78 ec'
+    );
+    checkBytes(
+        'sample B at +5000 mV',
+        Wire.encodeAnalogCalSample(2, 'b', 5000),
+        '05 a6 02 01 88 13'
+    );
+    checkBytes('deadband 25 mV', Wire.encodeAnalogCalDeadband(1, 25), '05 a6 01 02 19 00');
+    checkBytes(
+        'commit with unix time',
+        Wire.encodeAnalogCalCommit(2, 0x675a1234),
+        '07 a6 02 03 34 12 5a 67'
+    );
+    checkBytes('discard', Wire.encodeAnalogCalDiscard(1), '03 a6 01 04');
+    checkBytes('clear', Wire.encodeAnalogCalClear(2), '03 a6 02 ff');
+    checkThrows('channel 0 refused', () => Wire.encodeAnalogCalDiscard(0));
+    checkThrows('channel 3 refused', () => Wire.encodeAnalogCalClear(3));
+    checkThrows('point C refused', () => Wire.encodeAnalogCalSample(1, 'C', 0));
+    checkThrows('mV outside int16 refused', () => Wire.encodeAnalogCalSample(1, 'A', 40000));
+    checkThrows('negative unix time refused', () => Wire.encodeAnalogCalCommit(1, -1));
+    check(
+        'decodeAnalogInRaw',
+        J(Wire.decodeAnalogInRaw(reply(0xa5, 0, [].concat(u16(2048), u16(4095))))),
+        J({ raw1: 2048, raw2: 4095 })
+    );
+    check('decodeAnalogInRaw short → null', Wire.decodeAnalogInRaw(reply(0xa5, 0, [1, 2])), null);
+    check(
+        'decodeAnalogCalSample (counts x16)',
+        J(
+            Wire.decodeAnalogCalSample(
+                reply(
+                    0xa6,
+                    0,
+                    [1, 1].concat(u16(2048 * 16 + 8), u16(12), u16(2046), u16(2051), u16(200))
+                )
+            )
+        ),
+        J({ channel: 1, point: 'B', mean: 2048.5, sd: 0.75, min: 2046, max: 2051, n: 200 })
+    );
+    check(
+        'a record is not a sample reply',
+        Wire.decodeAnalogCalSample(reply(0xa6, 0, new Array(34).fill(0))),
+        null
+    );
+    const chan = (valid, ra, ma, rb, mb, db, t) =>
+        [valid].concat(u16(ra), u16(ma & 0xffff), u16(rb), u16(mb & 0xffff), u16(db), u32(t));
+    const recBytes = (ver, flags) =>
+        [ver, 12, 1, flags].concat(
+            chan(1, 400 * 16, -5000, 3700 * 16 + 4, 5000, 25, 1765000000),
+            chan(0, 0, 0, 0, 0, 0, 0)
+        );
+    const cal = Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(2, 0x01 | 0x08 | 0x20)));
+    check('record is 34 B', recBytes(2, 0).length, Wire.ANALOG_CAL_PAYLOAD_BYTES);
+    check(
+        'decodeAnalogCal header',
+        J([cal.version, cal.adcBits, cal.source, cal.sdCopyWritten, cal.oneGoodCopy]),
+        J([2, 12, 1, true, true])
+    );
+    check(
+        'decodeAnalogCal channel 1',
+        J(cal.channels[0]),
+        J({
+            valid: true,
+            rawA: 400,
+            mvA: -5000,
+            rawB: 3700.25,
+            mvB: 5000,
+            deadbandMv: 25,
+            unixTime: 1765000000,
+            heldA: false,
+            heldB: false
+        })
+    );
+    check(
+        'channel 2: not valid, point A held (flags bit 3)',
+        J([cal.channels[1].valid, cal.channels[1].heldA, cal.channels[1].heldB]),
+        J([false, true, false])
+    );
+    check(
+        'ch1 held bits are flags bits 1-2',
+        J(
+            ((c) => [c.heldA, c.heldB])(
+                Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(2, 0x04))).channels[0]
+            )
+        ),
+        J([false, true])
+    );
+    check('version 1 record → null', Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(1, 0))), null);
+    check(
+        'wrong length → null',
+        Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(2, 0).slice(0, 33))),
+        null
+    );
+    check('error status → null', Wire.decodeAnalogCal(reply(0xa7, 1, recBytes(2, 0))), null);
+    // --- 0xA4 over-range flags ---
+    const a4 = Wire.decodeAnalogIn(reply(0xa4, 0, [0, 0, 0, 0, 0x08 | 0x01]));
+    check('0xA4 over-range bits', J([a4.over1, a4.over2, a4.cal1]), J([true, false, true]));
+    const a4b = Wire.decodeAnalogIn(reply(0xa4, 0, [0, 0, 0, 0, 0x10]));
+    check('0xA4 Analog In 2 over range', J([a4b.over1, a4b.over2]), J([false, true]));
+    check(
+        '0xA4 without a flags byte: not over range',
+        Wire.decodeAnalogIn(reply(0xa4, 0, [0, 0, 0, 0])).over1,
+        false
+    );
+    // --- sampler ---
+    // Literal numbers ON PURPOSE (decided 2026-12-13; firmware draft pull 79 was built with
+    // 0xB2/0xB3, inside the Qwiic reservation, and has to follow).
+    const S = 0x90;
+    const G = 0x91;
+    check(
+        'sampler opcodes 0x90 (set) / 0x91 (get), outside the Qwiic block',
+        [Wire.OPCODES.SET_ANALOG_IN_CONFIG, Wire.OPCODES.GET_ANALOG_IN_CONFIG].join(','),
+        '144,145'
+    );
+    checkBytes('sampler off', Wire.encodeSetAnalogInConfig(0), '04 ' + hx(S) + ' 00 00 00');
+    checkBytes(
+        'both channels, 500 Hz log',
+        Wire.encodeSetAnalogInConfig(3, 500),
+        '04 ' + hx(S) + ' 03 f4 01'
+    );
+    checkBytes(
+        'object form, Analog In 2 only at 10 Hz',
+        Wire.encodeSetAnalogInConfig({ ain2: true }, 10),
+        '04 ' + hx(S) + ' 02 0a 00'
+    );
+    checkBytes('get-analog-in-config', Wire.encodeGetAnalogInConfig(), '01 ' + hx(G));
+    checkThrows('mask 4 refused', () => Wire.encodeSetAnalogInConfig(4, 0));
+    checkThrows('log rate 20 Hz refused', () => Wire.encodeSetAnalogInConfig(1, 20));
+    check('log rates', Wire.AIN_LOG_RATES_HZ.join(','), '0,10,50,100,250,500');
+    const cfgBytes = [1, 3].concat(
+        u16(1000),
+        u16(250),
+        [0x03],
+        u32(123456),
+        u32(2),
+        u32(70000),
+        u16(41)
+    );
+    check('sampler reply is 21 B', cfgBytes.length, Wire.AIN_CONFIG_PAYLOAD_BYTES);
+    check(
+        'decodeAnalogInConfig',
+        J(Wire.decodeAnalogInConfig(reply(G, 0, cfgBytes))),
+        J({
+            version: 1,
+            activeMask: 3,
+            ain1: true,
+            ain2: true,
+            sampleHz: 1000,
+            logHz: 250,
+            flags: 3,
+            sampling: true,
+            recording: true,
+            samples: 123456,
+            missed: 2,
+            logLost: 70000,
+            isrMaxUs: 41
+        })
+    );
+    check(
+        'short sampler reply → null',
+        Wire.decodeAnalogInConfig(reply(G, 0, cfgBytes.slice(0, 20))),
+        null
+    );
+    check(
+        'unknown sampler reply version → null',
+        [0, 2, 255]
+            .map((v) => Wire.decodeAnalogInConfig(reply(G, 0, [v].concat(cfgBytes.slice(1)))))
+            .join(','),
+        ',,'
+    );
+    check('refused sampler set → null', Wire.decodeAnalogInConfig(reply(S, 1, cfgBytes)), null);
+    // --- trial params: Mode 4 loop input ---
+    const tp = { mode: 4, patternId: 1, frameRate: 0, initPos: 1, gain: -25, duration: 0 };
+    const base = Wire.encodeTrialParams(tp);
+    const withDuty = Wire.encodeTrialParams(Object.assign({ duty: 50 }, tp));
+    const withLoop = Wire.encodeTrialParams(Object.assign({ loopInput: 1 }, tp));
+    const both = Wire.encodeTrialParams(Object.assign({ duty: 50, loopInput: 0 }, tp));
+    check('no loop input: frame unchanged', base.length, 13);
+    check('duty only: 0x0D frame', J([withDuty[0], withDuty.length]), J([0x0d, 14]));
+    check(
+        'loop input forces a duty byte of 0',
+        J([withLoop[0], withLoop.length, withLoop[13], withLoop[14]]),
+        J([0x0e, 15, 0, 1])
+    );
+    check('duty + loop input 0', J([both[0], both[13], both[14]]), J([0x0e, 50, 0]));
+    check('the first 13 bytes do not change', hex(withLoop.slice(1, 13)), hex(base.slice(1, 13)));
+    checkThrows('loop input 2 refused', () =>
+        Wire.encodeTrialParams(Object.assign({ loopInput: 2 }, tp))
+    );
+    const expected = [
+        'encodeGetAnalogInRaw',
+        'encodeGetAnalogCal',
+        'encodeAnalogCalSample',
+        'encodeAnalogCalDeadband',
+        'encodeAnalogCalCommit',
+        'encodeAnalogCalDiscard',
+        'encodeAnalogCalClear',
+        'encodeSetAnalogInConfig',
+        'encodeGetAnalogInConfig',
+        'decodeAnalogInRaw',
+        'decodeAnalogCalSample',
+        'decodeAnalogCal',
+        'decodeAnalogInConfig'
+    ];
+    check(
+        'everything is exported',
+        expected.filter((n) => typeof Wire[n] !== 'function').join(','),
+        ''
+    );
+}
+
+console.log('\n=== isDisplayCommand ===');
+{
+    const yes = [
+        Wire.encodeAllOn(),
+        Wire.encodeAllOff(),
+        Wire.encodeStop(),
+        Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 10 }),
+        Wire.encodeSetFramePosition(3),
+        Wire.encodeStreamFrame(new Uint8Array(Wire.streamFrameBytes(20, 2))),
+        Uint8Array.from([0x03, 0x3a, 0, 0]), // display-psram-index
+        Uint8Array.from([0x07, 0x3b, 0, 0, 1, 0, 10, 0]) // psram-play
+    ];
+    check(
+        'display-changing requests',
+        yes.map((b) => Wire.isDisplayCommand(b)).join(),
+        yes.map(() => true).join()
+    );
+    const no = [
+        Wire.encodeGetPanelDiag(1),
+        Wire.encodeGetFirmwareVersion(),
+        Wire.encodeSetAoVoltage(1000),
+        Uint8Array.from([0x32, 0xa9].concat(new Array(49).fill(0))), // an ordinary 0x32-long request
+        // Bulk requests start with the opcode; their byte 1 is an index or a length.
+        Wire.encodeSetPatternFilename(0x30, 'test.pat'),
+        Wire.encodeSetPatternFilename(0x08, 'test.pat'),
+        Wire.encodeSetPatternFile(0xff, new Uint8Array(400)),
+        Wire.encodeSetFirmwareFile(new Uint8Array(0x70)),
+        new Uint8Array(0)
+    ];
+    check(
+        'reads, analog out and a 0x32-byte ordinary request are not',
+        no.map((b) => Wire.isDisplayCommand(b)).join(),
+        no.map(() => false).join()
+    );
+}
+
+console.log('\n=== panel diagnostics query (GET_PANEL_DIAG 0xD6) ===');
+{
+    const OP = 0xd6;
+    check('opcode', Wire.OPCODES.GET_PANEL_DIAG, OP);
+    checkBytes('encode panel 1', Wire.encodeGetPanelDiag(1), '02 d6 01');
+    checkBytes('encode panel 40', Wire.encodeGetPanelDiag(40), '02 d6 28');
+    for (const bad of [0, 256, 1.5, '3', null]) {
+        let threw = false;
+        try {
+            Wire.encodeGetPanelDiag(bad);
+        } catch (_) {
+            threw = true;
+        }
+        check('encode refuses panel ' + JSON.stringify(bad), threw, true);
+    }
+    const reply = (status, p) => Uint8Array.from([p.length + 2, status, OP].concat(p));
+    // [panel status, format 1, avg 31.2, last 31.5, samples 8, msgs 100000,
+    //  drops 2, errors 1, skipped 3, sample 42 us, scan faults 5]
+    const rec = [
+        0x00, 0x01, 0x38, 0x01, 0x3b, 0x01, 0x08, 0x00, 0xa0, 0x86, 0x01, 0x00, 0x02, 0x00, 0x01,
+        0x00, 0x03, 0x00, 0x2a, 0x05, 0x00
+    ];
+    check('payload size constant', Wire.PANEL_DIAG_PAYLOAD_BYTES, 21);
+    const d = Wire.decodePanelDiag(reply(0, rec));
+    check(
+        'decoded record',
+        JSON.stringify(d),
+        JSON.stringify({
+            panelStatus: 0,
+            format: 1,
+            tempAvgC: 31.2,
+            tempLastC: 31.5,
+            samples: 8,
+            msgCount: 100000,
+            queueDrops: 2,
+            errorsShown: 1,
+            framesSkipped: 3,
+            sampleUsMax: 42,
+            scanFaults: 5
+        })
+    );
+    const cold = rec.slice();
+    cold[2] = 0x9c; // -10.0 °C = 0xFF9C
+    cold[3] = 0xff;
+    check('negative temperature', Wire.decodePanelDiag(reply(0, cold)).tempAvgC, -10);
+    const none = rec.slice();
+    none[2] = 0x00; // -32768 = no sample yet
+    none[3] = 0x80;
+    check('no sample yet → null', Wire.decodePanelDiag(reply(0, none)).tempAvgC, null);
+    check('short payload → null', Wire.decodePanelDiag(reply(0, rec.slice(0, 20))), null);
+    const fmt2 = rec.slice();
+    fmt2[1] = 2;
+    check('unknown record format → null', Wire.decodePanelDiag(reply(0, fmt2)), null);
+    check('error status → null', Wire.decodePanelDiag(reply(10, rec)), null);
+    const info = Wire.decodeControllerInfo(
+        Uint8Array.from([
+            0x0f, 0x00, 0xc2, 0x02, 0xe3, 1, 2, 3, 4, 5, 6, 0x04, 0x40, 0x00, 0x00, 0x00
+        ])
+    );
+    check('0xC2 feature bit 6 → panel_diag', info.features.join(','), 'panel_diag');
 }
 
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);

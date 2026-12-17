@@ -248,6 +248,62 @@ check("…for 10 s, then back to OK", tr2.health(8100 + 10_500)["level"] == SC.O
 tr2.feed({"type": "rows", "rows": [["cc", 20000, 2_000_000, 11, 8, 3, "0204005000000000"]]}, 20000)
 check("a refused trialParams → ERROR", tr2.health(20001)["level"] == SC.ERROR)
 
+# Digital IO 3/4 edges (cs kind 15): the row's t_us is the time of the edge on the controller clock
+check("decode_dio_edge: port 3 rising, count 7", SC.decode_dio_edge(0x83, 7) == {"port": 3, "level": 1, "count": 7})
+check("decode_dio_edge: port 4 falling", SC.decode_dio_edge(0x04, 65535) == {"port": 4, "level": 0, "count": 65535})
+check("decode_dio_edge: overflow marker", SC.decode_dio_edge(0x40, 2) == {"overflow": True, "episodes": 2})
+check("decode_dio_edge: non-integer fields → None", SC.decode_dio_edge(None, 1) is None)
+n_warn = len(tr2.warnings)
+tr2.feed({"type": "rows", "rows": [
+    ["cf", 30000, 3_000_000, 20, 0, 4, 900, 700],
+    ["cs", 30000, 2_999_950, 21, 15, 0x83, 1],   # the edge happened 50 µs BEFORE the record ahead of it
+    ["cs", 30000, 3_000_400, 22, 15, 0x03, 2],
+    ["cs", 30000, 3_000_500, 23, 15, 0x84, 1],
+    ["cs", 30000, 3_010_000, 24, 15, 0x40, 1],
+]}, 30000)
+check("dio edges: three edges kept with port, level and count", [e[1:] for e in tr2.dio_edges] == [(3, 1, 1), (3, 0, 2), (4, 1, 1)], str(list(tr2.dio_edges)))
+check("dio edges: the pulse width comes from the edge times (450 us)", tr2.dio_edges[1][0] - tr2.dio_edges[0][0] == 450)
+check("dio edges: per-port counts and the overflow marker", tr2.dio_edge_counts == {3: 2, 4: 1} and tr2.dio_overflows == 1
+      and len(tr2.warnings) == n_warn + 1, str(tr2.dio_edge_counts))
+check("dio edges: an edge stamped earlier than the record before it keeps its own time", tr2.dio_edges[0][0] % SC.U32 == 2_999_950)
+# A late edge across the 32-bit clock wrap must not add a second wrap (71.6 minutes).
+tr3 = SC.StimulusTracker(SC.PatternLibrary([REPO / "protocols"]), SC.ProtocolIndex([tmp]))
+tr3.feed({"type": "rows", "rows": [
+    ["cf", 40000, SC.U32 - 100, 1, 0, 4, 900, 700],
+    ["cf", 40000, 20, 2, 1, 4, 900, 700],
+    ["cs", 40000, SC.U32 - 10, 3, 15, 0x83, 1],   # happened before the wrap, recorded after it
+    ["cs", 40000, 30, 4, 15, 0x03, 2],
+    ["cf", 40000, 40, 5, 2, 4, 900, 700],
+]}, 40000)
+check("dio edges across the clock wrap: absolute edge times", [e[0] for e in tr3.dio_edges] == [SC.U32 - 10, SC.U32 + 30], str([e[0] for e in tr3.dio_edges]))
+check("dio edges across the clock wrap: the frame clock wrapped once, not twice", tr3._unwrap(60) == SC.U32 + 60, str(tr3._unwrap(60)))
+tr4 = SC.StimulusTracker(SC.PatternLibrary([REPO / "protocols"]), SC.ProtocolIndex([tmp]))
+tr4.feed({"type": "rows", "rows": [
+    ["cf", 50000, 9_000_000, 1, 0, 4, 900, 700],
+    ["cs", 50000, 6_500_000, 2, 15, 0x83, 1],     # 2.5 s late: not a controller reboot
+    ["cf", 50000, 9_010_000, 3, 1, 4, 900, 700],
+]}, 50000)
+check("dio edges: a late edge is not taken for a reboot", len(tr4.cf_times) == 2 and tr4.dio_edges[0][0] == 6_500_000, str(len(tr4.cf_times)))
+# Controller load rows (`cl`) are not on the controller clock: column 2 is a share, not t_us.
+tr5 = SC.StimulusTracker(SC.PatternLibrary([REPO / "protocols"]), SC.ProtocolIndex([tmp]))
+check("load: nothing reported before a row", tr5.health(1)["values"]["controller_busy_pct"] is None)
+tr5.feed({"type": "rows", "rows": [
+    ["cf", 60000, 9_000_000, 1, 0, 4, 900, 700],
+    ["cl", 60000, 137, 41, 9, 20, 95, 11, 2, 70123, 1004, 3600, 1],
+    ["cl", 61000, 612, 40, 9, 20, 570, 11, 2, 31000, 1010, 3601, 1],
+    ["zz", 61000, 5, 6, 7, 8, 9],
+    ["cf", 61000, 9_010_000, 2, 1, 4, 900, 700],
+]}, 61000)
+v5 = tr5.health(61001)["values"]
+check("load: last row in the health values (percent)", (v5["controller_busy_pct"], v5["controller_display_pct"], v5["controller_loops_per_s"]) == (61.2, 57.0, 31000), str(v5))
+check("load: highest busy seen", v5["controller_busy_pct_max"] == 61.2)
+check("load and unknown rows stay off the controller clock", len(tr5.cf_times) == 2 and tr5._unwrap(9_020_000) == 9_020_000, str(len(tr5.cf_times)))
+v5old = tr5.health(61000 + 3_600_000)["values"]
+check("load: a value older than 5 s is not reported as current", v5old["controller_busy_pct"] is None and v5old["controller_load_age_s"] == 3600.0 and v5old["controller_busy_pct_max"] == 61.2, str(v5old))
+check("decode_load_row: short row → None", SC.decode_load_row(["cl", 1, 2, 3]) is None)
+v = tr2.health(30001)["values"]
+check("dio edges: counts in the health values", (v["dio3_edges"], v["dio4_edges"], v["dio_edge_overflows"]) == (2, 1, 1))
+
 # ── 4. stimulus_core on the REAL trial ───────────────────────────────────────
 if not FIXTURE.exists():
     check("fixture present", False, str(FIXTURE))

@@ -135,7 +135,12 @@
                 }
                 lastSeq = r.seq;
                 fedRecords++;
-                if (current && typeof r.tUs === 'number') current.lastTUs = r.tUs;
+                // dio_edge (kind 15) carries the time of the EDGE and ain_sample (kind 18) the
+                // START of its log interval: both can be earlier than the record before them.
+                // Never let one move the trial's clock backwards.
+                const isBackdated =
+                    r.kind === 'state' && (r.stateKind === 15 || r.stateKind === 18);
+                if (current && typeof r.tUs === 'number' && !isBackdated) current.lastTUs = r.tUs;
 
                 if (r.kind === 'state') {
                     switch (r.stateKind) {

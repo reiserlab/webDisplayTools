@@ -1285,6 +1285,12 @@ function diffRigVsProtocol(derivedPlugins, experimentPlugins) {
 // applies them at connect.
 var RIG_IO_ROLES = {
     dio: ['off', 'in_trigger', 'out_programmable', 'out_debug_framescan'],
+    // "Digital IO 3 (5V)" / "Digital IO 4 (5V)" (arena_10-14, arena_10-10 v2). The two
+    // ports share one direction line, so they are a PAIR: both `in` or both
+    // `out_programmable`. No frame scan and no panel trigger here.
+    dio34: ['off', 'in', 'out_programmable'],
+    // Per-port input edge logging on ports 3/4 (wire: SET_DIO34 0xAE edges byte).
+    dio34Edges: ['off', 'rising', 'falling', 'both'],
     ai: ['off', 'in'],
     ao: ['off', 'programmable', 'frame_number'],
     fwGated: {
@@ -1316,12 +1322,97 @@ function _rigIoRole(raw, allowed, label, warnings) {
  * board before anything shipped.)
  *
  * @param {object} rigData - parsed rig YAML (e.g. from parseRigYAMLText)
- * @returns {{ dio: Array, ai: object, ao: object, warnings: string[] }}
+ * @returns {{ dio: Array, dio34: object, ai: object, ao: object, warnings: string[] }}
  *   dio = exactly two entries (ports 1 and 2 == silkscreen == 0xAA channel):
- *   { port, role, default(0|1) }. ai = { role }. ao = { role, default } with
+ *   { port, role, default(0|1) }.
+ *   dio34 = the "Digital IO 3/4 (5V)" pair, declared with two more `dio:` entries:
+ *     - port: 3
+ *       role: in            # off | in | out_programmable — the PAIR shares one direction
+ *       edges: rising       # off | rising | falling | both — input edge logging (default off)
+ *     - port: 4
+ *       role: in
+ *       edges: both
+ *   → { declared, mode, ports: [{port, role, edges, default}, ×2] }. `declared` (any
+ *   port 3/4 entry, even `role: off`) is how a rig says the BNCs EXIST: the
+ *   arena_10-10 firmware cannot tell a v1 board (no connectors) from a v2. `mode` is
+ *   'inputs' | 'outputs' | null (null = both off = don't touch, or a conflicting
+ *   declaration). One `in` / one `off` → inputs; one `out_programmable` / one `off` →
+ *   outputs: BOTH ports must be out_programmable (one alone is refused). `default` is outputs-only. A `trigger:` key is
+ *   reserved for a later input action that runs beside logging; it is ignored today.
+ *   ai = { role }. ao = { role, default } with
  *   `default` in VOLTS (nullable; wire 0xA0 takes mV) — some hardware expects
  *   a 5 V idle, so an authored default is applied at connect.
  */
+// One `dio:` entry for port 3 or 4 → result.dio34.ports[port - 3].
+function _parseDio34Entry(entry, port, result) {
+    var pair = result.dio34;
+    var slot = pair.ports[port - 3];
+    var label = 'dio port ' + port;
+    pair.declared = true;
+    slot.role = _rigIoRole(entry.role, RIG_IO_ROLES.dio34, label, result.warnings);
+    // A role that is not in the list must not quietly become "off": with the other
+    // port set to out_programmable that would turn BOTH connectors into outputs.
+    if (
+        entry.role != null &&
+        RIG_IO_ROLES.dio34.indexOf(String(entry.role).trim().toLowerCase()) === -1
+    )
+        pair.invalid = true;
+    if (entry.edges != null) {
+        var edges = entry.edges === false ? 'off' : String(entry.edges).trim().toLowerCase();
+        if (RIG_IO_ROLES.dio34Edges.indexOf(edges) === -1) {
+            result.warnings.push(
+                'unknown ' + label + ' edges "' + entry.edges + '" — treated as off'
+            );
+        } else if (edges !== 'off' && slot.role !== 'in') {
+            result.warnings.push(
+                label + ' edges "' + edges + '" ignored: edge logging needs role in'
+            );
+        } else {
+            slot.edges = edges;
+        }
+    }
+    if (entry.default != null)
+        slot.default = entry.default === true || Number(entry.default) === 1 ? 1 : 0;
+    if (entry.trigger != null)
+        result.warnings.push(
+            label + ' trigger is reserved for a later input action and is ignored'
+        );
+}
+
+// The pair shares one direction line: resolve the two declared roles into ONE mode.
+function _resolveDio34Pair(result) {
+    var pair = result.dio34;
+    var a = pair.ports[0];
+    var b = pair.ports[1];
+    var anyIn = a.role === 'in' || b.role === 'in';
+    var anyOut = a.role === 'out_programmable' || b.role === 'out_programmable';
+    var refuse = function (why) {
+        result.warnings.push(why + ' — not applied');
+        a.edges = 'off';
+        b.edges = 'off';
+        pair.mode = null;
+    };
+    if (pair.invalid) {
+        refuse('dio ports 3 and 4: a role is not valid, so the pair is left alone');
+    } else if (anyIn && anyOut) {
+        refuse(
+            'dio ports 3 and 4 share one direction line: they must both be in or both be out_programmable'
+        );
+    } else if (anyOut && !(a.role === 'out_programmable' && b.role === 'out_programmable')) {
+        // Output mode drives BOTH connectors. Never do that to a port the rig file
+        // did not name as an output: something may be wired to it.
+        refuse(
+            'dio ports 3 and 4 become outputs together: list BOTH as out_programmable to drive them'
+        );
+    } else if (anyIn) {
+        pair.mode = 'inputs';
+    } else if (anyOut) {
+        pair.mode = 'outputs';
+    } else {
+        pair.mode = null;
+    }
+}
+
 // Panel display mode in a rig YAML: 0–3 or oneshot/persist(ent)/triggered/gated.
 var RIG_PANEL_MODES = { oneshot: 0, persist: 1, persistent: 1, triggered: 2, gated: 3 };
 function _rigPanelMode(raw, warnings) {
@@ -1384,6 +1475,14 @@ function parseRigIo(rigData) {
             { port: 1, role: 'off', default: 0 },
             { port: 2, role: 'off', default: 0 }
         ],
+        dio34: {
+            declared: false,
+            mode: null,
+            ports: [
+                { port: 3, role: 'off', edges: 'off', default: 0 },
+                { port: 4, role: 'off', edges: 'off', default: 0 }
+            ]
+        },
         ai: { role: 'off' },
         ao: { role: 'off', default: null },
         // Sticky-setting policy (docs/development/controller-settings-strategy.md):
@@ -1408,11 +1507,15 @@ function parseRigIo(rigData) {
         var entry = dioList[i] && typeof dioList[i] === 'object' ? dioList[i] : null;
         if (!entry) continue;
         var port = Number(entry.port);
+        if (port === 3 || port === 4) {
+            _parseDio34Entry(entry, port, result);
+            continue;
+        }
         if (port !== 1 && port !== 2) {
             result.warnings.push(
                 'ignored dio entry with port "' +
                     entry.port +
-                    '" (ports are 1 and 2, matching the board\'s "Digital IO 1/2 (5V)" BNC labels)'
+                    '" (ports are 1 to 4, matching the board\'s "Digital IO n (5V)" BNC labels)'
             );
             continue;
         }
@@ -1430,6 +1533,8 @@ function parseRigIo(rigData) {
         if (entry.default != null)
             slot.default = entry.default === true || Number(entry.default) === 1 ? 1 : 0;
     }
+
+    _resolveDio34Pair(result);
 
     if (io.ai != null) {
         var ai = typeof io.ai === 'object' && !Array.isArray(io.ai) ? io.ai : { role: io.ai };

@@ -531,6 +531,244 @@ function block(h, records) {
         check('stop() with a this-sensitive clearInterval does not throw', threw, null);
         check('poller stopped', p.state, 'stopped');
     }
+    console.log('\n=== STATE kinds 16-19: panel reply, analog-in sample, loop config ===');
+    {
+        check(
+            'STATE_KINDS 16..19',
+            [16, 17, 18, 19].map((k) => T.STATE_KINDS[k]),
+            ['panel_reply', 'panel_reply_raw', 'ain_sample', 'loop_config']
+        );
+        check('stream schema lists ain_sample', T.STREAM_SCHEMA.cs.kinds[18], 'ain_sample');
+        const b = T.parseBlock(
+            block({ tNowUs: 9_050_000, firstSeq: 200 }, [
+                stateRec(200, 9_000_000, 19, 1, 0xffe7), // loop input 1, gain -25
+                frameRec(201, 9_010_000, 3, 7, 900, 700),
+                // The log interval STARTED 2 ms before the frame record ahead of it.
+                stateRec(202, 9_008_000, 18, 0x81, 0xec78), // Analog In 1, calibrated, -5000 mV
+                stateRec(203, 9_008_000, 18, 0x42, 10000), // Analog In 2, clipped, not calibrated
+                stateRec(204, 9_020_000, 16, 37, 0x2005), // class 2, 5 bad replies
+                stateRec(205, 9_020_001, 17, 0xa5, 0x1234)
+            ]),
+            Wire
+        );
+        check('nothing malformed', b.malformed, 0);
+        const r = b.records;
+        check('loop_config', [r[0].stateName, r[0].loopInput, r[0].gain], ['loop_config', 1, -25]);
+        check(
+            'ain_sample channel 1',
+            [r[2].stateName, r[2].channel, r[2].calibrated, r[2].clipped, r[2].mv],
+            ['ain_sample', 1, true, false, -5000]
+        );
+        check(
+            'ain_sample channel 2 clipped',
+            [r[3].channel, r[3].calibrated, r[3].clipped, r[3].mv],
+            [2, false, true, 10000]
+        );
+        check(
+            'panel_reply: panel, class, count, raw arg kept',
+            [r[4].stateName, r[4].panel, r[4].replyClass, r[4].replyCount, r[4].arg],
+            ['panel_reply', 37, 2, 5, 0x2005]
+        );
+        check('panel_reply_raw', [r[5].code, r[5].arg], [0xa5, 0x1234]);
+        check(
+            'isBackdated: ain_sample and dio_edge only',
+            [T.isBackdated(r[2]), T.isBackdated(r[0]), T.isBackdated(r[1]), T.isBackdated(null)],
+            [true, false, false, false]
+        );
+        check('isBackdated(dio_edge)', T.isBackdated({ kind: 'state', stateKind: 15 }), true);
+    }
+
+    console.log('\n=== dio_edge (STATE kind 15): Digital IO 3/4 input edges ===');
+    {
+        check('STATE_KINDS[15]', T.STATE_KINDS[15], 'dio_edge');
+        check('stream schema lists the kind', T.STREAM_SCHEMA.cs.kinds[15], 'dio_edge');
+        const b = T.parseBlock(
+            block({ tNowUs: 5_050_000, firstSeq: 100 }, [
+                frameRec(100, 5_000_000, 3, 7, 900, 700),
+                // The edge happened 40 µs BEFORE the frame record ahead of it in the ring.
+                stateRec(101, 4_999_960, 15, 0x83, 41), // port 3, level 1 (rising), 41st edge
+                stateRec(102, 5_000_460, 15, 0x03, 42), // port 3, level 0 (falling)
+                stateRec(103, 5_000_500, 15, 0x84, 0xffff), // port 4 rising, count at the u16 top
+                stateRec(104, 5_010_000, 15, 0x40, 2) // overflow marker, 2nd episode
+            ]),
+            Wire
+        );
+        check('nothing malformed', b.malformed, 0);
+        const r = b.records;
+        check(
+            'port 3 rising',
+            [r[1].stateName, r[1].port, r[1].level, r[1].edge, r[1].edgeCount, r[1].overflow],
+            ['dio_edge', 3, 1, 'rising', 41, false]
+        );
+        check(
+            'port 3 falling',
+            [r[2].port, r[2].level, r[2].edge, r[2].edgeCount],
+            [3, 0, 'falling', 42]
+        );
+        check('port 4 rising, count 65535', [r[3].port, r[3].level, r[3].edgeCount], [4, 1, 65535]);
+        check(
+            'overflow marker: episodes in arg, no port or level',
+            [r[4].overflow, r[4].overflowEpisodes, r[4].port, r[4].level],
+            [true, 2, undefined, undefined]
+        );
+        check('t_us is the edge time (may precede the previous record)', r[1].tUs, 4_999_960);
+
+        const ev = T.dioEdges(b);
+        check('dioEdges: four events, the frame record is not one', ev.length, 4);
+        check('dioEdges: edge event shape', ev[0], {
+            seq: 101,
+            boot: 0,
+            tUs: 4_999_960,
+            port: 3,
+            level: 1,
+            edge: 'rising',
+            edgeCount: 41,
+            lagUs: 50_040
+        });
+        check('dioEdges: marker shape', ev[3], {
+            seq: 104,
+            boot: 0,
+            tUs: 5_010_000,
+            overflow: true,
+            overflowEpisodes: 2,
+            lagUs: 40_000
+        });
+        check('pulse width from two edge times (µs)', ev[1].tUs - ev[0].tUs, 500);
+        check('dioEdges(null) → []', T.dioEdges(null), []);
+
+        // Logged like every other state record: a `cs` row with the EDGE's t_us.
+        const rows = T.toRows(b, 1_800_000_000_000);
+        check('cs row for an edge', rows[1], [
+            'cs',
+            1_800_000_000_000,
+            4_999_960,
+            101,
+            15,
+            0x83,
+            41
+        ]);
+        check('cs row for the marker', rows[4], [
+            'cs',
+            1_800_000_000_000,
+            5_010_000,
+            104,
+            15,
+            0x40,
+            2
+        ]);
+
+        // lagUs survives the u32 clock wrap between the edge and the reply.
+        const w = T.parseBlock(
+            block({ tNowUs: 20_000, firstSeq: 1 }, [stateRec(1, 0xffffffff - 9_999, 15, 0x83, 1)]),
+            Wire
+        );
+        check('lagUs across the u32 wrap', T.dioEdges(w)[0].lagUs, 30_000);
+    }
+
+    console.log('\n=== poll interval: presets, default, timer ===');
+    {
+        check('presets', T.POLL_PRESETS_MS, [10, 25, 50, 100, 500]);
+        check('default', T.DEFAULT_POLL_MS, 50);
+        check(
+            'normalizePollMs: presets pass (numbers and stored strings)',
+            [10, '25', 50, '100', 500].map(T.normalizePollMs),
+            [10, 25, 50, 100, 500]
+        );
+        check(
+            'normalizePollMs: anything else → the default',
+            [null, undefined, '', 'abc', 0, 20, 1000, '50ms', -10, 10.5].map(T.normalizePollMs),
+            new Array(10).fill(50)
+        );
+        const drainer = { drainOnce: async () => [], stats: { errors: 0 } };
+        // (a) page setInterval path: the requested interval reaches the timer.
+        let asked = null;
+        const p = T.createPoller({ drainer, canPoll: () => ({ ok: true }) });
+        p.start(
+            25,
+            (fn, ms) => {
+                asked = ms;
+                return 1;
+            },
+            () => {}
+        );
+        check(
+            'start(25) arms a 25 ms interval',
+            [asked, p.intervalMs, p.timerKind],
+            [25, 25, 'interval']
+        );
+        p.stop();
+        check('stopped → intervalMs 0', p.intervalMs, 0);
+        p.start(
+            undefined,
+            (fn, ms) => {
+                asked = ms;
+                return 1;
+            },
+            () => {}
+        );
+        check('start() without a value uses the default', asked, 50);
+        p.stop();
+
+        // (b) chained throttle-proof timer (the runner's Worker timer shape).
+        const pending = new Map();
+        let nextId = 1;
+        const cleared = [];
+        const timer = {
+            kind: 'worker',
+            set(ms, cb) {
+                const id = nextId++;
+                pending.set(id, { ms, cb });
+                return id;
+            },
+            clear(id) {
+                cleared.push(id);
+                pending.delete(id);
+            }
+        };
+        const fire = () => {
+            const [id, t] = pending.entries().next().value;
+            pending.delete(id);
+            t.cb();
+        };
+        let drains = 0;
+        const q = T.createPoller({
+            drainer: {
+                drainOnce: async () => {
+                    drains++;
+                    return [];
+                },
+                stats: { errors: 0 }
+            },
+            canPoll: () => ({ ok: true }),
+            timer
+        });
+        q.start(10);
+        check(
+            'chain: one wait armed at the interval',
+            [pending.size, [...pending.values()][0].ms],
+            [1, 10]
+        );
+        check('chain: timer kind reported', q.timerKind, 'worker');
+        fire();
+        await new Promise((r) => setTimeout(r, 0));
+        check('chain: a fire drains once and re-arms', [drains, pending.size], [1, 1]);
+        fire();
+        await new Promise((r) => setTimeout(r, 0));
+        check('chain: keeps going', [drains, pending.size], [2, 1]);
+        q.start(100); // change the interval while running
+        check(
+            'chain: restart clears the old wait and arms the new interval',
+            [cleared.length, pending.size, [...pending.values()][0].ms, q.intervalMs],
+            [1, 1, 100, 100]
+        );
+        const stale = [...pending.values()][0];
+        q.stop();
+        check('chain: stop clears the wait', [pending.size, q.state], [0, 'stopped']);
+        stale.cb(); // a wait that fires after stop() must not drain or re-arm
+        await new Promise((r) => setTimeout(r, 0));
+        check('chain: a late fire after stop() does nothing', [drains, pending.size], [2, 0]);
+    }
+
     console.log('\n=== Summary ===');
     console.log(`${totalChecks - failures} / ${totalChecks} checks passed`);
     process.exit(failures === 0 ? 0 : 1);
