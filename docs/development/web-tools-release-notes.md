@@ -3,6 +3,10 @@
 Newest first. Each entry is one Production release (see `releases/` for the exact
 candidate manifest: main commit + the PRs and their head SHAs).
 
+## Arena Console v12 (2026-12-16) · Fetch firmware from reiserlab.org to avoid CORS-blocked redirect (#301) · Align comments, names and the telemetry request size with the firmware (LAB-360) · Digital IO 3/4 edge logging, controller load, active panel rows, analog-in wire layer (LAB-367) · Remote-control mode, run requests over ROS 2 or WebSocket
+
+- Maintenance release (no user-visible notes).
+
 ## Pattern Icon Generator v1.5 (2026-10-13) · ISP time estimate ~5 s/panel, not ~20 s (#244) · Pattern Designer + Studio: partial-arena °/px and 3D/2D mapping, unmirrored icons, short SD-safe filenames, upload name checks (LAB-295) · First command after Connect no longer waits ~60 s behind the thumbnail download (LAB-298) · Console → Qwiic peripherals, rig peripherals:, live Console sliders, firmware-sized test display + color banks (LAB-214)
 
 - Maintenance release (no user-visible notes).

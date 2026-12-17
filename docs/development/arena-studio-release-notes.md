@@ -4,6 +4,22 @@ The Studio's footer used to carry the full changelog inline; it now shows one li
 history lives here. Newest first. (Per-session engineering detail stays in
 `arena-studio-handover.md` and the design docs — this file is the user-facing what-changed list.)
 
+## v0.102 (2026-12-16) · Fetch firmware from reiserlab.org to avoid CORS-blocked redirect (#301) · Align comments, names and the telemetry request size with the firmware (LAB-360) · Digital IO 3/4 edge logging, controller load, active panel rows, analog-in wire layer (LAB-367) · Remote-control mode, run requests over ROS 2 or WebSocket
+
+<!-- #302 -->
+- Flasher and Arena Studio: the published firmware list and firmware downloads work again after the site moved to reiserlab.org.
+
+<!-- #304 -->
+- **Digital IO 3 and 4 are in the Console.** On boards that have them, set the pair to inputs or outputs, drive them as outputs, and log input edges into the run log. The rig file declares them under `io: dio:`.
+- **The Studio checks the controller's active panel rows against the rig.** A mismatch shows at Connect with an offer to fix it, and a run does not start while they disagree.
+- **Controller load is visible.** The Console shows the controller's CPU load, and each recorded run gets a load summary.
+- **Panel temperatures are in the Console.** The new Panel temps tool shows every panel's temperature in a grid laid out like the arena. It needs controller and panel firmware with the temperature query, and reads only while the display is stopped.
+- **You can choose how often controller events are collected** (⚙ Settings → Run logging → Controller events).
+
+<!-- #295 -->
+- **Studio can now be driven by a program.** Turn on Remote control in the Run view (or open with `?remote=1`) and a Python script or ROS 2 node can start and stop protocols. The page shows the run and offers one action, STOP, which asks for confirmation.
+- **Remote experiment runs follow the Run experiment rules.** A remote run marked as an experiment is refused unless the arena and bridge are connected, the protocol is saved, Experimenter and Fly genotype are filled, and every pattern is on the SD card.
+
 ## v0.101 (2026-10-29) · Experiments move to the private repo; pixi run qc on rig PCs; rig-nodes 0.4.0; Studio overwrite-guard fix
 
 <!-- #288 -->
