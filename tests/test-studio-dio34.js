@@ -541,6 +541,21 @@ console.log('\n=== Studio page wiring ===');
         ],
         [[3], [], [3, 4], []]
     );
+    eq(
+        'a switching state survives a closed gate, so Disconnect can still stop it',
+        [
+            D.pwmKeepOnGateLoss(st) === st,
+            D.pwmKeepOnGateLoss({ duty3: 0, duty4: 1000, periodUs: 1000 }),
+            D.pwmKeepOnGateLoss(null)
+        ],
+        [true, null, null]
+    );
+    checkBool(
+        'the page keeps that state when the gate closes',
+        studio.includes(
+            'd34.pwm = D34 && D34.pwmKeepOnGateLoss ? D34.pwmKeepOnGateLoss(d34.pwm) : null;'
+        ) && !studio.includes('if (!d34PwmHas()) { d34.pwm = null; return null; }')
+    );
     checkBool(
         'a 1 µs on time is called out',
         D.pwmCaution(1, 1000).includes('on time is under 3 µs')
@@ -572,7 +587,7 @@ console.log('\n=== Studio page wiring ===');
     );
     checkBool(
         'the read is quiet and sits behind the gate',
-        /async function d34PwmRead\(opts\) \{\s*if \(!d34PwmHas\(\)\) \{ d34\.pwm = null; return null; \}/.test(
+        /async function d34PwmRead\(opts\) \{\s*if \(!d34PwmHas\(\)\) \{[\s\S]{0,420}return null;\s*\}/.test(
             studio
         ) &&
             studio.includes(
@@ -681,8 +696,8 @@ console.log('\n=== Studio page wiring ===');
     );
     checkBool(
         'a failed PWM read keeps the last state (only firmware without PWM clears it)',
-        (readFn.match(/d34\.pwm = null/g) || []).length === 2 &&
-            readFn.includes('if (!d34PwmHas()) { d34.pwm = null; return null; }') &&
+        (readFn.match(/d34\.pwm = null/g) || []).length === 1 &&
+            readFn.includes('D34.pwmKeepOnGateLoss(d34.pwm) : null;') &&
             readFn.includes('else d34.pwm = null;') &&
             readFn.includes('if (gen === d34.gen && d34.pwm) d34.pwmReadFailed = true;')
     );

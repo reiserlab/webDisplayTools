@@ -509,6 +509,205 @@ console.log('=== selection for programming ===');
         ]
     );
     eq('no inventory → nothing differs', PI.selectDiffer(partial, null), []);
+
+    // ── a pass over some panels folded into the result for the whole arena ──
+    const fleet20 = Array.from({ length: 20 }, (_, i) => i + 1);
+    const part = PI.mergeVerify(null, {
+        at: 't1',
+        footer: 'v1',
+        image: 'v1|1|9',
+        fleet: fleet20,
+        ok: [1, 2, 3],
+        bad: []
+    });
+    eq(
+        'three good panels are not a pass for twenty',
+        [part.ok, part.verified, part.total, part.mismatched, part.unchecked.length],
+        [null, 3, 20, [], 17]
+    );
+    const partBad = PI.mergeVerify(part, {
+        at: 't2',
+        footer: 'v1',
+        image: 'v1|1|9',
+        fleet: fleet20,
+        ok: [4],
+        bad: [5]
+    });
+    eq(
+        'a mismatch in a subset fails the arena and is named',
+        [partBad.ok, partBad.verified, partBad.mismatched, partBad.unchecked.length],
+        [false, 4, [5], 15]
+    );
+    const full = {
+        at: 't0',
+        footer: 'v1',
+        image: 'v1|1|9',
+        ok: false,
+        verified: 18,
+        total: 20,
+        mismatched: [7, 12]
+    };
+    const fixed = PI.mergeVerify(full, {
+        at: 't3',
+        footer: 'v1',
+        image: 'v1|1|9',
+        fleet: fleet20,
+        ok: [7, 12],
+        bad: []
+    });
+    eq(
+        'repairing the failed panels of a whole-arena check gives a pass',
+        [fixed.ok, fixed.verified, fixed.mismatched, fixed.unchecked],
+        [true, 20, [], []]
+    );
+    const one = PI.mergeVerify(full, {
+        at: 't3',
+        footer: 'v1',
+        image: 'v1|1|9',
+        fleet: fleet20,
+        ok: [7],
+        bad: []
+    });
+    eq('the panel not repaired stays failed', [one.ok, one.mismatched], [false, [12]]);
+    const reflashed = PI.mergeVerify(fixed, {
+        at: 't4',
+        footer: 'v1',
+        image: 'v1|1|9',
+        fleet: fleet20,
+        ok: [],
+        bad: [],
+        unknown: [9]
+    });
+    eq(
+        'a panel programmed without a check is no longer known good',
+        [reflashed.ok, reflashed.verified, reflashed.unchecked],
+        [null, 19, [9]]
+    );
+    const newImage = PI.mergeVerify(fixed, {
+        at: 't5',
+        footer: 'v2',
+        image: 'v2|2|9',
+        fleet: fleet20,
+        ok: [1],
+        bad: []
+    });
+    eq(
+        'a result for another image does not count',
+        [newImage.ok, newImage.verified, newImage.footer],
+        [null, 1, 'v2']
+    );
+    const all = PI.mergeVerify(null, {
+        at: 't6',
+        footer: 'v1',
+        image: 'v1|1|9',
+        fleet: fleet20,
+        ok: fleet20,
+        bad: []
+    });
+    eq(
+        'every panel checked and good → pass',
+        [all.ok, all.verified, all.unchecked],
+        [true, 20, []]
+    );
+    eq(
+        'panels outside the arena are ignored',
+        PI.mergeVerify(null, {
+            at: 't',
+            footer: 'v1',
+            image: 'v1|1|9',
+            fleet: [1, 2],
+            ok: [1, 2, 30],
+            bad: [40]
+        }).ok,
+        true
+    );
+    const sameVersion = PI.mergeVerify(fixed, {
+        at: 't7',
+        footer: 'v1',
+        image: 'v1|777|9',
+        fleet: fleet20,
+        ok: [1],
+        bad: []
+    });
+    eq(
+        'another build with the same version does not count',
+        [sameVersion.ok, sameVersion.verified],
+        [null, 1]
+    );
+    const otherCtl = PI.mergeVerify(part, {
+        at: 't8',
+        footer: 'v1',
+        image: 'v1|1|9',
+        controller: 'aa:bb',
+        fleet: fleet20,
+        ok: fleet20.slice(3),
+        bad: []
+    });
+    eq(
+        'a result from another controller does not count',
+        [otherCtl.ok, otherCtl.verified],
+        [null, 17]
+    );
+    const blind = PI.mergeVerify(full, {
+        at: 't9',
+        footer: null,
+        image: null,
+        fleet: fleet20,
+        ok: [7, 1],
+        bad: [3]
+    });
+    eq(
+        'without the image identity a known failure stays and nothing becomes good',
+        [blind.ok, blind.mismatched, blind.verified, blind.image],
+        [false, [3, 7, 12], 17, 'v1|1|9']
+    );
+    eq(
+        'a pass that touched no panel changes nothing',
+        PI.mergeVerify(full, {
+            at: 't',
+            footer: null,
+            image: null,
+            fleet: fleet20,
+            ok: [],
+            bad: []
+        }) === full,
+        true
+    );
+    const twoBlind = PI.mergeVerify(
+        PI.mergeVerify(null, {
+            at: 't',
+            image: null,
+            fleet: fleet20,
+            ok: fleet20.slice(0, 10),
+            bad: []
+        }),
+        { at: 't', image: null, fleet: fleet20, ok: fleet20.slice(10), bad: [] }
+    );
+    eq('two passes against an image nobody could read never add up to a pass', twoBlind.ok, null);
+    const studioSrc = fs.readFileSync(path.join(__dirname, '..', 'arena_studio.html'), 'utf8');
+    eq(
+        'the page folds both set passes into the arena result and takes the lock before the first await',
+        [
+            (studioSrc.match(/Studio\.publishSetVerify\(/g) || []).length,
+            /Studio\.panelVerify = \{/.test(studioSrc),
+            /isp\.starting = true;\s+try \{ return await verifyPanelsLocked\(clog\); \} finally \{ isp\.starting = false; \}/.test(
+                studioSrc
+            ),
+            studioSrc.includes('Studio.panelVerify = null; // … nor its panel firmware check'),
+            /encodeSetFirmwareFile\(data\)[^\n]*\n[^\n]*\n\s+Studio\.panelVerify = null;/.test(
+                studioSrc
+            ),
+            (studioSrc.match(/Studio\.publishPanelResult\(/g) || []).length,
+            /isp\.starting = true;\s+try \{ return await ispBatchRunLocked\(opts\); \} finally \{ isp\.starting = false; \}/.test(
+                studioSrc
+            ),
+            studioSrc.includes('Studio.ispBatchRunning = () => !!(isp.running || isp.starting);'),
+            /function refuseOpenCalibration\(\) \{[\s\S]{0,500}Studio\.ispBatchRunning\(\)/.test(
+                studioSrc
+            )
+        ],
+        [3, false, true, true, true, 2, true, true, true]
+    );
     eq('range text', PI.rangeText([5, 1, 2, 3, 7, 8, 3]), '1-3,5,7-8');
     eq(
         'selection text',

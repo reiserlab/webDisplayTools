@@ -503,6 +503,15 @@
         return [3, 4].filter((port) => pwmActive(st, port));
     }
 
+    /**
+     * The PWM state to keep when the PWM gate closes (a failed GET_DIO34, a rig without the
+     * ports): a state with a switching port stays, so Disconnect can still set it to 0 %;
+     * anything else is forgotten.
+     */
+    function pwmKeepOnGateLoss(st) {
+        return st && pwmPortsToStop(st).length ? st : null;
+    }
+
     const StudioDio34 = {
         EDGE_CHOICES,
         availability,
@@ -524,6 +533,7 @@
         pwmActive,
         pwmCaution,
         pwmPortsToStop,
+        pwmKeepOnGateLoss,
         pwmNeedsKeepAlive,
         pwmKeepAliveMs,
         pwmTimeoutText,

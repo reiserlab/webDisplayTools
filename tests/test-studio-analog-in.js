@@ -509,6 +509,16 @@ async function main() {
         [1, true, 1, -5500, 20, false]
     );
     check('run meta: no record → null', AI.calForRunMeta(null), null);
+    check(
+        'run meta: an unclear write marks the record as not known',
+        [
+            AI.calForRunMeta(record, { unknown: true }).stored_unknown,
+            AI.calForRunMeta(record, { unknown: true }).channels.length,
+            AI.calForRunMeta(null, { unknown: true }),
+            'stored_unknown' in AI.calForRunMeta(record, { unknown: false })
+        ],
+        [true, record.channels.length, { stored_unknown: true }, false]
+    );
     const Meta = require('../js/studio-meta.js');
     check(
         'buildMeta carries analog_cal',
@@ -1391,7 +1401,12 @@ async function main() {
     );
     checkBool(
         'the record goes into run metadata',
-        /analogCal: window\.StudioAnalogIn && Studio\.analogCal \?/.test(studioHtml)
+        /analogCal: window\.StudioAnalogIn \? window\.StudioAnalogIn\.calForRunMeta\(Studio\.analogCal, \{ unknown: /.test(
+            studioHtml
+        ) &&
+            studioHtml.includes('Studio.analogCalUnknown = () => !!aiCal.commitUnknown;') &&
+            studioHtml.includes("$('cAiCalSave').disabled = !rec || !!aiCal.commitUnknown;") &&
+            studioHtml.includes('press Read before Check or Save')
     );
     checkBool(
         'calibration steps are logged to the run log',

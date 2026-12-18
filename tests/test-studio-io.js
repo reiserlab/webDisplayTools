@@ -645,7 +645,7 @@ const mk = (s, ext) => {
             'panel programming re-checks right before it takes the controller',
             (
                 html.match(
-                    /if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{ ispLog\([^\n]*\n    isp\.running = true;/g
+                    /if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{ ispLog\([^\n]*\n(?:    if \(Studio\.session\.running[^\n]*\n)?    isp\.running = true;/g
                 ) || []
             ).length,
             2

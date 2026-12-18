@@ -681,8 +681,19 @@
     }
 
     /** The record as it goes into run_metadata.analog_cal (compact, no display text). */
-    function calForRunMeta(record) {
-        if (!record) return null;
+    /**
+     * opts.unknown: a calibration write got no clear answer and the record could not be
+     * read back, so what the controller holds is not known. The run metadata then says so
+     * (stored_unknown) and the record, when there is one, is only the last one read.
+     */
+    function calForRunMeta(record, opts) {
+        const unknown = !!(opts && opts.unknown);
+        if (!record) return unknown ? { stored_unknown: true } : null;
+        const meta = calRecordMeta(record);
+        if (unknown) meta.stored_unknown = true;
+        return meta;
+    }
+    function calRecordMeta(record) {
         return {
             version: record.version,
             adc_bits: record.adcBits,

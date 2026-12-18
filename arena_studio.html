@@ -7124,7 +7124,13 @@ function studioMarkerCurrent(stored, current) {
         if (pw && pw.timedOut && !(was && was.timedOut)) clog('digital io 3/4: ' + D34.pwmTimeoutText(pw), 'warn');
     }
     async function d34PwmRead(opts) {
-        if (!d34PwmHas()) { d34.pwm = null; return null; }
+        if (!d34PwmHas()) {
+            // The gate closed (a failed GET_DIO34, a rig without the ports). An output that
+            // switches is not forgotten: Disconnect must still set it to 0 % (d34StopPwm).
+            d34.pwm = D34 && D34.pwmKeepOnGateLoss ? D34.pwmKeepOnGateLoss(d34.pwm) : null;
+            if (d34.pwm) d34.pwmReadFailed = true;
+            return null;
+        }
         const gen = d34.gen;
         try {
             const pw = Wire.decodeDio34Pwm(await session.send(Wire.encodeGetDio34Pwm(), Object.assign({ timeoutMs: 2000, silent: true }, opts || {})));
@@ -8227,6 +8233,9 @@ function studioMarkerCurrent(stored, current) {
     // read on every link-up (Studio.refreshAnalogCal) → run_metadata.analog_cal.
     const aiCal = { record: null, sessions: [], checks: [], flow: null };
     Studio.analogCal = null;
+    // A calibration write without a clear answer and no record read since: what the controller
+    // holds is not known. The run metadata says so (calForRunMeta) until a record is read.
+    Studio.analogCalUnknown = () => !!aiCal.commitUnknown;
     const aiCalEsc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
     function aiCalCh() { return Number(($('cAiCalCh') || {}).value) === 2 ? 2 : 1; }
     function aiCalHasFw() { return Array.isArray(Studio.capabilities) && Studio.capabilities.includes('ai_cal'); }
@@ -8277,7 +8286,7 @@ function studioMarkerCurrent(stored, current) {
     function aiCalRender() {
         const rec = aiCal.record;
         const st = $('cAiCalState');
-        if (st) st.textContent = !session || !session.connected ? 'connect to read' : !aiCalHasFw() ? 'needs firmware with analog input calibration' : rec ? AI.calSummary(rec) : 'not read';
+        if (st) st.textContent = !session || !session.connected ? 'connect to read' : !aiCalHasFw() ? 'needs firmware with analog input calibration' : rec ? (aiCal.commitUnknown ? 'NOT CONFIRMED, press Read · last read: ' : '') + AI.calSummary(rec) : aiCal.commitUnknown ? 'NOT CONFIRMED, press Read' : 'not read';
         const row = $('cAiCalRecRow'), tbl = $('cAiCalTable');
         if (row && tbl) {
             if (!rec) row.style.display = 'none';
@@ -8294,8 +8303,9 @@ function studioMarkerCurrent(stored, current) {
         }
         const db = $('cAiCalDb');
         if (db && rec && document.activeElement !== db) db.value = rec.channels[aiCalCh() - 1].deadbandMv;
-        if ($('cAiCalCopy')) $('cAiCalCopy').disabled = !rec;
-        if ($('cAiCalSave')) $('cAiCalSave').disabled = !rec;
+        // Not while what the controller holds is unknown: the file would carry the old record.
+        if ($('cAiCalCopy')) $('cAiCalCopy').disabled = !rec || !!aiCal.commitUnknown;
+        if ($('cAiCalSave')) $('cAiCalSave').disabled = !rec || !!aiCal.commitUnknown;
         const ao = $('cAiCalMode') && $('cAiCalMode').querySelector('option[value="ao"]');
         if (ao) {
             const can = !session || !session.connected || aiCalShortSpan();
@@ -8459,12 +8469,13 @@ function studioMarkerCurrent(stored, current) {
         for (const k of ['A', 'B']) pts[k] = { mv: r.points[k].mv, typed: r.points[k].typed, mean_counts: r.points[k].stats.mean, sd_counts: r.points[k].stats.sd, min: r.points[k].stats.min, max: r.points[k].stats.max, n: r.points[k].stats.n };
         const entry = { mac: Studio.controllerId || null, channel: r.channel, mode: r.mode, method: r.method, method_text: AI.calMethodText(r.method), points: pts, at: new Date().toISOString() };
         aiCal.sessions.push(entry);
-        if (r.record) { aiCal.record = r.record; Studio.analogCal = r.record; aiCalRender(); }
-        else await aiCalRead({});
-        aiCalLogEvent('commit', Object.assign({ record: AI.calForRunMeta(aiCal.record) }, entry));
+        if (r.record) { aiCal.record = r.record; Studio.analogCal = r.record; aiCal.commitUnknown = false; aiCalRender(); }
+        else { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); } // stored, but the record shown is the old one until it is read
+        aiCalLogEvent('commit', Object.assign({ record: AI.calForRunMeta(aiCal.record, { unknown: aiCal.commitUnknown }) }, entry));
         clog('analog cal: Analog In ' + r.channel + ' calibrated and stored (' + AI.calMethodText(r.method) + ')', 'info');
         aiCalMsg('');
-        if ($('cAiCalState')) $('cAiCalState').textContent = AI.calSummary(aiCal.record) + ' — stored; use Check, then Save to repo';
+        if (aiCal.commitUnknown) { aiCalRender(); aiCalMsg('Stored, but the record could not be read back: press Read before Check or Save.'); }
+        else if ($('cAiCalState')) $('cAiCalState').textContent = AI.calSummary(aiCal.record) + ' — stored; use Check, then Save to repo';
         const mixed = AI.calMixedMethodNote(aiCal.record);
         if (mixed) { clog('analog cal: ' + mixed, 'warn'); aiCalMsg('Note: ' + mixed + '.'); }
         if (r.mode === 'ao') {
@@ -8499,9 +8510,15 @@ function studioMarkerCurrent(stored, current) {
         if (!Number.isFinite(mv) || mv < 0 || mv > AI.CAL.DEADBAND_MAX_MV) { clog('analog cal: deadband must be 0 to ' + AI.CAL.DEADBAND_MAX_MV + ' mV', 'err'); return; }
         const ch = aiCalCh();
         const r = await aiCalSend(Wire.encodeAnalogCalDeadband(ch, mv), 'deadband ' + mv + ' mV, Analog In ' + ch);
-        if (!r.ok) { clog('analog cal: deadband not set — ' + r.text, 'err'); return; }
+        if (!r.ok) {
+            clog('analog cal: ' + (r.noReply ? 'deadband: no reply, so it is not known whether it was stored' : 'deadband not set — ' + r.text), 'err');
+            // No reply: the write may have been stored. Read back; until a record is read, what is stored is not known.
+            if (r.noReply) { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); }
+            return;
+        }
         const rec = Wire.decodeAnalogCal(r.resp);
-        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCalRender(); } else await aiCalRead({});
+        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCal.commitUnknown = false; aiCalRender(); }
+        else { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); } // accepted, but the record is not confirmed until it is read
         aiCalLogEvent('deadband', { channel: ch, deadband_mv: mv });
     }
     async function aiCalClear() {
@@ -8510,9 +8527,15 @@ function studioMarkerCurrent(stored, current) {
         const ch = aiCalCh();
         if (!confirm('Erase the stored calibration of Analog In ' + ch + '?\n\nIts readings go back to the nominal scale until it is calibrated again.')) return;
         const r = await aiCalSend(Wire.encodeAnalogCalClear(ch), 'clear Analog In ' + ch);
-        if (!r.ok) { clog('analog cal: not cleared — ' + r.text, 'err'); return; }
+        if (!r.ok) {
+            clog('analog cal: ' + (r.noReply ? 'clear: no reply, so it is not known whether it was stored' : 'not cleared — ' + r.text), 'err');
+            // No reply: the write may have been stored. Read back; until a record is read, what is stored is not known.
+            if (r.noReply) { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); }
+            return;
+        }
         const rec = Wire.decodeAnalogCal(r.resp);
-        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCalRender(); } else await aiCalRead({});
+        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCal.commitUnknown = false; aiCalRender(); }
+        else { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); } // accepted, but the record is not confirmed until it is read
         aiCalLogEvent('clear', { channel: ch });
         clog('analog cal: Analog In ' + ch + ' calibration erased', 'warn');
     }
@@ -8572,12 +8595,12 @@ function studioMarkerCurrent(stored, current) {
         };
     }
     async function aiCalCopy() {
-        if (!aiCal.record) return;
+        if (!aiCal.record || aiCal.commitUnknown) return;
         await navigator.clipboard.writeText(aiCalFile().text);
         clog('analog cal: record copied to the clipboard', 'info');
     }
     async function aiCalSave() {
-        if (!aiCal.record) return;
+        if (!aiCal.record || aiCal.commitUnknown) return;
         const GH = window.StudioGitHub;
         const token = Studio.ghToken();
         const cs = Studio.courseSettings();
@@ -8848,6 +8871,8 @@ function studioMarkerCurrent(stored, current) {
             const r = await send(Wire.encodeG6ProgramPanel(panel), 'G6_PROGRAM_PANEL 0xC8 · panel ' + panel, { timeoutMs: 240000, expectedCmd: Wire.OPCODES.G6_PROGRAM_PANEL });
             const v = r && Wire.decodeProgramPanelResponse(r);
             $('cFwName').textContent = v ? (v.ok ? 'panel ' + panel + ' flashed — Verify to confirm' : 'FAILED: ' + v.message) : 'flash failed';
+            // Programmed without a check: what was known about this panel is void.
+            if (Studio.publishPanelResult) await Studio.publishPanelResult({ unknown: [panel] });
         }),
         cfwverify: async () => {
             if (!connected() || ispBusy()) return;
@@ -8858,6 +8883,7 @@ function studioMarkerCurrent(stored, current) {
             const r = await send(Wire.encodeG6VerifyPanel(panel), 'G6_VERIFY_PANEL 0xC9 · panel ' + panel, { timeoutMs: 10000, expectedCmd: Wire.OPCODES.G6_VERIFY_PANEL });
             const v = r && Wire.decodeProgramPanelResponse(r);
             $('cFwName').textContent = v ? (v.ok ? 'panel ' + panel + ' verified (match)' : 'MISMATCH: ' + v.message) : 'verify: no match';
+            if (Studio.publishPanelResult) await Studio.publishPanelResult(v && v.ok ? { ok: [panel] } : { bad: [panel] });
         },
         // hardware I/O
         caoset: async () => { if (ioBusy('analog out')) return; await send(Wire.encodeSetAoVoltage(num('cAoMv')), 'SET_AO_VOLTAGE 0xA0 ' + num('cAoMv') + ' mV'); await ioReadState(); },
@@ -9416,6 +9442,8 @@ function studioMarkerCurrent(stored, current) {
         $('cFwName').textContent = 'uploading ' + name + '…';
         try {
             const up = await send(Wire.encodeSetFirmwareFile(data), 'SET_FIRMWARE_FILE 0xE0 · ' + name, { timeoutMs: 120000, expectedCmd: Wire.OPCODES.SET_FIRMWARE_FILE });
+            // The panels were checked against the image that was on the card before.
+            Studio.panelVerify = null; if (Studio.refreshControllerGate) Studio.refreshControllerGate();
             const stored = up && Wire.decodeSetFirmwareFileResponse(up);
             if (stored == null) { $('cFwName').textContent = 'upload failed'; return; }
             const local = crc32(data);
@@ -9865,6 +9893,8 @@ function studioMarkerCurrent(stored, current) {
             if (Studio.analogCalOnDisconnect) Studio.analogCalOnDisconnect(); // the calibration record belongs to one controller
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
+            Studio.panelVerify = null; // … nor its panel firmware check
+            Studio.linkGen = (Studio.linkGen | 0) + 1; // a pass over the panels that is still running sees the change and stops
             Studio.panelsStatus = 'disconnected';
             if (Studio.ioTool) Studio.ioTool.onDisconnect(); // the 'now' readouts belong to one connection
             if (Studio.panelTemps) Studio.panelTemps.onDisconnect(); // temperatures and the PE04 confirmation belong to one connection
@@ -11315,29 +11345,75 @@ Studio.refreshControllerGate = async function () {
 // Fleet firmware verify: CRC every panel's running app flash against the SD footer
 // (G6_VERIFY_PANEL 0xC9). Stops the display first. ~1 s per panel. Result feeds the
 // snapshot / run header and the gate.
-Studio.verifyPanels = async function () {
-    const clog = Studio.clog || Studio.rawLog;
-    if (!Studio.session || !Studio.session.connected) return null;
+// The panel positions "Verify panels" covers: every position of the session rig's arena.
+Studio.verifyFleetTotal = function () {
     const cfgName = Studio.currentRig && Studio.currentRig.arenaConfig;
     const cfg = cfgName ? getConfig(cfgName) : null;
     const arena = cfg && cfg.arena;
-    const total = arena && arena.num_rows && arena.num_cols ? Number(arena.num_rows) * Number(arena.num_cols) : 20;
+    return arena && arena.num_rows && arena.num_cols ? Number(arena.num_rows) * Number(arena.num_cols) : 20;
+};
+// A check or a program pass over SOME panels, folded into the result for the whole arena
+// (StudioPanelsInfo.mergeVerify): a pass over a few panels is never a verdict for all.
+Studio.publishSetVerify = function (id, lists) {
+    const PI = window.StudioPanelsInfo;
+    // Without the helper (a stale cached script) the old result must not stand.
+    if (!PI || !PI.mergeVerify) { Studio.panelVerify = null; if (Studio.refreshControllerGate) Studio.refreshControllerGate(); return; }
+    const fleet = [];
+    for (let p = 1, n = Studio.verifyFleetTotal(); p <= n; p++) fleet.push(p);
+    Studio.panelVerify = PI.mergeVerify(Studio.panelVerify, Object.assign({
+        at: new Date().toISOString(), footer: id ? id.footer : null, image: id ? id.image : null,
+        controller: Studio.controllerId || null, fleet: fleet
+    }, lists));
+    if (Studio.refreshControllerGate) Studio.refreshControllerGate();
+};
+// The image on the card the panels are compared with: its version for people, and
+// version + CRC + size as its identity (two builds can carry one version). null = not readable.
+Studio.verifyImageOf = function (fi) {
+    return fi ? { footer: fi.version, image: [fi.version, fi.imageCrc32, fi.imageSize].join('|') } : null;
+};
+Studio.verifyImage = async function () {
+    try {
+        return Studio.verifyImageOf(Wire.decodeFirmwareInfo(await Studio.session.send(Wire.encodeGetFirmwareInfo(), { timeoutMs: 5000, expectedCmd: Wire.OPCODES.GET_FIRMWARE_INFO })));
+    } catch (_) { return null; }
+};
+// One panel programmed or checked by hand (Console → Panel firmware): into the same result.
+Studio.publishPanelResult = async function (lists) {
+    const gen = Studio.linkGen | 0;
+    const id = await Studio.verifyImage();
+    if ((Studio.linkGen | 0) === gen && Studio.session.connected) Studio.publishSetVerify(id, lists);
+};
+Studio.verifyPanels = async function () {
+    const clog = Studio.clog || Studio.rawLog;
+    if (!Studio.session || !Studio.session.connected) return null;
+    if (Studio.ispBatchRunning && Studio.ispBatchRunning()) { clog('verify panels: panel programming or another check is running — wait for it to end', 'err'); return null; }
+    if (Studio.session.running) { clog('verify panels: not during a run (it stops the display)', 'err'); return null; }
+    // The same lock as panel programming, taken before the first await: no batch and no
+    // run starts while the panels are checked (ispBatchRunning() is true from here).
+    isp.starting = true;
+    try { return await verifyPanelsLocked(clog); } finally { isp.starting = false; }
+};
+async function verifyPanelsLocked(clog) {
+    const gen = Studio.linkGen | 0;
+    const total = Studio.verifyFleetTotal();
     if (Studio.quiesceDisplay) await Studio.quiesceDisplay();
-    const footer = Wire.decodeFirmwareInfo(await ctlSend(Wire.encodeGetFirmwareInfo()));
-    const res = { at: new Date().toISOString(), footer: footer ? footer.version : null, ok: false, verified: 0, total, mismatched: [] };
+    const id = Studio.verifyImageOf(Wire.decodeFirmwareInfo(await ctlSend(Wire.encodeGetFirmwareInfo())));
+    const res = { at: new Date().toISOString(), footer: id ? id.footer : null, image: id ? id.image : null, controller: Studio.controllerId || null, ok: false, verified: 0, total, mismatched: [], unchecked: [] };
     clog('verify panels: checking ' + total + ' panels against SD footer «' + (res.footer || '?') + '»…', 'info');
     for (let p = 1; p <= total; p++) {
+        // The link dropped (or another controller is on it now): this result belongs to nobody.
+        if (!Studio.session.connected || (Studio.linkGen | 0) !== gen) { clog('verify panels: the connection changed — the check is void', 'err'); return null; }
         const r = await ctlSend(Wire.encodeG6VerifyPanel(p), 10000);
         const v = r && Wire.decodeProgramPanelResponse(r);
         if (v && v.ok) res.verified++;
         else res.mismatched.push(p);
     }
+    if (!Studio.session.connected || (Studio.linkGen | 0) !== gen) { clog('verify panels: the connection changed — the check is void', 'err'); return null; }
     res.ok = res.mismatched.length === 0;
     Studio.panelVerify = res;
     clog('verify panels: ' + res.verified + '/' + total + ' match' + (res.ok ? '' : ' — MISMATCH on panels ' + res.mismatched.join(', ')), res.ok ? 'info' : 'err');
     Studio.refreshControllerGate();
     return res;
-};
+}
 
 // ---- metadata controlled vocabularies ----
 async function loadVocab(path, key) {
@@ -12464,12 +12540,13 @@ function updateIspShowUI() {
         wrap.title = 'Progress map needs a 20-panel arena (e.g. G6_2x10); the batch still runs without it.';
     }
 }
-Studio.ispBatchRunning = () => isp.running;
+// True from the first moment of a program or check pass (the questions before it included).
+Studio.ispBatchRunning = () => !!(isp.running || isp.starting);
 Studio.ispStates = () => isp.states || null;
 // Compare a set of panels with /firmware/panel.bin (0xC9), changing nothing. The Panels
 // info tool's "Verify selected". → { ok, stopped } | undefined when it did not start.
 Studio.ispVerifySet = async function (panels) {
-    if (isp.running || !Studio.session || !Studio.session.connected || !panels || !panels.length) return;
+    if (isp.running || isp.starting || !Studio.session || !Studio.session.connected || Studio.session.running || !panels || !panels.length) return;
     const rowsWhy = Studio.ispBatchCheck ? Studio.ispBatchCheck(panels) : null;
     if (rowsWhy) {
         ispLog('verify set refused: ' + rowsWhy, 'err');
@@ -12486,10 +12563,15 @@ Studio.ispVerifySet = async function (panels) {
     $('cIspReportWrap').style.display = '';
     renderIspReport(states);
     let nOk = 0, nBad = 0;
+    let imageId = null;
+    const gen = Studio.linkGen | 0;
+    const lost = () => !Studio.session.connected || (Studio.linkGen | 0) !== gen;
     try {
         await Studio.quiesceDisplay(); // 0xC9 needs the display stopped
+        // The image the panels are compared with, read now (a new image may have been uploaded).
+        imageId = await Studio.verifyImage();
         for (let i = 0; i < states.length; i++) {
-            if (isp.abort || !Studio.session.connected) break;
+            if (isp.abort || lost()) break;
             const st = states[i];
             $('cIspStatus').textContent = 'checking panel ' + st.panel + ' (' + (i + 1) + '/' + states.length + ')…';
             st.state = 'verifying';
@@ -12509,6 +12591,12 @@ Studio.ispVerifySet = async function (panels) {
         ispLog('panel firmware check — ' + summary, nBad ? 'err' : 'info');
         isp.reportText = buildIspReportText(states, summary);
         renderIspReport(states);
+        // Into the result for the whole arena (run gate, run header): only what was checked.
+        if (!lost()) Studio.publishSetVerify(imageId, {
+            ok: states.filter((s) => s.state === 'match').map((s) => s.panel),
+            bad: states.filter((s) => s.state === 'mismatch').map((s) => s.panel),
+            unknown: []
+        });
     }
     return { ok: nBad === 0 && nOk === panels.length, stopped: isp.abort };
 };
@@ -12525,8 +12613,15 @@ Studio.ispBatchCopy = async function () {
 };
 // opts (the Panels info tool): { panels: number[], verify: boolean } in place of the range
 // field and the "verify each" box. → { ok, stopped } | undefined when it did not start.
+// The lock (isp.starting) is taken before the first await: the questions below give two
+// requests, or a run, time to start. ispBatchRunning() is true from here on.
 Studio.ispBatchRun = async function (opts) {
-    if (isp.running || !Studio.session || !Studio.session.connected) return;
+    if (isp.running || isp.starting || !Studio.session || !Studio.session.connected) return;
+    if (Studio.session.running) { ispLog('program set refused: a run is active', 'err'); return; }
+    isp.starting = true;
+    try { return await ispBatchRunLocked(opts); } finally { isp.starting = false; }
+};
+async function ispBatchRunLocked(opts) {
     if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
     const panels = opts && Array.isArray(opts.panels) ? opts.panels.slice() : parsePanelRange($('cIspRange').value);
     if (!panels || !panels.length) {
@@ -12561,8 +12656,13 @@ Studio.ispBatchRun = async function (opts) {
         'Estimated time ~' + est + ' min.')) return;
 
     if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
+    if (Studio.session.running || !Studio.session.connected) { ispLog('program set refused: ' + (Studio.session.running ? 'a run is active' : 'not connected'), 'err'); return; }
     isp.running = true;
     isp.abort = false;
+    // The controller this pass belongs to: after a dropped link nothing more is sent, even
+    // when a controller is connected again (it may be another one).
+    const gen = Studio.linkGen | 0;
+    const lost = () => !Studio.session.connected || (Studio.linkGen | 0) !== gen;
     $('cIspBtn').disabled = true;
     $('cIspStopBtn').disabled = false;
     $('cIspCopyBtn').style.display = 'none';
@@ -12580,7 +12680,7 @@ Studio.ispBatchRun = async function (opts) {
     let nVerified = 0, nFlashed = 0, nBad = 0;
     try {
         for (let i = 0; i < panels.length; i++) {
-            if (isp.abort || !Studio.session.connected) break;
+            if (isp.abort || lost()) break;
             const panel = panels[i];
             const st = byPanel[panel];
             $('cIspStatus').textContent = 'programming panel ' + panel + ' (' + (i + 1) + '/' + panels.length + ')…';
@@ -12595,11 +12695,12 @@ Studio.ispBatchRun = async function (opts) {
             // jitters its receipt-poll cadence between attempts, so a retry
             // genuinely re-rolls timing races instead of replaying them.
             let flashed = false, lastMsg = '';
-            for (let attempt = 1; attempt <= 3 && !flashed; attempt++) {
+            for (let attempt = 1; attempt <= 3 && !flashed && !lost(); attempt++) {
                 if (attempt > 1) {
                     st.detail = 'retry ' + (attempt - 1) + '…';
                     renderIspReport(states);
                     await ispSleep(400);
+                    if (lost()) break;
                 }
                 const r = await ispSend(
                     'g6-program-panel ' + panel + (attempt > 1 ? ' (retry ' + (attempt - 1) + ')' : ''),
@@ -12616,7 +12717,7 @@ Studio.ispBatchRun = async function (opts) {
                 await ispSleep(300);
                 continue;
             }
-            if (verify && !isp.abort && Studio.session.connected) {
+            if (verify && !isp.abort && !lost()) {
                 st.state = 'verifying';
                 renderIspReport(states);
                 const v = await ispSend('g6-verify-panel ' + panel,
@@ -12649,25 +12750,20 @@ Studio.ispBatchRun = async function (opts) {
         if (sum) sum.textContent = 'flash · verify · batch';
         ispLog('isp batch — ' + summary, nBad ? 'err' : 'info');
         isp.reportText = buildIspReportText(states, summary);
-        // Fleet verify result → controller snapshot / run header / gate (controller-settings).
-        if (verify) {
-            Studio.panelVerify = {
-                at: new Date().toISOString(),
-                footer: Studio.controllerSnapshot && Studio.controllerSnapshot.panel_firmware ? Studio.controllerSnapshot.panel_firmware.version : null,
-                ok: nBad === 0 && nVerified === panels.length,
-                verified: nVerified,
-                total: panels.length,
-                mismatched: states.filter((s) => s.state === 'mismatch' || s.state === 'skipped').map((s) => s.panel)
-            };
-            if (Studio.refreshControllerGate) Studio.refreshControllerGate();
-        }
+        // Into the result for the whole arena → controller snapshot / run header / gate
+        // (controller-settings). A panel programmed without a check is no longer known good.
+        if (!lost()) Studio.publishSetVerify(Studio.verifyImageOf(fi), {
+            ok: states.filter((s) => s.state === 'verified').map((s) => s.panel),
+            bad: states.filter((s) => s.state === 'mismatch' || s.state === 'skipped').map((s) => s.panel),
+            unknown: states.filter((s) => s.state === 'flashed' || s.state === 'flashing' || s.state === 'verifying').map((s) => s.panel)
+        });
         // Batch over — leave the final report map lit (nothing guarded follows;
         // All off / Stop clears it).
         await pushIspStatus(states, { final: true });
         renderIspReport(states); // the grid and its status line show the end state
     }
     return { ok: nBad === 0, stopped: isp.abort };
-};
+}
 
 // ---- paste-frame: parse JSON {gs,rows,cols,data} or an integer grid (row 0 = bottom) ----
 function parsePasteText(text) {
@@ -13671,6 +13767,12 @@ function refuseOpenCalibration() {
         if (Studio.rawLog) Studio.rawLog(m, 'err');
         return true;
     }
+    if (Studio.ispBatchRunning && Studio.ispBatchRunning()) {
+        const m = 'Panel firmware is being programmed or checked in the Console. Wait for it to end (or Stop it), then run.';
+        Studio.showBanner(m);
+        if (Studio.rawLog) Studio.rawLog(m, 'err');
+        return true;
+    }
     if (!(Studio.analogCalOpen && Studio.analogCalOpen())) return false;
     const msg = 'An Analog In calibration is open in the Console. Commit or Cancel it, then run.';
     Studio.showBanner(msg);
@@ -13707,7 +13809,7 @@ function startRunLog(isExperiment) {
         session: {
             firmware: Studio.firmware,
             controllerId: Studio.controllerId,
-            analogCal: window.StudioAnalogIn && Studio.analogCal ? window.StudioAnalogIn.calForRunMeta(Studio.analogCal) : null,
+            analogCal: window.StudioAnalogIn ? window.StudioAnalogIn.calForRunMeta(Studio.analogCal, { unknown: !!(Studio.analogCalUnknown && Studio.analogCalUnknown()) }) : null,
             panels: window.StudioPanelInventory ? window.StudioPanelInventory.toRunMeta(Studio.panels, Studio.panelsStatus) : null
         },
         rig: doc.rig,
@@ -13883,7 +13985,7 @@ async function runSteps(steps, conditionsByName, exp, isExperiment) {
     try {
         // The preflight above awaited: a calibration may have been started meanwhile. This
         // check and runSequence() are one synchronous step, so nothing can come between.
-        if (refuseOpenCalibration()) throw new Error('an Analog In calibration or a session rig change is in progress');
+        if (refuseOpenCalibration()) throw new Error('an Analog In calibration, a session rig change or panel programming is in progress');
         // NOTE: do NOT pass onProgress — the session broadcasts 'runstatus' which
         // Studio.onRunStatus (subscribed once) consumes, so the log/highlight stay
         // live across view switches.
@@ -16413,7 +16515,7 @@ async function initFromUrl() {
                 });
                 row.appendChild(vb);
                 const pv = window.Studio && window.Studio.panelVerify;
-                row.appendChild(el('span', { class: 'set-ro' }, pv ? (pv.ok ? '✓ ' : '✗ ') + pv.verified + '/' + pv.total + ' panels match «' + (pv.footer || '?') + '» (' + pv.at.slice(11, 19) + ')' : 'panels not verified this session'));
+                row.appendChild(el('span', { class: 'set-ro' }, pv ? (pv.ok ? '✓ ' : pv.ok === false ? '✗ ' : '… ') + pv.verified + '/' + pv.total + ' panels match «' + (pv.footer || '?') + '» (' + pv.at.slice(11, 19) + ')' : 'panels not verified this session'));
                 ctlBox.appendChild(row);
             }
             root.appendChild(ctlBox);

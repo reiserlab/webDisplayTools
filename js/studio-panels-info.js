@@ -591,6 +591,79 @@
         };
     }
 
+    // ── The verify result of the whole arena ───────────────────────────────────
+    /**
+     * Fold the result of a check or a program pass over SOME panels into the result for the
+     * whole arena (Studio.panelVerify: the run gate and the run header read it). A pass over
+     * a few panels is never a verdict for all of them.
+     *   prev  the result so far on THIS connection, or null
+     *   r     { at, footer, image, controller, fleet: [panel…], ok: [panel…], bad: [panel…],
+     *           unknown: [panel…] }
+     *         image = the identity of the image on the card (version, CRC and size), null
+     *         when it could not be read; ok = matches the image, bad = does not (or could
+     *         not be programmed), unknown = programmed without a check (what was known
+     *         about it is void)
+     * An earlier result counts only for the same image, controller and arena size. Without
+     * an image identity the pass can only make an earlier result worse (bad, unknown): it
+     * never clears a failure and never adds a good panel. A pass that touched no panel
+     * changes nothing.
+     * → { at, footer, image, controller, ok: true | false | null, verified, total,
+     *     mismatched, unchecked }; ok is null while no panel is known bad and some are not
+     *   checked.
+     */
+    function mergeVerify(prev, r) {
+        const fleet = (r && Array.isArray(r.fleet) ? r.fleet : []).filter(isNum);
+        const inFleet = new Set(fleet);
+        const list = (a) => (Array.isArray(a) ? a.filter((p) => inFleet.has(p)) : []);
+        const ok = list(r.ok);
+        const bad = list(r.bad);
+        const unknown = list(r.unknown);
+        const prevOk = !!prev && Array.isArray(prev.mismatched) && prev.total === fleet.length;
+        if (prev && !ok.length && !bad.length && !unknown.length) return prev;
+        const image = r.image || null;
+        const controller = r.controller || null;
+        const same = prevOk && (prev.controller || null) === controller;
+        // The image could not be read: keep the earlier result, let it only get worse.
+        const blind = !image && same;
+        const usable = blind || (same && !!image && prev.image === image);
+        const mism = new Set(usable ? prev.mismatched.filter((p) => inFleet.has(p)) : []);
+        const unch = new Set(
+            usable
+                ? (Array.isArray(prev.unchecked) ? prev.unchecked : []).filter((p) =>
+                      inFleet.has(p)
+                  )
+                : fleet
+        );
+        if (!blind) {
+            for (const p of ok) {
+                mism.delete(p);
+                unch.delete(p);
+            }
+        }
+        for (const p of bad) {
+            mism.add(p);
+            unch.delete(p);
+        }
+        for (const p of unknown) {
+            if (!mism.has(p) || !blind) {
+                mism.delete(p);
+                unch.add(p);
+            }
+        }
+        const asc = (set) => Array.from(set).sort((a, b) => a - b);
+        return {
+            at: r.at,
+            footer: blind ? prev.footer || null : r.footer || null,
+            image: blind ? prev.image || null : image,
+            controller,
+            ok: mism.size ? false : unch.size ? null : true,
+            verified: fleet.length - mism.size - unch.size,
+            total: fleet.length,
+            mismatched: asc(mism),
+            unchecked: asc(unch)
+        };
+    }
+
     // ── Selection for programming ──────────────────────────────────────────────
     const selectable = (lay) => lay.cells.filter((c) => !c.skip).map((c) => c.panel);
 
@@ -681,6 +754,7 @@
         statusLine,
         createLive,
         selectable,
+        mergeVerify,
         selectDiffer,
         selectPresent,
         presentProblem,
