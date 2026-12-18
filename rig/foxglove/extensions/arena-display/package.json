@@ -1,0 +1,11 @@
+{
+    "name": "arena-display",
+    "displayName": "G6 Arena Display",
+    "description": "Shows what the G6 LED arena is displaying: every LED, flat or on the cylinder, drawn from the pattern file and the frame index.",
+    "publisher": "reiserlab",
+    "homepage": "https://github.com/reiserlab/webDisplayTools",
+    "version": "0.1.0",
+    "license": "BSD-3-Clause",
+    "main": "./dist/extension.js",
+    "keywords": []
+}

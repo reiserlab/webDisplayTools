@@ -1,0 +1,106 @@
+# The controller as a DAQ (`arena-daq-demo.json`)
+
+The G6 controller reads two analog inputs and measures its own processor load. Arena Studio reads
+both over USB. With the rig bridge connected, the Studio also streams them to the rig, and
+Foxglove shows them live: the Analog In voltage as a scope trace, and the processor load as dials
+and a second trace.
+
+| Piece | File |
+|---|---|
+| Studio: the Analog In tool and the controller-load line send their readings to the gateway | `arena_studio.html`, `FicTracBridgeClient.sendLive` |
+| The node that turns the rows into numbers (`/viz/daq/*`) | `rig/nodes/daq_viz_node.py`, `daq_viz_core.py` (`pixi run test-daq-viz`) |
+| The Foxglove layout and the script that builds it | `rig/foxglove/arena-daq-demo.json`, `build_arena_daq_demo.py` |
+| The scope panel ("Arena Scope", in the lab's Foxglove extension) | `rig/foxglove/extensions/arena-display/` |
+| A stand-in for the Studio and the controller | `rig/tools/daq_demo_sim.py` (`pixi run daq-sim`) |
+
+## The data path and its rate
+
+```
+controller ──USB──> Arena Studio ──WebSocket──> bridge_node ──/arena/browser──> daq_viz_node ──/viz/daq/*──> Foxglove
+```
+
+- **Analog In** is one reading for each request of the Studio's Analog In tool. The trace shows
+  **10 readings per second** by default. The tool's rate selector also has 20 and 50 Hz (and 5 and 2).
+  Use a sine of 0.5 to 1 Hz at 10 readings/s, or up to about 5 Hz at 50 readings/s. This is not the
+  controller's own 1 kHz sampler.
+- **Processor load** is one value per second (the controller publishes one per one-second window).
+- The readings are live only. They go to the gateway as `live` messages, which it publishes and
+  never records, also when a run log is open. Only the rig gateway takes them (`pixi run rig`);
+  the older bridge (`pixi run bridge` at the repository root) gets nothing.
+- The Analog In tool stops reading while a protocol runs. Start the pattern for the load step
+  from the Console.
+
+## One-time setup
+
+1. Foxglove extension: copy `rig/foxglove/extensions/arena-display/` over
+   `~/.foxglove-studio/extensions/reiserlab.arena-display-0.1.0/` (the folder must hold
+   `package.json` and `dist/extension.js`), then quit and start Foxglove. The layout needs the
+   "Arena Scope" panel of this version.
+2. Foxglove: Layouts → Import from file → `rig/foxglove/arena-daq-demo.json`.
+3. Cable: the signal source (Analog Discovery 3, W1 and ground) to the BNC "Analog In 1 (±10V)".
+   A sine of 0.5 Hz, 2 V amplitude, is a good start.
+
+## Running it
+
+Terminal 1, the rig (the gateway, the `/viz/daq` node and the Foxglove bridge). On a computer
+that never ran it, `pixi install` and `pixi install -e viz` in `rig/` come first:
+
+```bash
+cd rig
+pixi run rig -- --no-fictrac --foxglove
+```
+
+Terminal 2, the Studio from this checkout:
+
+```bash
+PORT=8091 python3 .claude/nocache-server.py
+```
+
+Then:
+
+1. Chrome: `http://localhost:8091/arena_studio.html`. Only one page can hold the controller's
+   serial port: close or disconnect any other Studio page first.
+2. Studio: **Connect** (the controller). Console → **Closed loop** tool → Connect (the rig bridge).
+3. Studio: Console → open the **Analog In** tool. Its status reads `live · 10 Hz`.
+4. Foxglove: Open connection → `ws://localhost:8766`, layout `arena-daq-demo`, tab **Demo**.
+
+Without a controller: `pixi run daq-sim` (in `rig/`) in place of steps 1 to 3. It sends a sine, a
+triangle, and a load that steps up every 20 s.
+
+## What to show
+
+1. **The sine.** "Analog In stream" reads `LIVE 10 Hz` in green, and the scope shows the sine from
+   the signal source. Change its amplitude or frequency at the source: the trace follows.
+2. **The rate.** In the Studio's Analog In tool, set the rate to 50 Hz. The text reads about
+   `LIVE 50 Hz`, the "Analog In readings" dial moves, and the trace becomes smooth.
+3. **The processor at rest.** "Processor busy" is a few percent and the main loop runs several
+   hundred thousand times a second.
+4. **Start a pattern.** Studio Console: select a pattern in Patterns, then Arena Trial → ▶ Start. The busy
+   dial rises, the loop rate falls, the green "display" line in "Where the busy time goes" rises,
+   and "Controller" changes from `IDLE` to `DISPLAYING`. ■ Stop: they return.
+
+## If something is missing
+
+- **"Analog In stream" shows a dash or `NO DATA`:** the Analog In tool is closed or paused, the
+  bridge is not connected, or a protocol runs. A dash means the node itself is silent (the rig is
+  not running, or Foxglove is not connected).
+- **The trace has gaps of one second:** the Studio page is older than this checkout (its reader
+  slows down when the window is covered). Reload the page from `localhost:8091`.
+- **The panels read "unknown panel":** the extension was not updated, or Foxglove was not started
+  again after the update.
+- **The trace has a break:** no reading arrived for more than 1.5 s. The scope leaves the break
+  open; it does not draw a line across it.
+- The tab **Foxglove plots** shows the same signals in Foxglove's own Plot panels. On the live rig
+  these panels stayed empty on 2026-12-08, so the Demo tab does not use them.
+
+## Topics
+
+`std_msgs/Float64`: `/viz/daq/analog_in_1_v`, `/viz/daq/analog_in_2_v`, `/viz/daq/analog_in_rate_hz`,
+`/viz/daq/load/busy_pct`, `isr_pct`, `input_pct`, `commands_pct`, `display_pct`, `background_pct`,
+`output_pct`, `/viz/daq/load/loop_hz`. `std_msgs/String`: `/viz/daq/status`, `/viz/daq/activity`.
+
+The rows the Studio sends, in `{"type":"live","rows":[...]}` messages:
+`["ai", epoch_ms, analog_in_1_mV, analog_in_2_mV, flags]`, the run log's `"cl"` row
+(`js/studio-load.js`) and `["act", epoch_ms, 0|1]`, the controller's "display running" flag.
+During a recorded run the `"cl"` rows go into the run log as before (`{"type":"rows"}`), and the
+node reads them there too. "Analog In readings" is counted from the Studio's time of each reading.

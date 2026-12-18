@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- Bench page for the "Arena Scope" panel without Foxglove: loads dist/extension.js through a small
+     CommonJS shim and feeds it synthetic Float64 messages (a sine and a triangle at 10 readings/s).
+     Serve the repo and open rig/foxglove/extensions/arena-display/demo/scope.html -->
+<meta charset="utf-8">
+<title>Arena Scope bench</title>
+<style>body{margin:0;background:#0f1419}#p{width:900px;height:380px}</style>
+<div id="p"></div>
+<script>var module = { exports: {} };</script>
+<script src="../dist/extension.js"></script>
+<script>
+    var onRender = null;
+    var ctx = {
+        panelElement: document.getElementById('p'),
+        initialState: { topics: '/a,/b', labels: 'Analog In 1,Analog In 2', unit: 'V', windowSec: 10, decimals: 3 },
+        saveState: function () {}, updatePanelSettingsEditor: function () {}, subscribe: function (s) { window.__subs = s; }, watch: function () {},
+        set onRender(f) { onRender = f; }
+    };
+    module.exports._test.initScope(ctx);
+    var t0 = Date.now() / 1000 - 12, n = 0;
+    function feed(t) {
+        var rt = { sec: Math.floor(t), nsec: Math.round((t % 1) * 1e9) };
+        var tri = 2 * Math.abs(2 * ((t / 8) % 1) - 1) - 1;
+        onRender({ currentFrame: [
+            { topic: '/a', receiveTime: rt, message: { data: 2 * Math.sin(2 * Math.PI * 0.5 * t) } },
+            { topic: '/b', receiveTime: rt, message: { data: tri } },
+            { topic: '/other', receiveTime: rt, message: { data: 99 } }
+        ] }, function () {});
+    }
+    for (; n < 120; n++) feed(t0 + n / 10);          // 12 s of history at once
+    setInterval(function () { feed(t0 + n++ / 10); }, 100);
+</script>

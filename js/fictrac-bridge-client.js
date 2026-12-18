@@ -235,7 +235,7 @@
 
         // ---- state -----------------------------------------------------------
         get connected() {
-            return !!((this._ws && this._ws.readyState === 1) /* OPEN */);
+            return !!(this._ws && this._ws.readyState === 1 /* OPEN */);
         }
         /**
          * True while a frame index is coalesced and ABOUT TO BE SENT — apply is on,
@@ -960,7 +960,9 @@
                 // bridge that predates connectors (every ≤ 3.4 bridge).
                 connectors: Array.isArray(msg.connectors) ? msg.connectors.slice() : null,
                 // Remote-control relay (LAB-357): only the rig gateway says `remote: true`.
-                remote: msg.remote === true
+                remote: msg.remote === true,
+                // Live dashboard rows (sendLive): only a gateway that keeps them out of the record.
+                live: msg.live === true
             };
             // A reconnect while remote-control mode is on: attach again (the gateway forgot
             // this page when the old socket closed). A bridge without the relay cannot.
@@ -1064,6 +1066,26 @@
             // A send on a closing socket throws inside _send: that batch was NOT stored,
             // so report false and the drainer withholds its ack (whole-stack review, 2026-09-13).
             return this._send({ type: 'rows', rows });
+        }
+
+        /**
+         * Rows for a LIVE dashboard on the rig, never for a run log. They go out as their
+         * own message type (`live`), which the rig gateway (rig/nodes/bridge_node.py)
+         * publishes on /arena/browser and does not record, whoever has a log open. Sent
+         * only to a bridge whose hello_ack says `live: true`: an older bridge would write
+         * an unknown message into an open log. Returns false when nothing was sent.
+         * @param {Array<Array>} rows
+         * @returns {boolean} sent
+         */
+        sendLive(rows) {
+            if (!Array.isArray(rows) || !rows.length) return true;
+            if (!this.connected || this.supportsLive() !== true) return false;
+            return this._send({ type: 'live', rows });
+        }
+        /** Does the connected bridge take `live` rows (hello_ack `live: true`)? null = no hello_ack yet. */
+        supportsLive() {
+            if (!this._bridgeInfo) return null;
+            return this._bridgeInfo.live === true;
         }
 
         /**

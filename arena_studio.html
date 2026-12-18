@@ -3186,7 +3186,7 @@
         <div class="rail-btn sel" data-panel="step" role="checkbox" tabindex="0" aria-checked="true" title="Show single frames of the selected pattern (mode 3)">Step frames<span class="sub">mode 3</span></div>
         <div class="rail-btn sel" data-panel="test" role="checkbox" tabindex="0" aria-checked="true" title="Test figures + one-off frames">Test display<span class="sub">GS16</span></div>
         <div class="rail-btn" data-panel="io" role="checkbox" tabindex="0" aria-checked="false" title="Analog / digital BNCs on the controller">I/O<span class="sub" id="cIoSum">AO – · DIO –</span></div>
-        <div class="rail-btn" data-panel="ai" role="checkbox" tabindex="0" aria-checked="false" title="Live readout of both 'Analog In (±10V)' BNCs — preview at up to 10 Hz, min/max, strip chart, and the Analog Out → Analog In loopback self-test">Analog In<span class="sub" id="cAiSum">AI1 – · AI2 –</span></div>
+        <div class="rail-btn" data-panel="ai" role="checkbox" tabindex="0" aria-checked="false" title="Live readout of both 'Analog In (±10V)' BNCs — preview at up to 50 Hz, min/max, strip chart, and the Analog Out → Analog In loopback self-test">Analog In<span class="sub" id="cAiSum">AI1 – · AI2 –</span></div>
         <div class="rail-btn" data-panel="qwiic" role="checkbox" tabindex="0" aria-checked="false" title="Qwiic / STEMMA QT jack — scan the I2C bus, pick one device, see its readings; servo go-to-position. Test only (nothing logged).">Qwiic<span class="sub" id="cQwSum">—</span></div>
         <div class="rail-btn" data-panel="ptemp" role="checkbox" tabindex="0" aria-checked="false" title="Panels info — one cell per panel, laid out like the arena: temperature, health, error code, firmware. Live while a pattern runs (GET_PANEL_TAIL 0xD8, GET_PANEL_REPLY_STATS 0xD4); a Read with the display stopped adds the panel counters (GET_PANEL_DIAG 0xD6). Panel firmware can be programmed from the grid.">Panels info<span class="sub" id="cPtSum">–</span></div>
         <div class="rail-btn sel" data-panel="led" role="checkbox" tabindex="0" aria-checked="true" title="Stimulus LED — set brightness % or turn off (BuckPuck on Analog Out)">LED<span class="sub">BuckPuck</span></div>
@@ -3379,7 +3379,7 @@
           <div class="panel-b">
           <div class="crow"><span class="lbl" title="Live readout controls">preview</span>
             <button class="pill" id="cAiPoll" data-cmd="caipoll" aria-pressed="true" title="Pause / resume the live readout. While live, the controller is asked for both inputs at the chosen rate; polling pauses by itself during a run.">Live</button>
-            <label title="Poll rate — how often GET_ANALOG_IN is sent (preview only; not the controller's 500 Hz Mode-4 sampling)">rate <select id="cAiRate"><option value="10">10 Hz</option><option value="5">5 Hz</option><option value="2">2 Hz</option></select></label>
+            <label title="Poll rate: how often GET_ANALOG_IN is sent, 2 to 50 Hz (a preview, not the controller's own sampling). With the rig gateway connected, each reading also goes to it for a live dashboard (never into a run log).">rate <select id="cAiRate"><option value="50">50 Hz</option><option value="20">20 Hz</option><option value="10" selected>10 Hz</option><option value="5">5 Hz</option><option value="2">2 Hz</option></select></label>
             <button class="pill" data-cmd="caireset" title="Reset the min / max readings and clear the trace">Reset</button>
             <span class="dim" id="cAiFlags" title="What the controller reports about its reads: ADC resolution and whether a per-board calibration is applied (firmware F1/F2)">—</span></div>
           <div class="crow"><span class="lbl" title="BNC 'Analog In 1 (±10V)' (J28) — the input Mode-4 closed loop follows">analog in 1</span><span class="ai-val" id="cAi1Val">—</span><span class="ai-bar" title="−10 V … +10 V (centre = 0 V)"><span class="mid"></span><span class="fill" id="cAi1Bar"></span></span><span class="ai-range" id="cAi1Range"></span></div>
@@ -6447,10 +6447,39 @@ function studioMarkerCurrent(stored, current) {
         if (stat && aiPoller && aiPoller.state === 'polling') stat.textContent = 'live' + (Number.isFinite(hz) ? ' · ' + hz.toFixed(1) + ' Hz' : '');
         AI.drawStripChart($('cAiChart'), aiMon.samples(), { windowMs: aiMon.windowMs, colors: aiChartColors() });
     }
+    // Live dashboard: each reading also goes to a connected rig bridge as
+    // ["ai", epoch_ms, analog_in_1_mV, analog_in_2_mV, flags] (rig/nodes/daq_viz_node.py), in a
+    // `live` message: the gateway publishes it and never records it (these rows are not part
+    // of the run-log format). A bridge that does not know `live` gets nothing.
+    function aiLiveRow(now, a) {
+        const b = Studio.session && Studio.session.bridge;
+        if (!b || !b.connected || typeof b.sendLive !== 'function') return;
+        if (!Number.isFinite(a.ain1Mv) || !Number.isFinite(a.ain2Mv)) return;
+        b.sendLive([['ai', now, a.ain1Mv, a.ain2Mv, a.flags | 0]]);
+    }
+    // The readout ticks on the runner's Worker-backed timer: a page setInterval is clamped to
+    // 1 s in a hidden or covered window, which would thin the trace a dashboard shows.
+    const aiTimer = window.ArenaRunnerG6 && window.ArenaRunnerG6.sleepTimer ? window.ArenaRunnerG6.sleepTimer() : null;
+    function aiSetInterval(fn, ms) {
+        const h = { id: null, off: false };
+        const arm = () => { h.id = aiTimer.set(ms, () => { if (h.off) return; arm(); fn(); }); };
+        arm();
+        return h;
+    }
+    function aiClearInterval(h) {
+        if (!h) return;
+        h.off = true;
+        if (h.id != null) aiTimer.clear(h.id);
+    }
     const aiPoller = AI ? AI.createPoller({
         read: aiRead,
         canPoll: aiCanPoll,
-        onSample: (a) => { aiMon.push(Date.now(), a.ain1Mv, a.ain2Mv); aiRender(a); },
+        onSample: (a) => {
+            const now = Date.now();
+            aiMon.push(now, a.ain1Mv, a.ain2Mv);
+            aiLiveRow(now, a);
+            aiRender(a);
+        },
         onState: (state, reason) => {
             const stat = $('cAiStatus');
             if (stat) stat.textContent = state === 'polling' ? 'live' : state === 'error' ? 'error: ' + reason : reason;
@@ -6463,7 +6492,8 @@ function studioMarkerCurrent(stored, current) {
     function aiStartTicker() {
         if (!aiPoller) return;
         const hz = Number(($('cAiRate') || {}).value) || 10;
-        aiPoller.start(Math.round(1000 / hz));
+        if (aiTimer) aiPoller.start(Math.round(1000 / hz), aiSetInterval, aiClearInterval);
+        else aiPoller.start(Math.round(1000 / hz));
     }
     if (aiPoller) {
         aiStartTicker();
@@ -7456,7 +7486,8 @@ function studioMarkerCurrent(stored, current) {
         if (Studio._activePostmortem) return { ok: false, reason: 'post-mortem owns the link' };
         if (session.outputInhibited) return { ok: false, reason: 'replay' };
         const b = Studio.session && Studio.session.bridge;
-        const wanted = session.running || (b && b.connected && b.logging) || (!document.hidden && Studio.mode === 'console');
+        // A connected rig bridge wants the samples too (live dashboard), also with the window covered.
+        const wanted = session.running || (b && b.connected) || (!document.hidden && Studio.mode === 'console');
         if (!wanted) return { ok: false, reason: 'nobody is looking' };
         return { ok: true };
     }
@@ -7484,7 +7515,12 @@ function studioMarkerCurrent(stored, current) {
                 stored = b.logRows([LD.toRow(s, now)]) !== false;
             } else {
                 ld.schemaLogged = null; // the next log file gets its own declaration
+                // No log open: the row still goes to the rig gateway for a live dashboard
+                // (rig/nodes/daq_viz_node.py), as a `live` message the gateway never records.
+                if (b && b.connected && typeof b.sendLive === 'function') b.sendLive([LD.toRow(s, now)]);
             }
+            // The controller's own "display running" flag, for the dashboard's state text.
+            if (b && b.connected && typeof b.sendLive === 'function') b.sendLive([['act', now, h.displayActive ? 1 : 0]]);
             if (ld.run.active) ld.run.add(s, a.missed, now, stored);
         }
         ldRender();

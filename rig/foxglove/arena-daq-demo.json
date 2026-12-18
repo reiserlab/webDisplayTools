@@ -1,0 +1,263 @@
+{
+  "configById": {
+    "arena-display.Arena Text!stream": {
+      "foxglovePanelTitle": "Analog In stream",
+      "topic": "/viz/daq/status",
+      "label": "",
+      "good": "LIVE",
+      "bad": "NO",
+      "staleSec": 3
+    },
+    "arena-display.Arena Text!activity": {
+      "foxglovePanelTitle": "Controller",
+      "topic": "/viz/daq/activity",
+      "label": "",
+      "good": "DISPLAYING",
+      "bad": "NO",
+      "staleSec": 4
+    },
+    "arena-display.Arena Scope!ai": {
+      "foxglovePanelTitle": "Analog In (V): input 1 green, input 2 blue",
+      "topics": "/viz/daq/analog_in_1_v,/viz/daq/analog_in_2_v",
+      "labels": "Analog In 1,Analog In 2",
+      "colors": "#00e676,#4fa8ff",
+      "unit": "V",
+      "windowSec": 10,
+      "min": "",
+      "max": "",
+      "decimals": 3,
+      "staleSec": 3,
+      "gapSec": 1.5
+    },
+    "arena-display.Arena Dial!busy": {
+      "foxglovePanelTitle": "Processor busy",
+      "topic": "/viz/daq/load/busy_pct",
+      "label": "",
+      "unit": "% busy",
+      "min": 0,
+      "max": 100,
+      "decimals": 1,
+      "color": "#E69F00",
+      "historySec": 120,
+      "staleSec": 4
+    },
+    "arena-display.Arena Dial!loop": {
+      "foxglovePanelTitle": "Main loop rate",
+      "topic": "/viz/daq/load/loop_hz",
+      "label": "",
+      "unit": "loops/s",
+      "min": 0,
+      "max": 600000,
+      "decimals": 0,
+      "color": "#56B4E9",
+      "historySec": 120,
+      "staleSec": 4
+    },
+    "arena-display.Arena Dial!rate": {
+      "foxglovePanelTitle": "Analog In readings",
+      "topic": "/viz/daq/analog_in_rate_hz",
+      "label": "",
+      "unit": "readings/s",
+      "min": 0,
+      "max": 60,
+      "decimals": 1,
+      "color": "#00e676",
+      "historySec": 120,
+      "staleSec": 4
+    },
+    "arena-display.Arena Scope!parts": {
+      "foxglovePanelTitle": "Where the busy time goes (% of each second)",
+      "topics": "/viz/daq/load/input_pct,/viz/daq/load/commands_pct,/viz/daq/load/display_pct,/viz/daq/load/background_pct",
+      "labels": "input,commands,display,background",
+      "colors": "#56B4E9,#E69F00,#009E73,#CC79A7",
+      "unit": "%",
+      "windowSec": 120,
+      "min": "0",
+      "max": "",
+      "decimals": 1,
+      "staleSec": 3,
+      "gapSec": 5
+    },
+    "Plot!ai": {
+      "foxglovePanelTitle": "Analog In (V)",
+      "paths": [
+        {
+          "value": "/viz/daq/analog_in_1_v.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "Analog In 1",
+          "color": "#00e676"
+        },
+        {
+          "value": "/viz/daq/analog_in_2_v.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "Analog In 2",
+          "color": "#4fa8ff"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 20
+    },
+    "Plot!load": {
+      "foxglovePanelTitle": "Processor load (% of each second)",
+      "paths": [
+        {
+          "value": "/viz/daq/load/busy_pct.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "busy",
+          "color": "#E69F00"
+        },
+        {
+          "value": "/viz/daq/load/isr_pct.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "interrupts",
+          "color": "#D55E00"
+        },
+        {
+          "value": "/viz/daq/load/input_pct.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "input",
+          "color": "#56B4E9"
+        },
+        {
+          "value": "/viz/daq/load/commands_pct.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "commands",
+          "color": "#E69F00"
+        },
+        {
+          "value": "/viz/daq/load/display_pct.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "display",
+          "color": "#009E73"
+        },
+        {
+          "value": "/viz/daq/load/background_pct.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "background",
+          "color": "#CC79A7"
+        },
+        {
+          "value": "/viz/daq/load/output_pct.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "output",
+          "color": "#F0E442"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 120
+    },
+    "Plot!loop": {
+      "foxglovePanelTitle": "Main loop rate (loops/s)",
+      "paths": [
+        {
+          "value": "/viz/daq/load/loop_hz.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "loops/s",
+          "color": "#56B4E9"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": false,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 120
+    },
+    "RawMessages!browser": {
+      "foxglovePanelTitle": "What the Studio sends (/arena/browser)",
+      "topicPath": "/arena/browser",
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false
+    },
+    "Tab!main": {
+      "activeTabIdx": 0,
+      "tabs": [
+        {
+          "title": "Demo",
+          "layout": {
+            "direction": "column",
+            "first": {
+              "direction": "row",
+              "first": "arena-display.Arena Text!stream",
+              "second": "arena-display.Arena Text!activity",
+              "splitPercentage": 50
+            },
+            "second": {
+              "direction": "column",
+              "first": "arena-display.Arena Scope!ai",
+              "second": {
+                "direction": "row",
+                "first": {
+                  "direction": "row",
+                  "first": "arena-display.Arena Dial!busy",
+                  "second": {
+                    "direction": "row",
+                    "first": "arena-display.Arena Dial!loop",
+                    "second": "arena-display.Arena Dial!rate",
+                    "splitPercentage": 50
+                  },
+                  "splitPercentage": 33.3
+                },
+                "second": "arena-display.Arena Scope!parts",
+                "splitPercentage": 55
+              },
+              "splitPercentage": 55
+            },
+            "splitPercentage": 11
+          }
+        },
+        {
+          "title": "Foxglove plots",
+          "layout": {
+            "direction": "column",
+            "first": "Plot!ai",
+            "second": {
+              "direction": "column",
+              "first": "Plot!load",
+              "second": {
+                "direction": "row",
+                "first": "Plot!loop",
+                "second": "RawMessages!browser",
+                "splitPercentage": 50
+              },
+              "splitPercentage": 50
+            },
+            "splitPercentage": 45
+          }
+        }
+      ]
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": "Tab!main"
+}

@@ -160,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
         # The typed republisher (ros-base messages Foxglove plots natively) runs in THIS
         # environment; only foxglove_bridge itself needs the `viz` one.
         nodes.append(Child("viz", [py, str(NODES / "viz_node.py"), *split_args(args.viz_args)]))
+        # The controller as a DAQ: the Studio's Analog In + controller load rows → /viz/daq/* numbers.
+        nodes.append(Child("daq-viz", [py, str(NODES / "daq_viz_node.py")]))
         # The pixi task from the `viz` environment (`ros2 run foxglove_bridge foxglove_bridge
         # --ros-args -p port:=8766 -p address:=127.0.0.1`): same solve group, so the same ROS
         # packages; RMW_IMPLEMENTATION + the Zenoh configs pass through the environment.

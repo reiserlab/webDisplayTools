@@ -290,6 +290,10 @@ graph = "rig-graph"
 # Foxglove dashboards: the typed republisher (plots/3D markers from the JSON streams; `pixi run rig -- --foxglove` starts it with foxglove_bridge), its unit test, and the offline String-bag → plottable-MCAP converter with the arena derivations
 viz = "python nodes/viz_node.py"
 test-viz = "python tests/test_viz_node.py"
+# The controller as a DAQ (foxglove/ARENA-DAQ-DEMO.md): Analog In + controller load rows from the Studio → /viz/daq/* numbers
+daq-viz = "python nodes/daq_viz_node.py"
+test-daq-viz = "python tests/test_daq_viz.py"
+daq-sim = "python tools/daq_demo_sim.py"
 fox-json = "python nodes/foxglove_json.py"
 # The camera + G6 dashboard (foxglove/arena-okey-cokey.json): the live expected/observed display +
 # arena health node (`pixi run rig -- --stimulus`), and its unit test (pure; also runs the JS

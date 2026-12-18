@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""daq_viz_node.py — the controller as a DAQ, as ROS topics Foxglove can plot (layout foxglove/arena-daq-demo.json).
+
+The Studio reads the controller's Analog In and its processor load over USB and, with the rig
+bridge connected, streams them as rows; the gateway (bridge_node.py) publishes every Studio
+message on `/arena/browser` (std_msgs/String JSON). This node turns those rows into numbers:
+
+  std_msgs/Float64 (plot as `<topic>.data`)
+    /viz/daq/analog_in_1_v, /viz/daq/analog_in_2_v   volts, one message per Studio reading
+                                                     (the Analog In tool's rate: 2 to 50 Hz)
+    /viz/daq/analog_in_rate_hz                       measured rate of those readings (1 Hz update)
+    /viz/daq/load/busy_pct                           share of the last second the main loop was working
+    /viz/daq/load/isr_pct                            share inside interrupts (already counted in busy)
+    /viz/daq/load/input_pct, commands_pct, display_pct, background_pct, output_pct
+                                                     where the busy time goes (they sum to busy)
+    /viz/daq/load/loop_hz                            main-loop passes per second
+  std_msgs/String
+    /viz/daq/status     "LIVE 10 Hz" | "NO DATA"            the Analog In stream
+    /viz/daq/activity   "DISPLAYING" | "IDLE" | "NO DATA"   the controller's own flag (else the load's display share)
+
+Pure presentation: nothing here is logged or fed back. The conversion is nodes/daq_viz_core.py
+(no ROS; tests/test_daq_viz.py).
+
+    pixi run daq-viz            # beside `pixi run rig -- --no-fictrac --foxglove`
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import Float64, String
+
+from rig_nodes._common import RELIABLE_QOS, spin
+
+import daq_viz_core as core
+
+
+class DaqVizNode(Node):
+    def __init__(self, args):
+        super().__init__("daq_viz")
+        self.core = core.DaqViz(stale_s=args.stale_s, display_on_pct=args.display_on_pct)
+        self.p_float = {t: self.create_publisher(Float64, t, 10) for t in core.FLOAT_TOPICS}
+        self.p_text = {t: self.create_publisher(String, t, 10) for t in core.TEXT_TOPICS}
+        self.create_subscription(String, "/arena/browser", self._browser, RELIABLE_QOS)
+        self.create_timer(1.0, self._tick)
+        self.get_logger().info("up: /arena/browser rows → /viz/daq/* (Analog In, controller load)")
+
+    def _publish(self, topic: str, value) -> None:
+        if topic in self.p_text:
+            m = String()
+            m.data = str(value)
+            self.p_text[topic].publish(m)
+        else:
+            m = Float64()
+            m.data = float(value)
+            self.p_float[topic].publish(m)
+
+    def _browser(self, msg: String) -> None:
+        try:   # presentation only: one bad message must never end the node
+            for topic, value in self.core.on_browser(msg.data, time.monotonic()):
+                self._publish(topic, value)
+        except Exception as e:  # noqa: BLE001
+            self.get_logger().warning(f"skipped one /arena/browser message: {e!r}", throttle_duration_sec=5.0)
+
+    def _tick(self) -> None:
+        for topic, value in self.core.tick(time.monotonic()):
+            self._publish(topic, value)
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--stale-s", type=float, default=2.0, help="seconds without an Analog In reading before the status reads NO DATA (default: 2)")
+    p.add_argument("--display-on-pct", type=float, default=1.0,
+                   help="display share of the load, in percent, from which the activity reads DISPLAYING when the Studio does not send the controller's flag (default: 1)")
+    args, ros_args = p.parse_known_args(argv)
+    rclpy.init(args=ros_args)
+    node = DaqVizNode(args)
+    spin(node)
+    print("[daq-viz] stopped", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

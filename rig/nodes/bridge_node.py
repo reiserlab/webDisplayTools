@@ -964,7 +964,7 @@ async def run(args: argparse.Namespace) -> None:
             log.write_inbound(text)
             await ws_reply(websocket, {"type": "hello_ack", "bridge": B.BRIDGE_VERSION, "levels": list(B.LOG_LEVELS),
                                        "level": log.level, "logging": log.active, "connectors": sorted(CONNECTORS),
-                                       "record": "mcap", "typed": typed, "packages": PACKAGES, "remote": True})
+                                       "record": "mcap", "typed": typed, "packages": PACKAGES, "remote": True, "live": True})
             return
         if kind == "remote_attach":
             await relay.on_attach(websocket, obj)
@@ -977,6 +977,11 @@ async def run(args: argparse.Namespace) -> None:
             return
         if kind == "connector_command":
             await on_connector_command(obj, websocket, text)
+            return
+        if kind == "live":
+            # Dashboard rows (the Studio's Analog In + controller load, FicTracBridgeClient.sendLive;
+            # daq_viz_node.py reads them from /arena/browser, published above). NEVER recorded,
+            # whoever has a log open: not a line, not a bag record.
             return
         if kind == "rows":
             # The live writer writes the rows (write_rows); the bag gets the message itself.

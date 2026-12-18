@@ -774,14 +774,15 @@ async function main() {
             logging: false
         });
         check(
-            'hello_ack recorded (connectors null: a bridge without device connectors; remote false: no remote-control relay)',
+            'hello_ack recorded (connectors null: a bridge without device connectors; remote false: no remote-control relay; live false: no dashboard rows)',
             client.bridgeInfo,
             {
                 version: '3.0 · behavior_v2',
                 levels: ['behavior_v2', 'behavior_v1', 'full'],
                 level: 'behavior_v2',
                 connectors: null,
-                remote: false
+                remote: false,
+                live: false
             }
         );
         check('bridgeSupportsLevel(v2) true', client.bridgeSupportsLevel('behavior_v2'), true);
@@ -1507,6 +1508,60 @@ async function main() {
                 client3.remoteAttached === false
         );
         client3.disconnect();
+    }
+
+    console.log(
+        '\n=== sendLive: dashboard rows, their own message type, only to a bridge that says live ==='
+    );
+    {
+        const client = new FicTracBridgeClient({ WebSocketImpl: FakeWS });
+        const row = ['ai', 1, 2500, -100, 3];
+        checkBool('not connected → false', client.sendLive([row]) === false);
+        client.connect('ws://x');
+        const ws = FakeWS.last;
+        ws.open();
+        checkBool(
+            'no hello_ack yet → unknown, nothing sent',
+            client.supportsLive() === null && client.sendLive([row]) === false
+        );
+        ws.message({
+            type: 'hello_ack',
+            bridge: '3.4',
+            levels: ['behavior_v2'],
+            level: 'behavior_v2'
+        });
+        checkBool(
+            'a bridge without live → false, nothing sent',
+            client.supportsLive() === false && client.sendLive([row]) === false
+        );
+        check(
+            'no live or rows message so far',
+            ws.sent.filter((m) => m.type === 'live' || m.type === 'rows'),
+            []
+        );
+        ws.message({
+            type: 'hello_ack',
+            bridge: '3.4 · rig',
+            levels: ['behavior_v2'],
+            level: 'behavior_v2',
+            live: true
+        });
+        checkBool(
+            'gateway with live: true → sent, no log needed',
+            client.logging === false && client.sendLive([row]) === true
+        );
+        check(
+            'one live message, never a rows message',
+            ws.sent.filter((m) => m.type === 'live' || m.type === 'rows'),
+            [{ type: 'live', rows: [row] }]
+        );
+        checkBool(
+            'empty / not an array → true, nothing sent',
+            client.sendLive([]) === true && client.sendLive(null) === true
+        );
+        check('still one live message', ws.sent.filter((m) => m.type === 'live').length, 1);
+        client.disconnect();
+        checkBool('after disconnect → false', client.sendLive([row]) === false);
     }
 
     console.log('\n=== Summary ===');
