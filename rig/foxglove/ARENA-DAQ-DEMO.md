@@ -36,11 +36,11 @@ controller ──USB──> Arena Studio ──WebSocket──> bridge_node ─�
   last 3 s. They arrive only while the Studio's **Panels info** tool is open, and the panels
   report only while a pattern is shown. The tool reads in the Console view only, so there are no
   temperatures during a protocol run (the Run view).
-- **Logging.** "Run log" reads `LOGGING 1,234 rows sent` once the gateway has acknowledged a run
+- **Logging.** "Run log" reads `1,234 rows written` once the gateway has acknowledged a run
   log for the Studio, and counts the rows the Studio then sends for it (controller load, and
   controller events when the firmware has them). It is the Studio's count of what it sent, not
   the gateway's count of what it wrote. The Analog In readings of this demo are NOT in that
-  count and not in any log: "Analog In readings streamed" says how many were shown.
+  count and not in any log: "Analog In samples shown (live)" says how many were shown.
 - **This Mac** (processor as % of all cores, memory, network): from the rig's host monitor, which
   `pixi run rig` starts by default (`/rig/host` → `/viz/host/*`), as in the demo of 2026-12-08.
 - The readings are live only. They go to the gateway as `live` messages, which it publishes and
@@ -95,7 +95,7 @@ sends `live` rows only, so it can never put a row into a run log; "Run log" read
 1. **The sine.** "Analog In stream" reads `LIVE 10 Hz` in green, and the scope shows the sine from
    the signal source. Change its amplitude or frequency at the source: the trace follows.
 2. **The rate.** In the Studio's Analog In tool, set the rate to 50 Hz. The text reads about
-   `LIVE 50 Hz`, the "Analog In readings" dial moves, and the trace becomes smooth.
+   `LIVE 50 Hz`, the "Analog In samples per second" dial moves, and the trace becomes smooth.
 3. **The processor at rest.** "Processor busy" is a few percent and the main loop runs several
    hundred thousand times a second.
 4. **Start a pattern.** Studio Console: select a pattern in Patterns, then Arena Trial → ▶ Start. The busy
@@ -107,7 +107,7 @@ sends `live` rows only, so it can never put a row into a run log; "Run log" read
    type a level in mV (for example 1000, then 4000) → Set. The orange Analog Out trace steps,
    and the blue Analog In 2 trace follows it through the cable.
 6. **Log.** Closed loop tool → tick **log Console session**. "Run log" turns to
-   `LOGGING … rows sent` and the number rises (at least the load row each second). Untick it:
+   `… rows written` and the number rises (at least the load row each second). Untick it:
    `NOT LOGGING`. The Analog In trace is not part of the log.
 
 ## If something is missing

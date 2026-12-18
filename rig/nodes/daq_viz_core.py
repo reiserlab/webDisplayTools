@@ -51,9 +51,9 @@ LOOP_TOPIC = f"{NS}/load/loop_hz"
 STATUS_TOPIC = f"{NS}/status"      # "LIVE 10 Hz" | "NO DATA"   (Analog In stream)
 ACTIVITY_TOPIC = f"{NS}/activity"  # "DISPLAYING" | "IDLE" | "NO DATA"   (the controller's flag; else the load's display share)
 AI_COUNT_TOPIC = f"{NS}/analog_in_streamed"        # Analog In readings streamed since this node started (never logged)
-AI_COUNT_TEXT_TOPIC = f"{NS}/streamed"             # "1,234 readings"
+AI_COUNT_TEXT_TOPIC = f"{NS}/streamed"             # "1,234 samples"
 REC_ROWS_TOPIC = f"{NS}/log_rows_sent"             # tagged rows the Studio sent for the acknowledged run log (0 with none)
-REC_TOPIC = f"{NS}/logging"                        # "LOGGING 1,234 rows sent" | "NOT LOGGING" | "NO DATA"
+REC_TOPIC = f"{NS}/logging"                        # "1,234 rows written" | "NOT LOGGING" | "NO DATA" (the count is rows the Studio SENT for the log)
 # hl row → controller numbers
 UPTIME_TOPIC = f"{NS}/controller/uptime_s"
 LOOP_MAX_TOPIC = f"{NS}/controller/loop_max_ms"    # slowest main-loop pass of the last second
@@ -321,7 +321,7 @@ class DaqViz:
             recording, rec_rows = "NO DATA", 0
             self._rec, self._rec_file, self._rec_rows = None, None, 0
         elif self._rec:
-            recording, rec_rows = f"LOGGING {self._rec_rows:,} rows sent", self._rec_rows
+            recording, rec_rows = f"{self._rec_rows:,} row{'' if self._rec_rows == 1 else 's'} written", self._rec_rows
         else:
             recording, rec_rows = "NOT LOGGING", 0
         if self._hl_seen is not None and now_s - self._hl_seen <= self.load_stale_s:
@@ -337,5 +337,5 @@ class DaqViz:
             panels = f"{lo:.1f} to {hi:.1f} °C ({n} panel{'' if n == 1 else 's'})"
         return [(AI_RATE_TOPIC, rate), (AI_COUNT_TOPIC, float(self.counts["ai"])), (REC_ROWS_TOPIC, float(rec_rows)),
                 (STATUS_TOPIC, status), (ACTIVITY_TOPIC, activity), (REC_TOPIC, recording),
-                (AI_COUNT_TEXT_TOPIC, f"{self.counts['ai']:,} reading{'' if self.counts['ai'] == 1 else 's'}"),
+                (AI_COUNT_TEXT_TOPIC, f"{self.counts['ai']:,} sample{'' if self.counts['ai'] == 1 else 's'}"),
                 (CONTROLLER_TOPIC, controller), (PT_TEXT_TOPIC, panels)]

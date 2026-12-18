@@ -118,30 +118,30 @@ check("rec 0 → NOT LOGGING; rows seen with no log are not counted", dict(r.tic
 r.on_browser(rows(["ai", 1, 100, 200, 3], ["ai", 2, 100, 200, 3]), 400.2)
 t = dict(r.tick(400.3))
 check("live Analog In readings are streamed, never counted as logged",
-      t[C.AI_COUNT_TOPIC] == 2.0 and t[C.AI_COUNT_TEXT_TOPIC] == "2 readings" and t[C.REC_ROWS_TOPIC] == 0.0, str(t))
+      t[C.AI_COUNT_TOPIC] == 2.0 and t[C.AI_COUNT_TEXT_TOPIC] == "2 samples" and t[C.REC_ROWS_TOPIC] == 0.0, str(t))
 r.on_browser(rows(["rec", 2, 1, "a.mcap"]), 401.0)
 for i in range(3):
     r.on_browser(rows(*ROW3, kind="rows"), 401.1 + i)
 t = dict(r.tick(403.5))
-check("three `rows` messages, two tagged rows each → LOGGING 6 rows sent", t[C.REC_TOPIC] == "LOGGING 6 rows sent" and t[C.REC_ROWS_TOPIC] == 6.0, str(t))
+check("three `rows` messages, two tagged rows each → 6 rows written", t[C.REC_TOPIC] == "6 rows written" and t[C.REC_ROWS_TOPIC] == 6.0, str(t))
 r.on_browser(rows(["rec", 3, 1, "a.mcap"]), 403.6)
 check("the same file again keeps the count", dict(r.tick(403.7))[C.REC_ROWS_TOPIC] == 6.0)
 r._rec_rows = 1234
-check("thousands separator", dict(r.tick(403.8))[C.REC_TOPIC] == "LOGGING 1,234 rows sent")
+check("thousands separator", dict(r.tick(403.8))[C.REC_TOPIC] == "1,234 rows written")
 r.on_browser(rows(["rec", 4, 1, "b.mcap"]), 404.0)
 r.on_browser(rows(CL, kind="rows"), 404.1)
 check("another file with no rec 0 between (a run starts while the Console logs) starts from zero",
-      dict(r.tick(404.2))[C.REC_TOPIC] == "LOGGING 1 rows sent")
+      dict(r.tick(404.2))[C.REC_TOPIC] == "1 row written")
 r.on_browser(rows(["rec", 5, 0, ""]), 405.0)
 r.on_browser(rows(["rec", 6, 1, "b.mcap"]), 406.0)
-check("off and on again starts from zero", dict(r.tick(406.1))[C.REC_TOPIC] == "LOGGING 0 rows sent")
+check("off and on again starts from zero", dict(r.tick(406.1))[C.REC_TOPIC] == "0 rows written")
 r.on_browser(rows(CL, kind="rows"), 406.2)
 check("rec silent > 4 s → NO DATA", dict(r.tick(411.0))[C.REC_TOPIC] == "NO DATA")
 r.on_browser(rows(["rec", 7, 1, "b.mcap"]), 412.0)
 check("after the silence the old count does not come back", dict(r.tick(412.1))[C.REC_ROWS_TOPIC] == 0.0)
 bad0 = r.counts["bad"]
 r.on_browser(rows(["rec", 5, True], ["rec", 5], ["rec", 5, 2]), 412.2)
-check("bad rec rows are counted, not used", r.counts["bad"] == bad0 + 3 and dict(r.tick(412.3))[C.REC_TOPIC] == "LOGGING 0 rows sent")
+check("bad rec rows are counted, not used", r.counts["bad"] == bad0 + 3 and dict(r.tick(412.3))[C.REC_TOPIC] == "0 rows written")
 check("an ai row with an absurd time is used, not an OverflowError",
       len(C.DaqViz().on_browser(rows(["ai", 10**400, 100, 200, 3]), 1.0)) == 2)
 

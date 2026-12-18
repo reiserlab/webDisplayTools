@@ -31,8 +31,8 @@ message on `/arena/browser` (std_msgs/String JSON). This node turns those rows i
   std_msgs/String
     /viz/daq/status           "LIVE 10 Hz" | "NO DATA"            the Analog In stream
     /viz/daq/activity         "DISPLAYING" | "IDLE" | "NO DATA"   the controller's own flag (else the load's display share)
-    /viz/daq/logging          "LOGGING 1,234 rows sent" | "NOT LOGGING" | "NO DATA"
-    /viz/daq/streamed         "1,234 readings"                    Analog In readings streamed since this node started
+    /viz/daq/logging          "1,234 rows written" | "NOT LOGGING" | "NO DATA"
+    /viz/daq/streamed         "1,234 samples"                     Analog In samples streamed since this node started
     /viz/daq/controller/text  "UP 2 h 13 min" | "NO DATA"
     /viz/daq/panels/temp      "31.2 to 36.8 °C (18 panels)" | "NO PANEL REPORTS" | "NO DATA"
 

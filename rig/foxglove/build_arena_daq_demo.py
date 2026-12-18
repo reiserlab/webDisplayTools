@@ -10,11 +10,11 @@ Tab "Demo" (the lab's arena-display extension only: "Arena Scope", "Arena Text",
   scope   Analog In 1 (green), Analog In 2 (blue) and the confirmed Analog Out level (orange),
           volts, the last 10 s
   dials   processor busy %, main loop rate, slowest loop pass, display frames per second,
-          Analog In readings per second
+          Analog In samples per second
   bottom  the busy time split into input, commands, display and background (the fifth part,
           output, is on the "Foxglove plots" tab); the panel temperatures over 5 minutes;
-          two texts: Analog In readings streamed (live only), and the run log
-          (LOGGING 1,234 rows sent / NOT LOGGING)
+          two texts: Analog In samples shown (live), and the run log
+          (1,234 rows written / NOT LOGGING)
   last    this PC: processor (% of all cores), memory, network
 Tab "Foxglove plots": the same signals in Foxglove's own Plot panels. On the live rig these
 stayed empty on 2026-12-08 (their time range froze), so the demo tab does not depend on them.
@@ -80,11 +80,11 @@ C[SCOPE + "!ai"] = scope("Analog In (V): input 1 green, input 2 blue. Analog Out
                          ["Analog In 1", "Analog In 2", "Analog Out"], [AI1, AI2, "#E69F00"], "V", 10, decimals=3, gap=2.5)
 C[DIAL + "!busy"] = dial("Processor busy", f"{NS}/load/busy_pct", "% busy", 0, 100, "#E69F00")
 C[DIAL + "!loop"] = dial("Main loop rate", f"{NS}/load/loop_hz", "loops/s", 0, 600000, "#56B4E9", 0)
-C[DIAL + "!rate"] = dial("Analog In readings", f"{NS}/analog_in_rate_hz", "readings/s", 0, 60, AI1)
+C[DIAL + "!rate"] = dial("Analog In samples per second", f"{NS}/analog_in_rate_hz", "samples/s", 0, 60, AI1)
 C[SCOPE + "!parts"] = scope("Where the busy time goes (% of each second)", [f"{NS}/load/{k}_pct" for k, _ in PARTS],
                             [k for k, _ in PARTS], [c for _, c in PARTS], "%", 120, lo="0", decimals=1, gap=5)
-C[TEXT + "!rec"] = text("Run log: rows the Studio sent", f"{NS}/logging", good="LOGGING", bad="NO DATA", stale=4)
-C[TEXT + "!streamed"] = text("Analog In readings streamed (live only, not logged)", f"{NS}/streamed", stale=4)
+C[TEXT + "!rec"] = text("Run log", f"{NS}/logging", bad="NO", stale=4)
+C[TEXT + "!streamed"] = text("Analog In samples shown (live)", f"{NS}/streamed", stale=4)
 C[TEXT + "!temp"] = text("Panel temperature range", f"{NS}/panels/temp", bad="NO", stale=4)
 C[TEXT + "!up"] = text("Controller uptime", f"{NS}/controller/text", good="UP", bad="NO", stale=4)
 C[DIAL + "!frames"] = dial("Display frames", f"{NS}/controller/frames_per_s", "frames/s", 0, 1000, "#009E73", 0)

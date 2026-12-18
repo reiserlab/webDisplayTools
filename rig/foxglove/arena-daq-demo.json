@@ -54,10 +54,10 @@
       "staleSec": 4
     },
     "arena-display.Arena Dial!rate": {
-      "foxglovePanelTitle": "Analog In readings",
+      "foxglovePanelTitle": "Analog In samples per second",
       "topic": "/viz/daq/analog_in_rate_hz",
       "label": "",
-      "unit": "readings/s",
+      "unit": "samples/s",
       "min": 0,
       "max": 60,
       "decimals": 1,
@@ -79,15 +79,15 @@
       "gapSec": 5
     },
     "arena-display.Arena Text!rec": {
-      "foxglovePanelTitle": "Run log: rows the Studio sent",
+      "foxglovePanelTitle": "Run log",
       "topic": "/viz/daq/logging",
       "label": "",
-      "good": "LOGGING",
-      "bad": "NO DATA",
+      "good": "",
+      "bad": "NO",
       "staleSec": 4
     },
     "arena-display.Arena Text!streamed": {
-      "foxglovePanelTitle": "Analog In readings streamed (live only, not logged)",
+      "foxglovePanelTitle": "Analog In samples shown (live)",
       "topic": "/viz/daq/streamed",
       "label": "",
       "good": "",
