@@ -72,20 +72,31 @@ HOST_KEYS = ("cpu_pct", "mem_pct", "net_mb_s", "disk_mb_s")
 HOST_TOPICS = tuple(f"/viz/host/{k}" for k in HOST_KEYS)   # the names last week's demo used
 
 
-def host_values(text: str) -> list[tuple[str, float]]:
-    """A /rig/host sample (JSON text) → [(topic, value)]: CPU as % of all cores, memory % used,
-    network and disk MB/s. [] if it cannot be read; a value that is not finite is left out."""
+def host_sample_values(h) -> list[tuple[str, float]]:
+    """One host-monitor sample (its field names, as a dict) → [(topic, value)]: CPU as % of all
+    cores, memory % used, network and disk MB/s. [] if it cannot be read; a value that is not
+    finite (the monitor's NaN for "not measured") is left out or counted as 0 in a sum."""
+    def f(v) -> float:
+        v = float(v or 0)
+        return v if math.isfinite(v) else 0.0
     try:
-        h = json.loads(text)
         cores = len(h.get("core_busy_mean") or []) or 1
         vals = (
             100.0 * float(h["cpu_busy_cores_mean"]) / cores,
             100.0 * float(h["mem_used_mb"]) / float(h["mem_total_mb"]),
-            sum(float(n.get("rx_mb_per_s") or 0) + float(n.get("tx_mb_per_s") or 0) for n in h.get("nets") or []),
-            sum(float(d.get("read_mb_per_s") or 0) + float(d.get("write_mb_per_s") or 0) for d in h.get("disks") or []),
+            sum(f(n.get("rx_mb_per_s")) + f(n.get("tx_mb_per_s")) for n in h.get("nets") or []),
+            sum(f(d.get("read_mb_per_s")) + f(d.get("write_mb_per_s")) for d in h.get("disks") or []),
         )
         return [(t, v) for t, v in zip(HOST_TOPICS, vals) if math.isfinite(v)]
     except (ValueError, TypeError, KeyError, ZeroDivisionError, AttributeError, OverflowError):
+        return []
+
+
+def host_values(text: str) -> list[tuple[str, float]]:
+    """The JSON text form of a /rig/host sample → host_sample_values; [] if it is not JSON."""
+    try:
+        return host_sample_values(json.loads(text))
+    except (ValueError, TypeError):
         return []
 
 

@@ -63,7 +63,13 @@ class DaqVizNode(Node):
         self.p_float = {t: self.create_publisher(Float64, t, 10) for t in core.FLOAT_TOPICS}
         self.p_text = {t: self.create_publisher(String, t, 10) for t in core.TEXT_TOPICS}
         self.create_subscription(String, "/arena/browser", self._browser, RELIABLE_QOS)
-        self.create_subscription(String, core.HOST_TOPIC_IN, self._host, 10)
+        # The host monitor publishes rig_interfaces/HostStats where that package is installed (the
+        # `typed` environment), else the same fields as JSON text. Subscribe to what this environment has.
+        try:
+            from rig_interfaces.msg import HostStats
+            self.create_subscription(HostStats, core.HOST_TOPIC_IN, self._host_typed, 10)
+        except (ImportError, AttributeError):
+            self.create_subscription(String, core.HOST_TOPIC_IN, self._host, 10)
         self.create_timer(1.0, self._tick)
         self.get_logger().info("up: /arena/browser rows → /viz/daq/* (Analog In, controller load and health, panel temperatures, log rows sent)")
 
@@ -86,6 +92,17 @@ class DaqVizNode(Node):
 
     def _host(self, msg: String) -> None:
         for topic, value in core.host_values(msg.data):
+            self._publish(topic, value)
+
+    def _host_typed(self, m) -> None:
+        try:
+            sample = {"cpu_busy_cores_mean": m.cpu_busy_cores_mean, "core_busy_mean": list(m.core_busy_mean),
+                      "mem_used_mb": m.mem_used_mb, "mem_total_mb": m.mem_total_mb,
+                      "nets": [{"rx_mb_per_s": n.rx_mb_per_s, "tx_mb_per_s": n.tx_mb_per_s} for n in m.nets],
+                      "disks": [{"read_mb_per_s": d.read_mb_per_s, "write_mb_per_s": d.write_mb_per_s} for d in m.disks]}
+        except AttributeError:
+            return
+        for topic, value in core.host_sample_values(sample):
             self._publish(topic, value)
 
     def _tick(self) -> None:

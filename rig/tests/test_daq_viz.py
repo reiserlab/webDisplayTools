@@ -191,6 +191,9 @@ HOST = {"cpu_busy_cores_mean": 2.0, "core_busy_mean": [0.5] * 8, "mem_used_mb": 
 hv = dict(C.host_values(json.dumps(HOST)))
 check("host sample → CPU 25 % of all cores, memory 25 %, network 0.75 MB/s, disk 3 MB/s",
       hv == {"/viz/host/cpu_pct": 25.0, "/viz/host/mem_pct": 25.0, "/viz/host/net_mb_s": 0.75, "/viz/host/disk_mb_s": 3.0}, str(hv))
+check("a NaN rate (not measured) counts as 0, a NaN CPU value is left out",
+      dict(C.host_sample_values(dict(HOST, cpu_busy_cores_mean=float("nan"), nets=[{"rx_mb_per_s": float("nan"), "tx_mb_per_s": 1}]))) ==
+      {"/viz/host/mem_pct": 25.0, "/viz/host/net_mb_s": 1.0, "/viz/host/disk_mb_s": 3.0})
 check("host topics are declared", set(hv) <= set(C.FLOAT_TOPICS))
 check("host sample: garbage / a missing key / zero memory / a list → []",
       all(C.host_values(x) == [] for x in ("x", json.dumps({"cpu_busy_cores_mean": 1}), json.dumps(dict(HOST, mem_total_mb=0)), "[1]")))
