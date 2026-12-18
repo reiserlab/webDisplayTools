@@ -501,6 +501,31 @@
     }
 
     /**
+     * The temperature range of one live table, as a dashboard row for the rig gateway
+     * (rig/nodes/daq_viz_core.py): ['pt', nowMs, minC, maxC, meanC, reporting, panels].
+     * Only panels whose temperature is at most LIVE_STALE_S old count; with none, the three
+     * temperatures are null. → null without a table.
+     */
+    function liveTempRow(table, nowMs) {
+        if (!table || !Array.isArray(table.rows)) return null;
+        const t = table.rows
+            .filter((r) => r && isNum(r.tempC) && isNum(r.tempAgeS) && r.tempAgeS <= LIVE_STALE_S)
+            .map((r) => r.tempC);
+        const r1 = (v) => Math.round(v * 10) / 10;
+        if (!t.length) return ['pt', nowMs, null, null, null, 0, table.panels | 0];
+        const mean = t.reduce((a, b) => a + b, 0) / t.length;
+        return [
+            'pt',
+            nowMs,
+            r1(Math.min(...t)),
+            r1(Math.max(...t)),
+            Math.min(r1(Math.max(...t)), Math.max(r1(Math.min(...t)), r1(mean))),
+            t.length,
+            Math.max(table.panels | 0, t.length)
+        ];
+    }
+
+    /**
      * The live side: the latest snapshot table, the reply-check baseline and the
      * one-panel records worth fetching. No I/O.
      */
@@ -680,6 +705,7 @@
         railText,
         statusLine,
         createLive,
+        liveTempRow,
         selectable,
         selectDiffer,
         selectPresent,

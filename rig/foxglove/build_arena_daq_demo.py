@@ -5,12 +5,15 @@ The Studio reads the controller's Analog In and its processor load over USB; wit
 connected it streams them, and nodes/daq_viz_node.py turns them into the `/viz/daq/*` topics.
 
 Tab "Demo" (the lab's arena-display extension only: "Arena Scope", "Arena Text", "Arena Dial"):
-  top     two texts: the Analog In stream (LIVE 10 Hz) and what the controller is doing
-          (DISPLAYING / IDLE)
-  middle  the scope: Analog In 1 (green) and Analog In 2 (blue), volts, the last 10 s
-  bottom  three dials (processor busy %, main loop rate, Analog In readings per second) and a
-          second scope: the busy time split into input, commands, display and background
-          (the fifth part, output, is on the "Foxglove plots" tab)
+  top     four texts: the Analog In stream (LIVE 10 Hz), what the controller is doing
+          (DISPLAYING / IDLE), the panel temperature range, the controller's uptime
+  scope   Analog In 1 (green) and Analog In 2 (blue), volts, the last 10 s
+  dials   processor busy %, main loop rate, slowest loop pass, display frames per second,
+          Analog In readings per second
+  bottom  the busy time split into input, commands, display and background (the fifth part,
+          output, is on the "Foxglove plots" tab); the panel temperatures over 5 minutes;
+          two texts: Analog In readings streamed (live only), and the run log
+          (LOGGING 1,234 rows sent / NOT LOGGING)
 Tab "Foxglove plots": the same signals in Foxglove's own Plot panels. On the live rig these
 stayed empty on 2026-12-08 (their time range froze), so the demo tab does not depend on them.
 
@@ -77,9 +80,25 @@ C[DIAL + "!loop"] = dial("Main loop rate", f"{NS}/load/loop_hz", "loops/s", 0, 6
 C[DIAL + "!rate"] = dial("Analog In readings", f"{NS}/analog_in_rate_hz", "readings/s", 0, 60, AI1)
 C[SCOPE + "!parts"] = scope("Where the busy time goes (% of each second)", [f"{NS}/load/{k}_pct" for k, _ in PARTS],
                             [k for k, _ in PARTS], [c for _, c in PARTS], "%", 120, lo="0", decimals=1, gap=5)
-texts = split("row", TEXT + "!stream", TEXT + "!activity", 50)
-dials = split("row", DIAL + "!busy", split("row", DIAL + "!loop", DIAL + "!rate", 50), 33.3)
-demo = split("column", texts, split("column", SCOPE + "!ai", split("row", dials, SCOPE + "!parts", 55), 55), 11)
+C[TEXT + "!rec"] = text("Run log: rows the Studio sent", f"{NS}/logging", good="LOGGING", bad="NO DATA", stale=4)
+C[TEXT + "!streamed"] = text("Analog In readings streamed (live only, not logged)", f"{NS}/streamed", stale=4)
+C[TEXT + "!temp"] = text("Panel temperature range", f"{NS}/panels/temp", bad="NO", stale=4)
+C[TEXT + "!up"] = text("Controller uptime", f"{NS}/controller/text", good="UP", bad="NO", stale=4)
+C[DIAL + "!frames"] = dial("Display frames", f"{NS}/controller/frames_per_s", "frames/s", 0, 1000, "#009E73", 0)
+C[DIAL + "!loopmax"] = dial("Slowest loop pass (last second)", f"{NS}/controller/loop_max_ms", "ms", 0, 5, "#D55E00", 2)
+C[SCOPE + "!temp"] = scope("Panel temperature (°C): coolest, mean, warmest", [f"{NS}/panels/temp_{k}_c" for k in ("min", "mean", "max")],
+                           ["coolest", "mean", "warmest"], ["#56B4E9", "#e6edf3", "#D55E00"], "°C", 300, decimals=1, gap=5)
+
+
+def row(*panels):
+    """Panels side by side, equal widths."""
+    return panels[0] if len(panels) == 1 else split("row", panels[0], row(*panels[1:]), 100.0 / len(panels))
+
+
+texts = row(TEXT + "!stream", TEXT + "!activity", TEXT + "!temp", TEXT + "!up")
+dials = row(DIAL + "!busy", DIAL + "!loop", DIAL + "!loopmax", DIAL + "!frames", DIAL + "!rate")
+bottom = row(SCOPE + "!parts", SCOPE + "!temp", split("column", TEXT + "!streamed", TEXT + "!rec", 50))
+demo = split("column", texts, split("column", SCOPE + "!ai", split("column", dials, bottom, 45), 40), 10)
 
 # ---- tab 2: Foxglove's own plots ----
 C["Plot!ai"] = plot("Analog In (V)", [series(f"{NS}/analog_in_1_v.data", "Analog In 1", AI1), series(f"{NS}/analog_in_2_v.data", "Analog In 2", AI2)],
@@ -91,7 +110,13 @@ C["Plot!load"] = plot("Processor load (% of each second)",
 C["Plot!loop"] = plot("Main loop rate (loops/s)", [series(f"{NS}/load/loop_hz.data", "loops/s", "#56B4E9")], legend=False, followingViewWidth=120)
 C["RawMessages!browser"] = {"foxglovePanelTitle": "What the Studio sends (/arena/browser)", "topicPath": "/arena/browser", "diffEnabled": False,
                             "diffMethod": "custom", "diffTopicPath": "", "showFullMessageForDiff": False}
-native = split("column", "Plot!ai", split("column", "Plot!load", split("row", "Plot!loop", "RawMessages!browser", 50), 50), 45)
+C["Plot!temp"] = plot("Panel temperature (°C)", [series(f"{NS}/panels/temp_{k}_c.data", l, c) for k, l, c in
+                                                 (("min", "coolest", "#56B4E9"), ("mean", "mean", "#e6edf3"), ("max", "warmest", "#D55E00"))],
+                      followingViewWidth=300)
+C["Plot!ctl"] = plot("Display frames per second, slowest loop pass (ms)",
+                     [series(f"{NS}/controller/frames_per_s.data", "frames/s", "#009E73"), series(f"{NS}/controller/loop_max_ms.data", "slowest loop (ms)", "#D55E00")],
+                     followingViewWidth=120)
+native = split("column", "Plot!ai", split("column", "Plot!load", split("column", split("row", "Plot!loop", "Plot!ctl", 50), split("row", "Plot!temp", "RawMessages!browser", 50), 50), 40), 30)
 
 C["Tab!main"] = tab([("Demo", demo), ("Foxglove plots", native)])
 layout = "Tab!main"

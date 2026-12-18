@@ -107,6 +107,84 @@ a.on_browser(rows(["act", 3, 7], ["act", 4, True], ["act"]), 311.0)
 check("a bad act row is counted, not used", a.counts["bad"] == 3 and dict(a.tick(311.5))[C.ACTIVITY_TOPIC] == "DISPLAYING")
 check("tick topics are declared", set(dict(d.tick(0)).keys()) <= set(C.FLOAT_TOPICS) | set(C.TEXT_TOPICS))
 
+# ---- logging: tagged rows of `rows` messages while the gateway has acknowledged a log for the Studio ----
+r = C.DaqViz()
+t = dict(r.tick(1.0))
+check("before any rec row: NO DATA, 0 rows", t[C.REC_TOPIC] == "NO DATA" and t[C.REC_ROWS_TOPIC] == 0.0)
+ROW3 = (CL, [5, 1, 2, 3, 4, 5, 6], ["cs", 1, 2, 3, 4, 5, 6])   # two tagged rows and one untagged
+r.on_browser(rows(*ROW3, kind="rows"), 399.0)
+r.on_browser(rows(["rec", 1, 0, ""]), 400.0)
+check("rec 0 → NOT LOGGING; rows seen with no log are not counted", dict(r.tick(400.1))[C.REC_TOPIC] == "NOT LOGGING")
+r.on_browser(rows(["ai", 1, 100, 200, 3], ["ai", 2, 100, 200, 3]), 400.2)
+t = dict(r.tick(400.3))
+check("live Analog In readings are streamed, never counted as logged",
+      t[C.AI_COUNT_TOPIC] == 2.0 and t[C.AI_COUNT_TEXT_TOPIC] == "2 readings" and t[C.REC_ROWS_TOPIC] == 0.0, str(t))
+r.on_browser(rows(["rec", 2, 1, "a.mcap"]), 401.0)
+for i in range(3):
+    r.on_browser(rows(*ROW3, kind="rows"), 401.1 + i)
+t = dict(r.tick(403.5))
+check("three `rows` messages, two tagged rows each → LOGGING 6 rows sent", t[C.REC_TOPIC] == "LOGGING 6 rows sent" and t[C.REC_ROWS_TOPIC] == 6.0, str(t))
+r.on_browser(rows(["rec", 3, 1, "a.mcap"]), 403.6)
+check("the same file again keeps the count", dict(r.tick(403.7))[C.REC_ROWS_TOPIC] == 6.0)
+r._rec_rows = 1234
+check("thousands separator", dict(r.tick(403.8))[C.REC_TOPIC] == "LOGGING 1,234 rows sent")
+r.on_browser(rows(["rec", 4, 1, "b.mcap"]), 404.0)
+r.on_browser(rows(CL, kind="rows"), 404.1)
+check("another file with no rec 0 between (a run starts while the Console logs) starts from zero",
+      dict(r.tick(404.2))[C.REC_TOPIC] == "LOGGING 1 rows sent")
+r.on_browser(rows(["rec", 5, 0, ""]), 405.0)
+r.on_browser(rows(["rec", 6, 1, "b.mcap"]), 406.0)
+check("off and on again starts from zero", dict(r.tick(406.1))[C.REC_TOPIC] == "LOGGING 0 rows sent")
+r.on_browser(rows(CL, kind="rows"), 406.2)
+check("rec silent > 4 s → NO DATA", dict(r.tick(411.0))[C.REC_TOPIC] == "NO DATA")
+r.on_browser(rows(["rec", 7, 1, "b.mcap"]), 412.0)
+check("after the silence the old count does not come back", dict(r.tick(412.1))[C.REC_ROWS_TOPIC] == 0.0)
+bad0 = r.counts["bad"]
+r.on_browser(rows(["rec", 5, True], ["rec", 5], ["rec", 5, 2]), 412.2)
+check("bad rec rows are counted, not used", r.counts["bad"] == bad0 + 3 and dict(r.tick(412.3))[C.REC_TOPIC] == "LOGGING 0 rows sent")
+check("an ai row with an absurd time is used, not an OverflowError",
+      len(C.DaqViz().on_browser(rows(["ai", 10**400, 100, 200, 3]), 1.0)) == 2)
+
+# ---- controller numbers (hl) ----
+check("hl row → values", C.health_values(["hl", 1, 5000, 210, 100, 7, 3]) == (5000, 210, 100, 7, 3))
+check("hl row: short / negative / fraction / bool / too big → None",
+      all(C.health_values(x) is None for x in (["hl", 1, 5, 2, 1, 1], ["hl", 1, -1, 2, 1, 1, 0], ["hl", 1, 1.5, 2, 1, 1, 0],
+                                                ["hl", 1, True, 2, 1, 1, 0], ["hl", 1, 2**32, 2, 1, 1, 0])))
+h = C.DaqViz()
+out = dict(h.on_browser(rows(["hl", 10_000, 60_000, 250, 1000, 40, 12]), 500.0))
+check("first hl: uptime, slowest loop, frame index; no rate yet",
+      out == {C.UPTIME_TOPIC: 60.0, C.LOOP_MAX_TOPIC: 0.25, C.FRAME_INDEX_TOPIC: 12.0}, str(out))
+out = dict(h.on_browser(rows(["hl", 11_000, 61_000, 250, 1500, 90, 13]), 501.0))
+check("second hl 1 s later: 500 frames/s, 50 SD reads/s", out[C.FRAMES_TOPIC] == 500.0 and out[C.SD_READS_TOPIC] == 50.0, str(out))
+check("controller text: UP 1 min 1 s", dict(h.tick(501.1))[C.CONTROLLER_TOPIC] == "UP 1 min 1 s")
+out = dict(h.on_browser(rows(["hl", 12_000, 500, 250, 3, 0, 0]), 502.0))
+check("a reset (uptime and counters went back) gives no rate", C.FRAMES_TOPIC not in out and C.SD_READS_TOPIC not in out)
+out = dict(h.on_browser(rows(["hl", 30_000, 18_500, 250, 9000, 0, 0]), 520.0))
+check("readings 18 s apart give no rate", C.FRAMES_TOPIC not in out)
+check("two readings 50 ms apart on the controller's clock give no rate",
+      C.FRAMES_TOPIC not in dict(h.on_browser(rows(["hl", 30_050, 18_550, 250, 9050, 0, 0]), 520.1)))
+check("hl silent > 4 s → NO DATA, and the next row gives no rate",
+      dict(h.tick(530.0))[C.CONTROLLER_TOPIC] == "NO DATA" and C.FRAMES_TOPIC not in dict(h.on_browser(rows(["hl", 31_000, 19_500, 250, 9100, 0, 0]), 531.0)))
+check("uptime words", [C.format_uptime(x) for x in (5, 61, 3600 + 13 * 60, 2 * 86400 + 3 * 3600)] == ["5 s", "1 min 1 s", "1 h 13 min", "2 d 3 h"])
+
+# ---- panel temperatures (pt) ----
+check("pt row → values", C.panel_temp_values(["pt", 1, 31.2, 36.8, 34, 18, 20]) == (31.2, 36.8, 34.0, 18, 20))
+check("pt row, no panel reported", C.panel_temp_values(["pt", 1, None, None, None, 0, 20]) == (None, None, None, 0, 20))
+check("pt row: min > max / mean outside / reporting > panels / null with a count / a value with no count / absurd → None",
+      all(C.panel_temp_values(x) is None for x in (["pt", 1, 40, 30, 35, 2, 20], ["pt", 1, 30, 40, 45, 2, 20], ["pt", 1, 30, 40, 35, 21, 20],
+                                                   ["pt", 1, None, None, None, 2, 20], ["pt", 1, 30, None, None, 0, 20],
+                                                   ["pt", 1, 30, 900, 35, 2, 20], ["pt", 1, 30, 40, 35, 2])))
+p = C.DaqViz()
+check("before any pt row: NO DATA", dict(p.tick(1.0))[C.PT_TEXT_TOPIC] == "NO DATA")
+out = dict(p.on_browser(rows(["pt", 1, 31.2, 36.8, 34, 18, 20]), 600.0))
+check("pt → min, max, mean, reporting", out == {C.PT_TOPICS[0]: 31.2, C.PT_TOPICS[1]: 36.8, C.PT_TOPICS[2]: 34.0, C.PT_COUNT_TOPIC: 18.0}, str(out))
+check("panel text", dict(p.tick(600.5))[C.PT_TEXT_TOPIC] == "31.2 to 36.8 °C (18 panels)")
+out = dict(p.on_browser(rows(["pt", 2, None, None, None, 0, 20]), 601.0))
+check("no reports: count 0 only, text says so", out == {C.PT_COUNT_TOPIC: 0.0} and dict(p.tick(601.5))[C.PT_TEXT_TOPIC] == "NO PANEL REPORTS", str(out))
+check("pt silent > 5 s → NO DATA", dict(p.tick(607.0))[C.PT_TEXT_TOPIC] == "NO DATA")
+check("every topic of every row kind is declared",
+      set(dict(h.on_browser(rows(["hl", 40_000, 20_500, 250, 9200, 5, 1]), 532.0))) | set(dict(p.tick(0))) <= set(C.FLOAT_TOPICS) | set(C.TEXT_TOPICS))
+
 # ---- the Studio's own row builder (js/studio-load.js) against this parser, when Node is on PATH ----
 import shutil  # noqa: E402
 import subprocess  # noqa: E402

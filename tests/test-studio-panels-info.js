@@ -729,5 +729,37 @@ console.log('=== page wiring ===');
     );
 }
 
+console.log('\n=== the temperature range row for the rig gateway ===');
+{
+    const row = (tempC, tempAgeS) => ({ tempC, tempAgeS });
+    eq('no table → null', PI.liveTempRow(null, 5), null);
+    eq(
+        'range over the panels that reported in the last 3 s',
+        PI.liveTempRow(
+            { panels: 4, rows: [row(31.2, 0.1), row(36.84, 2.9), row(50, 3.1), row(null, null)] },
+            7
+        ),
+        ['pt', 7, 31.2, 36.8, 34, 2, 4]
+    );
+    eq(
+        'no panel reported → null temperatures, count 0',
+        PI.liveTempRow({ panels: 20, rows: [row(null, null), row(40, 25.4)] }, 9),
+        ['pt', 9, null, null, null, 0, 20]
+    );
+    const one = PI.liveTempRow({ panels: 1, rows: [row(33.33, 0)] }, 1);
+    eq('one panel: min = mean = max', one.slice(2, 5), [33.3, 33.3, 33.3]);
+    const html = fs.readFileSync(path.join(__dirname, '..', 'arena_studio.html'), 'utf8');
+    ok(
+        'the page sends it as a live row',
+        /PI\.liveTempRow\(table, Date\.now\(\)\)[\s\S]{0,60}br\.sendLive\(\[row\]\)/.test(html)
+    );
+    ok(
+        'the health path sends act, rec and hl in one live message',
+        /b\.sendLive\(\[\s*\['act', now, [^\]]+\],\s*\['rec', now, b\.logging && b\.logFile \? 1 : 0, b\.logFile \|\| ''\],[^\n]*\s*\['hl', now, /.test(
+            html
+        )
+    );
+}
+
 console.log(`\n=== Summary ===\n${total - failed} / ${total} checks passed`);
 process.exit(failed > 0 ? 1 : 0);

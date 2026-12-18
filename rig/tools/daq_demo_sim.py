@@ -3,7 +3,8 @@
 
 Connects to the rig gateway like the Studio does (ws://127.0.0.1:8765) and streams the same rows
 the Studio's Analog In tool and controller-load line send: a sine on Analog In 1, a slower
-triangle on Analog In 2, and a load that steps up every 20 s as if a pattern started. For
+triangle on Analog In 2, and a load that steps up every 20 s as if a pattern started (with
+it: display frames, panel temperatures, the controller's uptime and slowest loop pass). For
 checking the layout and the ROS side with no controller connected. The rows go as `live`
 messages, which the gateway never records (also not into a log another client has open).
 
@@ -37,13 +38,19 @@ async def run(args) -> int:
     async with websockets.connect(args.url) as ws:
         await ws.send(json.dumps({"type": "hello", "client": "daq_demo_sim", "v": 1}))
         t0 = time.monotonic()
-        n, next_cl = 0, 0.0
+        n, next_cl, frames = 0, 0.0, 0
         print(f"[daq-sim] streaming to {args.url}: {args.rate:g} readings/s, sine {args.sine_hz:g} Hz (Ctrl-C to stop)")
         while args.seconds <= 0 or time.monotonic() - t0 < args.seconds:
             t = time.monotonic() - t0
             rows = [ai_row(t, args.sine_hz, args.amp_mv)]
             if t >= next_cl:
-                rows += [cl_row(t), ["act", int(time.time() * 1000), int(t // 20) % 2]]
+                now, showing = int(time.time() * 1000), int(t // 20) % 2
+                frames += 500 * showing                       # 500 display frames/s while "a pattern plays"
+                warm = min(1.0, (t % 40) / 40) * 4            # the panels warm up, then start again
+                rows += [cl_row(t), ["act", now, showing], ["rec", now, 0, ""],
+                         ["hl", now, 3_600_000 + int(t * 1000), 900 if showing else 180, frames, frames // 10, frames % 96],
+                         ["pt", now, round(30.5 + warm, 1), round(34.0 + warm, 1), round(32.4 + warm, 1), 18, 20] if showing
+                         else ["pt", now, None, None, None, 0, 20]]
                 next_cl += 1.0
             await ws.send(json.dumps({"type": "live", "rows": rows}, separators=(",", ":")))
             n += 1

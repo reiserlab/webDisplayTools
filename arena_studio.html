@@ -6772,12 +6772,14 @@ function studioMarkerCurrent(stored, current) {
         if (!PI.liveSupported(Studio.features) && !PI.replySupported(Studio.features)) return 'this firmware has no live panel values';
         const p = document.querySelector('.panel[data-panel="ptemp"]');
         if (!p || !p.classList.contains('open')) return 'tool closed';
-        if (document.hidden || Studio.mode !== 'console') return 'nobody is looking';
+        const br = Studio.session && Studio.session.bridge;
+        // A covered window still reads when a rig gateway takes the values for a dashboard.
+        const watched = !!(br && br.connected && typeof br.supportsLive === 'function' && br.supportsLive());
+        if ((document.hidden && !watched) || Studio.mode !== 'console') return 'nobody is looking';
         if (Studio._activePostmortem) return 'a controller post-mortem is running';
         if (session.outputInhibited) return 'a replay is open';
         if (Studio.ispBatchRunning && Studio.ispBatchRunning()) return 'a batch program is running';
         if (pt.busy) return 'a read is running';
-        const br = Studio.session && Studio.session.bridge;
         if (br && br.apply) return 'the closed loop is on';
         return null;
     }
@@ -6806,7 +6808,14 @@ function studioMarkerCurrent(stored, current) {
             if (!table) throw new Error('unreadable panel table');
             if (gen !== pt.gen) return;
             piLive.acceptTable(table, Date.now());
+            // The temperature range also goes to the rig gateway for a live dashboard, as a
+            // `live` message the gateway never records (rig/nodes/daq_viz_node.py).
+            if (br && br.connected && typeof br.sendLive === 'function' && PI.liveTempRow) {
+                const row = PI.liveTempRow(table, Date.now());
+                if (row) br.sendLive([row]);
+            }
             // A panel that shows an error code: fetch the code once (one panel per pass).
+            if (document.hidden) return; // a covered window reads the table for the dashboard, nothing more
             const need = plan.extras ? piLive.needOne() : null;
             if (need && need !== pi.shown) {
                 const one = Wire.decodePanelTailOne(await piAsk(Wire.encodeGetPanelTail(need), Wire.OPCODES.GET_PANEL_TAIL));
@@ -7520,7 +7529,13 @@ function studioMarkerCurrent(stored, current) {
                 if (b && b.connected && typeof b.sendLive === 'function') b.sendLive([LD.toRow(s, now)]);
             }
             // The controller's own "display running" flag, for the dashboard's state text.
-            if (b && b.connected && typeof b.sendLive === 'function') b.sendLive([['act', now, h.displayActive ? 1 : 0]]);
+            // Also: whether the gateway acknowledged a run log (and its file), and the controller's uptime, slowest loop pass of
+            // the last second, display-frame and SD-read counters, and the frame being shown.
+            if (b && b.connected && typeof b.sendLive === 'function') b.sendLive([
+                ['act', now, h.displayActive ? 1 : 0],
+                ['rec', now, b.logging && b.logFile ? 1 : 0, b.logFile || ''], // 1 = the gateway acknowledged the log file
+                ['hl', now, h.uptimeMs >>> 0, h.loopMax1sUs >>> 0, h.framesSent >>> 0, h.sdReads >>> 0, h.curFrame >>> 0]
+            ]);
             if (ld.run.active) ld.run.add(s, a.missed, now, stored);
         }
         ldRender();

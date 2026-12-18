@@ -78,6 +78,75 @@
       "staleSec": 3,
       "gapSec": 5
     },
+    "arena-display.Arena Text!rec": {
+      "foxglovePanelTitle": "Run log: rows the Studio sent",
+      "topic": "/viz/daq/logging",
+      "label": "",
+      "good": "LOGGING",
+      "bad": "NO DATA",
+      "staleSec": 4
+    },
+    "arena-display.Arena Text!streamed": {
+      "foxglovePanelTitle": "Analog In readings streamed (live only, not logged)",
+      "topic": "/viz/daq/streamed",
+      "label": "",
+      "good": "",
+      "bad": "",
+      "staleSec": 4
+    },
+    "arena-display.Arena Text!temp": {
+      "foxglovePanelTitle": "Panel temperature range",
+      "topic": "/viz/daq/panels/temp",
+      "label": "",
+      "good": "",
+      "bad": "NO",
+      "staleSec": 4
+    },
+    "arena-display.Arena Text!up": {
+      "foxglovePanelTitle": "Controller uptime",
+      "topic": "/viz/daq/controller/text",
+      "label": "",
+      "good": "UP",
+      "bad": "NO",
+      "staleSec": 4
+    },
+    "arena-display.Arena Dial!frames": {
+      "foxglovePanelTitle": "Display frames",
+      "topic": "/viz/daq/controller/frames_per_s",
+      "label": "",
+      "unit": "frames/s",
+      "min": 0,
+      "max": 1000,
+      "decimals": 0,
+      "color": "#009E73",
+      "historySec": 120,
+      "staleSec": 4
+    },
+    "arena-display.Arena Dial!loopmax": {
+      "foxglovePanelTitle": "Slowest loop pass (last second)",
+      "topic": "/viz/daq/controller/loop_max_ms",
+      "label": "",
+      "unit": "ms",
+      "min": 0,
+      "max": 5,
+      "decimals": 2,
+      "color": "#D55E00",
+      "historySec": 120,
+      "staleSec": 4
+    },
+    "arena-display.Arena Scope!temp": {
+      "foxglovePanelTitle": "Panel temperature (\u00b0C): coolest, mean, warmest",
+      "topics": "/viz/daq/panels/temp_min_c,/viz/daq/panels/temp_mean_c,/viz/daq/panels/temp_max_c",
+      "labels": "coolest,mean,warmest",
+      "colors": "#56B4E9,#e6edf3,#D55E00",
+      "unit": "\u00b0C",
+      "windowSec": 300,
+      "min": "",
+      "max": "",
+      "decimals": 1,
+      "staleSec": 3,
+      "gapSec": 5
+    },
     "Plot!ai": {
       "foxglovePanelTitle": "Analog In (V)",
       "paths": [
@@ -195,6 +264,67 @@
       "diffTopicPath": "",
       "showFullMessageForDiff": false
     },
+    "Plot!temp": {
+      "foxglovePanelTitle": "Panel temperature (\u00b0C)",
+      "paths": [
+        {
+          "value": "/viz/daq/panels/temp_min_c.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "coolest",
+          "color": "#56B4E9"
+        },
+        {
+          "value": "/viz/daq/panels/temp_mean_c.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "mean",
+          "color": "#e6edf3"
+        },
+        {
+          "value": "/viz/daq/panels/temp_max_c.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "warmest",
+          "color": "#D55E00"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 300
+    },
+    "Plot!ctl": {
+      "foxglovePanelTitle": "Display frames per second, slowest loop pass (ms)",
+      "paths": [
+        {
+          "value": "/viz/daq/controller/frames_per_s.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "frames/s",
+          "color": "#009E73"
+        },
+        {
+          "value": "/viz/daq/controller/loop_max_ms.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "slowest loop (ms)",
+          "color": "#D55E00"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": false,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 120
+    },
     "Tab!main": {
       "activeTabIdx": 0,
       "tabs": [
@@ -205,31 +335,66 @@
             "first": {
               "direction": "row",
               "first": "arena-display.Arena Text!stream",
-              "second": "arena-display.Arena Text!activity",
-              "splitPercentage": 50
+              "second": {
+                "direction": "row",
+                "first": "arena-display.Arena Text!activity",
+                "second": {
+                  "direction": "row",
+                  "first": "arena-display.Arena Text!temp",
+                  "second": "arena-display.Arena Text!up",
+                  "splitPercentage": 50.0
+                },
+                "splitPercentage": 33.333333333333336
+              },
+              "splitPercentage": 25.0
             },
             "second": {
               "direction": "column",
               "first": "arena-display.Arena Scope!ai",
               "second": {
-                "direction": "row",
+                "direction": "column",
                 "first": {
                   "direction": "row",
                   "first": "arena-display.Arena Dial!busy",
                   "second": {
                     "direction": "row",
                     "first": "arena-display.Arena Dial!loop",
-                    "second": "arena-display.Arena Dial!rate",
-                    "splitPercentage": 50
+                    "second": {
+                      "direction": "row",
+                      "first": "arena-display.Arena Dial!loopmax",
+                      "second": {
+                        "direction": "row",
+                        "first": "arena-display.Arena Dial!frames",
+                        "second": "arena-display.Arena Dial!rate",
+                        "splitPercentage": 50.0
+                      },
+                      "splitPercentage": 33.333333333333336
+                    },
+                    "splitPercentage": 25.0
                   },
-                  "splitPercentage": 33.3
+                  "splitPercentage": 20.0
                 },
-                "second": "arena-display.Arena Scope!parts",
-                "splitPercentage": 55
+                "second": {
+                  "direction": "row",
+                  "first": "arena-display.Arena Scope!parts",
+                  "second": {
+                    "direction": "row",
+                    "first": "arena-display.Arena Scope!temp",
+                    "second": {
+                      "direction": "column",
+                      "first": "arena-display.Arena Text!streamed",
+                      "second": "arena-display.Arena Text!rec",
+                      "splitPercentage": 50
+                    },
+                    "splitPercentage": 50.0
+                  },
+                  "splitPercentage": 33.333333333333336
+                },
+                "splitPercentage": 45
               },
-              "splitPercentage": 55
+              "splitPercentage": 40
             },
-            "splitPercentage": 11
+            "splitPercentage": 10
           }
         },
         {
@@ -241,14 +406,24 @@
               "direction": "column",
               "first": "Plot!load",
               "second": {
-                "direction": "row",
-                "first": "Plot!loop",
-                "second": "RawMessages!browser",
+                "direction": "column",
+                "first": {
+                  "direction": "row",
+                  "first": "Plot!loop",
+                  "second": "Plot!ctl",
+                  "splitPercentage": 50
+                },
+                "second": {
+                  "direction": "row",
+                  "first": "Plot!temp",
+                  "second": "RawMessages!browser",
+                  "splitPercentage": 50
+                },
                 "splitPercentage": 50
               },
-              "splitPercentage": 50
+              "splitPercentage": 40
             },
-            "splitPercentage": 45
+            "splitPercentage": 30
           }
         }
       ]
