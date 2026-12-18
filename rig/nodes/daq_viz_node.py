@@ -8,6 +8,7 @@ message on `/arena/browser` (std_msgs/String JSON). This node turns those rows i
   std_msgs/Float64 (plot as `<topic>.data`)
     /viz/daq/analog_in_1_v, /viz/daq/analog_in_2_v   volts, one message per Studio reading
                                                      (the Analog In tool's rate: 2 to 50 Hz)
+    /viz/daq/analog_out_v                            the Analog Out level the controller confirmed (I/O tool), volts
     /viz/daq/analog_in_rate_hz                       measured rate of those readings (1 Hz update)
     /viz/daq/load/busy_pct                           share of the last second the main loop was working
     /viz/daq/load/isr_pct                            share inside interrupts (already counted in busy)

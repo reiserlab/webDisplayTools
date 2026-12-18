@@ -7535,7 +7535,7 @@ function studioMarkerCurrent(stored, current) {
                 ['act', now, h.displayActive ? 1 : 0],
                 ['rec', now, b.logging && b.logFile ? 1 : 0, b.logFile || ''], // 1 = the gateway acknowledged the log file
                 ['hl', now, h.uptimeMs >>> 0, h.loopMax1sUs >>> 0, h.framesSent >>> 0, h.sdReads >>> 0, h.curFrame >>> 0]
-            ]);
+            ].concat(typeof Studio._daqAoMv === 'number' ? [['ao', now, Studio._daqAoMv]] : [])); // the confirmed Analog Out level (I/O tool)
             if (ld.run.active) ld.run.add(s, a.missed, now, stored);
         }
         ldRender();
@@ -8701,6 +8701,15 @@ function studioMarkerCurrent(stored, current) {
     const ioWhen = (snap, stale) => (stale && snap.at ? ' (' + new Date(snap.at).toLocaleTimeString() + ')' : '');
     function ioRender(snap) {
         snap = snap || (ioReader ? ioReader.snapshot() : { state: null, aoMv: null });
+        // The CONFIRMED Analog Out level also goes to the rig gateway for a live dashboard (a
+        // `live` row, never recorded): at once when it changes, then with the once-a-second
+        // health rows. A level another writer may have changed since ("was: …") is not sent.
+        const aoLive = snap.aoMv != null && !snap.staleAo && Number.isFinite(+snap.aoMv) ? +snap.aoMv : null;
+        if (aoLive !== Studio._daqAoMv) {
+            Studio._daqAoMv = aoLive;
+            const lb = Studio.session && Studio.session.bridge;
+            if (aoLive !== null && lb && lb.connected && typeof lb.sendLive === 'function') lb.sendLive([['ao', Date.now(), aoLive]]);
+        }
         for (const ch of [1, 2]) {
             const st = snap.state ? snap.state[ch - 1] : null;
             const now = $('cIoNowDio' + ch);

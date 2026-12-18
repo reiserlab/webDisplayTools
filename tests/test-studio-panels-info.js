@@ -754,8 +754,10 @@ console.log('\n=== the temperature range row for the rig gateway ===');
         /PI\.liveTempRow\(table, Date\.now\(\)\)[\s\S]{0,60}br\.sendLive\(\[row\]\)/.test(html)
     );
     ok(
-        'the health path sends act, rec and hl in one live message',
-        /b\.sendLive\(\[\s*\['act', now, [^\]]+\],\s*\['rec', now, b\.logging && b\.logFile \? 1 : 0, b\.logFile \|\| ''\],[^\n]*\s*\['hl', now, /.test(
+        'the health path sends act, rec, hl and the confirmed Analog Out level in one live message',
+        /Studio\._daqAoMv = aoLive;[\s\S]{0,200}lb\.sendLive\(\[\['ao', Date\.now\(\), aoLive\]\]\)/.test(html) &&
+            /\.concat\(typeof Studio\._daqAoMv === 'number' \? \[\['ao', now, Studio\._daqAoMv\]\] : \[\]\)/.test(html) &&
+            /b\.sendLive\(\[\s*\['act', now, [^\]]+\],\s*\['rec', now, b\.logging && b\.logFile \? 1 : 0, b\.logFile \|\| ''\],[^\n]*\s*\['hl', now, /.test(
             html
         )
     );

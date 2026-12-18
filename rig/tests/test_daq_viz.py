@@ -185,6 +185,12 @@ check("pt silent > 5 s → NO DATA", dict(p.tick(607.0))[C.PT_TEXT_TOPIC] == "NO
 check("every topic of every row kind is declared",
       set(dict(h.on_browser(rows(["hl", 40_000, 20_500, 250, 9200, 5, 1]), 532.0))) | set(dict(p.tick(0))) <= set(C.FLOAT_TOPICS) | set(C.TEXT_TOPICS))
 
+# ---- Analog Out (the loopback) ----
+a = C.DaqViz()
+check("ao row → volts", a.on_browser(rows(["ao", 1, 2500]), 1.0) == [(C.AO_TOPIC, 2.5)] and C.AO_TOPIC in C.FLOAT_TOPICS)
+check("ao row: short / negative / too high / text → counted, not used",
+      a.on_browser(rows(["ao", 1], ["ao", 1, -5], ["ao", 1, 20000], ["ao", 1, "x"]), 1.1) == [] and a.counts["bad"] == 4)
+
 # ---- the PC's load (/rig/host) ----
 HOST = {"cpu_busy_cores_mean": 2.0, "core_busy_mean": [0.5] * 8, "mem_used_mb": 8000, "mem_total_mb": 32000,
         "nets": [{"rx_mb_per_s": 0.5, "tx_mb_per_s": 0.25}, {"rx_mb_per_s": None}], "disks": [{"read_mb_per_s": 1, "write_mb_per_s": 2}]}

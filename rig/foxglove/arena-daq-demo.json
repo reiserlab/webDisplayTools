@@ -17,17 +17,17 @@
       "staleSec": 4
     },
     "arena-display.Arena Scope!ai": {
-      "foxglovePanelTitle": "Analog In (V): input 1 green, input 2 blue",
-      "topics": "/viz/daq/analog_in_1_v,/viz/daq/analog_in_2_v",
-      "labels": "Analog In 1,Analog In 2",
-      "colors": "#00e676,#4fa8ff",
+      "foxglovePanelTitle": "Analog In (V): input 1 green, input 2 blue. Analog Out orange (loopback: Out to In 2)",
+      "topics": "/viz/daq/analog_in_1_v,/viz/daq/analog_in_2_v,/viz/daq/analog_out_v",
+      "labels": "Analog In 1,Analog In 2,Analog Out",
+      "colors": "#00e676,#4fa8ff,#E69F00",
       "unit": "V",
       "windowSec": 10,
       "min": "",
       "max": "",
       "decimals": 3,
       "staleSec": 3,
-      "gapSec": 1.5
+      "gapSec": 2.5
     },
     "arena-display.Arena Dial!busy": {
       "foxglovePanelTitle": "Processor busy",
@@ -135,7 +135,7 @@
       "staleSec": 4
     },
     "arena-display.Arena Dial!cpu": {
-      "foxglovePanelTitle": "PC processor",
+      "foxglovePanelTitle": "Mac processor",
       "topic": "/viz/host/cpu_pct",
       "label": "",
       "unit": "% of all cores",
@@ -147,7 +147,7 @@
       "staleSec": 4
     },
     "arena-display.Arena Dial!mem": {
-      "foxglovePanelTitle": "PC memory",
+      "foxglovePanelTitle": "Mac memory",
       "topic": "/viz/host/mem_pct",
       "label": "",
       "unit": "% used",
@@ -159,7 +159,7 @@
       "staleSec": 4
     },
     "arena-display.Arena Dial!net": {
-      "foxglovePanelTitle": "PC network",
+      "foxglovePanelTitle": "Mac network",
       "topic": "/viz/host/net_mb_s",
       "label": "",
       "unit": "MB/s",
@@ -199,6 +199,13 @@
           "timestampMethod": "receiveTime",
           "label": "Analog In 2",
           "color": "#4fa8ff"
+        },
+        {
+          "value": "/viz/daq/analog_out_v.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "Analog Out",
+          "color": "#E69F00"
         }
       ],
       "showXAxisLabels": true,

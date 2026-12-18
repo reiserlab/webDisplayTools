@@ -7,7 +7,8 @@ connected it streams them, and nodes/daq_viz_node.py turns them into the `/viz/d
 Tab "Demo" (the lab's arena-display extension only: "Arena Scope", "Arena Text", "Arena Dial"):
   top     four texts: the Analog In stream (LIVE 10 Hz), what the controller is doing
           (DISPLAYING / IDLE), the panel temperature range, the controller's uptime
-  scope   Analog In 1 (green) and Analog In 2 (blue), volts, the last 10 s
+  scope   Analog In 1 (green), Analog In 2 (blue) and the confirmed Analog Out level (orange),
+          volts, the last 10 s
   dials   processor busy %, main loop rate, slowest loop pass, display frames per second,
           Analog In readings per second
   bottom  the busy time split into input, commands, display and background (the fifth part,
@@ -74,8 +75,9 @@ def dial(title, topic, unit, lo, hi, color, decimals=1):
 # ---- tab 1: the demo ----
 C[TEXT + "!stream"] = text("Analog In stream", f"{NS}/status", good="LIVE", bad="NO")
 C[TEXT + "!activity"] = text("Controller", f"{NS}/activity", good="DISPLAYING", bad="NO", stale=4)
-C[SCOPE + "!ai"] = scope("Analog In (V): input 1 green, input 2 blue", [f"{NS}/analog_in_1_v", f"{NS}/analog_in_2_v"],
-                         ["Analog In 1", "Analog In 2"], [AI1, AI2], "V", 10, decimals=3)
+C[SCOPE + "!ai"] = scope("Analog In (V): input 1 green, input 2 blue. Analog Out orange (loopback: Out to In 2)",
+                         [f"{NS}/analog_in_1_v", f"{NS}/analog_in_2_v", f"{NS}/analog_out_v"],
+                         ["Analog In 1", "Analog In 2", "Analog Out"], [AI1, AI2, "#E69F00"], "V", 10, decimals=3, gap=2.5)
 C[DIAL + "!busy"] = dial("Processor busy", f"{NS}/load/busy_pct", "% busy", 0, 100, "#E69F00")
 C[DIAL + "!loop"] = dial("Main loop rate", f"{NS}/load/loop_hz", "loops/s", 0, 600000, "#56B4E9", 0)
 C[DIAL + "!rate"] = dial("Analog In readings", f"{NS}/analog_in_rate_hz", "readings/s", 0, 60, AI1)
@@ -88,9 +90,9 @@ C[TEXT + "!up"] = text("Controller uptime", f"{NS}/controller/text", good="UP", 
 C[DIAL + "!frames"] = dial("Display frames", f"{NS}/controller/frames_per_s", "frames/s", 0, 1000, "#009E73", 0)
 C[DIAL + "!loopmax"] = dial("Slowest loop pass (last second)", f"{NS}/controller/loop_max_ms", "ms", 0, 5, "#D55E00", 2)
 # this PC, from the rig's host monitor (/rig/host → /viz/host/*, daq_viz_node.py)
-C[DIAL + "!cpu"] = dial("PC processor", "/viz/host/cpu_pct", "% of all cores", 0, 100, "#E69F00")
-C[DIAL + "!mem"] = dial("PC memory", "/viz/host/mem_pct", "% used", 0, 100, "#009E73")
-C[DIAL + "!net"] = dial("PC network", "/viz/host/net_mb_s", "MB/s", 0, 10, "#CC79A7", 2)
+C[DIAL + "!cpu"] = dial("Mac processor", "/viz/host/cpu_pct", "% of all cores", 0, 100, "#E69F00")
+C[DIAL + "!mem"] = dial("Mac memory", "/viz/host/mem_pct", "% used", 0, 100, "#009E73")
+C[DIAL + "!net"] = dial("Mac network", "/viz/host/net_mb_s", "MB/s", 0, 10, "#CC79A7", 2)
 C[SCOPE + "!temp"] = scope("Panel temperature (°C): coolest, mean, warmest", [f"{NS}/panels/temp_{k}_c" for k in ("min", "mean", "max")],
                            ["coolest", "mean", "warmest"], ["#56B4E9", "#e6edf3", "#D55E00"], "°C", 300, decimals=1, gap=5)
 
@@ -108,7 +110,8 @@ controller = split("column", dials, bottom, 45)
 demo = split("column", texts, split("column", SCOPE + "!ai", split("column", controller, pc, 72), 36), 9)
 
 # ---- tab 2: Foxglove's own plots ----
-C["Plot!ai"] = plot("Analog In (V)", [series(f"{NS}/analog_in_1_v.data", "Analog In 1", AI1), series(f"{NS}/analog_in_2_v.data", "Analog In 2", AI2)],
+C["Plot!ai"] = plot("Analog In (V)", [series(f"{NS}/analog_in_1_v.data", "Analog In 1", AI1), series(f"{NS}/analog_in_2_v.data", "Analog In 2", AI2),
+                                     series(f"{NS}/analog_out_v.data", "Analog Out", "#E69F00")],
                     followingViewWidth=20)
 C["Plot!load"] = plot("Processor load (% of each second)",
                       [series(f"{NS}/load/busy_pct.data", "busy", "#E69F00"), series(f"{NS}/load/isr_pct.data", "interrupts", "#D55E00")]

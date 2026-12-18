@@ -2,8 +2,8 @@
 """daq_demo_sim.py — a stand-in for the Studio + controller of the DAQ demo (foxglove/ARENA-DAQ-DEMO.md).
 
 Connects to the rig gateway like the Studio does (ws://127.0.0.1:8765) and streams the same rows
-the Studio's Analog In tool and controller-load line send: a sine on Analog In 1, a slower
-triangle on Analog In 2, and a load that steps up every 20 s as if a pattern started (with
+the Studio's Analog In tool and controller-load line send: a sine on Analog In 1, Analog Out
+stepping every 5 s with Analog In 2 following it (a loopback), and a load that steps up every 20 s as if a pattern started (with
 it: display frames, panel temperatures, the controller's uptime and slowest loop pass). For
 checking the layout and the ROS side with no controller connected. The rows go as `live`
 messages, which the gateway never records (also not into a log another client has open).
@@ -23,8 +23,12 @@ import websockets
 
 
 def ai_row(t: float, sine_hz: float, amp_mv: float) -> list:
-    tri = 2.0 * abs(2.0 * ((t / 8.0) % 1.0) - 1.0) - 1.0   # ±1, 8 s period
-    return ["ai", int(time.time() * 1000), round(amp_mv * math.sin(2 * math.pi * sine_hz * t)), round(1000 * tri), 3]
+    # Analog In 2 follows Analog Out, as with a loopback cable (plus a little ripple)
+    return ["ai", int(time.time() * 1000), round(amp_mv * math.sin(2 * math.pi * sine_hz * t)), ao_mv(t) + round(8 * math.sin(40 * t)), 3]
+
+
+def ao_mv(t: float) -> int:
+    return (1000, 2500, 4000, 2500)[int(t // 5) % 4]   # a new level every 5 s
 
 
 def cl_row(t: float) -> list:
@@ -47,7 +51,7 @@ async def run(args) -> int:
                 now, showing = int(time.time() * 1000), int(t // 20) % 2
                 frames += 500 * showing                       # 500 display frames/s while "a pattern plays"
                 warm = min(1.0, (t % 40) / 40) * 4            # the panels warm up, then start again
-                rows += [cl_row(t), ["act", now, showing], ["rec", now, 0, ""],
+                rows += [cl_row(t), ["act", now, showing], ["rec", now, 0, ""], ["ao", now, ao_mv(t)],
                          ["hl", now, 3_600_000 + int(t * 1000), 900 if showing else 180, frames, frames // 10, frames % 96],
                          ["pt", now, round(30.5 + warm, 1), round(34.0 + warm, 1), round(32.4 + warm, 1), 18, 20] if showing
                          else ["pt", now, None, None, None, 0, 20]]

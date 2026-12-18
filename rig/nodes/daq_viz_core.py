@@ -15,6 +15,8 @@ load of a recorded run shows too). Of their rows these tags matter:
   ["act", epoch_ms, 0|1]
       the controller's own "display running" flag (GET_HEALTH), once a second
 
+  ["ao", epoch_ms, analog_out_mV]
+      the Analog Out level the controller confirmed to the Studio's I/O tool (GET_AO_VOLTAGE)
   ["hl", epoch_ms, uptime_ms, loop_max_1s_us, frames_sent, sd_reads, frame_index]
       more of the same GET_HEALTH reply: uptime, the slowest loop pass of the last second,
       the display-frame and SD-read counters since boot, the frame being shown
@@ -40,6 +42,8 @@ from collections import deque
 
 NS = "/viz/daq"
 AI_TOPICS = (f"{NS}/analog_in_1_v", f"{NS}/analog_in_2_v")
+AO_TOPIC = f"{NS}/analog_out_v"                    # the confirmed Analog Out level, volts
+AO_MAX_MV = 10000
 AI_RATE_TOPIC = f"{NS}/analog_in_rate_hz"
 # cl row columns 2..8, in row order (thousandths → percent)
 LOAD_PCT_TOPICS = tuple(f"{NS}/load/{k}_pct" for k in ("busy", "isr", "input", "commands", "display", "background", "output"))
@@ -61,7 +65,7 @@ CONTROLLER_TOPIC = f"{NS}/controller/text"         # "UP 2 h 13 min" | "NO DATA"
 PT_TOPICS = tuple(f"{NS}/panels/temp_{k}_c" for k in ("min", "max", "mean"))
 PT_COUNT_TOPIC = f"{NS}/panels/reporting"          # panels that reported a temperature in the last 3 s
 PT_TEXT_TOPIC = f"{NS}/panels/temp"                # "31.2 to 36.8 °C (18 panels)" | "NO PANEL REPORTS" | "NO DATA"
-FLOAT_TOPICS = (AI_TOPICS + (AI_RATE_TOPIC, AI_COUNT_TOPIC, REC_ROWS_TOPIC) + LOAD_PCT_TOPICS + (LOOP_TOPIC,)
+FLOAT_TOPICS = (AI_TOPICS + (AO_TOPIC, AI_RATE_TOPIC, AI_COUNT_TOPIC, REC_ROWS_TOPIC) + LOAD_PCT_TOPICS + (LOOP_TOPIC,)
                 + (UPTIME_TOPIC, LOOP_MAX_TOPIC, FRAMES_TOPIC, SD_READS_TOPIC, FRAME_INDEX_TOPIC) + PT_TOPICS + (PT_COUNT_TOPIC,)
                 + tuple(f"/viz/host/{k}" for k in ("cpu_pct", "mem_pct", "net_mb_s", "disk_mb_s")))
 TEXT_TOPICS = (STATUS_TOPIC, ACTIVITY_TOPIC, AI_COUNT_TEXT_TOPIC, REC_TOPIC, CONTROLLER_TOPIC, PT_TEXT_TOPIC)
@@ -257,6 +261,11 @@ class DaqViz:
             elif row[0] == "act":
                 if len(row) >= 3 and row[2] in (0, 1) and not isinstance(row[2], bool):
                     self._act, self._act_seen = bool(row[2]), now_s
+                else:
+                    self.counts["bad"] += 1
+            elif row[0] == "ao":
+                if len(row) >= 3 and _num(row[2]) and 0 <= row[2] <= AO_MAX_MV:
+                    out.append((AO_TOPIC, row[2] / 1000.0))
                 else:
                     self.counts["bad"] += 1
             elif row[0] == "rec":

@@ -24,6 +24,11 @@ controller ──USB──> Arena Studio ──WebSocket──> bridge_node ─�
   Use a sine of 0.5 to 1 Hz at 10 readings/s, or up to about 5 Hz at 50 readings/s. This is not the
   controller's own 1 kHz sampler.
 - **Processor load** is one value per second (the controller publishes one per one-second window).
+- **Analog Out** (orange in the scope) is the level the controller confirmed to the Studio's I/O
+  tool, sent when it changes and then once a second. It is the commanded level read back from
+  the controller, not a measurement: the measurement is Analog In 2 through the loopback cable.
+  After another part of the Studio changed the output (the LED controls, a run) the I/O tool
+  shows "was: …" and the orange trace stops until the next Read state or Set.
 - **Controller numbers** come from the same once-a-second health reply: uptime, the slowest
   main-loop pass of the last second, display frames per second, SD-card reads per second, the
   frame being shown. The firmware does not report free memory, so there is no memory value.
@@ -36,7 +41,7 @@ controller ──USB──> Arena Studio ──WebSocket──> bridge_node ─�
   controller events when the firmware has them). It is the Studio's count of what it sent, not
   the gateway's count of what it wrote. The Analog In readings of this demo are NOT in that
   count and not in any log: "Analog In readings streamed" says how many were shown.
-- **This PC** (processor as % of all cores, memory, network): from the rig's host monitor, which
+- **This Mac** (processor as % of all cores, memory, network): from the rig's host monitor, which
   `pixi run rig` starts by default (`/rig/host` → `/viz/host/*`), as in the demo of 2026-12-08.
 - The readings are live only. They go to the gateway as `live` messages, which it publishes and
   never records, also when a run log is open. Only the rig gateway takes them (`pixi run rig`);
@@ -53,6 +58,8 @@ controller ──USB──> Arena Studio ──WebSocket──> bridge_node ─�
 2. Foxglove: Layouts → Import from file → `rig/foxglove/arena-daq-demo.json`.
 3. Cable: the signal source (Analog Discovery 3, W1 and ground) to the BNC "Analog In 1 (±10V)".
    A sine of 0.5 Hz, 2 V amplitude, is a good start.
+4. Loopback: a BNC cable from "Analog Out" to "Analog In 2 (±10V)". Unplug an LED driver from
+   Analog Out first (on a rig, 5000 mV is LED dark and a lower level lights the LED).
 
 ## Running it
 
@@ -80,7 +87,7 @@ Then:
 4. Foxglove: Open connection → `ws://localhost:8766`, layout `arena-daq-demo`, tab **Demo**.
 
 Without a controller: `pixi run daq-sim` (in `rig/`) in place of steps 1 to 3. It sends a sine, a
-triangle, and a load that steps up every 20 s with display frames and panel temperatures. It
+loopback (Analog Out steps every 5 s and Analog In 2 follows), and a load that steps up every 20 s with display frames and panel temperatures. It
 sends `live` rows only, so it can never put a row into a run log; "Run log" reads `NOT LOGGING`.
 
 ## What to show
@@ -96,7 +103,10 @@ sends `live` rows only, so it can never put a row into a run log; "Run log" read
    and "Controller" changes from `IDLE` to `DISPLAYING`. "Display frames" shows the frame rate,
    and with the Panels info tool open "Panel temperature range" fills in and the temperature
    trace starts. ■ Stop: they return, and the temperature text reads `NO PANEL REPORTS`.
-5. **Log.** Closed loop tool → tick **log Console session**. "Run log" turns to
+5. **Loopback: the controller as output and input.** Studio Console → I/O tool → Analog Out:
+   type a level in mV (for example 1000, then 4000) → Set. The orange Analog Out trace steps,
+   and the blue Analog In 2 trace follows it through the cable.
+6. **Log.** Closed loop tool → tick **log Console session**. "Run log" turns to
    `LOGGING … rows sent` and the number rises (at least the load row each second). Untick it:
    `NOT LOGGING`. The Analog In trace is not part of the log.
 
@@ -121,7 +131,7 @@ sends `live` rows only, so it can never put a row into a run log; "Run log" read
 
 ## Topics
 
-`std_msgs/Float64`: `/viz/daq/analog_in_1_v`, `/viz/daq/analog_in_2_v`, `/viz/daq/analog_in_rate_hz`,
+`std_msgs/Float64`: `/viz/daq/analog_in_1_v`, `/viz/daq/analog_in_2_v`, `/viz/daq/analog_out_v`, `/viz/daq/analog_in_rate_hz`,
 `/viz/daq/load/busy_pct`, `isr_pct`, `input_pct`, `commands_pct`, `display_pct`, `background_pct`,
 `output_pct`, `/viz/daq/load/loop_hz`, `/viz/daq/analog_in_streamed`, `/viz/daq/log_rows_sent`,
 `/viz/daq/controller/uptime_s`, `loop_max_ms`, `frames_per_s`, `sd_reads_per_s`, `frame_index`,
@@ -131,7 +141,8 @@ sends `live` rows only, so it can never put a row into a run log; "Run log" read
 
 The rows the Studio sends, in `{"type":"live","rows":[...]}` messages:
 `["ai", epoch_ms, analog_in_1_mV, analog_in_2_mV, flags]`, the run log's `"cl"` row
-(`js/studio-load.js`), `["act", epoch_ms, 0|1]` (the controller's "display running" flag),
+(`js/studio-load.js`), `["ao", epoch_ms, analog_out_mV]` (the confirmed Analog Out level),
+`["act", epoch_ms, 0|1]` (the controller's "display running" flag),
 `["rec", epoch_ms, 0|1, file]` (the gateway acknowledged a run log, and its file name),
 `["hl", epoch_ms, uptime_ms, loop_max_1s_us, frames_sent, sd_reads, frame_index]` and
 `["pt", epoch_ms, min_c, max_c, mean_c, reporting, panels]`.
