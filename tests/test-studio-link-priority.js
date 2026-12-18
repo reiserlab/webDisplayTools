@@ -81,5 +81,31 @@ check(
     'expected exactly patByteSource + the SD table Download button'
 );
 
+console.log('\n=== the listing is locked during the connect-time SD scan (issue 311) ===');
+const listing = fnBody('Studio.onSdListing = function (names)');
+check(
+    'the lock waits for the frame-count sweep AND the first thumbnail',
+    /const sweep = fillPatternFramesFromCard\(m\);/.test(listing) &&
+        /Promise\.allSettled\(\[sweep, patThumbPending\]\)/.test(listing)
+);
+check(
+    'a hard time limit releases it whatever happens, and only the newest listing releases',
+    /setTimeout\(release, PAT_SCAN_MAX_MS\)/.test(listing) &&
+        /if \(scan === patScanGen\) patScanLock\(false\)/.test(listing) &&
+        /const PAT_SCAN_MAX_MS = \d{4};/.test(studio)
+);
+check(
+    'the first thumbnail is the one the pick started',
+    /patThumbPending = renderPatThumb\(name\);/.test(studio)
+);
+const lock = fnBody('function patScanLock(on)');
+check(
+    'the lock makes the listing inert, says so, and never touches Arena Trial (its Stop button)',
+    /\$\('cSdBody'\)/.test(lock) &&
+        /el\.inert = !!on;/.test(lock) &&
+        /PAT_SCAN_TEXT/.test(lock) &&
+        !/data-panel="trial"/.test(lock)
+);
+
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
 process.exit(failures > 0 ? 1 : 0);

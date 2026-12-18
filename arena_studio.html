@@ -11737,6 +11737,7 @@ async function patByteSource(p, refusal) {
     return u8.buffer;
 }
 let patPreviewCache = {};
+let patThumbPending = null; // the newest renderPatThumb call (the SD-scan lock waits for the first one)
 let patThumbSeq = 0; // renderPatThumb: only the newest pick draws (its fetch may finish late)
 
 // Autoplay a multi-frame pattern preview as a lightweight looping GIF: cycle the
@@ -11989,7 +11990,7 @@ function populatePatDropdown() {
 function applyPatPick(name, forcedIdx) {
     const idx = forcedIdx != null ? forcedIdx : Studio.patternIndexByName(name);
     if (idx != null && $('cPat')) $('cPat').value = idx; // trial-params reads cPat
-    renderPatThumb(name);
+    patThumbPending = renderPatThumb(name); // never rejects
     if (Studio.refreshPatternInfo) Studio.refreshPatternInfo(); // 0x88, quiet
 }
 async function renderPatThumb(name) {
@@ -12161,8 +12162,34 @@ Studio.onSdListing = function (names) {
     });
     populatePatDropdown(); // empty set clears the dropdown + unlocks cPat
     Studio.updateRunGate(); // the missing-pattern preflight tracks the SD listing
-    fillPatternFramesFromCard(m); // frame counts via GET_PATTERN_INFO (the closed-loop index modulus)
+    const sweep = fillPatternFramesFromCard(m); // frame counts via GET_PATTERN_INFO (the closed-loop index modulus)
+    // Until the card's frame counts and the first thumbnail are in, the listing takes no
+    // clicks: a pick in that window queued more card reads behind the sweep
+    // (issue 311). Released when both settle, and after PAT_SCAN_MAX_MS whatever happens.
+    const scan = ++patScanGen;
+    if (fileCount && Studio.session && Studio.session.connected) {
+        patScanLock(true);
+        const release = () => { if (scan === patScanGen) patScanLock(false); };
+        const hard = setTimeout(release, PAT_SCAN_MAX_MS);
+        Promise.allSettled([sweep, patThumbPending]).then(() => { clearTimeout(hard); release(); });
+    } else {
+        patScanLock(false);
+    }
 };
+const PAT_SCAN_MAX_MS = 8000;
+const PAT_SCAN_TEXT = 'reading SD card…';
+let patScanGen = 0;
+function patScanLock(on) {
+    const el = $('cSdBody'); // the listing only: Arena Trial keeps its Stop button at all times
+    if (el) {
+        el.inert = !!on;
+        el.style.opacity = on ? '0.5' : '';
+    }
+    const st = $('cSdUpStatus');
+    if (st && on && !st.textContent) st.textContent = PAT_SCAN_TEXT;
+    else if (st && !on && st.textContent === PAT_SCAN_TEXT) st.textContent = '';
+    Studio.patScanBusy = !!on;
+}
 // GET_PATTERN_INFO 0x88 for one card pattern (a header read, ~2 ms), cached on the listing
 // entry as p.card = { frames, fileSize }; also fills p.preview.frames, the closed-loop modulus.
 // Background lane: it never delays a user command. Null when unknown (old fw, read failed).
