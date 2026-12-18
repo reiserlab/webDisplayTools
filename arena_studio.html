@@ -8547,7 +8547,7 @@ function studioMarkerCurrent(stored, current) {
         let html = '<tr><th>input</th><th>true mV</th><th>read mV</th><th>err mV</th><th>limit</th><th></th></tr>';
         const mine = aiCalMine(aiCal.checks);
         for (const c of mine) {
-            html += '<tr><td>AI' + c.ch + '</td><td>' + c.trueMv + '</td><td>' + c.readMv.toFixed(1) + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + c.errMv.toFixed(1) + '</td><td>±' + c.limitMv + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + (c.pass ? 'pass' : 'outside') + '</td></tr>';
+            html += '<tr><td>AI' + c.ch + '</td><td>' + c.trueMv + '</td><td>' + c.readMv.toFixed(1) + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + c.errMv.toFixed(1) + '</td><td>±' + c.limitMv + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + (c.pass ? 'pass' : c.overRange ? 'over range' : 'outside') + '</td></tr>';
         }
         tbl.innerHTML = html;
         row.style.display = mine.length ? '' : 'none';
@@ -8563,19 +8563,17 @@ function studioMarkerCurrent(stored, current) {
         aiUser.calBusy = true;
         $('cAiChkSum').textContent = 'reading…';
         try { for (let i = 0; i < AI.CAL.CHECK_READS; i++) reads.push(await aiRead()); } finally { aiUser.calBusy = false; }
-        const last = reads[reads.length - 1];
-        const row = AI.checkRow(ch, trueMv, AI.meanOfReads(reads, ch));
+        // Flags over every read: one clipped sample makes the check "over range", and that is never a pass.
+        const row = AI.checkRow(ch, trueMv, AI.meanOfReads(reads, ch), AI.checkFlags(reads, ch));
         row.at = new Date().toISOString();
         row.mac = Studio.controllerId || null;
-        row.overRange = !!(ch === 1 ? last.over1 : last.over2);
-        row.calibrated = !!(ch === 1 ? last.cal1 : last.cal2);
         aiCal.checks.push(row);
         aiCalRenderChecks();
-        const text = 'AI' + ch + ' at ' + AI.formatMv(trueMv) + ': read ' + row.readMv.toFixed(1) + ' mV, error ' + row.errMv.toFixed(1) + ' mV (limit ±' + row.limitMv + ') — ' + (row.pass ? 'pass' : 'outside the limit') + (row.overRange ? ' · input over range' : '') + (row.calibrated ? '' : ' · this input is not calibrated');
+        const text = 'AI' + ch + ' at ' + AI.formatMv(trueMv) + ': read ' + row.readMv.toFixed(1) + ' mV, error ' + row.errMv.toFixed(1) + ' mV (limit ±' + row.limitMv + ') — ' + (row.pass ? 'pass' : row.overRange ? 'not a pass: the input was over range' : 'outside the limit') + (row.calibrated ? '' : ' · this input is not calibrated');
         $('cAiChkSum').textContent = text;
         clog('analog check: ' + text, row.pass ? 'info' : 'warn');
         const bridge = Studio.session && Studio.session.bridge;
-        if (bridge && bridge.log) bridge.log({ event: 'analog_cal_check', channel: ch, true_mv: trueMv, read_mv: row.readMv, err_mv: row.errMv, limit_mv: row.limitMv, pass: row.pass });
+        if (bridge && bridge.log) bridge.log({ event: 'analog_cal_check', channel: ch, true_mv: trueMv, read_mv: row.readMv, err_mv: row.errMv, limit_mv: row.limitMv, pass: row.pass, over_range: row.overRange });
     }
     async function aiCalCheckCsv() {
         const mine = aiCalMine(aiCal.checks);

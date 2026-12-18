@@ -452,7 +452,7 @@ Arena: arena_10-14 with all 20 panels, controller firmware with feature bits 7 t
 (`ai_cal_short_span`, `panel_tail`, `dio34_pwm`). Start in advanced mode (the 🛡 chip).
 Cables: none for steps 1 to 6 and 11 to 15. Steps 7 to 10 need one BNC cable from Analog
 Out to Analog In 1 (unplug the LED driver from Analog Out first). Step 16 needs a scope or
-a meter on Digital IO 3 and is optional. Have one short protocol loaded for steps 4, 5 and 9
+a meter on Digital IO 3 and is optional. Have one short protocol loaded for steps 4 and 9
 (any open-loop protocol of a few trials).
 
 **Panels info (Console → Panels info)**
@@ -465,11 +465,14 @@ a meter on Digital IO 3 and is optional. Have one short protocol loaded for step
    under 3 s.
 3. Press **All off**. Within about 5 s the line changes to "Not live: …" and the cells
    look dimmed (old values). They must not stay "Live".
-4. Start the protocol in the Run view and come back to the Console. The grid still
-   updates, but only about every 5 s. The Console log shows no line from this tool.
-5. If a closed-loop protocol and the rig bridge are at hand (optional): during a
-   closed-loop trial the line reads "Live values paused: the closed loop is on." and
-   continues by itself after the trial.
+4. With the tool still open, go to the Run view and run the protocol to its end. The Studio
+   stays in the Run view during a run, so the grid cannot be watched then (the tool reads
+   only while the Console is visible). After the run, open the Console again: within a few
+   seconds the line under the grid is current again ("Live: …" while a pattern plays,
+   "Not live: …" otherwise), and the Console log shows no line from this tool for the
+   time of the run.
+5. No bench step. The slower read during a run and the pause during the closed loop cannot
+   be seen on the screen (see step 4); `tests/test-studio-panels-info.js` checks that plan.
 6. Advanced: press **Program…**. The grid becomes a selector; **Differ from image**,
    **All present** and **None** change the selection and the count text. Leave without
    programming.
@@ -516,8 +519,8 @@ a meter on Digital IO 3 and is optional. Have one short protocol loaded for step
     about 10 s.
 
 What these steps check from the 2026-12-16 review: step 3 (a stalled live table goes stale
-on the screen), steps 4 and 5 (the live read slows during a run and stops during the
-closed loop), steps 8 to 10 (Cancel, a run and Disconnect with an open calibration),
+on the screen), step 4 (the tool is current again after a run and logs nothing during
+it), steps 8 to 10 (Cancel, a run and Disconnect with an open calibration),
 steps 14 to 16 (keep-alive, Disconnect and the controller's host timeout).
 
 ## Part I: a session rig changed while connected (manual, about 3 minutes)

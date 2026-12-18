@@ -722,22 +722,44 @@
         return v.reduce((a, b) => a + b, 0) / v.length;
     }
 
-    /** One check row: the residual and whether it is inside the limit (±10 mV at 0 V, ±20 mV elsewhere). */
-    function checkRow(ch, trueMv, readMv) {
+    /**
+     * Flags of one check, over ALL its reads: over range when any read was (a clipped sample pulls
+     * the mean toward the true value, so the last read alone says too little), calibrated only when
+     * every read was.
+     */
+    function checkFlags(reads, ch) {
+        const list = (reads || []).filter(Boolean);
+        const over = ch === 2 ? 'over2' : 'over1';
+        const cal = ch === 2 ? 'cal2' : 'cal1';
+        return {
+            overRange: list.some((r) => !!r[over]),
+            calibrated: list.length > 0 && list.every((r) => !!r[cal])
+        };
+    }
+
+    /**
+     * One check row: the residual and whether it is inside the limit (±10 mV at 0 V, ±20 mV
+     * elsewhere). An over-range input is never a pass: its reading is the clip level, not the input.
+     */
+    function checkRow(ch, trueMv, readMv, flags) {
         const limitMv = trueMv === 0 ? CAL.CHECK_ZERO_LIMIT_MV : CAL.CHECK_LIMIT_MV;
         const errMv = isNum(readMv) && isNum(trueMv) ? readMv - trueMv : NaN;
-        return {
+        const overRange = !!(flags && flags.overRange);
+        const row = {
             ch: ch === 2 ? 2 : 1,
             trueMv,
             readMv,
             errMv,
             limitMv,
-            pass: isNum(errMv) && Math.abs(errMv) <= limitMv
+            overRange,
+            pass: !overRange && isNum(errMv) && Math.abs(errMv) <= limitMv
         };
+        if (flags && 'calibrated' in flags) row.calibrated = !!flags.calibrated;
+        return row;
     }
 
     function checkCsv(rows) {
-        const lines = ['channel,true_mv,read_mv,err_mv,limit_mv,pass'];
+        const lines = ['channel,true_mv,read_mv,err_mv,limit_mv,pass,over_range'];
         for (const r of rows || []) {
             lines.push(
                 [
@@ -746,7 +768,8 @@
                     isNum(r.readMv) ? r.readMv.toFixed(1) : '',
                     isNum(r.errMv) ? r.errMv.toFixed(1) : '',
                     r.limitMv,
-                    r.pass ? 'yes' : 'no'
+                    r.pass ? 'yes' : 'no',
+                    r.overRange ? 'yes' : 'no'
                 ].join(',')
             );
         }
@@ -1158,6 +1181,7 @@
         calMixedMethodNote,
         calForRunMeta,
         meanOfReads,
+        checkFlags,
         checkRow,
         checkCsv,
         calFilePath,

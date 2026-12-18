@@ -585,7 +585,39 @@ async function main() {
     check(
         'check CSV',
         AI.checkCsv([cr]),
-        'channel,true_mv,read_mv,err_mv,limit_mv,pass\n1,4000,4012.4,12.4,20,yes\n'
+        'channel,true_mv,read_mv,err_mv,limit_mv,pass,over_range\n1,4000,4012.4,12.4,20,yes,no\n'
+    );
+    // Over range: any read of the check counts, and an over-range check is never a pass.
+    const clipped = [
+        { ain1Mv: 9800, over1: true, cal1: true, over2: false, cal2: true },
+        { ain1Mv: 9790, over1: false, cal1: true, over2: false, cal2: false },
+        { ain1Mv: 9795, over1: false, cal1: true, over2: false, cal2: true }
+    ];
+    check('flags: an earlier over-range read counts', AI.checkFlags(clipped, 1), {
+        overRange: true,
+        calibrated: true
+    });
+    check('flags: per channel, calibrated only when every read was', AI.checkFlags(clipped, 2), {
+        overRange: false,
+        calibrated: false
+    });
+    check('flags: no reads', AI.checkFlags([], 1), { overRange: false, calibrated: false });
+    const over = AI.checkRow(1, 9800, 9795, AI.checkFlags(clipped, 1));
+    check(
+        'over range is never a pass, even inside the limit',
+        [over.pass, over.overRange, over.calibrated, Math.abs(over.errMv) <= over.limitMv],
+        [false, true, true, true]
+    );
+    check(
+        'check CSV names over range',
+        AI.checkCsv([over]).split('\n')[1],
+        '1,9800,9795.0,-5.0,20,no,yes'
+    );
+    checkBool(
+        'page: the check takes its flags from every read',
+        /AI\.checkRow\(ch, trueMv, AI\.meanOfReads\(reads, ch\), AI\.checkFlags\(reads, ch\)\)/.test(
+            studioHtml
+        ) && !/last\.over[12]/.test(studioHtml)
     );
 
     console.log('\n=== calibration: saved file ===');
