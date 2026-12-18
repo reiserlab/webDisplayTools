@@ -2293,6 +2293,27 @@
   .console-view .pt-cell .pt-n{position:absolute;top:1px;left:3px;font-size:8px;color:var(--dim)}
   .console-view .pt-cell.skip{border-style:dashed;opacity:var(--off-opacity)}
   .console-view .pt-cell.bad{color:var(--dim);border-style:dashed}
+  .console-view .pt-cell{cursor:pointer}
+  .console-view .pt-cell:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+  .console-view .pt-cell.skip{cursor:default}
+  .console-view .pt-cell.lv-ok{border-color:color-mix(in srgb,var(--accent) 45%,var(--border))}
+  .console-view .pt-cell.lv-warn{border-color:var(--warn)}
+  .console-view .pt-cell.lv-bad{border-color:var(--danger);border-width:2px;padding:8px 1px 2px}
+  .console-view .pt-grid.by-health .pt-cell.lv-ok{background:color-mix(in srgb,var(--accent) 12%,transparent)}
+  .console-view .pt-grid.by-health .pt-cell.lv-warn{background:color-mix(in srgb,var(--warn) 28%,transparent)}
+  .console-view .pt-grid.by-health .pt-cell.lv-bad{background:color-mix(in srgb,var(--danger) 36%,transparent)}
+  .console-view .pt-cell.stale .pt-v{opacity:var(--off-opacity)}
+  .console-view .pt-cell .pt-b{display:block;font-size:9px;font-weight:700;line-height:1.1;min-height:10px}
+  .console-view .pt-cell.lv-bad .pt-b{color:var(--danger-text)}
+  .console-view .pt-cell.lv-warn .pt-b{color:var(--warn)}
+  .console-view .pt-cell .pt-m{position:absolute;top:0;right:3px;font-size:9px;font-weight:700;color:var(--warn)}
+  .console-view .pt-grid.prog .pt-v{display:none}
+  .console-view .pt-grid.prog .pt-cell{padding:6px 2px 3px}
+  .console-view .pt-grid.prog .pt-cell .pt-n{position:static;display:block;font-size:14px;font-weight:700;line-height:1.2;color:var(--text)}
+  .console-view .pt-grid.prog .pt-cell.skip .pt-n{color:var(--dim);font-weight:400}
+  .console-view .pt-cell.picked{outline:2px solid var(--beta);outline-offset:-2px}
+  .console-view .pt-cell.shown{box-shadow:0 0 0 2px var(--edge)}
+  .console-view .pi-detail{width:100%;max-width:900px;padding:6px 9px;border:1px solid var(--border);border-radius:3px;font-size:11px;line-height:1.5;color:var(--text);white-space:pre-wrap}
   .console-view .ai-table{font-size:10.5px;border-collapse:collapse}
   /* Qwiic panel (LAB-214): scan table, one-device readout grid, AS7343 spectrum bars */
   .console-view table.qw-table td,.console-view table.qw-table th{padding:2px 10px 2px 0;text-align:left;vertical-align:top}
@@ -2538,9 +2559,9 @@
     <button class="ribbon-btn" id="settingsMenuBtn" aria-expanded="false" aria-controls="settingsMenuPanel" title="Studio settings — bench rig, GitHub, run logging, display theme (kept in this browser, not in the protocol)">⚙ Settings ▾</button>
     <div class="menu" id="settingsMenuPanel" role="group" aria-label="Studio settings">
       <div class="menu-head">Bench rig</div>
-      <label class="rigsel" title="Session (bench) rig — ONE shared selection consumed by Run, Edit, and Console (stream-frame geometry, ISP progress map, paste validation, FicTrac framing). Follows the loaded protocol's rig unless you explicitly pick one; locked against accidental change (#135).">
+      <label class="rigsel" title="Session (bench) rig — ONE shared selection consumed by Run, Edit, and Console (stream-frame geometry, ISP progress map, paste validation, FicTrac framing). Follows the loaded protocol's rig unless you explicitly pick one; locked against accidental change (#135). Picked while connected, the rig is applied to the controller at once: its I/O roles and default levels (Analog Out included) are set and its Qwiic devices are scanned. Not possible during a run, a soak test, panel programming or an open Analog In calibration.">
         <select id="sessionRig" disabled></select>
-        <button class="pill" id="sessionRigLock" title="Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware)">🔒</button>
+        <button class="pill" id="sessionRigLock" title="Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware and, while connected, sets the controller's I/O to the new rig)">🔒</button>
       </label>
       <div class="menu-head">GitHub &amp; storage</div>
       <div class="gh-block gh-locked" id="ghBlock">
@@ -3167,7 +3188,7 @@
         <div class="rail-btn" data-panel="io" role="checkbox" tabindex="0" aria-checked="false" title="Analog / digital BNCs on the controller">I/O<span class="sub" id="cIoSum">AO – · DIO –</span></div>
         <div class="rail-btn" data-panel="ai" role="checkbox" tabindex="0" aria-checked="false" title="Live readout of both 'Analog In (±10V)' BNCs — preview at up to 10 Hz, min/max, strip chart, and the Analog Out → Analog In loopback self-test">Analog In<span class="sub" id="cAiSum">AI1 – · AI2 –</span></div>
         <div class="rail-btn" data-panel="qwiic" role="checkbox" tabindex="0" aria-checked="false" title="Qwiic / STEMMA QT jack — scan the I2C bus, pick one device, see its readings; servo go-to-position. Test only (nothing logged).">Qwiic<span class="sub" id="cQwSum">—</span></div>
-        <div class="rail-btn" data-panel="ptemp" role="checkbox" tabindex="0" aria-checked="false" title="Panel temperatures — every panel's die temperature in a grid that matches the arena (GET_PANEL_DIAG 0xD6, display stopped)">Panel temps<span class="sub" id="cPtSum">–</span></div>
+        <div class="rail-btn" data-panel="ptemp" role="checkbox" tabindex="0" aria-checked="false" title="Panels info — one cell per panel, laid out like the arena: temperature, health, error code, firmware. Live while a pattern runs (GET_PANEL_TAIL 0xD8, GET_PANEL_REPLY_STATS 0xD4); a Read with the display stopped adds the panel counters (GET_PANEL_DIAG 0xD6). Panel firmware can be programmed from the grid.">Panels info<span class="sub" id="cPtSum">–</span></div>
         <div class="rail-btn sel" data-panel="led" role="checkbox" tabindex="0" aria-checked="true" title="Stimulus LED — set brightness % or turn off (BuckPuck on Analog Out)">LED<span class="sub">BuckPuck</span></div>
         <div class="rail-btn" data-panel="fw" role="checkbox" tabindex="0" aria-checked="false" title="Program the panels’ firmware">Panel firmware<span class="sub" id="cFwSum">flash · verify</span></div>
         <div class="rail-btn sel" data-panel="fictrac" role="checkbox" tabindex="0" aria-checked="true" title="Closed loop: the fly’s walking (FicTrac, through the rig bridge) steers the pattern">Closed loop<span class="sub" id="cFtSum">ws · idle</span></div>
@@ -3311,6 +3332,7 @@
           <div id="cDio34" hidden>
             <div class="crow"><span class="lbl" title="The BNCs silkscreened 'Digital IO 3 (5V)' / 'Digital IO 4 (5V)'. The two connectors share one direction line, so they are always both inputs or both outputs (SET_DIO34 0xAE / GET_DIO34 0xAF).">digital io 3/4</span>
               <span class="seg2"><button id="cDio34In" class="on" data-cmd="cd34in" aria-pressed="true" title="Make Digital IO 3 and 4 both inputs (the power-on state). Each input can log its edges.">Inputs</button><button id="cDio34Out" data-cmd="cd34out" aria-pressed="false" title="Make Digital IO 3 and 4 both outputs, starting LOW. Unplug anything that drives these connectors first: two outputs wired together fight each other.">Outputs</button></span>
+              <span class="dim io-now" id="cDio34NowDir" title="What the controller reports for the direction of Digital IO 3 and 4. Amber when it is not the direction the session rig file asks for."></span>
               <button class="pill" data-cmd="cd34get" title="GET_DIO34 0xAF — read the pair's mode, edge logging, live levels and overflow count">Read</button>
               <span class="dim dio-note" id="cDio34Note" title="Whether selected edges are being recorded by the controller and collected into a log"></span></div>
             <div id="cDio34InRows">
@@ -3327,9 +3349,21 @@
             </div>
             <div id="cDio34OutRows" hidden>
               <div class="crow"><span class="lbl" title="BNC 'Digital IO 3 (5V)' as a TTL output (SET_DIGITAL_OUT 0xAA channel 3)">digital io 3</span>
-                <span class="seg2"><button id="cDio34O3Low" class="on" data-cmd="cd34o3low" title="Drive Digital IO 3 LOW">LOW</button><button id="cDio34O3High" data-cmd="cd34o3high" title="Drive Digital IO 3 HIGH (5 V)">HIGH</button></span></div>
+                <span class="seg2"><button id="cDio34O3Low" class="on" data-cmd="cd34o3low" title="Drive Digital IO 3 LOW">LOW</button><button id="cDio34O3High" data-cmd="cd34o3high" title="Drive Digital IO 3 HIGH (5 V)">HIGH</button></span>
+                <span id="cDio34Pwm3" hidden><input id="cDio34Duty3" type="number" min="0" max="100" step="0.1" value="0" style="width:62px" title="PWM duty of Digital IO 3: 0 to 100 % in steps of 0.1 (0 = LOW, 100 = HIGH)"><span class="dim">%</span>
+                <button class="pill" data-cmd="cd34pwm3" title="Switch Digital IO 3 at this duty (SET_DIO34_PWM 0x92). Takes effect at once. Firmware with a host timeout sets the duty back to 0 % when it gets no command for that time, so the Studio keeps reading while a duty is set; the line under these controls says what this controller does.">Set PWM</button></span>
+                <span class="dim io-now" id="cDio34Now3" title="What the controller reports for Digital IO 3: LOW, HIGH, or its PWM duty and frequency (GET_DIO34_PWM 0x93)"></span></div>
               <div class="crow" style="margin-bottom:0"><span class="lbl" title="BNC 'Digital IO 4 (5V)' as a TTL output (SET_DIGITAL_OUT 0xAA channel 4)">digital io 4</span>
-                <span class="seg2"><button id="cDio34O4Low" class="on" data-cmd="cd34o4low" title="Drive Digital IO 4 LOW">LOW</button><button id="cDio34O4High" data-cmd="cd34o4high" title="Drive Digital IO 4 HIGH (5 V)">HIGH</button></span></div>
+                <span class="seg2"><button id="cDio34O4Low" class="on" data-cmd="cd34o4low" title="Drive Digital IO 4 LOW">LOW</button><button id="cDio34O4High" data-cmd="cd34o4high" title="Drive Digital IO 4 HIGH (5 V)">HIGH</button></span>
+                <span id="cDio34Pwm4" hidden><input id="cDio34Duty4" type="number" min="0" max="100" step="0.1" value="0" style="width:62px" title="PWM duty of Digital IO 4: 0 to 100 % in steps of 0.1 (0 = LOW, 100 = HIGH)"><span class="dim">%</span>
+                <button class="pill" data-cmd="cd34pwm4" title="Switch Digital IO 4 at this duty (SET_DIO34_PWM 0x92). Takes effect at once. Firmware with a host timeout sets the duty back to 0 % when it gets no command for that time, so the Studio keeps reading while a duty is set; the line under these controls says what this controller does.">Set PWM</button></span>
+                <span class="dim io-now" id="cDio34Now4" title="What the controller reports for Digital IO 4: LOW, HIGH, or its PWM duty and frequency (GET_DIO34_PWM 0x93)"></span></div>
+              <div class="crow" id="cDio34PwmRow" hidden style="margin:9px 0 0"><span class="lbl" title="The PWM frequency, shared by Digital IO 3 and 4 (period 100 to 1,000,000 µs). Not stored: 1 kHz after a controller reset.">pwm frequency</span>
+                <input id="cDio34Hz" type="number" min="1" max="10000" step="1" value="1000" style="width:76px" title="PWM frequency of both ports: 1 to 10000 Hz. A new frequency restarts the period."><span class="dim">Hz</span>
+                <button class="pill" data-cmd="cd34pwmhz" title="Set the PWM frequency of both ports (SET_DIO34_PWM 0x92, period form)">Set</button>
+                <button class="pill" data-cmd="cd34pwmoff" title="Set Digital IO 3 and 4 to 0 % (LOW)">Both off</button>
+                <span class="dim dio-note" id="cDio34PwmNote" title="A caution about the accuracy of the duty at this frequency"></span></div>
+              <div class="crow dim" id="cDio34PwmWarn" hidden style="margin:6px 0 0;font-size:10.5px" title="What happens to these outputs when the Studio stops talking to the controller"></div>
             </div>
           </div>
           <div class="crow" style="margin:9px 0 0"><span class="lbl" title="The BNCs silkscreened 'Analog In 1 (±10V)' / 'Analog In 2 (±10V)' (J28/J29). The live readout, the chart and the loopback check are in the Analog In tool.">analog in</span>
@@ -3358,7 +3392,33 @@
             <button class="pill" id="cAiSweepCsv" data-cmd="caisweepcsv" disabled title="Copy the last sweep (ao_mv, ai1_mv, ai2_mv) to the clipboard as CSV">Copy CSV</button>
             <span class="dim" id="cAiSweepSum"></span></div>
           <div class="crow" id="cAiSweepRow" style="display:none"><table class="ai-table" id="cAiSweepTable"></table></div>
-          <div class="crow" style="margin-bottom:0"><span class="dim" style="font-size:10.5px" title="Status of the analog-input path (docs/development/analog-input-plan.md)">±10 V front end · nominal scale, per-board calibration not yet applied · a board without the LAB-209 resistor rework reads ≈ +10 V for any input above 0 V · needs io_ext firmware</span></div>
+          <div class="crow"><span class="lbl" title="The calibration stored on the controller (GET_ANALOG_CAL 0xA7). It belongs to this arena board and its Teensy as a pair: calibrate again after swapping either.">calibration</span>
+            <span class="dim" id="cAiCalState" title="What the controller's calibration record says for each input">connect to read</span>
+            <button class="pill" data-cmd="caicalread" title="Read the calibration record from the controller and show both inputs: date, method, the two points, gain and zero against the nominal front end, and the Mode 4 deadband">Read</button>
+            <button class="pill" id="cAiCalCopy" data-cmd="caicalcopy" disabled title="Copy the calibration record, this session's calibration steps and check results to the clipboard as JSON">Copy record</button>
+            <button class="pill" id="cAiCalSave" data-cmd="caicalsave" disabled title="Commit the calibration record as a dated file to this rig's folder in the data repo (rigs/&lt;rig id&gt;/calibration/). Needs a GitHub sign-in, a repo and a rig id in ⚙ Settings.">Save to repo</button></div>
+          <div class="crow" id="cAiCalRecRow" style="display:none"><table class="ai-table" id="cAiCalTable"></table></div>
+          <div class="crow"><span class="lbl" title="Make a new calibration for one input: two known voltages, sampled by the controller and stored on it. Advanced mode only; the display is stopped first.">calibrate</span>
+            <label title="Which input to calibrate">input <select id="cAiCalCh"><option value="1">Analog In 1</option><option value="2">Analog In 2</option></select></label>
+            <label title="Bench supply + meter: about −5.5 V and +5.5 V from a floating supply, the meter reading typed (the reference method, both polarities). Analog Out loopback: a BNC cable from Analog Out to the input, the Studio sets 500 mV and 4500 mV; a meter reading is optional, and without one the calibration is marked approximate.">method <select id="cAiCalMode"><option value="supply">Bench supply + meter</option><option value="ao">Analog Out loopback</option></select></label>
+            <button class="pill" id="cAiCalStart" data-cmd="caicalstart" title="Start: stops the display, drops any point left by an earlier attempt, then asks for point A. Nothing is stored until Commit.">Start</button>
+            <button class="pill" id="cAiCalCancel" data-cmd="caicalcancel" disabled title="Cancel: drops the sampled points (the stored calibration stays as it was) and, for the Analog Out method, restores the previous Analog Out level">Cancel</button></div>
+          <div class="crow" id="cAiCalStepRow" style="display:none"><span class="lbl" id="cAiCalStepLbl" title="The point the controller will sample next">point A</span>
+            <label title="The voltage at the BNC, in volts, as the meter shows it (−10 to +10). For the Analog Out method it is filled in with the level the Studio set: leave it, or replace it with a meter reading.">voltage <input type="number" id="cAiCalV" step="0.001" min="-10" max="10" style="width:84px"> V</label>
+            <button class="pill" id="cAiCalSample" data-cmd="caicalsample" title="Sample this point: the controller averages 1,024 conversions over 200 ms and holds the result. It refuses a point near either end of its range ('input clipped').">Sample</button>
+            <button class="pill" id="cAiCalCommit" data-cmd="caicalcommit" disabled title="Commit: the controller checks the two points (distance apart, gain and zero against nominal) and stores them. A refusal leaves the old calibration in force.">Commit</button></div>
+          <div class="crow" id="cAiCalMsgRow" style="display:none"><span class="lbl"></span><span class="dim" id="cAiCalMsg" title="What the calibration is waiting for, or why the controller refused the last step"></span></div>
+          <div class="crow"><span class="lbl" title="Mode 4 treats an input closer to 0 V than this as 0 V, so a still input does not drift the pattern">deadband</span>
+            <label title="Deadband for the input chosen above: 0 to 2000 mV (stored at once)"><input type="number" id="cAiCalDb" min="0" max="2000" step="1" value="20" style="width:64px"> mV</label>
+            <button class="pill" data-cmd="caicaldb" title="Store this deadband on the controller for the input chosen above (takes effect at once; not undone by Cancel)">Set</button>
+            <button class="pill" data-cmd="caicalclear" title="Erase the stored calibration of the input chosen above: it goes back to the nominal scale. Asks first.">Clear calibration</button></div>
+          <div class="crow"><span class="lbl" title="Check the readings against a voltage you know: apply it, type it, and the Studio averages 50 reads. Limit ±20 mV (±10 mV at 0 V with a ground cap). For the Analog Out method, set the level in the I/O tool.">check</span>
+            <label title="The voltage now at the BNC of the input chosen above, in volts (meter reading; 0 with a ground cap)">true voltage <input type="number" id="cAiChkV" step="0.001" min="-10" max="10" style="width:84px"> V</label>
+            <button class="pill" data-cmd="caicheck" title="Average 50 reads of the input chosen above and compare with the typed voltage">Check</button>
+            <button class="pill" id="cAiChkCsv" data-cmd="caicheckcsv" disabled title="Copy the check results (channel, true, read, error, limit, pass) to the clipboard as CSV">Copy CSV</button>
+            <span class="dim" id="cAiChkSum"></span></div>
+          <div class="crow" id="cAiChkRow" style="display:none"><table class="ai-table" id="cAiChkTable"></table></div>
+          <div class="crow" style="margin-bottom:0"><span class="dim" style="font-size:10.5px" title="Limits of the analog-input path (docs/development/analog-input-plan.md)">±10 V front end · the input clips at about +9.8 V, so an open input reads over range · a board without the LAB-209 resistor rework reads ≈ +10 V for any input above 0 V · needs io_ext firmware</span></div>
           </div>
         </section>
 
@@ -3404,14 +3464,35 @@
         </section>
 
         <section class="panel" data-panel="ptemp">
-          <div class="panel-h"><span class="panel-title" title="GET_PANEL_DIAG 0xD6 — one query per panel, 0xC2 feature bit 6 (panel_diag). The display must be stopped. Panels whose firmware lacks the query show PE04, so the first read of a connection asks. Explore/test only: nothing here is written to run logs.">Panel temps</span><span class="spacer"></span><span class="dim" id="cPtStatus" title="State of the last read">–</span><span class="panel-x" data-close="ptemp" role="button" title="Collapse to the rail">✕</span></div>
+          <div class="panel-h"><span class="panel-title" title="One cell per panel. Live values: GET_PANEL_TAIL 0xD8 (0xC2 feature bit 8, panel_tail) and GET_PANEL_REPLY_STATS 0xD4 (bit 3), about once a second while this tool is open, allowed while the display runs. Read: GET_PANEL_DIAG 0xD6 (bit 6), one query per panel, display stopped; panels whose firmware lacks the query show PE04, so the first read of a connection asks. Firmware and presence: GET_PANEL_INVENTORY 0xD1. Nothing here is written to run logs.">Panels info</span><span class="spacer"></span><span class="dim" id="cPtStatus" title="State of the last read">–</span><span class="panel-x" data-close="ptemp" role="button" title="Collapse to the rail">✕</span></div>
           <div class="panel-b">
-          <div class="crow"><span class="lbl" title="Die temperature of every panel, in °C">°C</span>
+          <div class="crow"><span class="lbl" title="Read every panel once, with the display stopped">read</span>
             <button class="pill" id="cPtRead" data-cmd="cptread" title="Stop the display and read every panel's temperature once (about 10 ms per panel). The first read of a connection asks for confirmation: panels with older firmware show PE04. Refused during a run, a batch program or a replay.">Read</button>
             <button class="pill" id="cPtRepeat" data-cmd="cptrepeat" aria-pressed="false" title="Read again every 5 seconds while the display stays stopped. Turns itself off when a pattern or a run starts.">Repeat: off</button>
-            <span class="dim" id="cPtSummary" title="Coolest and warmest panel and the mean of the last read"></span></div>
-          <div class="crow"><div class="pt-grid" id="cPtGrid" title="One cell per panel, laid out as the arena: bottom row at the bottom, panel 1 at the bottom left. The tint runs from the coolest to the warmest panel of this read; it is a relative scale, not an alarm."></div></div>
-          <div class="crow"><span class="dim" id="cPtNote" title="How to read the numbers">Each number is the panel's average over its last eight samples; it takes one sample per read, so the first reads after power-up settle over a few repeats.</span></div>
+            <span class="lbl" title="What the tint of a cell shows">color</span>
+            <select id="cPiColor" title="Tint the cells by health (ok, to look at, fault) or by temperature (coolest to warmest panel; a relative scale, not an alarm)"><option value="health">health</option><option value="temp">temperature</option></select>
+            <button class="pill" id="cPiCount" data-cmd="cpicount" title="Count bad replies to frames from now (GET_PANEL_REPLY_STATS 0xD4 differences; nothing is cleared on the controller)">Count from now</button>
+            <span class="dim" id="cPtSummary" title="How many panels are ok, to look at or at fault, and the coolest and warmest panel"></span></div>
+          <div class="crow"><div class="pt-grid" id="cPtGrid" title="One cell per panel, laid out as the arena: bottom row at the bottom, panel 1 at the bottom left. Click a cell for that panel's details."></div></div>
+          <div class="crow"><span class="dim" id="cPiLive" title="How current the values in the grid are">–</span></div>
+          <div class="crow" id="cPiDetailRow" style="display:none"><div class="pi-detail" id="cPiDetail" title="Details of the panel you clicked; click the cell again to close"></div></div>
+          <div class="crow" style="border-top:1px dashed var(--border);padding-top:9px"><span class="lbl" title="Program panel firmware from this grid (advanced mode)">firmware</span>
+            <label title="Turn the grid into a target selector for panel firmware: click cells to select panels, then program or check them. Advanced mode only."><input type="checkbox" id="cPiProg"> Program…</label>
+            <span class="dim" id="cPiSelText" title="The panels selected for programming"></span></div>
+          <div class="crow" id="cPiProgRow" style="display:none"><span class="lbl" title="Shortcuts for the selection">select</span>
+            <button class="pill" data-cmd="cpiseldiff" title="Select every panel whose firmware differs from the image on the card (or from most panels when the card has no image)">Differ from image</button>
+            <button class="pill" data-cmd="cpiselall" title="Select only the panels the controller's panel scan found. Without a finished scan nothing is selected and the log says why.">All present</button>
+            <button class="pill" data-cmd="cpiselnone" title="Clear the selection">None</button></div>
+          <div class="crow" id="cPiProgRow2" style="display:none"><span class="lbl" title="The firmware image on the controller's card (/firmware/panel.bin)">image</span>
+            <button class="pill" data-cmd="cfwpick" title="Choose a panel firmware image (official builds or a local .bin) and upload it to the controller card (/firmware/panel.bin, 0xE0)">Choose image…</button>
+            <button class="pill" data-cmd="cfwinfo" title="GET_FIRMWARE_INFO 0xE3 — version of the image on the card">Info</button>
+            <label title="Check each panel against the image right after programming it (0xC9)"><input type="checkbox" id="cPiVerifyEach" checked> check each</label>
+            <button class="pill danger" id="cPiProgBtn" data-cmd="cpiprogram" title="Program the selected panels from /firmware/panel.bin over SPI ISP (0xC8), retrying on failure. About 5 s per panel; do NOT power off. The panels are scanned again afterwards.">⚡ Program selected</button>
+            <button class="pill" id="cPiVerifyBtn" data-cmd="cpiverify" title="Compare the firmware of the selected panels with the image on the card (0xC9). Stops the display; changes nothing.">Verify selected</button>
+            <button class="pill" id="cPiStopBtn" data-cmd="cispstop" title="Stop after the panel that is being programmed or checked">Stop</button>
+            <button class="pill" data-cmd="cinvscan" title="PANEL_INVENTORY_SCAN 0xD0 — look for every panel again and read its firmware fingerprint (stops the display first)">Rescan</button>
+            <span class="dim" id="cPiProgStatus" title="Progress of the programming pass"></span></div>
+          <div class="crow"><span class="dim" id="cPtNote" title="How to read the numbers">The number is the panel's temperature in °C. A Read shows the average over the panel's last eight samples; it takes one sample per read, so the first reads after power-up settle over a few repeats.</span></div>
           </div>
         </section>
         <section class="panel open" data-panel="led">
@@ -3553,7 +3634,7 @@
 <!-- ============================================================ -->
 <!-- (1) CLASSIC SUBSTRATE — window globals, dodges ES-import gotcha -->
 <!-- ============================================================ -->
-<script src="js/arena-wire-g6.js?v=20261211-rows"></script> <!-- ?v=: the Digital IO 3/4 and Panel rows controls need their encoders (and the Qwiic panel 0xB0/0xB1) -->
+<script src="js/arena-wire-g6.js?v=20261214-panels"></script> <!-- ?v=: the Digital IO 3/4 and Panel rows controls need their encoders (and the Qwiic panel 0xB0/0xB1) -->
 <script src="js/controller-settings.js"></script>
 <script src="js/studio-analog-in.js"></script>
 <script src="js/studio-panel-inventory.js"></script>
@@ -3563,7 +3644,8 @@
 <script src="js/studio-io.js"></script> <!-- I/O tool: checked replies, requested vs confirmed connector state (pure helpers) -->
 <script src="js/studio-dio34.js"></script> <!-- Digital IO 3/4 pair: availability, edge readout (pure helpers) -->
 <script src="js/studio-active-rows.js"></script> <!-- controller "active panel rows" setting (pure helpers) -->
-<script src="js/studio-panel-temps.js"></script> <!-- Console "Panel temps": layout, read loop, summary (pure helpers) -->
+<script src="js/studio-panel-temps.js"></script> <!-- Console "Panels info": layout, stopped-display read loop (pure helpers) -->
+<script src="js/studio-panels-info.js"></script> <!-- Console "Panels info": cell health, live values, detail text, programming selection (pure helpers) -->
 <script src="js/studio-stream-geometry.js"></script>
 <script src="js/panel-color.js"></script> <!-- color-bank test figure (PanelColor.bankAt) -->
 <script src="js/arena-link.js"></script>
@@ -3595,7 +3677,7 @@ function studioMarkerCurrent(stored, current) {
 <script src="js/arena-telemetry.js?v=20261211-dio34"></script> <!-- ?v=: dio_edge records + the drain-interval presets -->
 <script src="js/trial-quality.js"></script>
 <script src="js/kinematics.js"></script> <!-- shared scope/dashboard kinematic derivations -->
-<script src="js/studio-github.js?v=20260924-replay"></script>
+<script src="js/studio-github.js?v=20261214-aical"></script>
 <script src="js/runlog-format.js?v=20260906-1829"></script>
 <script src="js/runlog-replay.js?v=20260906-1829"></script>
 <script src="js/runtime-controls.js"></script>
@@ -4501,6 +4583,9 @@ function studioMarkerCurrent(stored, current) {
     };
     Studio.refreshFirmwareVersion = async function () {
         if (!Studio.session || !Studio.session.connected) return null;
+        // Every link-up also reads the analog-in calibration record (background lane, not awaited)
+        // so each run's metadata carries the calibration that was in force.
+        if (Studio.refreshAnalogCal) Studio.refreshAnalogCal({ background: true }).catch(() => {});
         const caps = Studio.capabilities || [];
         if (!caps.includes('health') || !Wire.encodeGetFirmwareVersion) {
             Studio.firmwareVersion = null;
@@ -4612,6 +4697,8 @@ function studioMarkerCurrent(stored, current) {
             return;
         }
         if (Studio.session.connected) {
+            if (Studio.analogCalClose) { try { await Studio.analogCalClose(); } catch (_) { /* best-effort */ } } // an open calibration holds Analog Out
+            if (Studio.dio34 && Studio.dio34.stopPwm) { try { await Studio.dio34.stopPwm(); } catch (_) { /* best-effort */ } } // faster than the controller's host timeout
             if (Studio.qwiicReleaseServos) { try { await Studio.qwiicReleaseServos(); } catch (_) { /* best-effort */ } }
             try { await Studio.session.disconnect(); } catch (e) { /* ignore */ }
             return;
@@ -4702,11 +4789,13 @@ function studioMarkerCurrent(stored, current) {
         'csdup_local_file', 'csdup_local_folder', 'csdup_lib_file',
         'csdup_lib_folder', 'csdup_repo_file', 'csdup_repo_folder',
         // program panels / firmware
-        'cispbatch', 'cfwpick', 'cfwflash',
+        'cispbatch', 'cfwpick', 'cfwflash', 'cpiprogram',
         // change controller / advanced settings
         'setpanelmode', 'setrate', 'setspi', 'sysreset',
         // change the role of a controller connector (the I/O tool's selectors are disabled too)
-        'cioapply'
+        'cioapply',
+        // analog input calibration: writes to the controller's stored calibration
+        'caicalstart', 'caicalsample', 'caicalcommit', 'caicaldb', 'caicalclear'
     ]);
     // Exposed on Studio for the ConsoleView dispatcher (separate IIFE/script) —
     // referencing the bare const there threw a ReferenceError, which killed EVERY
@@ -4763,6 +4852,7 @@ function studioMarkerCurrent(stored, current) {
             const el = document.getElementById(id);
             if (el) el.disabled = safe; // a connector's role is controller configuration
         });
+        if (Studio.panelTemps) Studio.panelTemps.render(); // Program… is advanced only
     }
     Studio.applyConsoleSafeGating = applyConsoleSafeGating;
     // Prompt for the soft password; on match, grant + remember advanced. Returns
@@ -6294,6 +6384,7 @@ function studioMarkerCurrent(stored, current) {
         const br = Studio.session && Studio.session.bridge;
         if (br && br.apply) return { ok: false, reason: 'paused — FicTrac closed loop active' };
         if (aiUser.sweeping) return { ok: false, reason: 'sweep running' };
+        if (aiUser.calBusy) return { ok: false, reason: 'calibration step running' };
         return { ok: true };
     }
     async function aiRead() {
@@ -6394,6 +6485,7 @@ function studioMarkerCurrent(stored, current) {
         avail: { state: 'hidden', reason: 'not connected' },
         rigIo: null,
         log: D34 ? D34.createEdgeLog({ max: 8 }) : null,
+        pwm: null, // last decodeDio34Pwm(); null = not read, or firmware without PWM
         busy: false,
         // The firmware build was read on THIS connection (0xCB). A build identity kept
         // from an earlier connection must never open the gate: the controller may have
@@ -6494,6 +6586,18 @@ function studioMarkerCurrent(stored, current) {
     const PT = window.StudioPanelTemps;
     // gen counts connections: a read that outlives its connection drops its result.
     const pt = { result: null, layout: null, confirmedFor: null, busy: false, gen: 0, at: 0 };
+    // "Panels info" (js/studio-panels-info.js): the same grid also shows live values, a
+    // detail box for one panel, and (Program…) the selection for panel programming.
+    const PI = window.StudioPanelsInfo;
+    const piLive = PI ? PI.createLive() : null;
+    const pi = { shown: null, replyOne: null, detailBusy: false, prog: false, picked: [], ispShow: false };
+    // The layout the grid is drawn with: the one of the last Read while the controller still has
+    // that shape, else the present one (the active rows may have been changed since the Read).
+    function ptLay() {
+        const now = ptLayout();
+        if (pt.layout && !pt.busy && (pt.layout.rows !== now.rows || pt.layout.cols !== now.cols)) pt.layout = null;
+        return pt.layout || now;
+    }
     function ptLayout() {
         const SG0 = window.StudioStreamGeometry;
         const arena = Studio.rigArena ? Studio.rigArena() : null; // module block; absent if it failed to load
@@ -6524,52 +6628,271 @@ function studioMarkerCurrent(stored, current) {
         if (Studio.panels && Studio.panels.fpInProgress) return 'the panel inventory is still being read';
         return null;
     }
+    // Everything one cell shows, from every source this page has.
+    function piCellArgs(cell, lay, isp, replyBad) {
+        const readings = pt.result ? pt.result.readings : {};
+        return {
+            cell, cols: lay.cols,
+            reading: readings[cell.panel] || null,
+            readAgeS: pt.at ? (Date.now() - pt.at) / 1000 : null,
+            tail: piLive ? piLive.row(cell.panel, Date.now()) : null, // aged by the time since the table arrived
+            tailOne: piLive ? piLive.one(cell.panel) : null,
+            replyBad: replyBad ? replyBad[cell.panel - 1] : null,
+            replyOne: pi.replyOne && pi.replyOne.panel === cell.panel ? pi.replyOne.rec : null,
+            inventory: Studio.panels,
+            isp: isp ? isp[cell.panel] || null : null
+        };
+    }
     function ptRender() {
         if (!PT || !$('cPtGrid')) return;
         const why = ptGate();
-        const lay = pt.layout || ptLayout();
-        const readings = pt.result ? pt.result.readings : {};
-        const sum = PT.summarize(readings);
+        const lay = ptLay();
         const grid = $('cPtGrid');
-        grid.style.gridTemplateColumns = 'repeat(' + lay.cols + ',minmax(30px,1fr))';
-        grid.innerHTML = '';
-        PT.gridRows(lay).forEach((row) => row.forEach((cell) => {
-            const r = readings[cell.panel];
-            const el = document.createElement('div');
-            el.className = 'pt-cell' + (cell.skip ? ' skip' : r && !r.ok ? ' bad' : '');
-            el.title = PT.cellTitle(cell, r);
-            const n = document.createElement('span'); n.className = 'pt-n'; n.textContent = String(cell.panel);
-            el.appendChild(n);
-            el.appendChild(document.createTextNode(PT.cellText(cell, r)));
-            const t = PT.shownTemp(r);
-            if (t !== null) el.style.background = 'color-mix(in srgb,var(--warn) ' + Math.round(8 + 52 * PT.heat(t, sum)) + '%,transparent)';
-            grid.appendChild(el);
-        }));
-        const text = pt.result ? PT.describe(sum) : '';
-        $('cPtSummary').textContent = text;
+        const hard = ptHardGate();
+        if (!PI) { // module not loaded: the page still says so
+            $('cPtStatus').textContent = 'not available (module not loaded)';
+            $('cPtRead').disabled = !!hard || pt.busy;
+            return;
+        }
+        // Rebuild the cells only when the arena shape changes, so a hover text or the
+        // keyboard focus survives the once-a-second refresh.
+        const key = lay.rows + 'x' + lay.cols + ':' + lay.cells.map((c) => (c.skip ? 0 : 1)).join('');
+        if (grid.dataset.key !== key) {
+            grid.dataset.key = key;
+            grid.style.gridTemplateColumns = 'repeat(' + lay.cols + ',minmax(30px,1fr))';
+            grid.innerHTML = '';
+            PT.gridRows(lay).forEach((row) => row.forEach((cell) => {
+                const el = document.createElement('div');
+                el.dataset.panel = String(cell.panel);
+                if (!cell.skip) { el.tabIndex = 0; el.setAttribute('role', 'button'); }
+                for (const cls of ['pt-n', 'pt-m', 'pt-v', 'pt-b']) { const sp = document.createElement('span'); sp.className = cls; el.appendChild(sp); }
+                el.children[0].textContent = String(cell.panel);
+                grid.appendChild(el);
+            }));
+            pi.picked = pi.picked.filter((p) => lay.cells.some((c) => c.panel === p && !c.skip));
+            if (pi.shown && !lay.cells.some((c) => c.panel === pi.shown && !c.skip)) pi.shown = null;
+        }
+        const byTemp = $('cPiColor').value === 'temp';
+        grid.classList.toggle('by-health', !byTemp);
+        grid.classList.toggle('prog', !!pi.prog); // Program…: the numbers, not the temperatures
+        const isp = pi.ispShow && Studio.ispStates ? PI.ispByPanel(Studio.ispStates()) : null;
+        const replyBad = piLive.replyBad();
+        const items = lay.cells.map((cell) => ({ cell, args: piCellArgs(cell, lay, isp, replyBad) }));
+        items.forEach((it) => { it.info = PI.cellInfo(it.args); });
+        const sum = PI.summarize(items);
+        const heatSum = { min: sum.min, max: sum.max };
+        for (const it of items) {
+            const el = grid.querySelector('[data-panel="' + it.cell.panel + '"]');
+            if (!el) continue;
+            const info = it.info;
+            el.className = 'pt-cell' + (it.cell.skip ? ' skip' : ' lv-' + info.level) + (info.main === '✕' ? ' bad' : '') + (info.stale ? ' stale' : '') +
+                (pi.prog && pi.picked.includes(it.cell.panel) ? ' picked' : '') + (pi.shown === it.cell.panel ? ' shown' : '');
+            el.children[1].textContent = info.mark ? '≠' : '';
+            el.children[2].textContent = info.main;
+            el.children[3].textContent = info.badge || (info.level === 'bad' && info.main !== '✕' ? '!!' : info.level === 'warn' ? '!' : '');
+            const title = PI.detailLines(it.args).join('\n') + (pi.prog && !it.cell.skip ? '\nClick to select or unselect this panel.' : '');
+            if (el.title !== title) el.title = title;
+            if (!it.cell.skip) el.setAttribute('aria-pressed', pi.prog ? String(pi.picked.includes(it.cell.panel)) : String(pi.shown === it.cell.panel));
+            el.style.background = !pi.prog && byTemp && info.tempC !== null ? 'color-mix(in srgb,var(--warn) ' + Math.round(8 + 52 * PT.heat(info.tempC, heatSum)) + '%,transparent)' : '';
+        }
+        $('cPtSummary').textContent = PI.describe(sum);
         $('cPtStatus').textContent = pt.busy ? 'reading…' : why ? why : pt.result && pt.result.aborted ? 'stopped: ' + pt.result.aborted : pt.result ? 'read ' + new Date(pt.at).toLocaleTimeString() : 'not read';
         $('cPtStatus').style.color = !pt.busy && (why || (pt.result && pt.result.aborted)) ? 'var(--warn)' : '';
-        $('cPtSum').textContent = sum.n ? sum.min.toFixed(0) + '–' + sum.max.toFixed(0) + ' °C' : '–';
+        $('cPtSum').textContent = PI.railText(sum);
+        const asked = lay.cells.filter((c) => !c.skip).map((c) => c.panel);
+        $('cPiLive').textContent = !session || !session.connected ? 'Connect to see the panels.' : PI.statusLine({
+            supported: PI.liveSupported(Studio.features), table: piLive.table,
+            liveCount: piLive.liveCount(asked, Date.now()), readAt: pt.result && pt.result.asked ? pt.at : null, now: Date.now(),
+            paused: pi.livePaused || '', problem: pi.liveProblem || ''
+        });
+        $('cPiCount').style.display = PI.replySupported(Studio.features) ? '' : 'none';
+        // The detail box of the clicked panel.
+        const shown = pi.shown ? items.find((it) => it.cell.panel === pi.shown) : null;
+        $('cPiDetailRow').style.display = shown ? '' : 'none';
+        if (shown) $('cPiDetail').textContent = PI.detailLines(shown.args).join('\n');
+        // Program…: the grid is the target selector.
+        $('cPiProg').disabled = !Studio.advanced;
+        if (!Studio.advanced && pi.prog) { pi.prog = false; $('cPiProg').checked = false; }
+        $('cPiProgRow').style.display = pi.prog ? '' : 'none';
+        if ($('cPtNote')) $('cPtNote').parentElement.style.display = pi.prog ? 'none' : ''; // the note explains the temperatures
+        $('cPiProgRow2').style.display = pi.prog ? '' : 'none';
+        $('cPiSelText').textContent = pi.prog ? PI.selectionText(pi.picked) : Studio.advanced ? '' : 'advanced mode only';
+        const batch = !!(Studio.ispBatchRunning && Studio.ispBatchRunning());
+        $('cPiProgBtn').disabled = batch || !pi.picked.length;
+        $('cPiVerifyBtn').disabled = batch || !pi.picked.length;
+        $('cPiStopBtn').disabled = !batch;
+        if (pi.prog && $('cIspStatus')) $('cPiProgStatus').textContent = $('cIspStatus').textContent;
         // Only what lasts for the whole connection disables the buttons. A run, a replay or
         // a batch program ends without telling this panel, so those are refused at the click.
-        const hard = ptHardGate();
         $('cPtRead').disabled = !!hard || pt.busy;
         const rep = !!(ptPoller && ptPoller.running);
         $('cPtRepeat').disabled = !!hard && !rep;
         $('cPtRepeat').setAttribute('aria-pressed', rep ? 'true' : 'false');
         $('cPtRepeat').textContent = 'Repeat: ' + (rep ? 'on' : 'off');
     }
+    // ── Live values. Unlike the Console's other pollers this one keeps reading while a
+    // pattern or a run is on (that is when the panels report), like the controller load
+    // line: about once a second, on the link's background lane, never logged, and only
+    // while this tool is open and visible. The controller answers from its memory; no
+    // panel is asked anything. During a run it is one table and one count summary every
+    // 5 s with a short reply timeout (PI.livePlan), and nothing at all while the closed
+    // loop steps the display: a read between two frame steps delays the next step.
+    function piLiveGate() { // → why no live read now, or null
+        if (!PI || !session || !session.connected) return 'not connected';
+        if (!PI.liveSupported(Studio.features) && !PI.replySupported(Studio.features)) return 'this firmware has no live panel values';
+        const p = document.querySelector('.panel[data-panel="ptemp"]');
+        if (!p || !p.classList.contains('open')) return 'tool closed';
+        if (document.hidden || Studio.mode !== 'console') return 'nobody is looking';
+        if (Studio._activePostmortem) return 'a controller post-mortem is running';
+        if (session.outputInhibited) return 'a replay is open';
+        if (Studio.ispBatchRunning && Studio.ispBatchRunning()) return 'a batch program is running';
+        if (pt.busy) return 'a read is running';
+        const br = Studio.session && Studio.session.bridge;
+        if (br && br.apply) return 'the closed loop is on';
+        return null;
+    }
+    let piTimeoutMs = 1500;
+    const piAsk = (bytes, cmd) => session.send(bytes, { timeoutMs: piTimeoutMs, expectedCmd: cmd, silent: true, background: true });
+    // The one-panel records of the clicked panel (error code, ages, counts).
+    async function piReadOne(panel, gen) {
+        if (PI.liveSupported(Studio.features)) {
+            const one = Wire.decodePanelTailOne(await piAsk(Wire.encodeGetPanelTail(panel), Wire.OPCODES.GET_PANEL_TAIL));
+            if (one && gen === pt.gen) piLive.acceptOne(one);
+        }
+        if (PI.replySupported(Studio.features)) {
+            const rec = Wire.decodePanelReplyOne(await piAsk(Wire.encodeGetPanelReplyStats(panel), Wire.OPCODES.GET_PANEL_REPLY_STATS));
+            if (rec && gen === pt.gen && pi.shown === panel) pi.replyOne = { panel, rec };
+        }
+    }
+    async function piLiveRead() {
+        const gen = pt.gen;
+        const br = Studio.session && Studio.session.bridge;
+        const plan = PI.livePlan({ running: !!session.running, closedLoop: !!(br && br.apply), lastAt: pi.liveAt, now: Date.now() });
+        if (!plan.read) return AI.POLL_SKIPPED; // not a sample: the poller keeps its state and its error count
+        piTimeoutMs = plan.timeoutMs;
+        pi.liveAt = Date.now();
+        if (PI.liveSupported(Studio.features)) {
+            const table = Wire.decodePanelTailTable(await piAsk(Wire.encodeGetPanelTail(), Wire.OPCODES.GET_PANEL_TAIL));
+            if (!table) throw new Error('unreadable panel table');
+            if (gen !== pt.gen) return;
+            piLive.acceptTable(table, Date.now());
+            // A panel that shows an error code: fetch the code once (one panel per pass).
+            const need = plan.extras ? piLive.needOne() : null;
+            if (need && need !== pi.shown) {
+                const one = Wire.decodePanelTailOne(await piAsk(Wire.encodeGetPanelTail(need), Wire.OPCODES.GET_PANEL_TAIL));
+                if (one && gen === pt.gen) piLive.acceptOne(one);
+            }
+        }
+        if (PI.replySupported(Studio.features)) {
+            const sum = Wire.decodePanelReplySummary(await piAsk(Wire.encodeGetPanelReplyStats(), Wire.OPCODES.GET_PANEL_REPLY_STATS));
+            if (!sum) throw new Error('unreadable reply counts');
+            if (gen !== pt.gen) return;
+            piLive.acceptReply(sum);
+        }
+        if (pi.shown && plan.extras) await piReadOne(pi.shown, gen);
+    }
+    // The poller's state is shown: a live read that fails, or is paused by something the
+    // user can see (a run's closed loop, a read), must not leave the grid saying "Live".
+    const PI_PAUSE_SHOWN = /closed loop|post-mortem|replay|batch program/;
+    function piLiveState(state, reason) {
+        pi.liveProblem = state === 'error' ? 'the controller did not answer the live read (' + reason + ')' : '';
+        pi.livePaused = state === 'paused' && PI_PAUSE_SHOWN.test(reason) ? reason : '';
+        if (state === 'error' && /^read failed/.test(reason)) {
+            // The poller parked itself after repeated failures: try again later, by itself.
+            clog('panels info: live values stopped (' + reason + '); trying again in ' + PI.LIVE_RETRY_MS / 1000 + ' s', 'warn');
+            setTimeout(() => { if (piPoller && piPoller.state === 'error') piPoller.resume(); }, PI.LIVE_RETRY_MS);
+        }
+        ptRender();
+    }
+    const piPoller = AI && PI ? AI.createPoller({
+        read: piLiveRead,
+        canPoll: () => { const w = piLiveGate(); return w ? { ok: false, reason: w } : { ok: true }; },
+        onSample: () => ptRender(),
+        onState: piLiveState
+    }) : null;
+    if (piPoller) piPoller.start(1000);
+    // A table that stops arriving ages on the screen: draw again while the tool is open and paused or failing.
+    setInterval(() => {
+        if (!piLive || !piLive.table || !session || !session.connected || document.hidden) return;
+        const p = document.querySelector('.panel[data-panel="ptemp"]');
+        if (p && p.classList.contains('open') && (!piPoller || piPoller.state !== 'polling')) ptRender();
+    }, 2000);
+    // A click on a cell: its details, or (Program…) in or out of the selection.
+    function piCellClick(panel) {
+        const lay = ptLay();
+        const cell = lay.cells.find((c) => c.panel === panel);
+        if (!cell || cell.skip) return;
+        if (pi.prog) {
+            pi.picked = pi.picked.includes(panel) ? pi.picked.filter((p) => p !== panel) : pi.picked.concat(panel).sort((a, b) => a - b);
+        } else {
+            pi.shown = pi.shown === panel ? null : panel;
+            pi.replyOne = null;
+            // Fetch the one-panel records now; the live pass keeps them current afterwards.
+            if (pi.shown && !piLiveGate() && !pi.detailBusy && !session.running) { // during a run the slow pass reads the table only
+                pi.detailBusy = true;
+                piReadOne(panel, pt.gen).catch(() => {}).then(() => { pi.detailBusy = false; ptRender(); });
+            }
+        }
+        ptRender();
+    }
+    if ($('cPtGrid')) {
+        $('cPtGrid').addEventListener('click', (ev) => { const el = ev.target.closest('.pt-cell'); if (el && el.dataset.panel) piCellClick(Number(el.dataset.panel)); });
+        $('cPtGrid').addEventListener('keydown', (ev) => {
+            if (ev.key !== 'Enter' && ev.key !== ' ') return;
+            const el = ev.target.closest('.pt-cell');
+            if (el && el.dataset.panel) { ev.preventDefault(); piCellClick(Number(el.dataset.panel)); }
+        });
+        $('cPiColor').addEventListener('change', () => ptRender());
+        $('cPiProg').addEventListener('change', () => {
+            pi.prog = $('cPiProg').checked && !!Studio.advanced;
+            pi.ispShow = false; // a new programming session starts with a clean grid
+            if (pi.prog) { pi.shown = null; if (!pi.picked.length) pi.picked = PI.selectDiffer(ptLay(), Studio.panels); }
+            ptRender();
+        });
+    }
+    function piSelect(which) {
+        const lay = ptLay();
+        pi.picked = which === 'differ' ? PI.selectDiffer(lay, Studio.panels) : which === 'all' ? PI.selectPresent(lay, Studio.panels) : [];
+        if (which === 'all') {
+            const why = PI.presentProblem(Studio.panels, (Studio.features || []).includes('panel_inventory'));
+            if (why) clog('panels info: "All present" selected nothing — ' + why + '. Click the panels to select them.', 'warn');
+            else clog('panels info: selected the ' + pi.picked.length + ' panel' + (pi.picked.length === 1 ? '' : 's') + ' the scan found (' + PI.rangeText(pi.picked) + ')', 'info');
+        }
+        if (which === 'differ' && !pi.picked.length) clog('panels info: no panel differs from the image' + (Studio.panels ? '' : ' (no panel inventory on this firmware)'), 'info');
+        ptRender();
+    }
+    // Fresh presence and fingerprints after a programming pass, so the grid shows what the panels run now.
+    async function piRescan() {
+        if (!connected() || !(Studio.features || []).includes('panel_inventory')) return;
+        await quiesceDisplay(); // 0xD0 needs the display stopped; this also clears the progress map
+        const r = await send(Wire.encodePanelInventoryScan(1), 'PANEL_INVENTORY_SCAN 0xD0 · presence + fingerprints', { timeoutMs: 10000, expectedCmd: Wire.OPCODES.PANEL_INVENTORY_SCAN });
+        if (r && Wire.decodePanelInventory(r)) Studio.scheduleInventoryFollowUp(3000);
+    }
+    async function piProgram(verifyOnly) {
+        if (!connected() || ispBusy()) return;
+        if (!pi.prog || !Studio.advanced) return;
+        const panels = pi.picked.slice().sort((a, b) => a - b);
+        if (!panels.length) { clog('panels info: select the panels first (click the cells)', 'warn'); return; }
+        const run = verifyOnly ? Studio.ispVerifySet : Studio.ispBatchRun;
+        if (!run) { clog('panels info: panel programming is not available (the page did not load completely; reload it)', 'err'); return; }
+        if (ptPoller) ptRepeat(false);
+        pi.ispShow = true;
+        const res = await run(verifyOnly ? panels : { panels, verify: $('cPiVerifyEach').checked });
+        if (res && !verifyOnly) await piRescan();
+        ptRender();
+    }
     // One pass over the arena. repeat = a timer tick: never stops the display, never asks.
     async function ptRead(opts) {
         const repeat = !!(opts && opts.repeat);
         const why = ptGate();
-        if (why) { if (!repeat) clog('panel temps: ' + why, 'warn'); ptRender(); return null; }
+        if (why) { if (!repeat) clog('panels info: ' + why, 'warn'); ptRender(); return null; }
         if (pt.busy) return null;
         const lay = ptLayout();
+        if (!repeat) pi.ispShow = false; // a Read shows the panels as they are now
         // A Repeat tick leaves out the positions that gave no reply to the last Read (drawn as ✕).
         const prev = repeat && pt.result ? pt.result.readings : null;
         const cells = PT.askList(lay, repeat ? pt.skip : null);
-        if (!cells.length) { clog('panel temps: no panel to ask', 'warn'); if (repeat) ptRepeat(false); return null; }
+        if (!cells.length) { clog('panels info: no panel to ask', 'warn'); if (repeat) ptRepeat(false); return null; }
         if (pt.confirmedFor !== ptPanelsKey()) {
             if (repeat || !confirm(PT.confirmText(lay, Studio.panels))) { if (repeat) ptRepeat(false); return null; }
             pt.confirmedFor = ptPanelsKey();
@@ -6596,12 +6919,12 @@ function studioMarkerCurrent(stored, current) {
             if (repeat) PT.carryMarks(lay, pt.skip, res.readings); // keep the ✕ cells
             else if (res.asked) pt.skip = PT.unanswered(res.readings);
             const lost = repeat ? PT.newlyLost(prev, res.readings) : [];
-            if (lost.length) clog('panel temps: no reply now from panel' + (lost.length === 1 ? ' ' : 's ') + lost.join(', '), 'warn');
+            if (lost.length) clog('panels info: no reply now from panel' + (lost.length === 1 ? ' ' : 's ') + lost.join(', '), 'warn');
             // A pass the controller refused keeps the last complete picture on screen.
             if (res.asked || !pt.result || !pt.result.asked) pt.result = res; else pt.result.aborted = res.aborted;
             pt.at = Date.now();
             const sum = PT.summarize(res.readings);
-            if (!repeat || res.aborted) clog('panel temps: ' + PT.describe(sum) + (res.aborted ? ' · stopped: ' + res.aborted : ''), res.aborted ? 'warn' : 'info');
+            if (!repeat || res.aborted) clog('panels info: ' + PT.describe(sum) + (res.aborted ? ' · stopped: ' + res.aborted : ''), res.aborted ? 'warn' : 'info');
             if (res.aborted) ptRepeat(false);
             return res;
         } finally {
@@ -6628,7 +6951,14 @@ function studioMarkerCurrent(stored, current) {
     }
     Studio.panelTemps = {
         render: ptRender,
-        onDisconnect() { pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.skip = null; pt.layout = null; pt.confirmedFor = null; ptRender(); }
+        onDisconnect() {
+            pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.skip = null; pt.layout = null; pt.confirmedFor = null;
+            if (piLive) piLive.clear();
+            pi.liveAt = undefined;
+            if (piPoller) piPoller.resume();
+            pi.shown = null; pi.replyOne = null; pi.picked = []; pi.ispShow = false;
+            ptRender();
+        }
     };
     function rowsBusy() {
         if (!session || !session.connected) { clog('panel rows: connect first', 'err'); return true; }
@@ -6725,6 +7055,11 @@ function studioMarkerCurrent(stored, current) {
         $('cDio34Out').setAttribute('aria-pressed', String(outputs));
         $('cDio34InRows').hidden = outputs;
         $('cDio34OutRows').hidden = !outputs;
+        {
+            // Confirmed direction against the rig file: amber when they differ (the buttons act at once).
+            const dir = D34.rigDirection(st, d34.rigIo), el = $('cDio34NowDir');
+            if (el) { el.textContent = dir.text; el.classList.toggle('differs', dir.differs); if (dir.title && el.title !== dir.title) el.title = dir.title; }
+        }
         if (st) {
             for (const port of [3, 4]) {
                 const level = port === 3 ? st.level3 : st.level4;
@@ -6734,8 +7069,26 @@ function studioMarkerCurrent(stored, current) {
                 const sel = $('cDio34Edge' + port);
                 const edge = port === 3 ? st.edge3 : st.edge4;
                 if (document.activeElement !== sel && sel.value !== edge) sel.value = edge;
-                $('cDio34O' + port + 'High').classList.toggle('on', !!level);
-                $('cDio34O' + port + 'Low').classList.toggle('on', !level);
+                // With PWM the controller's duty decides: neither button is lit while the port switches.
+                const pw = d34PwmShown() ? d34.pwm : null;
+                const duty = pw ? (port === 3 ? pw.duty3 : pw.duty4) : null;
+                $('cDio34O' + port + 'High').classList.toggle('on', pw ? duty >= D34.PWM.DUTY_MAX : !!level);
+                $('cDio34O' + port + 'Low').classList.toggle('on', pw ? duty <= 0 : !level);
+                $('cDio34Pwm' + port).hidden = !pw;
+                $('cDio34Now' + port).textContent = pw ? 'now: ' + D34.pwmPortText(pw, port) : '';
+                const dutyEl = $('cDio34Duty' + port);
+                if (pw && document.activeElement !== dutyEl && D34.pctToDuty(dutyEl.value) !== duty) dutyEl.value = String(D34.dutyToPct(duty));
+            }
+            const pw = d34PwmShown() ? d34.pwm : null;
+            $('cDio34PwmRow').hidden = !pw;
+            $('cDio34PwmWarn').hidden = !pw;
+            if (pw) $('cDio34PwmWarn').textContent = D34.pwmHoldText(pw);
+            if (pw) {
+                const hzEl = $('cDio34Hz');
+                if (document.activeElement !== hzEl && D34.hzToPeriodUs(hzEl.value) !== pw.periodUs) hzEl.value = String(Number((1e6 / pw.periodUs).toPrecision(6)));
+                const note = (d34.pwmReadFailed ? D34.pwmUnconfirmedText(1) : '') || D34.pwmTimeoutText(pw) || D34.pwmCaution(pw.duty3, pw.periodUs) || D34.pwmCaution(pw.duty4, pw.periodUs);
+                $('cDio34PwmNote').textContent = note;
+                $('cDio34PwmNote').classList.toggle('warn', !!note);
             }
         }
         const t = Studio.telemetry;
@@ -6752,6 +7105,100 @@ function studioMarkerCurrent(stored, current) {
         $('cDio34Edges').textContent = recent.length ? recent.map(D34.formatEdge).join('\n') : 'no edges yet';
         $('cDio34Stats').textContent = D34.formatStats(d34.log, st);
     }
+    // ── PWM on Digital IO 3/4 (pure logic: js/studio-dio34.js). Gate: the 0xC2 feature
+    // `dio34_pwm`, the `present` flag of the 0x93 reply, and the pair in output mode. The
+    // controller drops a duty when it gets no command for its host timeout (10 s after a
+    // reset; older builds have none), so d34PwmKeepAlive reads 0x93 at a third of that timeout (5 s at most) while a duty
+    // is set, and Disconnect sets a switching output to 0 % at once (d34StopPwm).
+    function d34PwmHas() {
+        return !!(D34 && D34.pwmSupported && D34.pwmSupported(Studio.features) && Wire.encodeGetDio34Pwm && d34.avail.state === 'ready');
+    }
+    function d34PwmShown() {
+        return !!(d34.pwm && d34.pwm.present && d34.status && d34.status.mode === 'outputs' && d34PwmHas());
+    }
+    // Every PWM reply goes through here: a drop by the controller's timeout is logged once.
+    function d34PwmAccept(pw) {
+        const was = d34.pwm;
+        d34.pwm = pw;
+        d34.pwmReadFailed = false;
+        if (pw && pw.timedOut && !(was && was.timedOut)) clog('digital io 3/4: ' + D34.pwmTimeoutText(pw), 'warn');
+    }
+    async function d34PwmRead(opts) {
+        if (!d34PwmHas()) {
+            // The gate closed (a failed GET_DIO34, a rig without the ports). An output that
+            // switches is not forgotten: Disconnect must still set it to 0 % (d34StopPwm).
+            d34.pwm = D34 && D34.pwmKeepOnGateLoss ? D34.pwmKeepOnGateLoss(d34.pwm) : null;
+            if (d34.pwm) d34.pwmReadFailed = true;
+            return null;
+        }
+        const gen = d34.gen;
+        try {
+            const pw = Wire.decodeDio34Pwm(await session.send(Wire.encodeGetDio34Pwm(), Object.assign({ timeoutMs: 2000, silent: true }, opts || {})));
+            if (gen !== d34.gen) return d34.pwm;
+            if (pw) d34PwmAccept(pw);
+            else if (d34.pwm) d34.pwmReadFailed = true; // an unreadable reply: keep the last state
+            else d34.pwm = null;
+        } catch (_) {
+            // One lost reply says nothing about the outputs. The last state stays, marked as
+            // not confirmed, so the keep-alive goes on and Disconnect still stops the outputs.
+            if (gen === d34.gen && d34.pwm) d34.pwmReadFailed = true;
+        }
+        return d34.pwm;
+    }
+    // One PWM request. The reply is the controller's state after it; a refusal is logged by send().
+    async function d34PwmSet(bytes, label) {
+        if (!d34PwmShown()) return false;
+        const gen = d34.gen;
+        const resp = await send(bytes, label);
+        const pw = resp ? Wire.decodeDio34Pwm(resp) : null;
+        if (gen !== d34.gen) return false;
+        if (pw) d34PwmAccept(pw); else await d34PwmRead();
+        d34Render();
+        return !!pw;
+    }
+    function d34PwmDuty(port) {
+        const duty = D34.pctToDuty($('cDio34Duty' + port).value);
+        if (duty === null) { clog('digital io ' + port + ' PWM: the duty must be 0 to 100 %', 'err'); return; }
+        return d34PwmSet(Wire.encodeSetDio34PwmDuty(port, duty), 'SET_DIO34_PWM 0x92 Digital IO ' + port + ' ' + D34.dutyToPct(duty).toFixed(1) + ' %');
+    }
+    function d34PwmHz() {
+        const us = D34.hzToPeriodUs($('cDio34Hz').value);
+        if (us === null) { clog('digital io 3/4 PWM: the frequency must be 1 Hz to 10 kHz', 'err'); return; }
+        return d34PwmSet(Wire.encodeSetDio34PwmPeriod(us), 'SET_DIO34_PWM 0x92 period ' + us + ' µs (' + D34.formatHz(us) + ')');
+    }
+    async function d34PwmOff() {
+        for (const port of [3, 4]) await d34PwmSet(Wire.encodeSetDio34PwmDuty(port, 0), 'SET_DIO34_PWM 0x92 Digital IO ' + port + ' 0 %');
+    }
+    // Before the Studio lets go of the controller: a port that switches goes to 0 %.
+    // Static LOW / HIGH levels are left as they are, as before PWM existed.
+    async function d34StopPwm() {
+        if (!session || !session.connected || !d34.pwm || !D34 || !D34.pwmPortsToStop) return;
+        for (const port of D34.pwmPortsToStop(d34.pwm)) {
+            try { await send(Wire.encodeSetDio34PwmDuty(port, 0), 'SET_DIO34_PWM 0x92 Digital IO ' + port + ' 0 % (disconnecting)'); } catch (_) { /* best effort */ }
+        }
+    }
+    // Keep-alive: while a duty is set, one quiet 0x93 read at a third of the controller's
+    // timeout, 5 s at most (D34.pwmKeepAliveMs; background lane, also
+    // during a run; the Worker-backed timer keeps going in a hidden window). The same read
+    // shows a drop by the controller's timeout. Not while a post-mortem or a replay owns the link.
+    const D34_KEEPALIVE_TICK_MS = 500;
+    const d34KaTimer = window.ArenaRunnerG6 && window.ArenaRunnerG6.sleepTimer ? window.ArenaRunnerG6.sleepTimer() : { set: (ms, cb) => setTimeout(cb, ms), clear: clearTimeout };
+    const d34Ka = D34 && D34.createPwmKeepAlive ? D34.createPwmKeepAlive({
+        needed: () => !!(session && session.connected && D34.pwmNeedsKeepAlive(d34.pwm)),
+        intervalMs: () => D34.pwmKeepAliveMs(d34.pwm),
+        blocked: () => !!(Studio._activePostmortem || session.outputInhibited),
+        read: async () => { await d34PwmRead({ background: true }); return !d34.pwmReadFailed; }
+    }) : null;
+    async function d34PwmKeepAlive() {
+        if (!d34Ka) return;
+        const was = d34Ka.failures;
+        const r = await d34Ka.tick();
+        if (r === 'failed' && !was) clog('digital io 3/4: the PWM keep-alive read got no answer; reading again', 'warn');
+        if (r === 'read' || r === 'failed') d34Render();
+    }
+    (function d34KaLoop() { d34KaTimer.set(D34_KEEPALIVE_TICK_MS, () => { d34PwmKeepAlive(); d34KaLoop(); }); })();
+    // Best effort only: a page that is closing may not get the bytes out.
+    window.addEventListener('pagehide', () => { d34StopPwm(); });
     // Read the pair's state. Quiet by default (the level poller calls it 4×/s).
     async function d34Read() {
         const resp = await session.send(Wire.encodeGetDio34(), { timeoutMs: 2000, silent: true });
@@ -6781,6 +7228,7 @@ function studioMarkerCurrent(stored, current) {
         if (opts.rigIo !== undefined) d34.rigIo = opts.rigIo;
         else if (Studio.fetchRigIoParsed) { try { d34.rigIo = await Studio.fetchRigIoParsed(); } catch (_) { d34.rigIo = null; } }
         d34.avail = D34.availability({ firmwareVersion: Studio.firmwareVersion, status: d34.status, rigIo: d34.rigIo });
+        await d34PwmRead(); // null on firmware without PWM
         d34Render();
         const st = d34.status;
         if (opts.log && st) clog('  Digital IO 3/4: ' + st.mode + (st.mode === 'inputs' ? ' · edges ' + st.edge3 + ' / ' + st.edge4 : '') + ' · IO 3 ' + (st.level3 ? 'HIGH' : 'LOW') + ' · IO 4 ' + (st.level4 ? 'HIGH' : 'LOW') + ' · overflows ' + st.overflowEpisodes + (st.recording ? '' : ' · edges NOT recorded (controller events off)'), 'info');
@@ -6869,7 +7317,15 @@ function studioMarkerCurrent(stored, current) {
     const d34Poller = AI && D34 ? AI.createPoller({
         read: d34Read,
         canPoll: d34CanPoll,
-        onSample: (st) => { d34.status = st; d34Render(); },
+        onSample: (st) => {
+            d34.status = st;
+            d34Render();
+            // The feature list can arrive after the first read of the pair: read PWM once it is known.
+            if (!d34.pwm && !d34.pwmAsking && st.mode === 'outputs' && d34PwmHas()) {
+                d34.pwmAsking = true;
+                d34PwmRead().then(() => { d34.pwmAsking = false; d34Render(); });
+            }
+        },
         onState: (state, reason) => { if (state === 'error') clog('digital io 3/4: ' + reason, 'err'); }
     }) : null;
     if (d34Poller) d34Poller.start(250);
@@ -6915,6 +7371,9 @@ function studioMarkerCurrent(stored, current) {
             d34.queued = null;
             d34.fwFresh = false;
             d34.pendingRig = null;
+            d34.pwm = null;
+            d34.pwmReadFailed = false;
+            if (d34Ka) d34Ka.reset();
             d34.log.reset();
             d34Refresh();
         },
@@ -6935,6 +7394,8 @@ function studioMarkerCurrent(stored, current) {
         },
         refresh: d34Refresh,
         render: d34Render,
+        stopPwm: d34StopPwm,
+        get pwm() { return d34.pwm; },
         applyRig: d34ApplyRig,
         logConfig: d34LogConfig,
         // Telemetry drain → the recent-edges readout (called for every drained block).
@@ -7437,8 +7898,16 @@ function studioMarkerCurrent(stored, current) {
     }
     // Connect-time setup (initFromController): scan whenever the bridge exists —
     // even with nothing declared, so an attached-but-undeclared device is flagged —
-    // then configure the declared parts that are present. Never retried.
-    Studio.qwiicSetup = async function () {
+    // then configure the declared parts that are present. Never retried. Also runs when a
+    // session rig picked by hand is applied to the connected controller (applyRigToController).
+    // One setup at a time: a second call (a rig applied right after Connect) runs after the first.
+    let qwSetupChain = Promise.resolve();
+    Studio.qwiicSetup = function () {
+        const run = qwSetupChain.then(qwiicSetupInner, qwiicSetupInner);
+        qwSetupChain = run.catch(() => {});
+        return run;
+    };
+    async function qwiicSetupInner() {
         if (Studio.ensureCapabilities) { try { await Studio.ensureCapabilities(); } catch (_) { /* gate below */ } }
         let decl = { list: [], warnings: [] };
         try { if (Studio.fetchRigPeripherals) decl = await Studio.fetchRigPeripherals(); } catch (_) { /* no rig */ }
@@ -7460,6 +7929,7 @@ function studioMarkerCurrent(stored, current) {
             const names = Object.keys(res.applied);
             if (names.length) clog('qwiic: configured ' + names.map((nm) => nm + ' (' + check.entries.find((e) => e.decl.name === nm).decl.kind + ')').join(', '), 'info');
             res.errors.forEach((er) => clog('qwiic: setup of ' + er.name + ' failed — ' + er.message, 'err'));
+            Studio.qwiic.setupErrors = res.errors.length; // a caller that reports the outcome reads this
         }
         return Studio.qwiic;
     };
@@ -7689,6 +8159,7 @@ function studioMarkerCurrent(stored, current) {
         tbl.innerHTML = html;
         row.style.display = '';
     }
+    Studio.analogSweepRunning = () => !!aiUser.sweeping; // a session rig change waits for it (it holds Analog Out)
     async function aiRunSweep() {
         if (!AI || !session || !session.connected) { clog('loopback sweep: not connected', 'err'); return; }
         if (!Array.isArray(Studio.capabilities) || !Studio.capabilities.includes('io_ext')) {
@@ -7696,6 +8167,7 @@ function studioMarkerCurrent(stored, current) {
             return;
         }
         if (aiUser.sweeping) return;
+        if (Studio.rigApply && Studio.rigApply.busy) { clog('loopback sweep: a new session rig is being applied to the controller — try again in a moment', 'warn'); return; }
         const ch = Number($('cAiLoopCh').value) === 2 ? 2 : 1;
         const plan = AI.sweepPlan(0, 5000, Number($('cAiLoopStep').value) || 500);
         aiUser.sweeping = true;
@@ -7750,6 +8222,410 @@ function studioMarkerCurrent(stored, current) {
         }
     }
 
+
+    // ---- Analog In calibration (firmware record version 2; js/studio-analog-in.js) ----
+    // The controller samples the two points and stores them on Commit; the Studio drives the
+    // sequence (AI.createCalFlow) and shows the controller's own refusal text. Gates: the
+    // `ai_cal` capability AND a version-2 record on THIS connection (older firmware gives the
+    // same action numbers other meanings); the Analog Out method also needs the feature
+    // `ai_cal_short_span`. Writes are advanced-mode only (SAFE_BLOCKED_CMDS) and refused
+    // during a run; the display is stopped first (the firmware requires it). The record is
+    // read on every link-up (Studio.refreshAnalogCal) → run_metadata.analog_cal.
+    const aiCal = { record: null, sessions: [], checks: [], flow: null };
+    Studio.analogCal = null;
+    // A calibration write without a clear answer and no record read since: what the controller
+    // holds is not known. The run metadata says so (calForRunMeta) until a record is read.
+    Studio.analogCalUnknown = () => !!aiCal.commitUnknown;
+    const aiCalEsc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+    function aiCalCh() { return Number(($('cAiCalCh') || {}).value) === 2 ? 2 : 1; }
+    function aiCalHasFw() { return Array.isArray(Studio.capabilities) && Studio.capabilities.includes('ai_cal'); }
+    function aiCalShortSpan() { return Array.isArray(Studio.features) && Studio.features.includes('ai_cal_short_span'); }
+    // '' when a calibration write may go out now, else the reason it may not.
+    // The page state the pure gates read (AI.calBlocked / AI.checkBlocked / AI.cancelPlan).
+    function aiCalGateState() {
+        const br = Studio.session && Studio.session.bridge;
+        return {
+            connected: !!(AI && session && session.connected),
+            hasCal: aiCalHasFw(),
+            hasAnalogIn: Array.isArray(Studio.capabilities) && Studio.capabilities.includes('io_ext'),
+            hasRecord: !!aiCal.record,
+            running: !!(session && session.running),
+            postmortem: !!Studio._activePostmortem,
+            closedLoop: !!(br && br.apply),
+            batch: !!(Studio.ispBatchRunning && Studio.ispBatchRunning()),
+            rigApplying: !!(Studio.rigApply && Studio.rigApply.busy),
+            sweeping: !!aiUser.sweeping,
+            calBusy: !!aiUser.calBusy,
+            commitUnknown: !!aiCal.commitUnknown
+        };
+    }
+    function aiCalBlocked() { return AI ? AI.calBlocked(aiCalGateState()) : 'not connected'; }
+    // A calibration between Start and Commit / Cancel: it holds points on the controller and,
+    // with the loopback method, Analog Out. A run is refused while one is open.
+    // Open from the first moment of Start (before its first await) so a run cannot slip in.
+    function aiCalOpen() { return !!(aiCal.starting || (aiCal.flow && (aiCal.flow.step !== 'idle' || aiCal.flow.view().busy))); }
+    Studio.analogCalOpen = aiCalOpen;
+    const aiCalRun = (fn) => () => Promise.resolve().then(fn).catch((e) => { clog('analog cal: ' + (e && e.message ? e.message : e), 'err'); aiCalMsg('error: ' + (e && e.message ? e.message : e)); });
+    function aiCalMsg(t) {
+        const el = $('cAiCalMsg');
+        if (el) el.textContent = t || '';
+        if ($('cAiCalMsgRow')) $('cAiCalMsgRow').style.display = t ? '' : 'none'; // its own row: a refusal shows even when no calibration is in progress
+    }
+    function aiCalLogEvent(action, extra) {
+        const bridge = Studio.session && Studio.session.bridge;
+        if (bridge && bridge.log) bridge.log(Object.assign({ event: 'analog_cal', action: action }, extra || {}));
+    }
+    // One logged round trip; `text` = the controller's reason when it refuses.
+    async function aiCalSend(bytes, label) {
+        const resp = await send(bytes, 'SET_ANALOG_CAL 0xA6 ' + label);
+        const d = resp && Wire.decodeResponse(resp);
+        let text = '';
+        if (d && !d.ok && d.payload && d.payload.length) text = new TextDecoder().decode(d.payload).replace(/\0+$/, '').trim();
+        return { ok: !!(d && d.ok), noReply: !d, resp: resp, text: text || (d ? 'refused (status ' + d.status + ')' : 'no reply') };
+    }
+    function aiCalRender() {
+        const rec = aiCal.record;
+        const st = $('cAiCalState');
+        if (st) st.textContent = !session || !session.connected ? 'connect to read' : !aiCalHasFw() ? 'needs firmware with analog input calibration' : rec ? (aiCal.commitUnknown ? 'NOT CONFIRMED, press Read · last read: ' : '') + AI.calSummary(rec) : aiCal.commitUnknown ? 'NOT CONFIRMED, press Read' : 'not read';
+        const row = $('cAiCalRecRow'), tbl = $('cAiCalTable');
+        if (row && tbl) {
+            if (!rec) row.style.display = 'none';
+            else {
+                const cols = rec.channels.map((c) => new Map(AI.calChannelRows(c)));
+                let html = '<tr><th></th><th style="text-align:left">Analog In 1</th><th style="text-align:left">Analog In 2</th></tr>';
+                for (const label of ['state', 'point A', 'point B', 'line', 'deadband']) {
+                    if (!cols.some((m) => m.has(label))) continue;
+                    html += '<tr><th>' + label + '</th>' + cols.map((m) => '<td style="text-align:left">' + aiCalEsc(m.get(label) || '') + '</td>').join('') + '</tr>';
+                }
+                tbl.innerHTML = html;
+                row.style.display = '';
+            }
+        }
+        const db = $('cAiCalDb');
+        if (db && rec && document.activeElement !== db) db.value = rec.channels[aiCalCh() - 1].deadbandMv;
+        // Not while what the controller holds is unknown: the file would carry the old record.
+        if ($('cAiCalCopy')) $('cAiCalCopy').disabled = !rec || !!aiCal.commitUnknown;
+        if ($('cAiCalSave')) $('cAiCalSave').disabled = !rec || !!aiCal.commitUnknown;
+        const ao = $('cAiCalMode') && $('cAiCalMode').querySelector('option[value="ao"]');
+        if (ao) {
+            const can = !session || !session.connected || aiCalShortSpan();
+            ao.disabled = !can;
+            ao.textContent = 'Analog Out loopback' + (can ? '' : ' (needs newer firmware)');
+            if (!can && $('cAiCalMode').value === 'ao') $('cAiCalMode').value = 'supply';
+        }
+    }
+    function aiCalRenderStep() {
+        const v = aiCal.flow ? aiCal.flow.view() : { step: 'idle' };
+        const active = v.step !== 'idle';
+        if ($('cAiCalStepRow')) $('cAiCalStepRow').style.display = active ? '' : 'none';
+        if ($('cAiCalStart')) $('cAiCalStart').disabled = active;
+        if ($('cAiCalCancel')) $('cAiCalCancel').disabled = !active;
+        for (const id of ['cAiCalCh', 'cAiCalMode']) if ($(id)) $(id).disabled = active;
+        if (!active) { aiCal.stepKey = ''; return; }
+        const sampling = v.step === 'A' || v.step === 'B';
+        if ($('cAiCalSample')) $('cAiCalSample').disabled = !sampling;
+        if ($('cAiCalCommit')) $('cAiCalCommit').disabled = v.step !== 'ready';
+        const inp = $('cAiCalV');
+        if (inp) inp.disabled = !sampling;
+        const lbl = $('cAiCalStepLbl');
+        if (lbl) lbl.textContent = sampling ? 'AI' + v.ch + ' point ' + v.step : 'AI' + v.ch + ' ready';
+        // Fill the field only when the step changes: a refused sample must not replace what was typed.
+        const stepKey = v.ch + ':' + v.mode + ':' + v.step;
+        const stepChanged = stepKey !== aiCal.stepKey;
+        aiCal.stepKey = stepKey;
+        if (sampling && inp && stepChanged) {
+            if (v.mode === 'ao') { inp.value = (v.targetMv / 1000).toFixed(3); inp.dataset.edited = ''; }
+            else { inp.value = ''; inp.placeholder = (v.targetMv / 1000).toFixed(3); }
+        }
+    }
+    async function aiCalRead(opts) {
+        const o = opts || {};
+        if (!AI || !session || !session.connected || !aiCalHasFw() || !Wire.encodeGetAnalogCal) {
+            aiCal.record = null; Studio.analogCal = null; aiCalRender();
+            if (o.log) clog('analog cal: ' + (session && session.connected ? 'this controller firmware has no analog input calibration' : 'not connected'), 'warn');
+            return null;
+        }
+        if (session.running && !o.background) { clog('analog cal: not read during a run', 'warn'); return aiCal.record; }
+        const resp = await session.send(Wire.encodeGetAnalogCal(), { timeoutMs: 2000, background: !!o.background });
+        const rec = Wire.decodeAnalogCal(resp);
+        // A reply that does not decode says nothing about what is stored: a record already
+        // read on this connection stays (calibration writes stay possible, the run metadata keeps it).
+        if (rec || !aiCal.record) { aiCal.record = rec; Studio.analogCal = rec; }
+        if (rec) aiCal.commitUnknown = false; // what is stored is known again
+        aiCalRender(); aiCalRenderChecks(); // the checks shown are those of the connected controller
+        if (!rec && aiCal.record) Studio.rawLog('‹ analog in calibration: the reply could not be read; showing the record read earlier on this connection', 'warn');
+        else if (o.log || o.background) Studio.rawLog('‹ analog in calibration: ' + (rec ? AI.calSummary(rec) : 'record not readable (firmware too old for this Studio)'), rec ? 'info' : 'warn');
+        return rec;
+    }
+    Studio.refreshAnalogCal = aiCalRead;
+    Studio.analogCalOnDisconnect = () => {
+        aiCal.record = null; Studio.analogCal = null;
+        aiCal.flow = null; // the held points lived in the controller's RAM on that connection
+        // The sessions and the checks stay (a cable can drop for a moment), each stamped with
+        // its controller's address: only those of the connected controller are shown and saved.
+        aiCal.commitUnknown = false;
+        aiCalRender(); aiCalRenderStep(); aiCalRenderChecks(); aiCalMsg('');
+        if ($('cAiChkSum')) $('cAiChkSum').textContent = '';
+    };
+    // Before the link is let go on purpose (Disconnect): drop the held points and put Analog Out
+    // back. Waits for a step in flight (it ends within its reply timeout), then cancels.
+    Studio.analogCalClose = async () => {
+        if (!aiCalOpen() || !session || !session.connected) return;
+        for (let i = 0; i < 40 && aiCal.flow && aiCal.flow.view().busy; i++) await new Promise((r) => setTimeout(r, 100));
+        if (aiCal.flow && aiCal.flow.view().busy) { clog('analog cal: a step is still waiting for the controller; disconnecting without restoring Analog Out', 'err'); return; }
+        if (aiCalOpen()) await aiCalCancel();
+    };
+    function aiCalFlow() {
+        if (!aiCal.flow) {
+            aiCal.flow = AI.createCalFlow({
+                wire: Wire,
+                send: aiCalSend,
+                shortSpan: aiCalShortSpan,
+                getAo: async () => {
+                    const r = await send(Wire.encodeGetAoVoltage(), 'GET_AO_VOLTAGE 0xA1 (before calibration)');
+                    return r ? Wire.decodeAoVoltage(r) : null;
+                },
+                readRecord: async () => Wire.decodeAnalogCal(await session.send(Wire.encodeGetAnalogCal(), { timeoutMs: 2000 })),
+                setAo: async (mv) => {
+                    Studio.ioTool.markStale('ao');
+                    const r = await send(Wire.encodeSetAoVoltage(mv), 'SET_AO_VOLTAGE 0xA0 ' + mv + ' mV (calibration)');
+                    const d = r && Wire.decodeResponse(r);
+                    return !!(d && d.ok);
+                }
+            });
+        }
+        return aiCal.flow;
+    }
+    async function aiCalStart() {
+        const why = aiCalBlocked();
+        if (why) { clog('analog cal: not started — ' + why, 'warn'); aiCalMsg(why); return; }
+        const ch = aiCalCh();
+        const mode = $('cAiCalMode').value === 'ao' ? 'ao' : 'supply';
+        if (mode === 'ao' && !confirm('Analog Out loopback calibration of Analog In ' + ch + '.\n\n1. Unplug the LED driver (or anything else) from the Analog Out BNC.\n2. Connect a BNC cable from Analog Out to Analog In ' + ch + '.\n\nThe Studio will set Analog Out to 500 mV and 4500 mV and restore its level afterward. Continue?')) return;
+        const replace = AI.calReplaceWarning(aiCal.record, ch, mode);
+        if (replace && !confirm(replace + '\n\nReplace it?')) return;
+        aiCal.starting = true; // a run is refused from here on (Studio.analogCalOpen)
+        aiUser.calBusy = true;
+        let r;
+        try {
+            await quiesceDisplay(); // the firmware calibrates only with the display stopped
+            // A run may have started while the display was being stopped: it owns the link now.
+            const late = aiCalBlocked();
+            if (late) { clog('analog cal: not started — ' + late, 'warn'); aiCalMsg(late); return; }
+            r = await aiCalFlow().start(ch, mode);
+        } finally { aiUser.calBusy = false; aiCal.starting = false; }
+        aiCalRenderStep();
+        if (!r.ok) { clog('analog cal: ' + r.text, 'err'); aiCalMsg(r.text); if (mode === 'ao') ioReadState(); return; }
+        aiCalMsg(mode === 'ao'
+            ? 'Analog Out is at 500 mV. Press Sample, or type a meter reading first.'
+            : 'Apply about −5.5 V, wait for the meter to settle, type its reading, press Sample.');
+        clog('analog cal: started Analog In ' + ch + ' (' + (mode === 'ao' ? 'Analog Out loopback' : 'bench supply + meter') + ')', 'info');
+    }
+    async function aiCalSample() {
+        const flow = aiCalFlow();
+        const v = flow.view();
+        if (v.step !== 'A' && v.step !== 'B') return;
+        const why = aiCalBlocked();
+        if (why) { aiCalMsg(why); return; }
+        const inp = $('cAiCalV');
+        let typed = null;
+        if (v.mode === 'supply' || inp.dataset.edited === '1') {
+            typed = AI.parseVolts(inp.value);
+            if (typed === null) { aiCalMsg('type the voltage in volts, between −10 and +10'); return; }
+        }
+        aiUser.calBusy = true;
+        let r;
+        try { r = await flow.sample(typed); } finally { aiUser.calBusy = false; }
+        aiCalRenderStep();
+        if (!r.ok) { clog('analog cal: point not taken — ' + r.text, 'err'); aiCalMsg(r.text); if (flow.step === 'idle') ioReadState(); return; }
+        const s = r.stats;
+        const line = 'point ' + r.point + ' ' + AI.formatMv(r.mv) + ': mean ' + s.mean.toFixed(1) + ' counts · sd ' + s.sd.toFixed(2) + ' · min ' + s.min + ' · max ' + s.max + ' · n ' + s.n;
+        clog('analog cal: ' + line, 'info');
+        aiCalLogEvent('sample', { channel: v.ch, mode: v.mode, point: r.point, mv: r.mv, typed: typed !== null, stats: s });
+        if (r.view.step === 'B') {
+            aiCalMsg(line + (v.mode === 'ao' ? ' — Analog Out is now at 4500 mV: Sample, or type a meter reading first.' : ' — now apply about +5.5 V (swap the supply leads), type the reading, Sample.'));
+        } else {
+            const pc = r.precheck;
+            aiCalMsg(line + ' — ' + (pc.ok
+                ? 'gain ' + pc.line.gainPct.toFixed(2) + ' %, zero ' + Math.round(pc.line.zeroMv) + ' mV from nominal (' + AI.calMethodText(r.view.method) + '). Press Commit to store.'
+                : 'the controller will probably refuse this pair: ' + pc.problems.join('; ') + '. Commit to try, or Cancel.'));
+        }
+    }
+    async function aiCalCommit() {
+        const flow = aiCalFlow();
+        if (flow.step !== 'ready') return;
+        const why = aiCalBlocked();
+        if (why) { aiCalMsg(why); return; }
+        aiUser.calBusy = true;
+        let r;
+        try { r = await flow.commit(); } finally { aiUser.calBusy = false; }
+        aiCalRenderStep();
+        if (!r.ok) {
+            if (r.unknown) { aiCal.commitUnknown = true; clog('analog cal: ' + r.text, 'err'); aiCalMsg(r.text.replace(/[.\s]+$/, '') + '.'); await aiCalRead({}).catch(() => {}); return; }
+            clog('analog cal: not stored — ' + r.text, 'err'); aiCalMsg('not stored: ' + r.text.replace(/[.\s]+$/, '') + '. The old calibration is still in force. Cancel, or start again.'); return;
+        }
+        if (r.confirmedByReadBack) clog('analog cal: the commit got no reply, but the record read back afterward carries it: stored', 'warn');
+        const pts = {};
+        for (const k of ['A', 'B']) pts[k] = { mv: r.points[k].mv, typed: r.points[k].typed, mean_counts: r.points[k].stats.mean, sd_counts: r.points[k].stats.sd, min: r.points[k].stats.min, max: r.points[k].stats.max, n: r.points[k].stats.n };
+        const entry = { mac: Studio.controllerId || null, channel: r.channel, mode: r.mode, method: r.method, method_text: AI.calMethodText(r.method), points: pts, at: new Date().toISOString() };
+        aiCal.sessions.push(entry);
+        if (r.record) { aiCal.record = r.record; Studio.analogCal = r.record; aiCal.commitUnknown = false; aiCalRender(); }
+        else { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); } // stored, but the record shown is the old one until it is read
+        aiCalLogEvent('commit', Object.assign({ record: AI.calForRunMeta(aiCal.record, { unknown: aiCal.commitUnknown }) }, entry));
+        clog('analog cal: Analog In ' + r.channel + ' calibrated and stored (' + AI.calMethodText(r.method) + ')', 'info');
+        aiCalMsg('');
+        if (aiCal.commitUnknown) { aiCalRender(); aiCalMsg('Stored, but the record could not be read back: press Read before Check or Save.'); }
+        else if ($('cAiCalState')) $('cAiCalState').textContent = AI.calSummary(aiCal.record) + ' — stored; use Check, then Save to repo';
+        const mixed = AI.calMixedMethodNote(aiCal.record);
+        if (mixed) { clog('analog cal: ' + mixed, 'warn'); aiCalMsg('Note: ' + mixed + '.'); }
+        if (r.mode === 'ao') {
+            if (!r.aoRestored) clog('analog cal: could not restore Analog Out to its previous level — set it from the I/O or LED tool', 'err');
+            ioReadState();
+        }
+    }
+    async function aiCalCancel() {
+        if (!aiCal.flow || aiCal.flow.step === 'idle') return;
+        const wasAo = aiCal.flow.view().mode === 'ao';
+        // A run or the closed loop owns Analog Out now: drop the points, leave the output alone.
+        const plan = AI.cancelPlan(aiCal.flow.view(), aiCalGateState());
+        const r = await aiCal.flow.cancel({ keepAo: plan.keepAo });
+        aiCalRenderStep();
+        if (!r.ok) {
+            // Nothing was cancelled: a step is still waiting for the controller.
+            aiCalMsg('not cancelled yet: ' + (r.text || 'a step is still running') + '. Press Cancel again when it has finished.');
+            clog('analog cal: not cancelled — ' + (r.text || 'a step is still running'), 'warn');
+            return;
+        }
+        aiCalMsg(plan.text);
+        clog('analog cal: cancelled (held points dropped' + (r.aoKept ? '; Analog Out left as it is' : '') + ')', r.aoKept ? 'warn' : 'info');
+        if (wasAo) {
+            if (!r.aoKept && !r.aoRestored) clog('analog cal: could not restore Analog Out to its previous level — set it from the I/O or LED tool', 'err');
+            ioReadState();
+        }
+    }
+    async function aiCalDeadband() {
+        const why = aiCalBlocked();
+        if (why) { clog('analog cal: deadband not set — ' + why, 'warn'); return; }
+        const mv = Math.round(Number($('cAiCalDb').value));
+        if (!Number.isFinite(mv) || mv < 0 || mv > AI.CAL.DEADBAND_MAX_MV) { clog('analog cal: deadband must be 0 to ' + AI.CAL.DEADBAND_MAX_MV + ' mV', 'err'); return; }
+        const ch = aiCalCh();
+        const r = await aiCalSend(Wire.encodeAnalogCalDeadband(ch, mv), 'deadband ' + mv + ' mV, Analog In ' + ch);
+        if (!r.ok) {
+            clog('analog cal: ' + (r.noReply ? 'deadband: no reply, so it is not known whether it was stored' : 'deadband not set — ' + r.text), 'err');
+            // No reply: the write may have been stored. Read back; until a record is read, what is stored is not known.
+            if (r.noReply) { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); }
+            return;
+        }
+        const rec = Wire.decodeAnalogCal(r.resp);
+        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCal.commitUnknown = false; aiCalRender(); }
+        else { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); } // accepted, but the record is not confirmed until it is read
+        aiCalLogEvent('deadband', { channel: ch, deadband_mv: mv });
+    }
+    async function aiCalClear() {
+        const why = aiCalBlocked();
+        if (why) { clog('analog cal: not cleared — ' + why, 'warn'); return; }
+        const ch = aiCalCh();
+        if (!confirm('Erase the stored calibration of Analog In ' + ch + '?\n\nIts readings go back to the nominal scale until it is calibrated again.')) return;
+        const r = await aiCalSend(Wire.encodeAnalogCalClear(ch), 'clear Analog In ' + ch);
+        if (!r.ok) {
+            clog('analog cal: ' + (r.noReply ? 'clear: no reply, so it is not known whether it was stored' : 'not cleared — ' + r.text), 'err');
+            // No reply: the write may have been stored. Read back; until a record is read, what is stored is not known.
+            if (r.noReply) { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); }
+            return;
+        }
+        const rec = Wire.decodeAnalogCal(r.resp);
+        if (rec) { aiCal.record = rec; Studio.analogCal = rec; aiCal.commitUnknown = false; aiCalRender(); }
+        else { aiCal.commitUnknown = true; await aiCalRead({}).catch(() => {}); aiCalRender(); } // accepted, but the record is not confirmed until it is read
+        aiCalLogEvent('clear', { channel: ch });
+        clog('analog cal: Analog In ' + ch + ' calibration erased', 'warn');
+    }
+    // The sessions / checks made on the controller that is connected now.
+    function aiCalMine(list) { const mac = Studio.controllerId || null; return list.filter((e) => (e.mac || null) === mac); }
+    function aiCalRenderChecks() {
+        const row = $('cAiChkRow'), tbl = $('cAiChkTable');
+        if (!row || !tbl) return;
+        let html = '<tr><th>input</th><th>true mV</th><th>read mV</th><th>err mV</th><th>limit</th><th></th></tr>';
+        const mine = aiCalMine(aiCal.checks);
+        for (const c of mine) {
+            html += '<tr><td>AI' + c.ch + '</td><td>' + c.trueMv + '</td><td>' + c.readMv.toFixed(1) + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + c.errMv.toFixed(1) + '</td><td>±' + c.limitMv + '</td><td class="' + (c.pass ? '' : 'bad') + '">' + (c.pass ? 'pass' : c.overRange ? 'over range' : 'outside') + '</td></tr>';
+        }
+        tbl.innerHTML = html;
+        row.style.display = mine.length ? '' : 'none';
+        if ($('cAiChkCsv')) $('cAiChkCsv').disabled = !mine.length;
+    }
+    async function aiCalCheck() {
+        const why = AI ? AI.checkBlocked(aiCalGateState()) : 'not connected';
+        if (why) { clog('analog check: not read — ' + why, 'warn'); if ($('cAiChkSum')) $('cAiChkSum').textContent = why; return; }
+        const trueMv = AI.parseVolts($('cAiChkV').value);
+        if (trueMv === null) { $('cAiChkSum').textContent = 'type the true voltage in volts, between −10 and +10'; return; }
+        const ch = aiCalCh();
+        const reads = [];
+        aiUser.calBusy = true;
+        $('cAiChkSum').textContent = 'reading…';
+        try { for (let i = 0; i < AI.CAL.CHECK_READS; i++) reads.push(await aiRead()); } finally { aiUser.calBusy = false; }
+        // Flags over every read: one clipped sample makes the check "over range", and that is never a pass.
+        const row = AI.checkRow(ch, trueMv, AI.meanOfReads(reads, ch), AI.checkFlags(reads, ch));
+        row.at = new Date().toISOString();
+        row.mac = Studio.controllerId || null;
+        aiCal.checks.push(row);
+        aiCalRenderChecks();
+        const text = 'AI' + ch + ' at ' + AI.formatMv(trueMv) + ': read ' + row.readMv.toFixed(1) + ' mV, error ' + row.errMv.toFixed(1) + ' mV (limit ±' + row.limitMv + ') — ' + (row.pass ? 'pass' : row.overRange ? 'not a pass: the input was over range' : 'outside the limit') + (row.calibrated ? '' : ' · this input is not calibrated');
+        $('cAiChkSum').textContent = text;
+        clog('analog check: ' + text, row.pass ? 'info' : 'warn');
+        const bridge = Studio.session && Studio.session.bridge;
+        if (bridge && bridge.log) bridge.log({ event: 'analog_cal_check', channel: ch, true_mv: trueMv, read_mv: row.readMv, err_mv: row.errMv, limit_mv: row.limitMv, pass: row.pass, over_range: row.overRange });
+    }
+    async function aiCalCheckCsv() {
+        const mine = aiCalMine(aiCal.checks);
+        if (!mine.length) return;
+        await navigator.clipboard.writeText(AI.checkCsv(mine));
+        clog('analog check: CSV copied (' + mine.length + ' rows)', 'info');
+    }
+    function aiCalFile() {
+        const now = new Date();
+        return {
+            path: AI.calFilePath(Studio.rigId, Studio.controllerId, now),
+            text: AI.calFileContent({
+                rigId: Studio.rigId, mac: Studio.controllerId, firmware: Studio.firmware, toolVersion: Studio.TOOL_VERSION, date: now,
+                record: aiCal.record, sessions: aiCalMine(aiCal.sessions).map((e) => { const o = Object.assign({}, e); delete o.mac; return o; }),
+                checks: aiCalMine(aiCal.checks).map((c) => ({ channel: c.ch, true_mv: c.trueMv, read_mv: c.readMv, err_mv: c.errMv, limit_mv: c.limitMv, pass: c.pass, at: c.at }))
+            })
+        };
+    }
+    async function aiCalCopy() {
+        if (!aiCal.record || aiCal.commitUnknown) return;
+        await navigator.clipboard.writeText(aiCalFile().text);
+        clog('analog cal: record copied to the clipboard', 'info');
+    }
+    async function aiCalSave() {
+        if (!aiCal.record || aiCal.commitUnknown) return;
+        const GH = window.StudioGitHub;
+        const token = Studio.ghToken();
+        const cs = Studio.courseSettings();
+        if (!token) { Studio.showBanner('Sign in to GitHub first (⚙ Settings).'); return; }
+        if (!cs.repo) { Studio.showBanner('Set the data repo (owner/name) in ⚙ Settings first.'); return; }
+        if (!cs.benchId) { Studio.showBanner('Set the rig id in ⚙ Settings first: the calibration is saved in that rig’s folder.'); return; }
+        if (!Studio.controllerId) { Studio.showBanner('The controller did not report its MAC address, so the calibration file cannot be named.'); return; }
+        const f = aiCalFile();
+        if (!f.path) { Studio.showBanner('Could not build the file name from rig id “' + cs.benchId + '”.'); return; }
+        clog('analog cal: committing ' + f.path + ' to ' + cs.repo.full + '…', 'info');
+        const res = await GH.directCommit(fetch, {
+            owner: cs.repo.owner, repo: cs.repo.name, token: token, path: f.path,
+            message: 'analog in calibration: ' + cs.benchId + ' controller ' + Studio.controllerId + ' via Arena Studio',
+            contentText: f.text
+        });
+        if (!res.ok) throw new Error('save failed: ' + (res.error || 'HTTP ' + res.status) + (res.status === 401 ? ' — token invalid' : ''));
+        clog('analog cal: ✓ saved ' + f.path + ' → ' + cs.repo.full, 'info');
+        Studio.showBanner('✓ Calibration saved to ' + cs.repo.full + ' — ' + f.path);
+    }
+    (function aiCalWire() {
+        const inp = $('cAiCalV');
+        if (inp) inp.addEventListener('input', () => { inp.dataset.edited = '1'; });
+        const ch = $('cAiCalCh');
+        if (ch) ch.addEventListener('change', aiCalRender);
+        aiCalRender();
+    })();
+
     // ---- command dispatch ----
     // Drive Digital IO 1 or 2 to the level picked in its row of the I/O tool.
     // "Digital IO n" = the board's BNC silkscreen; channel == label number.
@@ -7791,13 +8667,16 @@ function studioMarkerCurrent(stored, current) {
         if (el.dataset.t == null) el.dataset.t = el.title || '';
         el.title = el.dataset.t + (snap.at ? ' Read at ' + new Date(snap.at).toLocaleTimeString() + '.' : '');
     };
+    // A reading that is no longer current says when it was taken, in the text (not only on hover).
+    const ioWhen = (snap, stale) => (stale && snap.at ? ' (' + new Date(snap.at).toLocaleTimeString() + ')' : '');
     function ioRender(snap) {
         snap = snap || (ioReader ? ioReader.snapshot() : { state: null, aoMv: null });
         for (const ch of [1, 2]) {
             const st = snap.state ? snap.state[ch - 1] : null;
             const now = $('cIoNowDio' + ch);
             if (now) {
-                now.textContent = IO ? IO.nowText(st, snap.staleDio) : '';
+                const txt = IO ? IO.nowText(st, snap.staleDio) : '';
+                now.textContent = txt ? txt + ioWhen(snap, snap.staleDio) : '';
                 now.classList.toggle('differs', !!(IO && !snap.staleDio && IO.roleDiffers($('cIoRoleDio' + ch).value, st)));
                 ioAt(now, snap);
             }
@@ -7816,7 +8695,7 @@ function studioMarkerCurrent(stored, current) {
             }
         }
         const sum = [];
-        if (snap.aoMv != null) { $('cAoRead').textContent = (snap.staleAo ? 'was: ' : 'now: ') + snap.aoMv + ' mV'; if (!snap.staleAo) sum.push('AO ' + snap.aoMv + ' mV'); }
+        if (snap.aoMv != null) { $('cAoRead').textContent = (snap.staleAo ? 'was: ' : 'now: ') + snap.aoMv + ' mV' + ioWhen(snap, snap.staleAo); if (!snap.staleAo) sum.push('AO ' + snap.aoMv + ' mV'); }
         else $('cAoRead').textContent = '';
         ioAt($('cAoRead'), snap);
         if (snap.state && !snap.staleDio) sum.push('DIO ' + snap.state.map((s) => (s.level ? 'H' : 'L')).join(''));
@@ -7990,6 +8869,8 @@ function studioMarkerCurrent(stored, current) {
             const r = await send(Wire.encodeG6ProgramPanel(panel), 'G6_PROGRAM_PANEL 0xC8 · panel ' + panel, { timeoutMs: 240000, expectedCmd: Wire.OPCODES.G6_PROGRAM_PANEL });
             const v = r && Wire.decodeProgramPanelResponse(r);
             $('cFwName').textContent = v ? (v.ok ? 'panel ' + panel + ' flashed — Verify to confirm' : 'FAILED: ' + v.message) : 'flash failed';
+            // Programmed without a check: what was known about this panel is void.
+            if (Studio.publishPanelResult) await Studio.publishPanelResult({ unknown: [panel] });
         }),
         cfwverify: async () => {
             if (!connected() || ispBusy()) return;
@@ -8000,6 +8881,7 @@ function studioMarkerCurrent(stored, current) {
             const r = await send(Wire.encodeG6VerifyPanel(panel), 'G6_VERIFY_PANEL 0xC9 · panel ' + panel, { timeoutMs: 10000, expectedCmd: Wire.OPCODES.G6_VERIFY_PANEL });
             const v = r && Wire.decodeProgramPanelResponse(r);
             $('cFwName').textContent = v ? (v.ok ? 'panel ' + panel + ' verified (match)' : 'MISMATCH: ' + v.message) : 'verify: no match';
+            if (Studio.publishPanelResult) await Studio.publishPanelResult(v && v.ok ? { ok: [panel] } : { bad: [panel] });
         },
         // hardware I/O
         caoset: async () => { if (ioBusy('analog out')) return; await send(Wire.encodeSetAoVoltage(num('cAoMv')), 'SET_AO_VOLTAGE 0xA0 ' + num('cAoMv') + ' mV'); await ioReadState(); },
@@ -8031,11 +8913,21 @@ function studioMarkerCurrent(stored, current) {
         crowsget: async () => { if (!rowsBusy()) { await Studio.refreshFirmwareVersion(); clog('panel rows: ' + (Studio.activeRows ? AR.describe(Studio.activeRows) : 'not available'), 'info'); } },
         cptread: () => ptRead(),
         cptrepeat: () => ptToggleRepeat(),
+        cpicount: () => { if (piLive) piLive.rebase(); ptRender(); },
+        cpiseldiff: () => piSelect('differ'),
+        cpiselall: () => piSelect('all'),
+        cpiselnone: () => piSelect('none'),
+        cpiprogram: () => guardDestructive(() => piProgram(false)),
+        cpiverify: () => guardDestructive(() => piProgram(true)),
         cd34clear: () => { d34.log.reset(); d34Render(); },
         cd34o3low: () => d34Drive(3, 0),
         cd34o3high: () => d34Drive(3, 1),
         cd34o4low: () => d34Drive(4, 0),
         cd34o4high: () => d34Drive(4, 1),
+        cd34pwm3: () => d34PwmDuty(3),
+        cd34pwm4: () => d34PwmDuty(4),
+        cd34pwmhz: () => d34PwmHz(),
+        cd34pwmoff: () => d34PwmOff(),
         // io_ext reads (0xA4 / 0xAD) — guarded: pre-io_ext firmware treats
         // unknown opcodes as errors AND raises a CE glyph on the arena.
         caiget: async () => {
@@ -8075,6 +8967,18 @@ function studioMarkerCurrent(stored, current) {
             aiRender(null);
         },
         caisweep: () => guardDestructive(() => { aiRunSweep(); }),
+        // Analog In calibration (two points per input, stored on the controller)
+        caicalread: aiCalRun(() => aiCalRead({ log: true })),
+        caicalstart: () => guardDestructive(aiCalRun(aiCalStart)),
+        caicalsample: aiCalRun(aiCalSample),
+        caicalcommit: aiCalRun(aiCalCommit),
+        caicalcancel: aiCalRun(aiCalCancel),
+        caicaldb: aiCalRun(aiCalDeadband),
+        caicalclear: aiCalRun(aiCalClear),
+        caicheck: aiCalRun(aiCalCheck),
+        caicheckcsv: aiCalRun(aiCalCheckCsv),
+        caicalcopy: aiCalRun(aiCalCopy),
+        caicalsave: aiCalRun(aiCalSave),
         caisweepcsv: async () => {
             if (!aiUser.lastSweep || !AI) return;
             const csv = AI.sweepCsv(aiUser.lastSweep.rows);
@@ -8172,6 +9076,7 @@ function studioMarkerCurrent(stored, current) {
             // It resets output levels, Digital IO 3/4 and the panel display mode: never under a run,
             // and one at a time (the routine reads the selectors as it goes).
             if (session && session.running) { clog('rig io: not during a run', 'warn'); return; }
+            if (Studio.rigApply && Studio.rigApply.busy) { clog('rig io: a new session rig is being applied — wait for it to end', 'warn'); return; }
             if (handlers.cioapply.busy) return;
             handlers.cioapply.busy = true;
             try { await Studio.applyRigIo({ manual: true }); } finally { handlers.cioapply.busy = false; }
@@ -8180,6 +9085,7 @@ function studioMarkerCurrent(stored, current) {
         crawsend: () => {
             const parts = $('cRawHex').value.trim().split(/[\s,]+/).filter(Boolean).map((h) => parseInt(h, 16));
             if (!parts.length || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) { clog('invalid hex', 'err'); return; }
+            if (Studio.ioTool) Studio.ioTool.markStale(); // raw bytes may change an output: the I/O tool's readings are no longer "now"
             guardDestructive(() => send(Uint8Array.from(parts), 'RAW ' + hex(Uint8Array.from(parts)), { display: true })); // raw bytes may change the display
         },
         crawclear: () => { logEl().innerHTML = ''; },
@@ -8245,14 +9151,10 @@ function studioMarkerCurrent(stored, current) {
     // Bring-up: pull the controller's ACTUAL settings into the UI once per
     // connection — the hardcoded defaults (SPI 20 MHz / 1000 Hz / persist / 0 mV)
     // are guesses and can mislead the bench.
-    async function initFromController() {
-        // Rig io: power-on defaults FIRST (#135) — module-block hook; the GETs
-        // below then read back the applied values (e.g. AO shows the 5 V idle).
-        // Optional-guarded: if the module block failed to load (stale-cache
-        // gotcha), connect/bench ops must still work — defaults just don't apply.
-        if (Studio.applyRigIo) { try { await Studio.applyRigIo(); } catch (_) { /* logged inside */ } }
+    // The controller's settings the Console shows in its fields. Read at connect and again
+    // after a session rig change is applied (the rig I/O sets Analog Out and the panel mode).
+    async function readControllerFields(got) {
         const q = async (bytes) => { try { return await session.send(bytes, { timeoutMs: 2000 }); } catch (_) { return null; } };
-        const got = [];
         const rr = Wire.decodeRefreshRate(await q(Wire.encodeGetRefreshRate()));
         if (rr != null) { $('cRrHz').value = String(rr); got.push('refresh ' + rr + ' Hz'); }
         const spi = Wire.decodeSpiClock(await q(Wire.encodeGetSpiClock()));
@@ -8261,6 +9163,29 @@ function studioMarkerCurrent(stored, current) {
         if (pm != null) { $('cPanelMode').value = String(pm); got.push('panel mode ' + (Wire.PANEL_DISPLAY_MODE_NAMES[pm] || pm)); }
         const mv = Wire.decodeAoVoltage(await q(Wire.encodeGetAoVoltage()));
         if (mv != null) { $('cAoMv').value = String(mv); $('cIoSum').textContent = 'AO ' + mv + ' mV'; got.push('AO ' + mv + ' mV'); }
+        return got;
+    }
+    Studio.readControllerFields = () => readControllerFields([]);
+    // True while the connect-time setup below runs. A session rig change made in that time is
+    // applied when it ends (Studio.rigApply.kick), never in the middle of it.
+    Studio.controllerInitBusy = false;
+    async function initFromController() {
+        Studio.controllerInitBusy = true;
+        try { await initFromControllerInner(); }
+        finally {
+            Studio.controllerInitBusy = false;
+            if (Studio.rigApply) Studio.rigApply.kick();
+        }
+    }
+    async function initFromControllerInner() {
+        // Rig io: power-on defaults FIRST (#135) — module-block hook; the GETs
+        // below then read back the applied values (e.g. AO shows the 5 V idle).
+        // Optional-guarded: if the module block failed to load (stale-cache
+        // gotcha), connect/bench ops must still work — defaults just don't apply.
+        if (Studio.applyRigIo) { try { await Studio.applyRigIo(); } catch (_) { /* logged inside */ } }
+        const q = async (bytes) => { try { return await session.send(bytes, { timeoutMs: 2000 }); } catch (_) { return null; } };
+        const got = [];
+        await readControllerFields(got);
         // Persistent SD firmware state — "the arena is loaded with <release>"
         // (handoff §5); the footer version field carries the release tag.
         const fi = Wire.decodeFirmwareInfo(await q(Wire.encodeGetFirmwareInfo()));
@@ -8515,6 +9440,8 @@ function studioMarkerCurrent(stored, current) {
         $('cFwName').textContent = 'uploading ' + name + '…';
         try {
             const up = await send(Wire.encodeSetFirmwareFile(data), 'SET_FIRMWARE_FILE 0xE0 · ' + name, { timeoutMs: 120000, expectedCmd: Wire.OPCODES.SET_FIRMWARE_FILE });
+            // The panels were checked against the image that was on the card before.
+            Studio.panelVerify = null; if (Studio.refreshControllerGate) Studio.refreshControllerGate();
             const stored = up && Wire.decodeSetFirmwareFileResponse(up);
             if (stored == null) { $('cFwName').textContent = 'upload failed'; return; }
             const local = crc32(data);
@@ -8958,10 +9885,14 @@ function studioMarkerCurrent(stored, current) {
             // Forget the controller's capabilities so the NEXT connect re-detects
             // io_ext (avoids stale caps gating the rig-I/O roles for a swapped rig).
             Studio.capabilities = null;
+            if (Studio.rigApply) Studio.rigApply.reset(); // a rig change still waiting: the next Connect applies the rig
             if (Studio.load) Studio.load.onDisconnect(); // the load line belongs to one connection
             if (Studio.dio34) Studio.dio34.onDisconnect(); // hides the Digital IO 3/4 controls until the next build read
+            if (Studio.analogCalOnDisconnect) Studio.analogCalOnDisconnect(); // the calibration record belongs to one controller
             Studio.features = null;
             Studio.panels = null; // never carry one controller's panel inventory into the next connection
+            Studio.panelVerify = null; // … nor its panel firmware check
+            Studio.linkGen = (Studio.linkGen | 0) + 1; // a pass over the panels that is still running sees the change and stops
             Studio.panelsStatus = 'disconnected';
             if (Studio.ioTool) Studio.ioTool.onDisconnect(); // the 'now' readouts belong to one connection
             if (Studio.panelTemps) Studio.panelTemps.onDisconnect(); // temperatures and the PE04 confirmation belong to one connection
@@ -9753,7 +10684,7 @@ async function populateSessionRig() {
         sel.disabled = !sel.disabled;
         lockBtn.textContent = sel.disabled ? '🔒' : '🔓';
         lockBtn.title = sel.disabled
-            ? 'Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware)'
+            ? 'Session rig is locked — click to unlock (changing it alters what geometry gets streamed to the hardware and, while connected, sets the controller\'s I/O to the new rig)'
             : 'Session rig UNLOCKED — pick the bench rig, then click to re-lock';
     });
     if (rigIndex && rigIndex[0]) setSessionRig(rigIndex[0].name, { explicit: false });
@@ -9763,20 +10694,28 @@ async function populateSessionRig() {
 // the index's first entry — a fresh browser profile used to come up as g6_3x10 on a
 // 2×10 controller, which is the wrong geometry for streamed frames and the wrong rig
 // io: power-on defaults (bench 2026-09-13). First index entry whose arena is RxC wins
-// (for 2×10 that is the CSHL fly-on-ball rig). Explicit choices are never overridden.
+// (for 2×10 that is the CSHL fly-on-ball rig); a board with a ring arena gets its ring rig.
+// Explicit choices are never overridden.
 Studio.deriveRigFromController = function (rows, cols) {
     rows = Number(rows); cols = Number(cols); // decodeFirmwareVersion parses them from the label text
     if (!(rows > 0 && cols > 0) || !rigIndex) return null;
     const cur = Studio.currentRig;
     if (cur && cur.explicit) return null;
-    const hit = rigIndex.find((r) => {
-        const m = /^G6_(\d+)x(\d+)/.exec(String(r.arena || ''));
-        return m && Number(m[1]) === rows && Number(m[2]) === cols;
-    });
+    // The board decides between rigs with the same rows × columns (a 10-14 board → the
+    // 10-of-14 ring rig, not the full-circle one): StudioIo.rigForController, js/studio-io.js.
+    const SI = window.StudioIo;
+    const hit = SI && SI.rigForController
+        ? SI.rigForController(rigIndex, { rows, cols, features: Studio.features })
+        : rigIndex.find((r) => {
+            const m = /^G6_(\d+)x(\d+)/.exec(String(r.arena || ''));
+            return m && Number(m[1]) === rows && Number(m[2]) === cols;
+        });
     if (!hit || (cur && cur.name === hit.name)) return null;
     setSessionRig(hit.name, { explicit: false });
     Studio.rawLog('session rig follows the controller: ' + hit.name + ' (' + rows + '×' + cols + ')', 'info');
-    if (Studio.applyRigIo) { Studio.applyRigIo().catch(() => {}); } // the derived rig's io: defaults, not the placeholder's
+    // The derived rig's I/O and Qwiic devices, not the placeholder's: after the connect-time setup.
+    if (Studio.rigApply) Studio.rigApply.request(hit.name);
+    else if (Studio.applyRigIo) { Studio.applyRigIo().catch(() => {}); }
     return hit.name;
 };
 // Point the session rig at a rig name. `explicit` marks a user/URL choice
@@ -9792,6 +10731,20 @@ function setSessionRig(rigName, opts) {
     if (!o.explicit && cur && cur.explicit && cur.name !== rigName) {
         Studio.refreshState(); // keep the bench choice; the chip shows the disagreement
         return false;
+    }
+    // A rig picked by hand is applied to the connected controller at once (applyRigToController),
+    // so the pick is refused while something else owns the controller.
+    const changed = !cur || cur.name !== rigName;
+    const live = !!(o.explicit && changed && Studio.session && Studio.session.connected);
+    if (live) {
+        const why = rigChangeBlockedNow();
+        if (why) {
+            sel.value = cur ? cur.name : sel.value; // the selector goes back to the rig in force
+            const msg = 'Session rig not changed: ' + why + '. The rig is applied to the connected controller, so change it when that has ended.';
+            Studio.showBanner(msg);
+            if (Studio.rawLog) Studio.rawLog(msg, 'warn');
+            return false;
+        }
     }
     sel.value = rigName;
     const ballDia = parseFloat(opt.dataset.ball);
@@ -9810,8 +10763,84 @@ function setSessionRig(rigName, opts) {
     if (window.Scope && window.Scope.applyRigBallDiameter) window.Scope.applyRigBallDiameter(); // scope forward-velocity calibration
     Studio.refreshState(); // device line + mismatch chip
     Studio.updateUrl({ push: false }); // rig identity → replace, never push (#107 rules)
+    if (live && Studio.rigApply) Studio.rigApply.request(rigName);
     return true;
 }
+// ---- a session rig changed by hand, while connected: apply it to the controller ----
+// Connect applies the rig once (initFromController). Without this, a rig picked later left
+// the controller on the earlier rig's I/O roles and levels, and its Qwiic devices were never
+// scanned or configured, until a reconnect. The port stays open: the rig-dependent part of
+// the connect-time setup runs again. The gate and the one-at-a-time rule are pure
+// (StudioIo.rigChangeBlocked / createRigApply, js/studio-io.js).
+function rigChangeBlockedNow() {
+    const SI = window.StudioIo;
+    if (!SI || !SI.rigChangeBlocked) return null;
+    const ses = Studio.session;
+    return SI.rigChangeBlocked({
+        connected: !!(ses && ses.connected),
+        running: !!(ses && ses.running),
+        soak: !!Studio.soak,
+        postmortem: !!Studio._activePostmortem,
+        batch: !!(Studio.ispBatchRunning && Studio.ispBatchRunning()),
+        calOpen: !!(Studio.analogCalOpen && Studio.analogCalOpen()),
+        sweeping: !!(Studio.analogSweepRunning && Studio.analogSweepRunning()),
+        replay: document.body.classList.contains('replay-active')
+    });
+}
+async function applyRigToController(name, token) {
+    const clog = Studio.clog || Studio.rawLog;
+    const ses = Studio.session;
+    // Why the apply must stop now, or '' : the request was abandoned, the link dropped,
+    // another rig was picked, or something took the controller.
+    const stopWhy = () => (token && token.cancelled ? token.reason || 'abandoned'
+        : !(ses && ses.connected) ? 'the connection ended'
+        : !Studio.currentRig || Studio.currentRig.name !== name ? 'another rig was picked'
+        : rigChangeBlockedNow() || '');
+    const done = []; // what was carried out, for the line that reports a stop part-way
+    const stopped = () => {
+        const why = stopWhy();
+        if (!why) return false;
+        clog('session rig ' + name + ': ' + (done.length ? 'only PARTLY applied (' + why + '). Done: ' + done.join(', ') + '.' : 'not applied (' + why + ').'), 'warn');
+        return true;
+    };
+    const problems = [];
+    clog('session rig → ' + name + ': applying it to the connected controller (I/O roles and default levels, Analog Out included; Qwiic scan). The port stays open.', 'info');
+    await renderRigIoMenu(); // the role selectors hold the NEW rig's roles before they are read
+    if (stopped()) return;
+    const io = await fetchRigIo();
+    if (stopped()) return;
+    if (!io) problems.push('no rig file could be read, so no I/O settings were sent');
+    else {
+        let part = false;
+        try { const r = await Studio.applyRigIo({ stop: stopWhy, io }); part = !!(r && r.stopped); if (r && r.failed && !r.stopped) problems.push('rig I/O requests failed (see above)'); }
+        catch (e) { problems.push('rig I/O failed: ' + (e && e.message ? e.message : e)); }
+        done.push(part ? 'part of the rig I/O' : 'rig I/O');
+    }
+    if (stopped()) return;
+    if (Studio.readControllerFields) { try { await Studio.readControllerFields(); } catch (_) { /* a readout only */ } }
+    if (Studio.refreshControllerGate) { try { await Studio.refreshControllerGate(); } catch (_) { /* the gate reports its own failure */ } }
+    if (stopped()) return;
+    // A real scan (the earlier scan was compared with the earlier rig's devices), then configure.
+    if (Studio.qwiicSetup) {
+        try {
+            const q = await Studio.qwiicSetup();
+            done.push('Qwiic scan');
+            if (q && q.available && ((q.discovery && q.discovery.error) || q.setupErrors)) problems.push('the Qwiic scan or a device setup failed (see above)');
+        }
+        catch (e) { problems.push('Qwiic setup failed: ' + (e && e.message ? e.message : e)); }
+    }
+    if (stopped()) return;
+    if (problems.length) clog('session rig ' + name + ': the controller is only PARTLY on this rig: ' + problems.join('; ') + '. Console → I/O → Apply rig I/O sends the I/O part again; a reconnect repeats all of it.', 'err');
+    else clog('session rig ' + name + ': applied to the controller', 'info');
+}
+Studio.rigApply = window.StudioIo && window.StudioIo.createRigApply ? window.StudioIo.createRigApply({
+    connected: () => !!(Studio.session && Studio.session.connected),
+    waiting: () => !!Studio.controllerInitBusy,
+    blocked: rigChangeBlockedNow,
+    current: () => (Studio.currentRig ? Studio.currentRig.name : null),
+    apply: applyRigToController,
+    skipped: (name, why) => (Studio.clog || Studio.rawLog)('session rig ' + name + ': NOT applied to the controller (' + why + '). Console → I/O → Apply rig I/O sends the I/O part; a reconnect repeats all of it.', 'warn')
+}) : null;
 
 // ---- rig io: — controller I/O roles + power-on defaults (#135 addendum) ----
 // The io: block lives in the rig YAML (index.json only carries name/arena), so
@@ -9831,9 +10860,16 @@ function fetchRigSections() {
     const p = (async () => {
         if (!entry || !entry.path) return null;
         try {
-            const res = await fetch(entry.path, { cache: 'no-store' });
-            if (!res.ok) return null;
-            const data = parseRigYAMLText(await res.text());
+            // A time limit: a rig file that never arrives must not hold Connect or a rig change.
+            const ac = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ac ? setTimeout(() => ac.abort(), 10000) : null;
+            let text;
+            try {
+                const res = await fetch(entry.path, ac ? { cache: 'no-store', signal: ac.signal } : { cache: 'no-store' });
+                if (!res.ok) return null;
+                text = await res.text();
+            } finally { clearTimeout(timer); }
+            const data = parseRigYAMLText(text);
             const SQ = window.StudioQwiic;
             return {
                 io: parseRigIo(data),
@@ -9936,11 +10972,15 @@ async function renderRigIoMenu() {
 Studio.applyRigIo = async function (opts) {
     const clog = Studio.clog || Studio.rawLog;
     const manual = !!(opts && opts.manual);
+    // opts.stop() → a reason when the caller's request is out of date (a rig change that was
+    // superseded, timed out or lost its connection): asked before EVERY write, so nothing of an
+    // abandoned apply reaches the controller. opts.io = the rig I/O the caller already read.
+    const stopWhy = () => (opts && opts.stop ? opts.stop() : '');
     if (!Studio.session || !Studio.session.connected) {
         if (manual) clog('connect first', 'err');
         return;
     }
-    const io = await fetchRigIo();
+    const io = opts && opts.io ? opts.io : await fetchRigIo();
     if (!io) {
         if (manual) clog('rig io: no rig YAML readable for the session rig — nothing to apply', 'warn');
         return;
@@ -9957,7 +10997,10 @@ Studio.applyRigIo = async function (opts) {
     // A reply that arrives is not an acceptance: every write is checked (js/studio-io.js), so a
     // refusal lands in the catch below and is never listed as applied.
     let failed = 0;
+    let stopped = '';
     const tx = async (bytes, what) => {
+        const why = stopWhy();
+        if (why) { stopped = why; throw new Error('not sent (' + why + ')'); }
         try {
             const resp = await Studio.session.send(bytes, { timeoutMs: 2000 });
             if (window.StudioIo) window.StudioIo.checkReply(Wire, resp, what);
@@ -9970,6 +11013,7 @@ Studio.applyRigIo = async function (opts) {
         } catch (e) { failed++; throw e; }
     };
     for (const d of io.dio) {
+        if (stopped || stopWhy()) break;
         // Selector: "keep" = leave as is (send nothing), "off" = set the role off. The rig
         // file's own "off" means leave as is (keeps fw boot roles, e.g. port 2 in_trigger).
         const r = roleOf(d.port === 1 ? 'cIoRoleDio1' : 'cIoRoleDio2', d.role === 'off' ? 'keep' : d.role);
@@ -10006,9 +11050,11 @@ Studio.applyRigIo = async function (opts) {
         }
     }
     // Digital IO 3/4 pair (0xCB flags bit 7; the classic ConsoleView owns the controls).
+    if (stopped || stopWhy()) return { applied: applied.length, failed, stopped: stopped || stopWhy() };
     if (Studio.dio34 && Studio.dio34.applyRig) {
-        try { await Studio.dio34.applyRig(io, applied); } catch (e) { clog('rig io: Digital IO 3/4 failed: ' + (e.message || e), 'err'); }
+        try { await Studio.dio34.applyRig(io, applied); } catch (e) { failed++; clog('rig io: Digital IO 3/4 failed: ' + (e.message || e), 'err'); }
     }
+    if (stopWhy()) return { applied: applied.length, failed, stopped: stopWhy() };
     const aoRole = roleOf('cIoRoleAo', io.ao.role);
     if (ext && aoRole === 'frame_number') {
         try {
@@ -10037,6 +11083,7 @@ Studio.applyRigIo = async function (opts) {
     }
     // Sticky panel display mode default (rig `defaults.panel_mode`): GET → SET → GET, logged.
     // On a strict rig a failure here blocks the run gate until it is resolved.
+    if (stopped || stopWhy()) return { applied: applied.length, failed, stopped: stopped || stopWhy() };
     const CSm = window.ControllerSettings;
     const wantMode = CSm && io.defaults ? CSm.normalizePanelMode(io.defaults.panel_mode) : null;
     Studio.rigStrictFault = null;
@@ -10053,6 +11100,7 @@ Studio.applyRigIo = async function (opts) {
     if (failed) clog('rig io: ' + failed + ' request' + (failed === 1 ? '' : 's') + ' FAILED (see above) — the rig I/O is only partly applied; the I/O tool shows what the controller reports', 'err');
     // Show what the controller now reports beside each connector (the confirmed state).
     if (Studio.ioTool) { try { await Studio.ioTool.readState(); } catch (_) { /* a readout only */ } }
+    return { applied: applied.length, failed: failed + (Studio.rigStrictFault ? 1 : 0) };
 };
 // While the rig I/O is being applied the I/O tool's own Set / LOW / HIGH wait (applyBegin/End),
 // so a click cannot land between a role write and its level write. Every caller is covered.
@@ -10295,29 +11343,75 @@ Studio.refreshControllerGate = async function () {
 // Fleet firmware verify: CRC every panel's running app flash against the SD footer
 // (G6_VERIFY_PANEL 0xC9). Stops the display first. ~1 s per panel. Result feeds the
 // snapshot / run header and the gate.
-Studio.verifyPanels = async function () {
-    const clog = Studio.clog || Studio.rawLog;
-    if (!Studio.session || !Studio.session.connected) return null;
+// The panel positions "Verify panels" covers: every position of the session rig's arena.
+Studio.verifyFleetTotal = function () {
     const cfgName = Studio.currentRig && Studio.currentRig.arenaConfig;
     const cfg = cfgName ? getConfig(cfgName) : null;
     const arena = cfg && cfg.arena;
-    const total = arena && arena.num_rows && arena.num_cols ? Number(arena.num_rows) * Number(arena.num_cols) : 20;
+    return arena && arena.num_rows && arena.num_cols ? Number(arena.num_rows) * Number(arena.num_cols) : 20;
+};
+// A check or a program pass over SOME panels, folded into the result for the whole arena
+// (StudioPanelsInfo.mergeVerify): a pass over a few panels is never a verdict for all.
+Studio.publishSetVerify = function (id, lists) {
+    const PI = window.StudioPanelsInfo;
+    // Without the helper (a stale cached script) the old result must not stand.
+    if (!PI || !PI.mergeVerify) { Studio.panelVerify = null; if (Studio.refreshControllerGate) Studio.refreshControllerGate(); return; }
+    const fleet = [];
+    for (let p = 1, n = Studio.verifyFleetTotal(); p <= n; p++) fleet.push(p);
+    Studio.panelVerify = PI.mergeVerify(Studio.panelVerify, Object.assign({
+        at: new Date().toISOString(), footer: id ? id.footer : null, image: id ? id.image : null,
+        controller: Studio.controllerId || null, fleet: fleet
+    }, lists));
+    if (Studio.refreshControllerGate) Studio.refreshControllerGate();
+};
+// The image on the card the panels are compared with: its version for people, and
+// version + CRC + size as its identity (two builds can carry one version). null = not readable.
+Studio.verifyImageOf = function (fi) {
+    return fi ? { footer: fi.version, image: [fi.version, fi.imageCrc32, fi.imageSize].join('|') } : null;
+};
+Studio.verifyImage = async function () {
+    try {
+        return Studio.verifyImageOf(Wire.decodeFirmwareInfo(await Studio.session.send(Wire.encodeGetFirmwareInfo(), { timeoutMs: 5000, expectedCmd: Wire.OPCODES.GET_FIRMWARE_INFO })));
+    } catch (_) { return null; }
+};
+// One panel programmed or checked by hand (Console → Panel firmware): into the same result.
+Studio.publishPanelResult = async function (lists) {
+    const gen = Studio.linkGen | 0;
+    const id = await Studio.verifyImage();
+    if ((Studio.linkGen | 0) === gen && Studio.session.connected) Studio.publishSetVerify(id, lists);
+};
+Studio.verifyPanels = async function () {
+    const clog = Studio.clog || Studio.rawLog;
+    if (!Studio.session || !Studio.session.connected) return null;
+    if (Studio.ispBatchRunning && Studio.ispBatchRunning()) { clog('verify panels: panel programming or another check is running — wait for it to end', 'err'); return null; }
+    if (Studio.session.running) { clog('verify panels: not during a run (it stops the display)', 'err'); return null; }
+    // The same lock as panel programming, taken before the first await: no batch and no
+    // run starts while the panels are checked (ispBatchRunning() is true from here).
+    isp.starting = true;
+    try { return await verifyPanelsLocked(clog); } finally { isp.starting = false; }
+};
+async function verifyPanelsLocked(clog) {
+    const gen = Studio.linkGen | 0;
+    const total = Studio.verifyFleetTotal();
     if (Studio.quiesceDisplay) await Studio.quiesceDisplay();
-    const footer = Wire.decodeFirmwareInfo(await ctlSend(Wire.encodeGetFirmwareInfo()));
-    const res = { at: new Date().toISOString(), footer: footer ? footer.version : null, ok: false, verified: 0, total, mismatched: [] };
+    const id = Studio.verifyImageOf(Wire.decodeFirmwareInfo(await ctlSend(Wire.encodeGetFirmwareInfo())));
+    const res = { at: new Date().toISOString(), footer: id ? id.footer : null, image: id ? id.image : null, controller: Studio.controllerId || null, ok: false, verified: 0, total, mismatched: [], unchecked: [] };
     clog('verify panels: checking ' + total + ' panels against SD footer «' + (res.footer || '?') + '»…', 'info');
     for (let p = 1; p <= total; p++) {
+        // The link dropped (or another controller is on it now): this result belongs to nobody.
+        if (!Studio.session.connected || (Studio.linkGen | 0) !== gen) { clog('verify panels: the connection changed — the check is void', 'err'); return null; }
         const r = await ctlSend(Wire.encodeG6VerifyPanel(p), 10000);
         const v = r && Wire.decodeProgramPanelResponse(r);
         if (v && v.ok) res.verified++;
         else res.mismatched.push(p);
     }
+    if (!Studio.session.connected || (Studio.linkGen | 0) !== gen) { clog('verify panels: the connection changed — the check is void', 'err'); return null; }
     res.ok = res.mismatched.length === 0;
     Studio.panelVerify = res;
     clog('verify panels: ' + res.verified + '/' + total + ' match' + (res.ok ? '' : ' — MISMATCH on panels ' + res.mismatched.join(', ')), res.ok ? 'info' : 'err');
     Studio.refreshControllerGate();
     return res;
-};
+}
 
 // ---- metadata controlled vocabularies ----
 async function loadVocab(path, key) {
@@ -11328,6 +12422,7 @@ function ispStateView(state) {
         case 'flashing': return { cls: 'ir-active', label: 'flashing…' };
         case 'verifying': return { cls: 'ir-active', label: 'verifying…' };
         case 'verified': return { cls: 'ir-ok', label: '✓ verified' };
+        case 'match': return { cls: 'ir-ok', label: '✓ match' };
         case 'flashed': return { cls: 'ir-ok', label: '✓ flashed' };
         case 'mismatch': return { cls: 'ir-warn', label: '⚠ mismatch' };
         case 'failed': return { cls: 'ir-fail', label: '✗ failed' };
@@ -11336,6 +12431,8 @@ function ispStateView(state) {
     }
 }
 function renderIspReport(states) {
+    isp.states = states; // the Panels info grid shows the same states per cell
+    if (Studio.panelTemps) Studio.panelTemps.render();
     const tb = $('cIspReport');
     if (!tb) return;
     tb.innerHTML = '';
@@ -11441,7 +12538,66 @@ function updateIspShowUI() {
         wrap.title = 'Progress map needs a 20-panel arena (e.g. G6_2x10); the batch still runs without it.';
     }
 }
-Studio.ispBatchRunning = () => isp.running;
+// True from the first moment of a program or check pass (the questions before it included).
+Studio.ispBatchRunning = () => !!(isp.running || isp.starting);
+Studio.ispStates = () => isp.states || null;
+// Compare a set of panels with /firmware/panel.bin (0xC9), changing nothing. The Panels
+// info tool's "Verify selected". → { ok, stopped } | undefined when it did not start.
+Studio.ispVerifySet = async function (panels) {
+    if (isp.running || isp.starting || !Studio.session || !Studio.session.connected || Studio.session.running || !panels || !panels.length) return;
+    const rowsWhy = Studio.ispBatchCheck ? Studio.ispBatchCheck(panels) : null;
+    if (rowsWhy) {
+        ispLog('verify set refused: ' + rowsWhy, 'err');
+        $('cIspStatus').textContent = 'refused: ' + rowsWhy;
+        if (Studio.panelTemps) Studio.panelTemps.render();
+        return;
+    }
+    if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
+    isp.running = true;
+    isp.abort = false;
+    $('cIspBtn').disabled = true;
+    $('cIspStopBtn').disabled = false;
+    const states = panels.map((p) => ({ panel: p, state: 'pending', detail: '' }));
+    $('cIspReportWrap').style.display = '';
+    renderIspReport(states);
+    let nOk = 0, nBad = 0;
+    let imageId = null;
+    const gen = Studio.linkGen | 0;
+    const lost = () => !Studio.session.connected || (Studio.linkGen | 0) !== gen;
+    try {
+        await Studio.quiesceDisplay(); // 0xC9 needs the display stopped
+        // The image the panels are compared with, read now (a new image may have been uploaded).
+        imageId = await Studio.verifyImage();
+        for (let i = 0; i < states.length; i++) {
+            if (isp.abort || lost()) break;
+            const st = states[i];
+            $('cIspStatus').textContent = 'checking panel ' + st.panel + ' (' + (i + 1) + '/' + states.length + ')…';
+            st.state = 'verifying';
+            renderIspReport(states);
+            const v = await ispSend('g6-verify-panel ' + st.panel, Wire.encodeG6VerifyPanel(st.panel), Wire.OPCODES.G6_VERIFY_PANEL, 10000);
+            if (v.ok) { st.state = 'match'; st.detail = v.message || 'CRC match'; nOk++; }
+            else { st.state = 'mismatch'; st.detail = v.message || (v.timeout ? 'verify timeout' : 'no match'); nBad++; }
+            renderIspReport(states);
+        }
+    } finally {
+        isp.running = false;
+        $('cIspStopBtn').disabled = true;
+        if (Studio.session.connected) $('cIspBtn').disabled = false;
+        $('cIspCopyBtn').style.display = '';
+        const summary = 'Checked: ' + nOk + '/' + panels.length + ' match the image, ' + nBad + (nBad === 1 ? ' does not' : ' do not') + (isp.abort ? ' (stopped)' : '');
+        $('cIspStatus').textContent = summary;
+        ispLog('panel firmware check — ' + summary, nBad ? 'err' : 'info');
+        isp.reportText = buildIspReportText(states, summary);
+        renderIspReport(states);
+        // Into the result for the whole arena (run gate, run header): only what was checked.
+        if (!lost()) Studio.publishSetVerify(imageId, {
+            ok: states.filter((s) => s.state === 'match').map((s) => s.panel),
+            bad: states.filter((s) => s.state === 'mismatch').map((s) => s.panel),
+            unknown: []
+        });
+    }
+    return { ok: nBad === 0 && nOk === panels.length, stopped: isp.abort };
+};
 Studio.ispBatchStop = function () {
     if (!isp.running) return;
     isp.abort = true;
@@ -11453,9 +12609,19 @@ Studio.ispBatchCopy = async function () {
         ispLog('batch report copied to clipboard', 'info');
     } catch (e) { ispLog('copy failed: ' + (e.message || e), 'err'); }
 };
-Studio.ispBatchRun = async function () {
-    if (isp.running || !Studio.session || !Studio.session.connected) return;
-    const panels = parsePanelRange($('cIspRange').value);
+// opts (the Panels info tool): { panels: number[], verify: boolean } in place of the range
+// field and the "verify each" box. → { ok, stopped } | undefined when it did not start.
+// The lock (isp.starting) is taken before the first await: the questions below give two
+// requests, or a run, time to start. ispBatchRunning() is true from here on.
+Studio.ispBatchRun = async function (opts) {
+    if (isp.running || isp.starting || !Studio.session || !Studio.session.connected) return;
+    if (Studio.session.running) { ispLog('program set refused: a run is active', 'err'); return; }
+    isp.starting = true;
+    try { return await ispBatchRunLocked(opts); } finally { isp.starting = false; }
+};
+async function ispBatchRunLocked(opts) {
+    if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
+    const panels = opts && Array.isArray(opts.panels) ? opts.panels.slice() : parsePanelRange($('cIspRange').value);
     if (!panels || !panels.length) {
         ispLog('program set: enter a panel range like 1-20 or 1,3,5-8', 'err');
         return;
@@ -11465,6 +12631,8 @@ Studio.ispBatchRun = async function () {
     const rowsWhy = Studio.ispBatchCheck ? Studio.ispBatchCheck(panels) : null;
     if (rowsWhy) {
         ispLog('program set refused: ' + rowsWhy, 'err');
+        $('cIspStatus').textContent = 'refused: ' + rowsWhy;
+        if (Studio.panelTemps) Studio.panelTemps.render();
         return;
     }
     // Precheck: a firmware image must be on the SD (single /firmware/panel.bin).
@@ -11478,15 +12646,21 @@ Studio.ispBatchRun = async function () {
         if (!confirm('No firmware image detected on the controller SD (/firmware/panel.bin).\n' +
             'Upload a .bin first (Choose…), or click OK to try anyway.')) return;
     }
-    const verify = $('cIspVerify').checked;
+    const verify = opts && typeof opts.verify === 'boolean' ? opts.verify : $('cIspVerify').checked;
     // Bench 2026-09-30 (#244): ~4.4 s program + reboot, ~1 s verify + STOP per panel.
     const est = Math.ceil((panels.length * (5 + (verify ? 1 : 0))) / 60);
     if (!confirm('Program ' + panels.length + ' panel(s) [' + fmtRange(panels) + '] from /firmware/panel.bin?\n' +
         'Each panel is reflashed over SPI and reboots (~5 s). Do NOT power off mid-flash.\n' +
         'Estimated time ~' + est + ' min.')) return;
 
+    if (Studio.rigApply && Studio.rigApply.busy) { ispLog('a new session rig is being applied to the controller — try again in a moment', 'err'); return; }
+    if (Studio.session.running || !Studio.session.connected) { ispLog('program set refused: ' + (Studio.session.running ? 'a run is active' : 'not connected'), 'err'); return; }
     isp.running = true;
     isp.abort = false;
+    // The controller this pass belongs to: after a dropped link nothing more is sent, even
+    // when a controller is connected again (it may be another one).
+    const gen = Studio.linkGen | 0;
+    const lost = () => !Studio.session.connected || (Studio.linkGen | 0) !== gen;
     $('cIspBtn').disabled = true;
     $('cIspStopBtn').disabled = false;
     $('cIspCopyBtn').style.display = 'none';
@@ -11504,7 +12678,7 @@ Studio.ispBatchRun = async function () {
     let nVerified = 0, nFlashed = 0, nBad = 0;
     try {
         for (let i = 0; i < panels.length; i++) {
-            if (isp.abort || !Studio.session.connected) break;
+            if (isp.abort || lost()) break;
             const panel = panels[i];
             const st = byPanel[panel];
             $('cIspStatus').textContent = 'programming panel ' + panel + ' (' + (i + 1) + '/' + panels.length + ')…';
@@ -11519,11 +12693,12 @@ Studio.ispBatchRun = async function () {
             // jitters its receipt-poll cadence between attempts, so a retry
             // genuinely re-rolls timing races instead of replaying them.
             let flashed = false, lastMsg = '';
-            for (let attempt = 1; attempt <= 3 && !flashed; attempt++) {
+            for (let attempt = 1; attempt <= 3 && !flashed && !lost(); attempt++) {
                 if (attempt > 1) {
                     st.detail = 'retry ' + (attempt - 1) + '…';
                     renderIspReport(states);
                     await ispSleep(400);
+                    if (lost()) break;
                 }
                 const r = await ispSend(
                     'g6-program-panel ' + panel + (attempt > 1 ? ' (retry ' + (attempt - 1) + ')' : ''),
@@ -11540,7 +12715,7 @@ Studio.ispBatchRun = async function () {
                 await ispSleep(300);
                 continue;
             }
-            if (verify && !isp.abort && Studio.session.connected) {
+            if (verify && !isp.abort && !lost()) {
                 st.state = 'verifying';
                 renderIspReport(states);
                 const v = await ispSend('g6-verify-panel ' + panel,
@@ -11573,23 +12748,20 @@ Studio.ispBatchRun = async function () {
         if (sum) sum.textContent = 'flash · verify · batch';
         ispLog('isp batch — ' + summary, nBad ? 'err' : 'info');
         isp.reportText = buildIspReportText(states, summary);
-        // Fleet verify result → controller snapshot / run header / gate (controller-settings).
-        if (verify) {
-            Studio.panelVerify = {
-                at: new Date().toISOString(),
-                footer: Studio.controllerSnapshot && Studio.controllerSnapshot.panel_firmware ? Studio.controllerSnapshot.panel_firmware.version : null,
-                ok: nBad === 0 && nVerified === panels.length,
-                verified: nVerified,
-                total: panels.length,
-                mismatched: states.filter((s) => s.state === 'mismatch' || s.state === 'skipped').map((s) => s.panel)
-            };
-            if (Studio.refreshControllerGate) Studio.refreshControllerGate();
-        }
+        // Into the result for the whole arena → controller snapshot / run header / gate
+        // (controller-settings). A panel programmed without a check is no longer known good.
+        if (!lost()) Studio.publishSetVerify(Studio.verifyImageOf(fi), {
+            ok: states.filter((s) => s.state === 'verified').map((s) => s.panel),
+            bad: states.filter((s) => s.state === 'mismatch' || s.state === 'skipped').map((s) => s.panel),
+            unknown: states.filter((s) => s.state === 'flashed' || s.state === 'flashing' || s.state === 'verifying').map((s) => s.panel)
+        });
         // Batch over — leave the final report map lit (nothing guarded follows;
         // All off / Stop clears it).
         await pushIspStatus(states, { final: true });
+        renderIspReport(states); // the grid and its status line show the end state
     }
-};
+    return { ok: nBad === 0, stopped: isp.abort };
+}
 
 // ---- paste-frame: parse JSON {gs,rows,cols,data} or an integer grid (row 0 = bottom) ----
 function parsePasteText(text) {
@@ -12177,6 +13349,7 @@ Studio.finalizeTrialQuality = function (runId) {
 
 Studio.startSoak = async function (cfg) {
     if (Studio.soak) return;
+    if (Studio.rigApply && Studio.rigApply.busy) { Studio.showBanner('Soak: a new session rig is being applied to the controller. Try again in a moment.'); return; }
     // Soak and remote-control mode exclude each other (two drivers of Studio.runOnce).
     if (Studio.remote && (Studio.remote.on || Studio.remote.requested)) {
         Studio.showBanner('Soak is not available in remote-control mode — exit remote control first.');
@@ -12582,7 +13755,31 @@ function refuseRetiredGain(exp) {
     return true;
 }
 
+// An Analog In calibration between Start and Commit / Cancel holds Analog Out (loopback
+// method) and needs the display stopped: a run would fight it, and its Cancel would write
+// Analog Out under the run.
+function refuseOpenCalibration() {
+    if (Studio.rigApply && Studio.rigApply.busy) {
+        const m = 'The new session rig is still being applied to the controller. Try again in a moment.';
+        Studio.showBanner(m);
+        if (Studio.rawLog) Studio.rawLog(m, 'err');
+        return true;
+    }
+    if (Studio.ispBatchRunning && Studio.ispBatchRunning()) {
+        const m = 'Panel firmware is being programmed or checked in the Console. Wait for it to end (or Stop it), then run.';
+        Studio.showBanner(m);
+        if (Studio.rawLog) Studio.rawLog(m, 'err');
+        return true;
+    }
+    if (!(Studio.analogCalOpen && Studio.analogCalOpen())) return false;
+    const msg = 'An Analog In calibration is open in the Console. Commit or Cancel it, then run.';
+    Studio.showBanner(msg);
+    if (Studio.rawLog) Studio.rawLog(msg, 'err');
+    return true;
+}
+
 function refuseUnsupportedRequires(exp) {
+    if (refuseOpenCalibration()) return true;
     if (refuseRetiredGain(exp)) return true;
     const missing = unsupportedRequires(exp);
     if (!missing.length) return false;
@@ -12610,6 +13807,7 @@ function startRunLog(isExperiment) {
         session: {
             firmware: Studio.firmware,
             controllerId: Studio.controllerId,
+            analogCal: window.StudioAnalogIn ? window.StudioAnalogIn.calForRunMeta(Studio.analogCal, { unknown: !!(Studio.analogCalUnknown && Studio.analogCalUnknown()) }) : null,
             panels: window.StudioPanelInventory ? window.StudioPanelInventory.toRunMeta(Studio.panels, Studio.panelsStatus) : null
         },
         rig: doc.rig,
@@ -12783,6 +13981,9 @@ async function runSteps(steps, conditionsByName, exp, isExperiment) {
     // run's trials one second in, and the real stall went unjudged.
     Studio._tqRunId = (Studio.activeRunLog && Studio.activeRunLog.meta && Studio.activeRunLog.meta.run_id) || ('run-' + Date.now());
     try {
+        // The preflight above awaited: a calibration may have been started meanwhile. This
+        // check and runSequence() are one synchronous step, so nothing can come between.
+        if (refuseOpenCalibration()) throw new Error('an Analog In calibration, a session rig change or panel programming is in progress');
         // NOTE: do NOT pass onProgress — the session broadcasts 'runstatus' which
         // Studio.onRunStatus (subscribed once) consumes, so the log/highlight stay
         // live across view switches.
@@ -15312,7 +16513,7 @@ async function initFromUrl() {
                 });
                 row.appendChild(vb);
                 const pv = window.Studio && window.Studio.panelVerify;
-                row.appendChild(el('span', { class: 'set-ro' }, pv ? (pv.ok ? '✓ ' : '✗ ') + pv.verified + '/' + pv.total + ' panels match «' + (pv.footer || '?') + '» (' + pv.at.slice(11, 19) + ')' : 'panels not verified this session'));
+                row.appendChild(el('span', { class: 'set-ro' }, pv ? (pv.ok ? '✓ ' : pv.ok === false ? '✗ ' : '… ') + pv.verified + '/' + pv.total + ' panels match «' + (pv.footer || '?') + '» (' + pv.at.slice(11, 19) + ')' : 'panels not verified this session'));
                 ctlBox.appendChild(row);
             }
             root.appendChild(ctlBox);
@@ -20199,8 +21400,16 @@ initFromUrl();
     '#uiTheme': 'How the Studio looks on this computer — Dark, Light, High contrast, Night (dim red, for darkened rigs; cuts most green and blue light) or Color-blind safe. It never changes what the Studio does.',
     '#fmLogLevel': 'How much detail recorded runs keep. Leave it on the default unless an instructor asks otherwise.',
     '#fmPollMs': 'How often the Studio collects the controller’s event records while a log is being written. Shorter means events (such as Digital IO edges) show up sooner; the recorded times are the controller’s own and do not change.',
+    '#cDio34NowDir': 'The direction the controller reports for Digital IO 3 and 4. Amber means it is not what the rig file asks for; Apply rig I/O sets it back.',
     '#cDio34In': 'Use Digital IO 3 and 4 as inputs. The two connectors always switch together.',
     '#cDio34Out': 'Use Digital IO 3 and 4 as outputs. The two connectors always switch together; unplug anything that drives them first.',
+    '#cDio34Duty3': 'How much of the time Digital IO 3 is HIGH, in percent. Press Set PWM to apply it.',
+    '#cDio34Duty4': 'How much of the time Digital IO 4 is HIGH, in percent. Press Set PWM to apply it.',
+    '[data-cmd="cd34pwm3"]': 'Switch Digital IO 3 on and off at this duty. It keeps going while the Studio stays connected. The line under these controls says what happens when the Studio is closed or the cable is pulled.',
+    '[data-cmd="cd34pwm4"]': 'Switch Digital IO 4 on and off at this duty. It keeps going while the Studio stays connected. The line under these controls says what happens when the Studio is closed or the cable is pulled.',
+    '#cDio34Hz': 'How many times a second the two outputs switch. Both connectors share this frequency.',
+    '[data-cmd="cd34pwmhz"]': 'Apply the frequency to Digital IO 3 and 4.',
+    '[data-cmd="cd34pwmoff"]': 'Set Digital IO 3 and 4 to LOW.',
     '#cDio34Edge3': 'Log every rising edge, falling edge, or both on Digital IO 3, each with the controller’s timestamp.',
     '#cDio34Edge4': 'Log every rising edge, falling edge, or both on Digital IO 4, each with the controller’s timestamp.',
     '#cLoad': 'How busy the controller is: an estimate of the share of each second its main loop spends working instead of idling, with the highest value since it started. The bar shows where the time goes (receiving, commands, display, background, replies). Waiting for the panels or for the SD card counts as busy. It is not a frame-timing check: use the stimulus quality result for that. Shown only with controller firmware that reports it.',
@@ -20242,12 +21451,26 @@ initFromUrl();
     '.rail-btn[data-panel="step"]': 'Show the selected pattern one frame at a time.',
     '.rail-btn[data-panel="test"]': 'Test figures the browser draws and streams to the display — no memory card needed.',
     '.rail-btn[data-panel="io"]': 'The controller’s analog and digital input/output connectors.',
-    '.rail-btn[data-panel="ai"]': 'Watch the two analog inputs live, and check the wiring by looping Analog Out back into an input.',
+    '.rail-btn[data-panel="ai"]': 'Watch the two analog inputs live, check the wiring by looping Analog Out back into an input, and calibrate the inputs.',
+    '#cAiCalState': 'Whether each analog input has a calibration stored on the controller, and when it was made.',
+    '#cAiCalMode': 'How to make the two calibration voltages. A bench supply with a meter is the most accurate. The Analog Out loopback needs only a BNC cable; add a meter reading if you have one.',
+    '#cAiCalStart': 'Begin a calibration of the chosen input. You sample two voltages, then Commit stores them. Until Commit, the old calibration stays in force.',
+    '#cAiCalSave': 'Keep a dated copy of the calibration in this rig’s folder in the data repo.',
     '.rail-btn[data-panel="qwiic"]': 'Find and try out the small sensors plugged into the arena’s Qwiic connector: scan, pick one, watch its readings. Nothing here is saved to run logs.',
-    '.rail-btn[data-panel="ptemp"]': 'The temperature of every panel, laid out like the arena. Read it while the display is stopped. Nothing here is saved to run logs.',
-    '#cPtRead': 'Stop the display and read every panel’s temperature once. The first time, the Studio asks, because panels with older firmware show an error code when asked.',
+    '.rail-btn[data-panel="ptemp"]': 'Every panel in one grid, laid out like the arena: its temperature, whether it is healthy, the error code it shows and whether its firmware differs. Nothing here is saved to run logs.',
+    '#cPtRead': 'Stop the display and read every panel once. The first time, the Studio asks, because panels with older firmware show an error code when asked.',
     '#cPtRepeat': 'Keep reading every 5 seconds while the display is stopped. It turns itself off when a pattern or a run starts.',
-    '#cPtGrid': 'One box per panel, in the same positions as on the arena. Warmer panels have a stronger tint; hover a box for that panel’s details.',
+    '#cPtGrid': 'One box per panel, in the same positions as on the arena. The number is the temperature (with Program… on, the panel number). A colored edge and a mark mean there is something to look at; ≠ means the firmware differs. Click a box for that panel’s details.',
+    '#cPiColor': 'Tint the boxes by health, or by temperature from the coolest to the warmest panel.',
+    '#cPiCount': 'Start counting bad replies again from zero, for example before a test.',
+    '#cPiLive': 'Says whether the grid is live. Panels report while a pattern is running; with the display stopped the grid shows the last Read.',
+    '#cPiProg': 'Use the grid to choose panels and program their firmware. Advanced mode only.',
+    '[data-cmd="cpiseldiff"]': 'Select the panels whose firmware is not the image on the controller’s card.',
+    '[data-cmd="cpiselall"]': 'Select only the panels the controller found in its scan. An empty position is never selected.',
+    '[data-cmd="cpiselnone"]': 'Clear the selection.',
+    '#cPiProgBtn': 'Program the selected panels with the image on the controller’s card. About 5 seconds per panel. Do not switch the arena off while it runs.',
+    '#cPiVerifyBtn': 'Compare the selected panels with the image on the controller’s card. Nothing is changed.',
+    '#cPiStopBtn': 'Stop after the panel that is in progress.',
     '[data-cmd="cqwscan"]': 'Look for every device on the Qwiic connector and check each one against this rig’s list. Not available while a run is going.',
     '#cQwYaml': 'Copy ready-made rig-file lines for the devices the scan found, so they can be recorded with each run.',
     '#cQwTable': 'Everything the scan found. Click a row (or its round button) to show that device’s readings below. “Direct” means plugged into the arena’s own Qwiic chain; “undeclared” means plugged in but not listed in this rig’s file.',

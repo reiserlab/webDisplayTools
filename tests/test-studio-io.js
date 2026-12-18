@@ -306,6 +306,435 @@ const mk = (s, ext) => {
         eq('readDio with no reply: null (no drive)', await r2.readDio(), null);
     }
 
+    console.log('\n=== rigChangeBlocked: when a session rig may be changed by hand ===');
+    {
+        const on = { connected: true };
+        eq(
+            'not connected: never blocked (Connect applies the rig)',
+            IO.rigChangeBlocked({ connected: false, running: true }),
+            null
+        );
+        eq('connected and idle: allowed', IO.rigChangeBlocked(on), null);
+        const each = [
+            'running',
+            'soak',
+            'postmortem',
+            'batch',
+            'calOpen',
+            'sweeping',
+            'replay'
+        ].map((k) => typeof IO.rigChangeBlocked(Object.assign({}, on, { [k]: true })));
+        eq(
+            'a run, soak, controller check, panel programming, open calibration, loopback sweep and replay each block',
+            each,
+            Array(7).fill('string')
+        );
+        eq(
+            'a run is named',
+            IO.rigChangeBlocked({ connected: true, running: true, calOpen: true }),
+            'a run owns the controller'
+        );
+    }
+
+    console.log("\n=== rigForController: the rig a controller's answers point at ===");
+    {
+        const index = require('../configs/rigs/index.json').rigs;
+        const pick = (rows, cols, features) => {
+            const r = IO.rigForController(index, { rows, cols, features });
+            return r ? r.name : null;
+        };
+        eq(
+            '10-14 board (10 columns + Qwiic jack), 3 rows: the 10-of-14 ring rig',
+            pick(3, 10, ['qwiic_i2c']),
+            'g6_3x10of14'
+        );
+        eq('10-10 board (no jack), 3 rows: the full-circle rig', pick(3, 10, []), 'g6_3x10');
+        eq('features unknown: the full-circle rig', pick(3, 10, null), 'g6_3x10');
+        eq(
+            '10-14 board with 4 rows: no ring rig for it, the full-circle rig',
+            pick(4, 10, ['qwiic_i2c']),
+            'g6_4x10'
+        );
+        eq(
+            '2x10 course controller: the first 2x10 rig, as before',
+            pick(2, 10, []),
+            'cshl_g6_2x10_ball'
+        );
+        eq('12-18 board, 1 row: its ring rig', pick(1, 12, ['qwiic_i2c']), 'g6_1x12of18_bench');
+        eq(
+            'a partial rig is never picked for a board without that ring',
+            IO.rigForController(
+                [
+                    { name: 'p', arena: 'G6_3x10of14' },
+                    { name: 'f', arena: 'G6_3x10' }
+                ],
+                { rows: 3, cols: 10, features: [] }
+            ).name,
+            'f'
+        );
+        eq(
+            'only a ring rig exists: it is used',
+            IO.rigForController([{ name: 'p', arena: 'G6_3x10of14' }], {
+                rows: 3,
+                cols: 10,
+                features: []
+            }).name,
+            'p'
+        );
+        eq('no rig with these rows and columns', pick(5, 10, []), null);
+        eq(
+            'bad input',
+            [IO.rigForController(null, { rows: 3, cols: 10 }), IO.rigForController(index, {})],
+            [null, null]
+        );
+        const html = require('fs').readFileSync(
+            require('path').join(__dirname, '..', 'arena_studio.html'),
+            'utf8'
+        );
+        eq(
+            "the page asks the helper with the controller's features",
+            /SI\.rigForController\(rigIndex, \{ rows, cols, features: Studio\.features \}\)/.test(
+                html
+            ),
+            true
+        );
+    }
+
+    console.log('\n=== createRigApply: one at a time, the latest rig wins ===');
+    {
+        const st = {
+            connected: true,
+            waiting: false,
+            blocked: null,
+            current: 'b',
+            applied: [],
+            skipped: []
+        };
+        let release = null;
+        const mkApply = (hold) =>
+            IO.createRigApply({
+                connected: () => st.connected,
+                waiting: () => st.waiting,
+                blocked: () => st.blocked,
+                current: () => st.current,
+                apply: (name) => {
+                    st.applied.push(name);
+                    return hold ? new Promise((res) => (release = res)) : Promise.resolve();
+                },
+                skipped: (name, why) => st.skipped.push(name + ': ' + why)
+            });
+        let ra = mkApply(false);
+        eq(
+            'a request is applied',
+            [await ra.request('b'), st.applied, ra.busy],
+            ['done', ['b'], false]
+        );
+        eq('nothing waiting: kick does nothing', [await ra.kick(), st.applied.length], ['idle', 1]);
+
+        // three picks in quick succession: the first runs, the last one waiting replaces the second
+        st.applied = [];
+        ra = mkApply(true);
+        st.current = 'a';
+        const first = ra.request('a');
+        await Promise.resolve();
+        eq(
+            'a second pick during an apply is queued',
+            [await ra.request('b'), ra.busy],
+            ['queued', true]
+        );
+        await ra.request('c');
+        st.current = 'c';
+        release();
+        await Promise.resolve();
+        await Promise.resolve();
+        release();
+        await first;
+        eq('the first and the LAST are applied, the one in between is not', st.applied, ['a', 'c']);
+        eq('idle afterwards', ra.busy, false);
+
+        // the connect-time setup is still running: wait, then apply at its end
+        st.applied = [];
+        st.waiting = true;
+        ra = mkApply(false);
+        st.current = 'd';
+        eq(
+            'during the connect-time setup the request waits',
+            [await ra.request('d'), st.applied, ra.busy],
+            ['waiting', [], true]
+        );
+        st.waiting = false;
+        eq(
+            'kick at the end of the setup applies it',
+            [await ra.kick(), st.applied],
+            ['done', ['d']]
+        );
+
+        // something took the controller between the pick and the apply
+        st.applied = [];
+        st.blocked = 'a run owns the controller';
+        eq(
+            'blocked at apply time: dropped and reported, nothing sent',
+            [await ra.request('d'), st.applied, st.skipped, ra.busy],
+            ['done', [], ['d: a run owns the controller'], false]
+        );
+        st.blocked = null;
+        st.skipped = [];
+
+        // a request for a rig that is no longer the session rig
+        st.current = 'e';
+        eq(
+            'a request for a rig that is no longer current is dropped',
+            [await ra.request('d'), st.applied],
+            ['done', []]
+        );
+
+        // the link dropped while a request waited
+        st.waiting = true;
+        st.current = 'f';
+        await ra.request('f');
+        st.connected = false;
+        st.waiting = false;
+        eq(
+            'disconnected: the waiting request is forgotten (Connect applies the rig)',
+            [await ra.kick(), st.applied, ra.busy],
+            ['idle', [], false]
+        );
+        st.connected = true;
+        st.waiting = true;
+        await ra.request('f');
+        ra.reset();
+        eq('reset forgets a waiting request', ra.busy, false);
+        st.waiting = false;
+
+        // an apply that throws does not lock the queue
+        const bad = IO.createRigApply({
+            connected: () => true,
+            current: () => 'x',
+            apply: () => Promise.reject(new Error('boom')),
+            skipped: (n, why) => st.skipped.push(n + ': ' + why)
+        });
+        eq(
+            'an apply that fails is reported and the queue is free again',
+            [await bad.request('x'), st.skipped, bad.busy],
+            ['done', ['x: boom'], false]
+        );
+    }
+
+    console.log('\n=== createRigApply: an apply that hangs, and a reset during an apply ===');
+    {
+        const skipped = [];
+        let tok = null;
+        let finish = null;
+        const slow = IO.createRigApply({
+            connected: () => true,
+            current: () => 'x',
+            timeoutMs: 30,
+            apply: (name, token) => {
+                tok = token;
+                return new Promise((res) => (finish = res));
+            },
+            skipped: (n, why) => skipped.push(n + ': ' + why)
+        });
+        const p = slow.request('x');
+        eq('busy while the apply runs (a run is refused in that time)', slow.busy, true);
+        await new Promise((r) => setTimeout(r, 80));
+        eq(
+            'past the time limit the apply is told to stop, and the queue is STILL held',
+            [tok.cancelled, /longer than/.test(tok.reason), slow.busy],
+            [true, true, true]
+        );
+        finish();
+        eq(
+            'the queue is free only when the apply has returned, and the stop is reported',
+            [await p, slow.busy, skipped.length],
+            ['done', false, 1]
+        );
+
+        let release = null;
+        let tok2 = null;
+        const ra = IO.createRigApply({
+            connected: () => true,
+            current: () => 'y',
+            apply: (name, token) => {
+                tok2 = token;
+                return new Promise((res) => (release = res));
+            }
+        });
+        const p2 = ra.request('y');
+        ra.reset();
+        eq(
+            'reset during an apply tells it to stop at its next step',
+            [tok2.cancelled, tok2.reason, ra.busy],
+            [true, 'the connection ended', true]
+        );
+        release();
+        await p2;
+        eq('and the queue is free when it returns', ra.busy, false);
+    }
+
+    console.log('\n=== the page: what waits for a rig being applied ===');
+    {
+        const html = require('fs').readFileSync(
+            require('path').join(__dirname, '..', 'arena_studio.html'),
+            'utf8'
+        );
+        const ap = html.slice(
+            html.indexOf('async function applyRigToController('),
+            html.indexOf('Studio.rigApply = ')
+        );
+        eq(
+            'a stop part-way is reported with what was done',
+            /only PARTLY applied \(' \+ why \+ '\)\. Done: '/.test(ap) &&
+                (ap.match(/if \(stopped\(\)\) return;/g) || []).length >= 5,
+            true
+        );
+        eq('the apply reads its cancel token', /token && token\.cancelled/.test(ap), true);
+        eq(
+            'calibration, Apply rig I/O, panel programming and soak wait for a rig being applied',
+            [
+                /rigApplying: !!\(Studio\.rigApply && Studio\.rigApply\.busy\)/.test(html),
+                /if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{ clog\('rig io: a new session rig is being applied/.test(
+                    html
+                ),
+                /if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{ ispLog\(/.test(html),
+                /if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{ Studio\.showBanner\('Soak:/.test(
+                    html
+                )
+            ],
+            [true, true, true, true]
+        );
+        const io = html.slice(
+            html.indexOf('Studio.applyRigIo = async function (opts) {'),
+            html.indexOf('const applyRigIoInner = Studio.applyRigIo;')
+        );
+        eq(
+            'every rig I/O write asks first whether the request is out of date',
+            /const tx = async \(bytes, what\) => \{\s*const why = stopWhy\(\);\s*if \(why\) \{ stopped = why; throw new Error\('not sent \(' \+ why \+ '\)'\); \}/.test(
+                io
+            ),
+            true
+        );
+        eq(
+            'the rig apply hands its stop check and its rig I/O to the routine',
+            /await Studio\.applyRigIo\(\{ stop: stopWhy, io \}\)/.test(ap),
+            true
+        );
+        eq(
+            'a Digital IO 3/4 failure counts as a failure',
+            /Studio\.dio34\.applyRig\(io, applied\); \} catch \(e\) \{ failed\+\+;/.test(io),
+            true
+        );
+        eq(
+            'a Qwiic scan or setup failure is reported, not called applied',
+            /q\.setupErrors\)\) problems\.push\(/.test(ap),
+            true
+        );
+        eq(
+            'a loopback sweep and a rig apply exclude each other',
+            [
+                /sweeping: !!\(Studio\.analogSweepRunning && Studio\.analogSweepRunning\(\)\)/.test(
+                    html
+                ),
+                /if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{ clog\('loopback sweep:/.test(
+                    html
+                )
+            ],
+            [true, true]
+        );
+        eq(
+            'panel programming re-checks right before it takes the controller',
+            (
+                html.match(
+                    /if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{ ispLog\([^\n]*\n(?:    if \(Studio\.session\.running[^\n]*\n)?    isp\.running = true;/g
+                ) || []
+            ).length,
+            2
+        );
+        eq(
+            'the rig file fetch has a time limit',
+            /setTimeout\(\(\) => ac\.abort\(\), 10000\)/.test(html),
+            true
+        );
+        eq(
+            'a rig that follows the controller goes through the same queue',
+            /if \(Studio\.rigApply\) Studio\.rigApply\.request\(hit\.name\);/.test(html),
+            true
+        );
+        eq(
+            'Qwiic setups run one after another',
+            /const run = qwSetupChain\.then\(qwiicSetupInner, qwiicSetupInner\);/.test(html),
+            true
+        );
+    }
+
+    console.log('\n=== the page: a rig picked by hand is applied to the connected controller ===');
+    {
+        const html = require('fs').readFileSync(
+            require('path').join(__dirname, '..', 'arena_studio.html'),
+            'utf8'
+        );
+        const fn = html.slice(
+            html.indexOf('function setSessionRig('),
+            html.indexOf('// ---- a session rig changed by hand')
+        );
+        eq(
+            'setSessionRig asks the gate before it changes anything',
+            fn.indexOf('rigChangeBlockedNow()') > 0 &&
+                fn.indexOf('rigChangeBlockedNow()') < fn.indexOf('Studio.currentRig = {'),
+            true
+        );
+        eq(
+            'only an explicit change on a live connection is applied',
+            /const live = !!\(o\.explicit && changed && Studio\.session && Studio\.session\.connected\);/.test(
+                fn
+            ),
+            true
+        );
+        eq(
+            'the request goes out after the rig is set',
+            fn.indexOf('Studio.rigApply.request(rigName)') > fn.indexOf('Studio.currentRig = {'),
+            true
+        );
+        const ap = html.slice(
+            html.indexOf('async function applyRigToController('),
+            html.indexOf('Studio.rigApply = ')
+        );
+        const order = [
+            'await renderRigIoMenu()',
+            'await Studio.applyRigIo(',
+            'Studio.readControllerFields()',
+            'Studio.refreshControllerGate()',
+            'Studio.qwiicSetup()'
+        ].map((t) => ap.indexOf(t));
+        eq(
+            'apply: selectors, rig I/O, field read, run gate, Qwiic setup, in that order',
+            order.every((v, i) => v > 0 && (i === 0 || v > order[i - 1])),
+            true
+        );
+        eq('the port is not closed', /session\.(disconnect|reconnect)\(/.test(ap), false);
+        eq(
+            'the connect-time setup hands over at its end',
+            /finally \{\s*Studio\.controllerInitBusy = false;\s*if \(Studio\.rigApply\) Studio\.rigApply\.kick\(\);/.test(
+                html
+            ),
+            true
+        );
+        eq(
+            'a run is refused while a rig is being applied',
+            /function refuseOpenCalibration\(\) \{\s*if \(Studio\.rigApply && Studio\.rigApply\.busy\) \{/.test(
+                html
+            ),
+            true
+        );
+        eq(
+            'Disconnect forgets a waiting rig change',
+            /Studio\.capabilities = null;\s*if \(Studio\.rigApply\) Studio\.rigApply\.reset\(\);/.test(
+                html
+            ),
+            true
+        );
+    }
+
     console.log('\n=== Summary ===');
     console.log(total - failed + ' / ' + total + ' checks passed');
     process.exit(failed ? 1 : 0);

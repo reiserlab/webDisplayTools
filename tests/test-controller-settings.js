@@ -290,6 +290,32 @@ checkTrue(
 plan = CS.planAssertions({
     block: block2p,
     rig: rig2p,
+    snapshot: Object.assign({}, snapOk, {
+        verified: { ok: null, verified: 3, total: 20, mismatched: [], unchecked: [4, 5] }
+    }),
+    patterns: []
+});
+checkTrue(
+    'a check of some panels is not a pass for the arena → warning, not blocking',
+    plan.ok && plan.warnings.some((w) => /only 3 of 20 panels verified/.test(w)),
+    plan.warnings.join(' | ')
+);
+plan = CS.planAssertions({
+    block: block2p,
+    rig: rig2p,
+    snapshot: Object.assign({}, snapOk, {
+        verified: { ok: false, verified: 3, total: 20, mismatched: [9], unchecked: [1, 2] }
+    }),
+    patterns: []
+});
+checkTrue(
+    'one bad panel among unchecked ones → blocks and counts one',
+    !plan.ok && plan.blocking.some((b) => /1 of 20 panels do not match.*panels 9\)/.test(b)),
+    plan.blocking.join(' | ')
+);
+plan = CS.planAssertions({
+    block: block2p,
+    rig: rig2p,
     snapshot: Object.assign({}, snapOk, { capabilities: ['g6_mode'] }),
     patterns: []
 });

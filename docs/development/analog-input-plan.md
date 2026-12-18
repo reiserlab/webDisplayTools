@@ -9,6 +9,36 @@ Status: **plan; decisions 1, 3, 5 taken 2026-09-07 (§6)**. Hardware fix tracked
 LAB-209 (Frank). Lands as a hardware fix, three firmware PRs, and three or four
 Studio PRs (§7).
 
+## Status 2026-12-14: calibration in the Studio (supersedes § 3 F2 and § 4 "Calibration (S2)")
+
+The open-input / ground-cap recipe below was dropped: an open input sits above the clip
+level (+9.8 V). Firmware main has **two driven points per channel**, held in RAM until a
+commit (record version 2; procedure and limits: the firmware repo's
+`docs/analog-calibration.md`). The Studio side is the **Calibration rows of the Console's
+Analog In tool** (`js/studio-analog-in.js` `createCalFlow`, tests in
+`tests/test-studio-analog-in.js`):
+
+- **Two methods.** *Bench supply + meter* (about −5.5 V and +5.5 V, the meter reading
+  typed; method 1, the reference). *Analog Out loopback* (a BNC cable from Analog Out, the
+  Studio sets 500 and 4500 mV; a typed meter reading at both points makes it method 2,
+  otherwise method 3, marked approximate). The loopback needs the firmware feature
+  `ai_cal_short_span` (feature bit 7: the commit takes a method byte and accepts points
+  3 V apart). That firmware change was agreed on 2026-12-14 and is being built; until a
+  controller has it the Studio offers the supply method only.
+- **Check.** Type a known voltage; the Studio averages 50 reads and shows the error
+  against ±20 mV (±10 mV at 0 V).
+- **Records.** Every link-up reads the record → `run_metadata.analog_cal`; calibration
+  steps go to the run log as `analog_cal` / `analog_cal_check` events; "Save to repo"
+  commits a dated file `rigs/<rig-id>/calibration/analog_in_<mac>_<time>.json` (the
+  newest is the one in force).
+- **Bench, 2026-12-14 (first 10-14 board, panels dark):** Analog Out reads 504 mV and
+  4584 mV for 500 and 4500 mV commanded (gain +2.0 %); the loading by the input through
+  the loopback cable is at most about 7 mV. So the commanded method is good near 0 V and
+  about 2 % of reading off elsewhere: it is labeled approximate.
+- **Not done:** bench run of the Studio flow on a controller (the loopback firmware is
+  built but not flashed); the sampler settings (0x90/0x91), the Mode 4 input selector and
+  the rig `io:` Analog In role stay for a later change.
+
 ## 0. What we know (facts, with sources)
 
 ### Hardware — two channels, two-stage front end, and a known board bug
