@@ -439,6 +439,89 @@ async function main() {
         reader.cancel();
         await link.close();
     }
+    console.log('\n=== a late reply during a bulk read (issue 311: the Studio froze) ===');
+    {
+        // A 0x88 times out (a controller busy with its SD card right after a reset), the
+        // thumbnail download goes out next, and the 0x88 reply arrives then.
+        const { link, reader } = setup();
+        let logs = 0;
+        link._onLog = () => logs++;
+        await link.connect();
+        const slow = link.send(Wire.encodeGetPatternInfo(2), { timeoutMs: 30 });
+        await checkRejects('the slow request times out', slow, /response timeout/);
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        await flush();
+        logs = 0;
+        reader.push([4, 0, 0x88, 1, 0]); // the late reply
+        await flush();
+        const body = new Uint8Array(60000); // a dark pattern: zeros
+        body[59999] = 7;
+        reader.push(fileHeader(60000));
+        for (let o = 0; o < 60000; o += 16384) reader.push(body.subarray(o, o + 16384));
+        const data = await p;
+        checkBool(
+            'the late reply is dropped and the download completes',
+            data.length === 60000 && data[59999] === 7
+        );
+        checkBool('a handful of log lines, not one per byte', logs < 10);
+        reader.cancel();
+        await link.close();
+    }
+    {
+        // A frame that is a real desync (no request timed out) still rejects the bulk read,
+        // and its header + body, which arrive anyway, are swallowed: not read as frames.
+        const { link, reader } = setup();
+        let logs = 0;
+        link._onLog = () => logs++;
+        await link.connect();
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        p.catch(() => {});
+        await flush();
+        reader.push([4, 0, 0xc6, 1, 0]);
+        await checkRejects('desync rejects the bulk read', p, /desync/);
+        const q = link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 1000 });
+        await flush();
+        logs = 0;
+        const N = 178000;
+        const body = new Uint8Array(N); // zeros: every byte a one-byte "frame" before the fix
+        body.fill(4, 1000, 2000); // and bytes that look like frame lengths
+        const t0 = Date.now();
+        const first = new Uint8Array(11 + 5000);
+        first.set(fileHeader(N), 0);
+        reader.push(first); // header + the first body bytes in one chunk
+        for (let o = 5000; o < N; o += 16384) reader.push(body.subarray(o, o + 16384));
+        await flush(20);
+        checkBool('the orphan body costs a few log lines (was ' + N + ')', logs < 10);
+        checkBool('and no time', Date.now() - t0 < 500);
+        reader.push(RESP_INFO); // the reply of the request that was in flight during the body
+        checkBytes(
+            'the request in flight during the orphan body gets its own reply',
+            await q,
+            '04 00 c2 02 11'
+        );
+        reader.cancel();
+        await link.close();
+    }
+    {
+        // Stray bytes with nothing in flight: counted, one line.
+        const { link, reader } = setup();
+        const lines = [];
+        link._onLog = (m) => lines.push(m);
+        await link.connect();
+        lines.length = 0;
+        reader.push(new Uint8Array(50000));
+        await flush();
+        checkBool(
+            '50000 stray bytes → one log line',
+            lines.length === 1 && /50000 stray/.test(lines[0])
+        );
+        const q = link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 1000 });
+        await flush();
+        reader.push(RESP_INFO);
+        checkBytes('the link still works after them', await q, '04 00 c2 02 11');
+        reader.cancel();
+        await link.close();
+    }
     {
         // A slow but steady stream that outlasts the idle limit still completes.
         const { link, reader } = setup();

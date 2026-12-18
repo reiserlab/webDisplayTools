@@ -69,6 +69,8 @@ const ArenaLink = (function () {
     const DEFAULT_BAUD_RATE = 115200; // ignored by USB CDC; conventional placeholder
     const DEFAULT_TIMEOUT_MS = 500; // controller replies in well under 1 ms
     const DEFAULT_BUFFER_SIZE = 1 << 20; // Web Serial read buffer (Chrome default 255 B loses bulk bytes)
+    const LATE_REPLY_MS = 5000; // a reply this long after its request timed out is late, not a desync
+    const ORPHAN_BULK_MS = 3000; // how long a rejected bulk read's header and body are still expected
     const DEFAULT_BULK_IDLE_MS = 5000; // a bulk body that stops arriving for this long has lost bytes
     const HEX_LOG_LIMIT = 32; // truncate longer payloads in the trace log
 
@@ -141,6 +143,15 @@ const ArenaLink = (function () {
             // non-null, _consumeIncoming routes bytes here instead of frame-parsing.
             // Shape: { remaining, total, chunks, resolve, reject, timer, deadline, idleMs }
             this._bulkRead = null;
+            // Opcodes sent as bulk reads on this link. An ok header of one of them that
+            // arrives when no bulk read waits for it still has its file body behind it.
+            this._bulkCmds = new Set();
+            // Requests that timed out a moment ago: opcode → time until which a reply to it
+            // is a LATE reply, dropped, and not a desync of the request then in flight.
+            this._lateUntil = new Map();
+            // A bulk read rejected before its header arrived still gets its header and
+            // body: until this time, the next header of a bulk opcode is that orphan.
+            this._orphanBulkUntil = 0;
             // Serializes concurrent send() callers into one-at-a-time requests:
             // two FIFO lanes, the foreground one always served first (see _pump).
             this._lanes = { fg: [], bg: [] };
@@ -420,6 +431,7 @@ const ArenaLink = (function () {
             const idleMs = (opts && opts.idleTimeoutMs) || DEFAULT_BULK_IDLE_MS;
             const payload = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
             const expectedCmd = opts && opts.expectedCmd != null ? opts.expectedCmd : payload[1];
+            this._bulkCmds.add(expectedCmd);
 
             // Create the data promise now so bulkInit can hold its resolve/reject.
             let dataResolve, dataReject;
@@ -427,6 +439,10 @@ const ArenaLink = (function () {
                 dataResolve = res;
                 dataReject = rej;
             });
+
+            // A read that fails at its header never hands this promise to the caller: its
+            // rejection must not surface as an unhandled one.
+            dataPromise.catch(() => {});
 
             // Wait for the header frame. The inflight entry carries bulkInit so
             // _consumeIncoming switches to bulk-drain mode atomically when the
@@ -476,7 +492,7 @@ const ArenaLink = (function () {
             const br = this._bulkRead;
             if (!br || br.remaining <= 0) return 0;
             const take = Math.min(chunk.length, br.remaining);
-            if (take > 0) br.chunks.push(chunk.slice(0, take));
+            if (take > 0 && !br.discard) br.chunks.push(chunk.slice(0, take));
             br.remaining -= take;
             if (br.remaining > 0 && take > 0) this._armBulkTimer(br); // still arriving
             if (br.remaining <= 0) {
@@ -547,6 +563,8 @@ const ArenaLink = (function () {
                     // Flush partial/late bytes so a tardy reply can't be
                     // mis-matched to the NEXT request.
                     this._rxBuf = new Uint8Array(0);
+                    if (expectedCmd !== undefined)
+                        this._lateUntil.set(expectedCmd, Date.now() + LATE_REPLY_MS);
                     reject(
                         new Error(
                             'response timeout after ' +
@@ -674,32 +692,100 @@ const ArenaLink = (function () {
             merged.set(chunk, this._rxBuf.length);
             this._rxBuf = merged;
 
+            // Stray bytes are COUNTED and reported in one line per chunk, never one log line
+            // each: a file body read as frames is tens of thousands of them, and the Studio
+            // writes every log line into the page (it froze: issue 311, 2026-12-18).
+            let runts = 0;
+            let unsolicited = 0;
+            const report = () => {
+                if (runts) this._log('  !! ignored ' + runts + ' stray byte(s)');
+                if (unsolicited) this._log('  !! dropped ' + unsolicited + ' unsolicited frame(s)');
+                runts = unsolicited = 0;
+            };
             while (this._rxBuf.length >= 1) {
                 const claimedLen = this._rxBuf[0];
                 const totalNeeded = 1 + claimedLen;
                 if (this._rxBuf.length < totalNeeded) break;
 
+                // A real response is [len>=2, status, echo_cmd, ...]. Anything shorter is
+                // stray bytes (e.g. DEBUG noise): skip the whole run of them in one step.
+                if (claimedLen < 2) {
+                    let at = 0;
+                    const buf = this._rxBuf;
+                    while (at < buf.length && buf[at] < 2 && at + buf[at] < buf.length) {
+                        at += 1 + buf[at];
+                        runts++;
+                    }
+                    this._rxBuf = buf.slice(at);
+                    continue;
+                }
+
                 // Independent copy so the resolved frame doesn't alias rxBuf.
                 const frame = this._rxBuf.slice(0, totalNeeded);
                 this._rxBuf = this._rxBuf.slice(totalNeeded);
 
-                // A real response is [len>=2, status, echo_cmd, ...]. Anything
-                // shorter is a stray/runt byte (e.g. DEBUG noise) — ignore it.
-                if (claimedLen < 2) {
-                    this._log('  !! ignoring runt frame', hexDump(frame));
+                const entry = this._inflight;
+
+                // The ok header of a bulk read that nobody waits for any more (it was
+                // rejected by a late reply to an earlier request, or it timed out): its
+                // file body follows. Swallow the body as raw bytes; read as frames it is
+                // garbage that can also answer the next request by accident. The request
+                // in flight, if any, stays in flight: its own reply comes after the body.
+                if (
+                    this._bulkCmds.has(frame[2]) &&
+                    frame[1] === 0 &&
+                    frame.length >= 11 &&
+                    (Date.now() < this._orphanBulkUntil ||
+                        !(entry && entry.bulkInit && entry.expectedCmd === frame[2]))
+                ) {
+                    this._orphanBulkUntil = 0;
+                    const size =
+                        (frame[3] | (frame[4] << 8) | (frame[5] << 16) | (frame[6] << 24)) >>> 0;
+                    report();
+                    this._log('  !! bulk header nobody waits for, skipping its ' + size + ' bytes');
+                    if (size > 0) {
+                        const noop = () => {};
+                        this._bulkRead = {
+                            remaining: size,
+                            total: size,
+                            chunks: [],
+                            discard: true,
+                            resolve: noop,
+                            reject: noop,
+                            timer: null,
+                            deadline: Date.now() + 30000,
+                            idleMs: DEFAULT_BULK_IDLE_MS
+                        };
+                        this._armBulkTimer(this._bulkRead);
+                        const rest = this._rxBuf;
+                        this._rxBuf = new Uint8Array(0);
+                        if (rest.length > 0) {
+                            const taken = this._drainToBulk(rest);
+                            if (taken < rest.length) this._consumeIncoming(rest.slice(taken));
+                        }
+                        return;
+                    }
                     continue;
                 }
 
                 this._log('  <-', hexDump(frame));
 
-                const entry = this._inflight;
                 if (!entry) {
                     // No request is waiting — late/unsolicited frame.
-                    this._log('  !! unsolicited frame, dropped');
+                    unsolicited++;
+                    this._lateUntil.delete(frame[2]); // the late reply came: the next one is not late
                     continue;
                 }
 
                 const echoCmd = frame[2];
+                if (echoCmd !== entry.expectedCmd && this._lateUntil.get(echoCmd) > Date.now()) {
+                    // The reply to a request that timed out a moment ago (a controller busy
+                    // with its SD card right after a reset answers late). It is not the
+                    // answer to the request in flight, and not a desync: drop it, keep waiting.
+                    this._lateUntil.delete(echoCmd);
+                    this._log('  !! late reply to 0x' + echoCmd.toString(16) + ', dropped');
+                    continue;
+                }
                 if (echoCmd !== entry.expectedCmd) {
                     // Response opcode doesn't match the in-flight request: a
                     // host/firmware desync. Surface it rather than hide it.
@@ -707,6 +793,7 @@ const ArenaLink = (function () {
                     this._inflight = null;
                     if (entry.bulkInit) {
                         entry.bulkInit.dataReject(new Error('desync during bulk-read header'));
+                        this._orphanBulkUntil = Date.now() + ORPHAN_BULK_MS; // its header and body still come
                     }
                     entry.reject(
                         new Error(
@@ -762,12 +849,14 @@ const ArenaLink = (function () {
                     const leftover = this._rxBuf;
                     this._rxBuf = new Uint8Array(0);
                     entry.resolve(frame);
+                    report();
                     if (leftover.length > 0) this._drainToBulk(leftover);
                     return; // bulk mode active — stop frame parsing
                 }
 
                 entry.resolve(frame);
             }
+            report();
         }
 
         async _readLoop() {
