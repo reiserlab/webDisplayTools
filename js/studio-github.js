@@ -124,9 +124,14 @@
         return true;
     }
 
+    // The one writable place under rigs/: a rig's calibration records
+    // (rigs/<rig-id>/calibration/<name>.json). Everything else under rigs/ (rig
+    // files, notes, tools) stays read-only from the Studio.
+    const RIG_CALIBRATION_PATH = /^rigs\/[A-Za-z0-9._-]+\/calibration\/[A-Za-z0-9._-]+\.json$/;
+
     function isAllowedPath(path) {
         if (!_isSanePath(path)) return false;
-        return WRITABLE_PREFIXES.some((p) => path.startsWith(p));
+        return WRITABLE_PREFIXES.some((p) => path.startsWith(p)) || RIG_CALIBRATION_PATH.test(path);
     }
 
     // Directory listings hit the bare root ('patterns', 'protocols/bench03') —

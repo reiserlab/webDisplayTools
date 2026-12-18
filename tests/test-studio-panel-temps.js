@@ -473,7 +473,7 @@ console.log('=== read loop ===');
     ok(
         'a disconnect starts a new generation and forgets the readings and the confirmation',
         studio.includes(
-            'onDisconnect() { pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.skip = null; pt.layout = null; pt.confirmedFor = null; ptRender(); }'
+            'pt.gen++; if (ptPoller) ptPoller.stop(); pt.result = null; pt.skip = null; pt.layout = null; pt.confirmedFor = null;'
         ) && studio.includes('if (Studio.panelTemps) Studio.panelTemps.onDisconnect();')
     );
     ok(

@@ -1,0 +1,51 @@
+# G6 rig configuration — 2x10 (full 360°) on the arena 10-10 v2 controller board
+#
+# Same panel layout as cshl_g6_2x10.yaml (10 columns, 2 rows, 360°), on the
+# second-generation 10-10 board (v2.1.2: USB-C power, eFuse). Its connector pin
+# map matches the arena 10-14 board, so this file follows g6_3x10of14.yaml:
+# Digital IO 3 and 4 are listed, and the board has a Qwiic / STEMMA QT jack.
+#
+# DRAFT (2026-12-16): written before the v2.1.2 bring-up finished. Confirm on
+# the bench before relying on it: the Analog Out idle level and the Qwiic chain.
+
+format_version: "1.0"
+name: "G6 2x10 v2"
+description: "G6 2x10 arena (full 360°) on the arena 10-10 v2 board, controller over USB/serial, no external plugins"
+
+arena: "G6_2x10"
+
+controller:
+  host: "0.0.0.0" # not used for serial/USB
+  port: 62222
+
+plugins: {}
+
+io:
+  dio:
+    - port: 1
+      role: out_debug_framescan # HIGH during each frame's SPI transmission
+      default: 0
+    - port: 2
+      role: off
+      default: 0
+    # "Digital IO 3 (5V)" / "Digital IO 4 (5V)" exist on this controller board
+    # (arena 10-10 v2). The two ports share one direction line: both `in` or both
+    # `out_programmable`. Listing them here is what tells the Studio they exist.
+    - port: 3
+      role: in # off | in | out_programmable
+      edges: off # off | rising | falling | both — log input edges with the controller's timestamp
+    - port: 4
+      role: in
+      edges: off
+  ai:
+    role: off
+  ao:
+    role: programmable
+    default: 5.0 # volts at connect — same as cshl_g6_2x10.yaml and the 10-14; confirm on the v2.1.2 bench
+
+# Qwiic peripherals (LAB-214): none listed yet (Console → Qwiic → "Copy as rig YAML").
+peripherals: []
+
+# Sticky controller default, asserted at connect and before every run (docs/development/controller-settings-strategy.md).
+defaults:
+  panel_mode: persistent # 1 — free-running panels; this bench has no line clock
