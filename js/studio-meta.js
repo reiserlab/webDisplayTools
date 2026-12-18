@@ -76,6 +76,9 @@
             // from the Teensy's burned-in unique ID. null until the firmware
             // ships it in the 0xC2 reply (tolerant decode on the web side).
             controller_id: session.controllerId || null,
+            // The analog-in calibration record read at link-up (StudioAnalogIn.calForRunMeta);
+            // null when the firmware has none or it was not read.
+            analog_cal: session.analogCal || null,
             // Which panels answered at RUN START and the firmware fingerprint each
             // runs (GET_PANEL_INVENTORY 0xD1, fw #59), StudioPanelInventory.toRunMeta():
             // {schema: 1, status: 'ok'|'pending'|'failed'|'unsupported'|'disconnected',
