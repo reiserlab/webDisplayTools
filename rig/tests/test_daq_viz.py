@@ -185,6 +185,16 @@ check("pt silent > 5 s → NO DATA", dict(p.tick(607.0))[C.PT_TEXT_TOPIC] == "NO
 check("every topic of every row kind is declared",
       set(dict(h.on_browser(rows(["hl", 40_000, 20_500, 250, 9200, 5, 1]), 532.0))) | set(dict(p.tick(0))) <= set(C.FLOAT_TOPICS) | set(C.TEXT_TOPICS))
 
+# ---- the PC's load (/rig/host) ----
+HOST = {"cpu_busy_cores_mean": 2.0, "core_busy_mean": [0.5] * 8, "mem_used_mb": 8000, "mem_total_mb": 32000,
+        "nets": [{"rx_mb_per_s": 0.5, "tx_mb_per_s": 0.25}, {"rx_mb_per_s": None}], "disks": [{"read_mb_per_s": 1, "write_mb_per_s": 2}]}
+hv = dict(C.host_values(json.dumps(HOST)))
+check("host sample → CPU 25 % of all cores, memory 25 %, network 0.75 MB/s, disk 3 MB/s",
+      hv == {"/viz/host/cpu_pct": 25.0, "/viz/host/mem_pct": 25.0, "/viz/host/net_mb_s": 0.75, "/viz/host/disk_mb_s": 3.0}, str(hv))
+check("host topics are declared", set(hv) <= set(C.FLOAT_TOPICS))
+check("host sample: garbage / a missing key / zero memory / a list → []",
+      all(C.host_values(x) == [] for x in ("x", json.dumps({"cpu_busy_cores_mean": 1}), json.dumps(dict(HOST, mem_total_mb=0)), "[1]")))
+
 # ---- the Studio's own row builder (js/studio-load.js) against this parser, when Node is on PATH ----
 import shutil  # noqa: E402
 import subprocess  # noqa: E402

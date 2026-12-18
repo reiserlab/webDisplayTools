@@ -36,6 +36,8 @@ controller ──USB──> Arena Studio ──WebSocket──> bridge_node ─�
   controller events when the firmware has them). It is the Studio's count of what it sent, not
   the gateway's count of what it wrote. The Analog In readings of this demo are NOT in that
   count and not in any log: "Analog In readings streamed" says how many were shown.
+- **This PC** (processor as % of all cores, memory, network): from the rig's host monitor, which
+  `pixi run rig` starts by default (`/rig/host` → `/viz/host/*`), as in the demo of 2026-12-08.
 - The readings are live only. They go to the gateway as `live` messages, which it publishes and
   never records, also when a run log is open. Only the rig gateway takes them (`pixi run rig`);
   the older bridge (`pixi run bridge` at the repository root) gets nothing.

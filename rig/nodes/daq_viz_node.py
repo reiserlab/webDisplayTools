@@ -25,6 +25,8 @@ message on `/arena/browser` (std_msgs/String JSON). This node turns those rows i
     /viz/daq/panels/temp_min_c, temp_max_c, temp_mean_c, /viz/daq/panels/reporting
                                                      the panels that reported in the last 3 s (the Studio's
                                                      Panels info tool must be open, Console view; panels report while a pattern is shown)
+    /viz/host/cpu_pct, mem_pct, net_mb_s, disk_mb_s  this PC, from the rig's host monitor (/rig/host): CPU as
+                                                     % of all cores, memory % used, network and disk MB/s
   std_msgs/String
     /viz/daq/status           "LIVE 10 Hz" | "NO DATA"            the Analog In stream
     /viz/daq/activity         "DISPLAYING" | "IDLE" | "NO DATA"   the controller's own flag (else the load's display share)
@@ -61,6 +63,7 @@ class DaqVizNode(Node):
         self.p_float = {t: self.create_publisher(Float64, t, 10) for t in core.FLOAT_TOPICS}
         self.p_text = {t: self.create_publisher(String, t, 10) for t in core.TEXT_TOPICS}
         self.create_subscription(String, "/arena/browser", self._browser, RELIABLE_QOS)
+        self.create_subscription(String, core.HOST_TOPIC_IN, self._host, 10)
         self.create_timer(1.0, self._tick)
         self.get_logger().info("up: /arena/browser rows → /viz/daq/* (Analog In, controller load and health, panel temperatures, log rows sent)")
 
@@ -80,6 +83,10 @@ class DaqVizNode(Node):
                 self._publish(topic, value)
         except Exception as e:  # noqa: BLE001
             self.get_logger().warning(f"skipped one /arena/browser message: {e!r}", throttle_duration_sec=5.0)
+
+    def _host(self, msg: String) -> None:
+        for topic, value in core.host_values(msg.data):
+            self._publish(topic, value)
 
     def _tick(self) -> None:
         for topic, value in self.core.tick(time.monotonic()):

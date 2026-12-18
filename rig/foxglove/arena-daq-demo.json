@@ -134,6 +134,42 @@
       "historySec": 120,
       "staleSec": 4
     },
+    "arena-display.Arena Dial!cpu": {
+      "foxglovePanelTitle": "PC processor",
+      "topic": "/viz/host/cpu_pct",
+      "label": "",
+      "unit": "% of all cores",
+      "min": 0,
+      "max": 100,
+      "decimals": 1,
+      "color": "#E69F00",
+      "historySec": 120,
+      "staleSec": 4
+    },
+    "arena-display.Arena Dial!mem": {
+      "foxglovePanelTitle": "PC memory",
+      "topic": "/viz/host/mem_pct",
+      "label": "",
+      "unit": "% used",
+      "min": 0,
+      "max": 100,
+      "decimals": 1,
+      "color": "#009E73",
+      "historySec": 120,
+      "staleSec": 4
+    },
+    "arena-display.Arena Dial!net": {
+      "foxglovePanelTitle": "PC network",
+      "topic": "/viz/host/net_mb_s",
+      "label": "",
+      "unit": "MB/s",
+      "min": 0,
+      "max": 10,
+      "decimals": 2,
+      "color": "#CC79A7",
+      "historySec": 120,
+      "staleSec": 4
+    },
     "arena-display.Arena Scope!temp": {
       "foxglovePanelTitle": "Panel temperature (\u00b0C): coolest, mean, warmest",
       "topics": "/viz/daq/panels/temp_min_c,/viz/daq/panels/temp_mean_c,/viz/daq/panels/temp_max_c",
@@ -354,47 +390,62 @@
               "second": {
                 "direction": "column",
                 "first": {
-                  "direction": "row",
-                  "first": "arena-display.Arena Dial!busy",
-                  "second": {
+                  "direction": "column",
+                  "first": {
                     "direction": "row",
-                    "first": "arena-display.Arena Dial!loop",
+                    "first": "arena-display.Arena Dial!busy",
                     "second": {
                       "direction": "row",
-                      "first": "arena-display.Arena Dial!loopmax",
+                      "first": "arena-display.Arena Dial!loop",
                       "second": {
                         "direction": "row",
-                        "first": "arena-display.Arena Dial!frames",
-                        "second": "arena-display.Arena Dial!rate",
-                        "splitPercentage": 50.0
+                        "first": "arena-display.Arena Dial!loopmax",
+                        "second": {
+                          "direction": "row",
+                          "first": "arena-display.Arena Dial!frames",
+                          "second": "arena-display.Arena Dial!rate",
+                          "splitPercentage": 50.0
+                        },
+                        "splitPercentage": 33.333333333333336
                       },
-                      "splitPercentage": 33.333333333333336
+                      "splitPercentage": 25.0
                     },
-                    "splitPercentage": 25.0
+                    "splitPercentage": 20.0
                   },
-                  "splitPercentage": 20.0
+                  "second": {
+                    "direction": "row",
+                    "first": "arena-display.Arena Scope!parts",
+                    "second": {
+                      "direction": "row",
+                      "first": "arena-display.Arena Scope!temp",
+                      "second": {
+                        "direction": "column",
+                        "first": "arena-display.Arena Text!streamed",
+                        "second": "arena-display.Arena Text!rec",
+                        "splitPercentage": 50
+                      },
+                      "splitPercentage": 50.0
+                    },
+                    "splitPercentage": 33.333333333333336
+                  },
+                  "splitPercentage": 45
                 },
                 "second": {
                   "direction": "row",
-                  "first": "arena-display.Arena Scope!parts",
+                  "first": "arena-display.Arena Dial!cpu",
                   "second": {
                     "direction": "row",
-                    "first": "arena-display.Arena Scope!temp",
-                    "second": {
-                      "direction": "column",
-                      "first": "arena-display.Arena Text!streamed",
-                      "second": "arena-display.Arena Text!rec",
-                      "splitPercentage": 50
-                    },
+                    "first": "arena-display.Arena Dial!mem",
+                    "second": "arena-display.Arena Dial!net",
                     "splitPercentage": 50.0
                   },
                   "splitPercentage": 33.333333333333336
                 },
-                "splitPercentage": 45
+                "splitPercentage": 72
               },
-              "splitPercentage": 40
+              "splitPercentage": 36
             },
-            "splitPercentage": 10
+            "splitPercentage": 9
           }
         },
         {

@@ -35,6 +35,7 @@ Every other row and message is ignored without an error, and a malformed one nev
 from __future__ import annotations
 
 import json
+import math
 from collections import deque
 
 NS = "/viz/daq"
@@ -61,8 +62,32 @@ PT_TOPICS = tuple(f"{NS}/panels/temp_{k}_c" for k in ("min", "max", "mean"))
 PT_COUNT_TOPIC = f"{NS}/panels/reporting"          # panels that reported a temperature in the last 3 s
 PT_TEXT_TOPIC = f"{NS}/panels/temp"                # "31.2 to 36.8 °C (18 panels)" | "NO PANEL REPORTS" | "NO DATA"
 FLOAT_TOPICS = (AI_TOPICS + (AI_RATE_TOPIC, AI_COUNT_TOPIC, REC_ROWS_TOPIC) + LOAD_PCT_TOPICS + (LOOP_TOPIC,)
-                + (UPTIME_TOPIC, LOOP_MAX_TOPIC, FRAMES_TOPIC, SD_READS_TOPIC, FRAME_INDEX_TOPIC) + PT_TOPICS + (PT_COUNT_TOPIC,))
+                + (UPTIME_TOPIC, LOOP_MAX_TOPIC, FRAMES_TOPIC, SD_READS_TOPIC, FRAME_INDEX_TOPIC) + PT_TOPICS + (PT_COUNT_TOPIC,)
+                + tuple(f"/viz/host/{k}" for k in ("cpu_pct", "mem_pct", "net_mb_s", "disk_mb_s")))
 TEXT_TOPICS = (STATUS_TOPIC, ACTIVITY_TOPIC, AI_COUNT_TEXT_TOPIC, REC_TOPIC, CONTROLLER_TOPIC, PT_TEXT_TOPIC)
+
+# The PC's load: the rig's host monitor publishes one JSON text on /rig/host, which a dial cannot read.
+HOST_TOPIC_IN = "/rig/host"
+HOST_KEYS = ("cpu_pct", "mem_pct", "net_mb_s", "disk_mb_s")
+HOST_TOPICS = tuple(f"/viz/host/{k}" for k in HOST_KEYS)   # the names last week's demo used
+
+
+def host_values(text: str) -> list[tuple[str, float]]:
+    """A /rig/host sample (JSON text) → [(topic, value)]: CPU as % of all cores, memory % used,
+    network and disk MB/s. [] if it cannot be read; a value that is not finite is left out."""
+    try:
+        h = json.loads(text)
+        cores = len(h.get("core_busy_mean") or []) or 1
+        vals = (
+            100.0 * float(h["cpu_busy_cores_mean"]) / cores,
+            100.0 * float(h["mem_used_mb"]) / float(h["mem_total_mb"]),
+            sum(float(n.get("rx_mb_per_s") or 0) + float(n.get("tx_mb_per_s") or 0) for n in h.get("nets") or []),
+            sum(float(d.get("read_mb_per_s") or 0) + float(d.get("write_mb_per_s") or 0) for d in h.get("disks") or []),
+        )
+        return [(t, v) for t, v in zip(HOST_TOPICS, vals) if math.isfinite(v)]
+    except (ValueError, TypeError, KeyError, ZeroDivisionError, AttributeError, OverflowError):
+        return []
+
 
 AI_MAX_MV = 15000  # ±10 V inputs; anything far outside is not a reading
 LOOPS_MAX = 0xFFFFFFFF  # the controller's counter is a uint32

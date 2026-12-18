@@ -14,6 +14,7 @@ Tab "Demo" (the lab's arena-display extension only: "Arena Scope", "Arena Text",
           output, is on the "Foxglove plots" tab); the panel temperatures over 5 minutes;
           two texts: Analog In readings streamed (live only), and the run log
           (LOGGING 1,234 rows sent / NOT LOGGING)
+  last    this PC: processor (% of all cores), memory, network
 Tab "Foxglove plots": the same signals in Foxglove's own Plot panels. On the live rig these
 stayed empty on 2026-12-08 (their time range froze), so the demo tab does not depend on them.
 
@@ -86,6 +87,10 @@ C[TEXT + "!temp"] = text("Panel temperature range", f"{NS}/panels/temp", bad="NO
 C[TEXT + "!up"] = text("Controller uptime", f"{NS}/controller/text", good="UP", bad="NO", stale=4)
 C[DIAL + "!frames"] = dial("Display frames", f"{NS}/controller/frames_per_s", "frames/s", 0, 1000, "#009E73", 0)
 C[DIAL + "!loopmax"] = dial("Slowest loop pass (last second)", f"{NS}/controller/loop_max_ms", "ms", 0, 5, "#D55E00", 2)
+# this PC, from the rig's host monitor (/rig/host → /viz/host/*, daq_viz_node.py)
+C[DIAL + "!cpu"] = dial("PC processor", "/viz/host/cpu_pct", "% of all cores", 0, 100, "#E69F00")
+C[DIAL + "!mem"] = dial("PC memory", "/viz/host/mem_pct", "% used", 0, 100, "#009E73")
+C[DIAL + "!net"] = dial("PC network", "/viz/host/net_mb_s", "MB/s", 0, 10, "#CC79A7", 2)
 C[SCOPE + "!temp"] = scope("Panel temperature (°C): coolest, mean, warmest", [f"{NS}/panels/temp_{k}_c" for k in ("min", "mean", "max")],
                            ["coolest", "mean", "warmest"], ["#56B4E9", "#e6edf3", "#D55E00"], "°C", 300, decimals=1, gap=5)
 
@@ -98,7 +103,9 @@ def row(*panels):
 texts = row(TEXT + "!stream", TEXT + "!activity", TEXT + "!temp", TEXT + "!up")
 dials = row(DIAL + "!busy", DIAL + "!loop", DIAL + "!loopmax", DIAL + "!frames", DIAL + "!rate")
 bottom = row(SCOPE + "!parts", SCOPE + "!temp", split("column", TEXT + "!streamed", TEXT + "!rec", 50))
-demo = split("column", texts, split("column", SCOPE + "!ai", split("column", dials, bottom, 45), 40), 10)
+pc = row(DIAL + "!cpu", DIAL + "!mem", DIAL + "!net")
+controller = split("column", dials, bottom, 45)
+demo = split("column", texts, split("column", SCOPE + "!ai", split("column", controller, pc, 72), 36), 9)
 
 # ---- tab 2: Foxglove's own plots ----
 C["Plot!ai"] = plot("Analog In (V)", [series(f"{NS}/analog_in_1_v.data", "Analog In 1", AI1), series(f"{NS}/analog_in_2_v.data", "Analog In 2", AI2)],
