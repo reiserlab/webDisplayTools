@@ -4,6 +4,26 @@ The Studio's footer used to carry the full changelog inline; it now shows one li
 history lives here. Newest first. (Per-session engineering detail stays in
 `arena-studio-handover.md` and the design docs — this file is the user-facing what-changed list.)
 
+## v0.103 (2026-12-18) · Analog In calibration, Panels info, PWM on Digital IO 3/4, rig applied on change (LAB-390) · The Lyrical rehearsal jobs no longer gate a candidate or a release · G6_2x10_v2 draft for the arena 10-10 v2 board
+
+<!-- #308 -->
+- **Analog In can be calibrated from the Console.** Use a bench supply or a cable from Analog Out, and save the result to the rig's folder in the repo. The calibration in use is recorded with every run.
+- **Panels info shows every panel at a glance.** The tool that replaces Panel temps shows temperature, health and any error code per panel, live while a pattern runs, and marks panels whose firmware differs.
+- **Panel firmware can be programmed from the Panels info grid.** In advanced mode, Program… lets you pick the panels on the grid; "All present" selects only the panels a scan found.
+- **Digital IO 3 and 4 can output PWM.** In output mode, set a duty cycle per port and a shared period from the Console.
+- **Changing the session rig while connected updates the controller at once.** No disconnect is needed. The change is refused during a run, a calibration or panel programming.
+- **The 10-14 controller gets its own rig by default.** With no rig picked by hand, a 10-14 board selects the 10-of-14 rig.
+- **Digital IO 3/4 show the direction the controller is in,** in amber when it differs from the rig file.
+
+<!-- #307 -->
+None (tooling).
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+<!-- #309 -->
+New draft rig file for the 2×10 arena on the 10-10 v2 controller board (Digital IO 3/4, Qwiic). Not confirmed on the board yet.
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
 ## v0.102 (2026-12-16) · Fetch firmware from reiserlab.org to avoid CORS-blocked redirect (#301) · Align comments, names and the telemetry request size with the firmware (LAB-360) · Digital IO 3/4 edge logging, controller load, active panel rows, analog-in wire layer (LAB-367) · Remote-control mode, run requests over ROS 2 or WebSocket
 
 <!-- #302 -->
