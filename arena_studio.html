@@ -7463,6 +7463,7 @@ function studioMarkerCurrent(stored, current) {
         notStored: 0,        // rows the run log refused (bridge closing)
         sampler: LD ? LD.createSampler() : null,
         run: LD ? LD.createRunRecorder() : null,
+        peak: LD && LD.createPeak ? LD.createPeak() : null, // highest one-second busy value of the last minute
         schemaLogged: null   // the bridge log file the `cl` schema was declared in
     };
     function ldRender() {
@@ -7471,7 +7472,9 @@ function studioMarkerCurrent(stored, current) {
         const s = session && session.connected ? ld.sample : null;
         box.hidden = !s;
         if (!s) return;
-        const f = LD.formatLive(s, { stale: Date.now() - ld.freshAt > 3000 });
+        const f = LD.formatLive(s, ld.peak
+            ? { stale: Date.now() - ld.freshAt > 3000, peak1m: ld.peak.max(Date.now()) }
+            : { stale: Date.now() - ld.freshAt > 3000 });
         $('cLoadBusy').textContent = f.main;
         $('cLoadPeak').textContent = f.peak;
         $('cLoadMore').textContent = f.secondary + (f.note ? ' · ' + f.note : '');
@@ -7484,7 +7487,7 @@ function studioMarkerCurrent(stored, current) {
         const detail = LD.describe(s);
         $('cLoadBar').title = 'Where the busy time goes — ' + detail;
         $('cLoadBar').setAttribute('aria-label', 'controller load by section: ' + detail);
-        $('cLoadPeak').title = 'Highest one-second value since the controller started (it can be older than this run)';
+        $('cLoadPeak').title = 'Highest one-second busy value the Studio read in the last minute (the controller\'s own peak since it started is ' + (s.busyMax / 10).toFixed(0) + '%)';
         $('cLoadBusy').title = 'Share of the last second the controller\'s main loop spent working instead of idling (an estimate; waiting for the panels or the SD card counts as busy). ' + f.secondary + '.';
         $('cLoadMore').title = 'Main-loop passes per second, and the share of time inside interrupts (already counted in busy)';
     }
@@ -7511,6 +7514,7 @@ function studioMarkerCurrent(stored, current) {
         ld.sample = s;
         if (a.fresh) {
             ld.freshAt = now;
+            if (ld.peak) ld.peak.add(s.busy, now);
             let stored = null; // null = no log open
             const b = Studio.session && Studio.session.bridge;
             if (b && b.connected && b.logging && typeof b.logRows === 'function') {
@@ -7560,6 +7564,7 @@ function studioMarkerCurrent(stored, current) {
         render: ldRender,
         onDisconnect() {
             ld.sample = null; ld.unsupported = false; ld.freshAt = 0; ld.schemaLogged = null;
+            if (ld.peak) ld.peak.reset();
             if (ld.sampler) ld.sampler.reset();
             ldRender();
         },

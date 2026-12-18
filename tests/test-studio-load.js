@@ -264,6 +264,40 @@ console.log('\n=== live line ===');
     });
     check('no sample → null', L.formatLive(null), null);
     check(
+        'peak of the last minute, labeled',
+        L.formatLive(s, { peak1m: 432 }).peak,
+        'peak 1 min 43%'
+    );
+    check('no window in the last minute', L.formatLive(s, { peak1m: null }).peak, 'peak 1 min –');
+    const pk = L.createPeak();
+    check('empty → null', pk.max(0), null);
+    pk.add(1000, 1000); // a saturated second
+    pk.add(190, 2000);
+    pk.add(250, 30000);
+    check('highest of the last minute', pk.max(30500), 1000);
+    check('the saturated second is still in at exactly 60 s', pk.max(61000), 1000);
+    check('and out after it', pk.max(61001), 250);
+    pk.add(NaN, 62000);
+    pk.add(undefined, 62000);
+    check('a value that is not a number is not taken', pk.max(62000), 250);
+    check('all older than a minute → null', pk.max(200000), null);
+    pk.add(500, 300000);
+    check('a clock set back drops the later samples', pk.max(250000), null);
+    pk.add(300, 250000);
+    pk.reset();
+    check('reset', pk.max(250000), null);
+    const html = require('fs').readFileSync(
+        require('path').join(__dirname, '..', 'arena_studio.html'),
+        'utf8'
+    );
+    check(
+        'the page feeds new windows to the peak, shows it, and clears it on disconnect',
+        /if \(ld\.peak\) ld\.peak\.add\(s\.busy, now\);/.test(html) &&
+            /peak1m: ld\.peak\.max\(Date\.now\(\)\)/.test(html) &&
+            /if \(ld\.peak\) ld\.peak\.reset\(\);/.test(html),
+        true
+    );
+    check(
         'stale',
         [L.formatLive(s, { stale: true }).note, L.formatLive(s, { stale: true }).level],
         ['not updating', 'warn']

@@ -112,6 +112,42 @@
         };
     }
 
+    /**
+     * The highest busy value of the windows read in the last `spanMs` (default one minute),
+     * for the live line. The firmware's own peak is since boot: one saturated second (an SD
+     * upload, the start) pins it at 100 % until the next reset.
+     */
+    const PEAK_SPAN_MS = 60000;
+    function createPeak(spanMs) {
+        const span = spanMs > 0 ? spanMs : PEAK_SPAN_MS;
+        let items = []; // [ms, busy permille], oldest first
+        const trim = (now) => {
+            // also drops samples "from the future" (the computer's clock was set back)
+            items = items.filter((it) => now - it[0] <= span && it[0] <= now);
+        };
+        return {
+            /** One NEW window. @param {number} busy permille  @param {number} nowMs */
+            add(busy, nowMs) {
+                if (typeof busy !== 'number' || !Number.isFinite(busy)) return;
+                trim(nowMs);
+                items.push([nowMs, busy]);
+            },
+            /** → the highest busy permille of the last span, or null when there is none. */
+            max(nowMs) {
+                trim(nowMs);
+                return items.length
+                    ? Math.max.apply(
+                          null,
+                          items.map((it) => it[1])
+                      )
+                    : null;
+            },
+            reset() {
+                items = [];
+            }
+        };
+    }
+
     function toRow(s, rxMs) {
         return [ROW_TAG, rxMs, s.busy, s.isr].concat(s.sections, [
             s.loops,
@@ -290,13 +326,20 @@
         return String(n);
     }
 
-    /** The live line's parts. `stale` = no new window for 3 s (the loop is stuck or the reads fail). */
+    /**
+     * The live line's parts. `stale` = no new window for 3 s (the loop is stuck or the reads fail).
+     * `peak1m` = the highest busy permille of the last minute (createPeak): shown as "peak 1 min";
+     * null = no window in the last minute. Without the option: the firmware's peak since boot.
+     */
     function formatLive(s, o) {
         if (!s) return null;
         const stale = !!(o && o.stale);
+        const has1m = !!o && Object.prototype.hasOwnProperty.call(o, 'peak1m');
         return {
             main: 'busy ' + pct(s.busy),
-            peak: 'peak ' + pct(s.busyMax),
+            peak: !has1m
+                ? 'peak ' + pct(s.busyMax)
+                : 'peak 1 min ' + (typeof o.peak1m === 'number' ? pct(o.peak1m) : '–'),
             secondary: fmtLoops(s.loops) + ' loops/s · interrupts ' + pct(s.isr),
             note: stale
                 ? 'not updating'
@@ -450,6 +493,8 @@
         ROW_SCHEMA,
         sampleFromHealth,
         createSampler,
+        createPeak,
+        PEAK_SPAN_MS,
         toRow,
         stats,
         summarize,
