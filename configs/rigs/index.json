@@ -30,7 +30,7 @@
     },
     {
       "name": "g6_2x10_v2",
-      "label": "G6 — 2×10 (360°), arena 10-10 v2 board (Digital IO 3/4, Qwiic)",
+      "label": "G6 — 2×10 (360°), arena 10-10 v2 board (Digital IO 3/4, Qwiic) — draft",
       "path": "./configs/rigs/g6_2x10_v2.yaml",
       "arena": "G6_2x10"
     },

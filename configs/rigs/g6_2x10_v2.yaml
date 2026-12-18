@@ -41,7 +41,11 @@ io:
     role: off
   ao:
     role: programmable
-    default: 5.0 # volts — copied from the 10-14 board; confirm on the v2.1.2 bench
+    default: 5.0 # volts at connect — same as cshl_g6_2x10.yaml and the 10-14; confirm on the v2.1.2 bench
 
 # Qwiic peripherals (LAB-214): none listed yet (Console → Qwiic → "Copy as rig YAML").
 peripherals: []
+
+# Sticky controller default, asserted at connect and before every run (docs/development/controller-settings-strategy.md).
+defaults:
+  panel_mode: persistent # 1 — free-running panels; this bench has no line clock
