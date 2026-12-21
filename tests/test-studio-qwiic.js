@@ -428,7 +428,7 @@ const item = (addr, kind, extra) =>
             idx('<script src="js/qwiic-drivers.js"') > idx('<script src="js/arena-wire-g6.js') &&
                 idx('<script src="js/studio-qwiic.js"') >
                     idx('<script src="js/qwiic-drivers.js"') &&
-                idx('<script src="js/arena-link.js"') > idx('<script src="js/studio-qwiic.js"')
+                idx('<script src="js/arena-link.js') > idx('<script src="js/studio-qwiic.js"')
         );
         ok(
             'ONE Qwiic panel + rail button',

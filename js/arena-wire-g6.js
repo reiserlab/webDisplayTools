@@ -63,6 +63,10 @@ const ArenaWireG6 = (function () {
         GET_PATTERN_FILENAME: 0x82, // [03 82 idx_lo idx_hi] 1-based; returns 1-byte-len + filename
         GET_PATTERN_INFO: 0x88, // [03 88 idx_lo idx_hi] 1-based; framed reply: header metadata + frame-0 duty cycle (cheap preview)
         SET_PATTERN_FILENAME: 0x83, // [0x83, idx_lo, idx_hi, len, chars…] rename; returns new uint16 LE index
+        // [08 8C idx_lo idx_hi off(4) len] 1-based; framed reply: file size u32 LE, offset u32 LE
+        // (echo), pattern-list generation u16 LE, index u16 LE (echo), then up to len (max 184)
+        // bytes from offset. One small reply per request (feature 'pattern_block_read').
+        GET_PATTERN_BLOCK: 0x8c,
         GET_PATTERN_FILE: 0x84, // [03 84 idx_lo idx_hi] 1-based; response: uint64 LE size, then raw bytes
         SET_PATTERN_FILE: 0x85, // [0x85, idx_lo, idx_hi, len64 LE, data…] upload file (bulk stream)
         DELETE_PATTERN_FILE: 0x86, // [03 86 idx_lo idx_hi] delete 1-based pattern; idx=0 deletes pattern.temp
@@ -182,7 +186,16 @@ const ArenaWireG6 = (function () {
         // accepts points 3 V apart (methods 2 and 3).
         [7, 'ai_cal_short_span'],
         [8, 'panel_tail'], // GET_PANEL_TAIL 0xD8: every panel's latest temperature + status flags (decided 2026-12-14)
-        [9, 'dio34_pwm'] // GET_DIO34_PWM 0x93 / SET_DIO34_PWM 0x92: PWM on Digital IO 3/4 in output mode
+        [9, 'dio34_pwm'], // GET_DIO34_PWM 0x93 / SET_DIO34_PWM 0x92: PWM on Digital IO 3/4 in output mode
+        // The 0xD0/0xD1 flags byte reports the boot panel scan that has not run yet
+        // (PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING). Bits 10 and 11 belong to firmware
+        // features this module does not use yet.
+        [12, 'boot_scan_flag'],
+        // GET_PATTERN_BLOCK 0x8C: a pattern file, or a manifest file (SD_ROOT_FILES), is read in
+        // small framed blocks. Chrome's serial layer on macOS holds about 1 KB of input and
+        // drops the rest, so the 0x84 and 0x8A streams lose bytes there (and a lost byte next
+        // to 0xFF reads as "Break received").
+        [13, 'pattern_block_read']
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -200,7 +213,11 @@ const ArenaWireG6 = (function () {
         FP_VALID: 0x02,
         FP_IN_PROGRESS: 0x04,
         REF_PRESENT: 0x08,
-        FP_PREFIX: 0x10
+        FP_PREFIX: 0x10,
+        // The boot blank + presence scan, or its one retry, has not run yet (feature
+        // 'boot_scan_flag'). The controller is ready for commands when this bit and
+        // FP_IN_PROGRESS are both clear (js/arena-session.js, boot gate).
+        BOOT_SCAN_PENDING: 0x20
     };
 
     // ───────────────────────── validation helpers ─────────────────────────
@@ -645,6 +662,166 @@ const ArenaWireG6 = (function () {
         return frame(OPCODES.GET_PATTERN_INFO, u16le(index, 'index')); // 03 88 lo hi
     }
 
+    // get-pattern-block (0x8C) — up to `length` bytes of the 1-based pattern from `offset`.
+    // A normal framed request (link.send()). Read a whole file with
+    // ArenaSession.readPatternFile(), which asks block after block.
+    // The reply: file size u32, the request's offset u32, pattern-list generation u16 (it
+    // changes when a file on the card is added, deleted, renamed or rewritten), the request's
+    // index u16, then the bytes. Index and offset are echoed so that a reply that belongs to
+    // an earlier request is not taken for this one.
+    const PATTERN_BLOCK_HEADER = 12;
+    const PATTERN_BLOCK_MAX = 184; // firmware kBlockMaxBytes: 12 B header + 184 B = the largest reply payload
+    function encodeGetPatternBlock(index, offset, length) {
+        requireInt(index, 'index');
+        requireInt(offset, 'offset');
+        if (index < 1) throw new RangeError('index must be >= 1 (1-based), got ' + index);
+        if (offset < 0 || offset > 0xffffffff)
+            throw new RangeError('offset out of range: ' + offset);
+        const n = length == null ? PATTERN_BLOCK_MAX : length;
+        requireInt(n, 'length');
+        if (n < 0 || n > PATTERN_BLOCK_MAX)
+            throw new RangeError('length must be 0..' + PATTERN_BLOCK_MAX + ', got ' + n);
+        return frame(OPCODES.GET_PATTERN_BLOCK, [
+            ...u16le(index, 'index'),
+            offset & 0xff,
+            (offset >>> 8) & 0xff,
+            (offset >>> 16) & 0xff,
+            (offset >>> 24) & 0xff,
+            n
+        ]); // 08 8C idx(2) off(4) len
+    }
+    // → { ok, status, fileSize, data (Uint8Array), message } or null (no frame, wrong echo).
+    function decodePatternBlock(resp) {
+        const r = asResponse(resp);
+        if (!r || r.echoCmd !== OPCODES.GET_PATTERN_BLOCK) return null;
+        if (!r.ok) {
+            return {
+                ok: false,
+                status: r.status,
+                fileSize: null,
+                offset: null,
+                generation: null,
+                index: null,
+                data: new Uint8Array(0),
+                message: String.fromCharCode.apply(null, r.payload)
+            };
+        }
+        if (r.payload.length < PATTERN_BLOCK_HEADER) return null;
+        const p = r.payload;
+        const u32 = (i) => (p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | (p[i + 3] << 24)) >>> 0;
+        return {
+            ok: true,
+            status: 0,
+            fileSize: u32(0),
+            offset: u32(4),
+            generation: p[8] | (p[9] << 8),
+            index: p[10] | (p[11] << 8),
+            data: p.slice(PATTERN_BLOCK_HEADER),
+            message: ''
+        };
+    }
+
+    // Block-read indexes from 0xFF00 up are not patterns but the manifest files in the card's
+    // root, in the order GET_SD_ARCHIVE stores them (firmware kBlockRootFileBase). A file that
+    // is not on the card answers SD_FILE_NOT_FOUND_STATUS, and the archive leaves it out.
+    const SD_ROOT_FILES = [
+        { index: 0xff00, name: 'MANIFEST.bin' },
+        { index: 0xff01, name: 'MANIFEST.txt' }
+    ];
+    const SD_FILE_NOT_FOUND_STATUS = 5; // ControllerError CE_SD_FILE_ERROR
+    const SD_ARCHIVE_MAX_ENTRIES = 258; // firmware kArchiveMaxEntries: 2 manifests + 256 patterns
+
+    let crc32Table = null;
+    function crc32(bytes) {
+        if (!crc32Table) {
+            crc32Table = new Uint32Array(256);
+            for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+                crc32Table[n] = c >>> 0;
+            }
+        }
+        let c = 0xffffffff;
+        for (let i = 0; i < bytes.length; i++) c = crc32Table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+    }
+
+    /**
+     * The ZIP that GET_SD_ARCHIVE (0x8A) streams, built on the host from files read in
+     * blocks: byte for byte what the firmware sends for the same files in the same order
+     * (CommandProcessor::serviceArchive). Stored entries (no compression) with data
+     * descriptors; all dates and attributes are zero, so the same card gives the same bytes
+     * and the same content hash on every host.
+     * @param {{name: string, bytes: Uint8Array}[]} entries  names of 1..79 one-byte characters
+     * @returns {Uint8Array}
+     */
+    function buildSdArchiveZip(entries) {
+        if (!Array.isArray(entries)) throw new TypeError('entries must be an array');
+        if (entries.length > SD_ARCHIVE_MAX_ENTRIES)
+            throw new RangeError('at most ' + SD_ARCHIVE_MAX_ENTRIES + ' entries');
+        const names = entries.map((e) => {
+            const n = new Uint8Array(e.name.length);
+            for (let i = 0; i < e.name.length; i++) {
+                const ch = e.name.charCodeAt(i);
+                // One byte per character, as decodePatternFilename() gives the name.
+                if (ch < 1 || ch > 0xff)
+                    throw new RangeError('entry name has a character outside one byte: ' + e.name);
+                n[i] = ch;
+            }
+            if (n.length < 1 || n.length > 79)
+                throw new RangeError('entry name must be 1..79 characters: ' + e.name);
+            return n;
+        });
+        let total = 22;
+        entries.forEach((e, i) => {
+            total += 30 + names[i].length + e.bytes.length + 16 + 46 + names[i].length;
+        });
+        if (total > 0xffffffff) throw new RangeError('archive over 4 GiB');
+        const out = new Uint8Array(total);
+        const dv = new DataView(out.buffer);
+        const crcs = [];
+        const offsets = [];
+        let o = 0;
+        entries.forEach((e, i) => {
+            const crc = crc32(e.bytes);
+            crcs.push(crc);
+            offsets.push(o);
+            dv.setUint32(o, 0x04034b50, true); // local file header
+            dv.setUint16(o + 4, 20, true); // version needed
+            dv.setUint16(o + 6, 0x0008, true); // flags: sizes follow in a data descriptor
+            dv.setUint16(o + 26, names[i].length, true);
+            out.set(names[i], o + 30);
+            o += 30 + names[i].length;
+            out.set(e.bytes, o);
+            o += e.bytes.length;
+            dv.setUint32(o, 0x08074b50, true); // data descriptor
+            dv.setUint32(o + 4, crc, true);
+            dv.setUint32(o + 8, e.bytes.length, true);
+            dv.setUint32(o + 12, e.bytes.length, true);
+            o += 16;
+        });
+        const cdOffset = o;
+        entries.forEach((e, i) => {
+            dv.setUint32(o, 0x02014b50, true); // central directory entry
+            dv.setUint16(o + 4, 20, true); // version made by
+            dv.setUint16(o + 6, 20, true); // version needed
+            dv.setUint16(o + 8, 0x0008, true);
+            dv.setUint32(o + 16, crcs[i], true);
+            dv.setUint32(o + 20, e.bytes.length, true);
+            dv.setUint32(o + 24, e.bytes.length, true);
+            dv.setUint16(o + 28, names[i].length, true);
+            dv.setUint32(o + 42, offsets[i], true);
+            out.set(names[i], o + 46);
+            o += 46 + names[i].length;
+        });
+        dv.setUint32(o, 0x06054b50, true); // end of central directory
+        dv.setUint16(o + 8, entries.length, true);
+        dv.setUint16(o + 10, entries.length, true);
+        dv.setUint32(o + 12, o - cdOffset, true);
+        dv.setUint32(o + 16, cdOffset, true);
+        return out;
+    }
+
     // get-pattern-file (0x84) — request raw content of the 1-based pattern.
     // Use link.sendBulkRead() (not link.send()) to receive the streaming response.
     function encodeGetPatternFile(index) {
@@ -933,12 +1110,16 @@ const ArenaWireG6 = (function () {
     }
 
     /**
-     * get-controller-info (0xC2) reply -> {version, capability, capabilities[]}.
-     * Payload is {version_byte, capability_bitmap}.
+     * get-controller-info (0xC2) reply -> {version, capability, capabilities[], mac,
+     * featureBits, features[], featuresTruncated}, or null for a reply that is none of the
+     * three shapes the firmware sends: {version, capability} (2 bytes), the same plus the
+     * MAC (8 bytes), the same plus the feature bitmap [N, features[N]] (9 bytes or more).
+     * A payload of 3 to 7 bytes is a reply that was cut, not old firmware: null.
      */
     function decodeControllerInfo(resp) {
         const r = asResponse(resp);
         if (!r || !r.ok || r.payload.length < 2) return null;
+        if (r.payload.length > 2 && r.payload.length < 8) return null;
         const version = r.payload[0];
         const capability = r.payload[1];
         const capabilities = CAPABILITY_BITS.filter(([bit]) => capability & (1 << bit)).map(
@@ -955,11 +1136,14 @@ const ArenaWireG6 = (function () {
                 .join(':');
         }
         // Optional feature bitmap [N, features[N]] after the MAC. Valid only when
-        // the payload holds all N bytes; a truncated bitmap reads as no features.
+        // the payload holds all N bytes; a truncated bitmap reads as no features, and
+        // `featuresTruncated` says so (a reply that was cut is not old firmware).
         let featureBits = null;
         let features = [];
+        let featuresTruncated = false;
         if (r.payload.length >= 9) {
             const n = r.payload[8];
+            featuresTruncated = n > 0 && r.payload.length < 9 + n;
             if (n > 0 && r.payload.length >= 9 + n) {
                 featureBits = 0;
                 for (let i = 0; i < Math.min(n, 4); i++) {
@@ -971,7 +1155,7 @@ const ArenaWireG6 = (function () {
                 );
             }
         }
-        return { version, capability, capabilities, mac, featureBits, features };
+        return { version, capability, capabilities, mac, featureBits, features, featuresTruncated };
     }
 
     /**
@@ -2292,6 +2476,14 @@ const ArenaWireG6 = (function () {
         encodeGetPatternInfo,
         encodeSetPatternFilename,
         encodeGetPatternFile,
+        encodeGetPatternBlock,
+        decodePatternBlock,
+        PATTERN_BLOCK_MAX,
+        SD_ROOT_FILES,
+        SD_FILE_NOT_FOUND_STATUS,
+        SD_ARCHIVE_MAX_ENTRIES,
+        crc32,
+        buildSdArchiveZip,
         encodeSetPatternFile,
         encodeDeletePatternFile,
         encodePurgeMemory,
