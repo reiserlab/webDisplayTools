@@ -184,11 +184,16 @@ async def run(args):
         await asyncio.sleep(0.3)
         rep.check(await p.js(f'{SIM}.allOnRange === 5'), 'a new range is applied to the all-on that is showing')
         rep.check('not exact halvings' in await text('#rangeNote'), 'range 5 in 2P imaging: the limit is named', await text('#rangeNote'))
+        opts = await p.js("Array.from(document.querySelectorAll('#rangeSel option')).map((o) => o.textContent).join('|')")
+        rep.check('1/32' not in opts and '1/64' not in opts and '1/16' in opts,
+                  '2P imaging: the picker does not name ranges 5 and 6 as 1/32 and 1/64', opts)
         await set_value(p, '#modeSel', 0)
         await asyncio.sleep(0.4)
         rep.check(await p.js(f'{SIM}.selected === 0 && !{SIM}.displayActive'),
                   'a mode change while the display runs: the page darkens the display first, then the mode changes')
         rep.check('halvings' not in await text('#rangeNote'), 'range 5 in Standard: no limit note', await text('#rangeNote'))
+        opts = await p.js("Array.from(document.querySelectorAll('#rangeSel option')).map((o) => o.textContent).join('|')")
+        rep.check('1/32' in opts and '1/64' in opts, 'Standard: the picker names ranges 5 and 6 as 1/32 and 1/64', opts)
         await p.js('window.G6SimController.handle(Uint8Array.from([2, 0xff, 0])); true')  # another tool starts the display
         await set_value(p, '#modeSel', 1)
         await asyncio.sleep(0.4)

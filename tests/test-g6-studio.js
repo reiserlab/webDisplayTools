@@ -554,7 +554,7 @@ console.log('\n=== core: status line ===');
         }),
         { text: 'mode record version 1: not known to this page', level: 'warn' }
     );
-    const twoP = { versionKnown: true, custom: false, mode: 1 };
+    const twoP = { versionKnown: true, custom: false, mode: 1, panelDisplay: 2 };
     check('range 4 in 2P imaging: nothing to say', Core.rangeLimitNote(twoP, 4), '');
     checkBool(
         'ranges 5 and 6 in 2P imaging: not exact halvings',
@@ -563,8 +563,25 @@ console.log('\n=== core: status line ===');
     );
     check(
         'range 6 in Standard: nothing to say',
-        Core.rangeLimitNote({ versionKnown: true, custom: false, mode: 0 }, 6),
+        Core.rangeLimitNote({ versionKnown: true, custom: false, mode: 0, panelDisplay: 0 }, 6),
         ''
+    );
+    check('range 4 with triggered panels is named 1/16', Core.rangeText(twoP, 4), '1/16');
+    check('range 5 with triggered panels is not named 1/32', Core.rangeText(twoP, 5), 'below 1/16');
+    check('range 6 with triggered panels is not named 1/64', Core.rangeText(twoP, 6), 'below 1/16');
+    check(
+        'range 6 in Standard is 1/64',
+        Core.rangeText({ versionKnown: true, mode: 0, panelDisplay: 0 }, 6),
+        '1/64'
+    );
+    check('range 6 with no mode record is 1/64', Core.rangeText(null, 6), '1/64');
+    checkBool(
+        'a custom mode with triggered panels has the same limit',
+        Core.rangeInexact({ versionKnown: true, custom: true, mode: 255, panelDisplay: 2 }, 5)
+    );
+    checkBool(
+        'a record of an unknown version says nothing about the ranges',
+        !Core.rangeInexact({ versionKnown: false, mode: 1, panelDisplay: 2 }, 6)
     );
     check('no record: nothing to say', Core.rangeLimitNote(null, 6), '');
     check(

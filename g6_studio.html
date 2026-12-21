@@ -161,7 +161,7 @@ footer a { color: var(--dim); }
         </div>
         <div class="row">
             <label for="rangeSel">Range</label>
-            <select id="rangeSel" data-gate="range" title="Brightness range: 0 = full, each step halves the light, 6 = 1/64. Used for all-on, the test frame and a played pattern."></select>
+            <select id="rangeSel" data-gate="range" title="Brightness range: 0 = full, each step halves the light, 6 = 1/64. With triggered panels (2P imaging) use 0 to 4: ranges 5 and 6 are dimmer, but not 1/32 and 1/64. Used for all-on, the test frame and a played pattern."></select>
             <span class="note" id="rangeNote"></span>
         </div>
         <div class="row">
@@ -1021,9 +1021,14 @@ function renderMode() {
 }
 function renderDisplayNotes() {
     const rn = $('rangeNote');
+    // The picker names a range by its light; with triggered panels 5 and 6 are not 1/32 and 1/64.
+    for (const o of $('rangeSel').options) {
+        const t = o.value + ' · ' + Core.rangeText(st.mode, Number(o.value));
+        if (o.textContent !== t) o.textContent = t;
+    }
     if (!st.g) { rn.textContent = ''; return; }
     const limit = st.g.range ? Core.rangeLimitNote(st.mode, st.range) : '';
-    rn.textContent = st.g.range ? 'light: ' + GW.rangeLabel(st.range) + (st.showing === 'pattern' ? ' · press Play again to use it' : '') + (limit ? ' · ' + limit : '') : Core.gateReason(st.g, 'range');
+    rn.textContent = st.g.range ? 'light: ' + Core.rangeText(st.mode, st.range) + (st.showing === 'pattern' ? ' · press Play again to use it' : '') + (limit ? ' · ' + limit : '') : Core.gateReason(st.g, 'range');
     rn.className = 'note' + (limit ? ' warn' : '');
 }
 function displayStarted(kind) {

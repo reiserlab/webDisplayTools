@@ -207,16 +207,29 @@
         return { text: rec.label + ' (' + rec.refreshHz + ' per second)', level: 'ok' };
     }
 
-    // Row 8. In 2P imaging the panels use their Triggered table: ranges above 4 are
-    // dimmer, but not an exact halving each (a limit, by decision). '' = nothing to say.
+    // Row 8. With the panels in Triggered display (2P imaging) and the default Triggered
+    // table, ranges above 4 are dimmer but not 1/32 and 1/64 (measured on the 10-10 on
+    // 2026-12-21: range 6 is about 1/24 to 1/35 of range 0). A documented limit, by
+    // decision: the ranges stay valid, the page does not name them as exact halvings.
+    function rangeInexact(rec, range) {
+        if (!rec || rec.versionKnown === false) return false;
+        const twoP = GW.MODES.find((m) => m.key === '2p_imaging');
+        return rec.panelDisplay === twoP.panelDisplay && range > GW.RANGE_MAX_EXACT_2P;
+    }
+
+    // The light of a range in words, for the picker and the note beside it.
+    function rangeText(rec, range) {
+        if (rangeInexact(rec, range)) return 'below 1/' + (1 << GW.RANGE_MAX_EXACT_2P);
+        return GW.rangeLabel(range);
+    }
+
+    // '' = nothing to say.
     function rangeLimitNote(rec, range) {
-        if (!rec || rec.custom || rec.versionKnown === false) return '';
-        const m = GW.modeByValue(rec.mode);
-        if (!m || m.key !== '2p_imaging' || !(range > GW.RANGE_MAX_EXACT_2P)) return '';
+        if (!rangeInexact(rec, range)) return '';
         return (
-            'In 2P imaging, ranges above ' +
+            'With triggered panels (2P imaging) use ranges 0 to ' +
             GW.RANGE_MAX_EXACT_2P +
-            ' are dimmer but not exact halvings.'
+            ': ranges 5 and 6 are dimmer but not exact halvings.'
         );
     }
 
@@ -898,6 +911,8 @@
         metronomeSince,
         metronomeText,
         modeStatus,
+        rangeInexact,
+        rangeText,
         rangeLimitNote,
         rateProblem,
         TEST_FRAMES,
