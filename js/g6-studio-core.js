@@ -68,14 +68,13 @@
 
     // ───────────────────────── status line (rows 2 to 5, 25) ─────────────────────────
 
-    // Row 2. The controller reports no board id yet: the name is inferred from the power
-    // input, and said to be so. `boardId` is for the day the firmware reports one.
-    function boardText(fw, g, boardId) {
-        if (!fw) return 'board not reported';
-        const shape = fw.cols + ' columns x ' + fw.rows + ' rows';
-        if (boardId) return boardId + ', ' + shape;
-        if (g && g.power) return '10-10 v2 (inferred), ' + shape;
-        return shape + ', board not reported';
+    // Row 2. The board id is byte 15 of the 0x1E record (firmware with feature 15): the
+    // board the firmware was built for. 0, or firmware without the record: "not reported".
+    function boardText(fw, boardId) {
+        const name = GW.boardName(boardId);
+        const shape = fw ? fw.cols + ' columns x ' + fw.rows + ' rows' : '';
+        if (name) return shape ? name + ', ' + shape : name;
+        return shape ? shape + ', board not reported' : 'board not reported';
     }
 
     function firmwareText(fw) {
@@ -421,6 +420,36 @@
                 return received;
             }
         };
+    }
+
+    /**
+     * Read every sample the controller has that the page has not (contract section 7).
+     * One reply holds at most 26 samples and the controller makes 1000 a second, so a
+     * reader that asks once per tick falls behind as soon as a tick is late. This asks
+     * again at once while a reply comes back full, so one call catches up with any
+     * backlog (the controller's whole store is 158 replies).
+     * @param {object} cursor  createSampleCursor()
+     * @param {function(number):Promise<object|null>} readOne  first → decodeAnalogSamples() result
+     * @param {number} [maxReplies=160]
+     * @returns {Promise<{samples, lost, replies, last}>}  `last` = the last reply decoded
+     */
+    async function drainSamples(cursor, readOne, maxReplies) {
+        const out = { samples: [], lost: 0, replies: 0, last: null };
+        const limit = maxReplies || 160;
+        for (let i = 0; i < limit; i++) {
+            const d = await readOne(cursor.first());
+            if (!d) {
+                if (i === 0) throw new Error('the samples reply could not be read');
+                break;
+            }
+            const r = cursor.accept(d);
+            out.replies++;
+            out.lost += r.lost;
+            for (const s of r.samples) out.samples.push(s);
+            out.last = d;
+            if (d.count < GW.SAMPLES_MAX) break;
+        }
+        return out;
     }
 
     // ───────────────────────── panels (rows 19 to 21) ─────────────────────────
@@ -852,6 +881,7 @@
         testFrame,
         createTrace,
         createSampleCursor,
+        drainSamples,
         parsePanelList,
         toRanges,
         rangesText,

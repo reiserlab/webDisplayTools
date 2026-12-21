@@ -379,7 +379,11 @@ const Runner = window.ArenaRunnerG6;
 
 const LEGACY_DUTY = 128; // last byte of a display block on firmware without the range
 const PREVIEW_MAX_BYTES = 1048576; // larger pattern files are not read for a preview
-const SAMPLE_POLL_MS = 25; // 40 reads a second: a continuous 1 kHz record (contract section 7)
+// 1 kHz samples (contract section 7): one reply holds 26, so 40 reads a second only just keep
+// up. The page reads 50 times a second (the shared poller's fastest tick) and, in each read,
+// asks again at once while a reply comes back full (Core.drainSamples), so a late tick or a
+// hidden window loses nothing as long as the controller's 4 s store is not overrun.
+const SAMPLE_POLL_MS = 20;
 
 // ───────────── simulated controller (?sim=1) ─────────────
 const sim = !!window.G6StudioSim;
@@ -555,7 +559,7 @@ function renderStatus() {
         ['stBoard', 'stFw', 'stPanels', 'stMode', 'stPower', 'stLoad', 'stTiming'].forEach((id) => { $(id).hidden = true; });
         return;
     }
-    chip('stBoard', 'board', st.g ? Core.boardText(st.fw, st.g, null) : null);
+    chip('stBoard', 'board', st.g ? Core.boardText(st.fw, st.mode ? st.mode.boardId : 0) : null);
     chip('stFw', 'firmware', st.fw ? Core.firmwareText(st.fw) : st.g ? 'version not reported' : null);
     const pc = Core.panelCount(st.inv);
     chip('stPanels', '', st.g ? Core.panelCountText(st.inv) : null, pc && pc.present < pc.total ? 'warn' : '');
@@ -782,9 +786,11 @@ function startPollers(gen) {
             canPoll,
             read: async () => {
                 if (fast) {
-                    const d = GW.decodeAnalogSamples(await poll(GW.encodeGetAnalogSamples(cursor.first(), GW.SAMPLES_MAX), { timeoutMs: 1000 }));
-                    if (!d) throw new Error('the samples reply could not be read');
-                    return d;
+                    let asked = 0;
+                    return Core.drainSamples(cursor, async (first) => {
+                        if (asked++ && !canPoll().ok) return null; // a run or a disconnect: the rest waits
+                        return GW.decodeAnalogSamples(await poll(GW.encodeGetAnalogSamples(first, GW.SAMPLES_MAX), { timeoutMs: 1000 }));
+                    });
                 }
                 const a = Wire.decodeAnalogIn(await poll(Wire.encodeGetAnalogIn(), { timeoutMs: 1000 }));
                 if (!a) throw new Error('the Analog In reply could not be read');
@@ -798,21 +804,23 @@ function startPollers(gen) {
                     latest = { ai1Mv: d.single.ain1Mv, ai2Mv: d.single.ain2Mv, supplyMa: null, cal1: d.single.cal1, cal2: d.single.cal2 };
                     return;
                 }
-                const r = cursor.accept(d);
-                if (r.lost) {
+                // d = every sample since the last read (Core.drainSamples), d.last = the last reply
+                const info = d.last;
+                if (!info) return;
+                if (d.lost) {
                     traces.ai1.push(NaN);
                     traces.ai2.push(NaN);
                     traces.sup.push(NaN);
                 }
-                for (const s of r.samples) {
+                for (const s of d.samples) {
                     traces.ai1.push(s.ai1Mv);
                     traces.ai2.push(s.ai2Mv);
-                    if (d.supplyPresent) traces.sup.push(s.supplyMa);
+                    if (info.supplyPresent) traces.sup.push(s.supplyMa);
                 }
-                if (r.samples.length) {
-                    const s = r.samples[r.samples.length - 1];
-                    latest = { ai1Mv: s.ai1Mv, ai2Mv: s.ai2Mv, supplyMa: d.supplyPresent ? s.supplyMa : null, cal1: d.ai1Calibrated, cal2: d.ai2Calibrated,
-                        end1: r.samples.some((x) => x.ai1AtEnd), end2: r.samples.some((x) => x.ai2AtEnd) };
+                if (d.samples.length) {
+                    const s = d.samples[d.samples.length - 1];
+                    latest = { ai1Mv: s.ai1Mv, ai2Mv: s.ai2Mv, supplyMa: info.supplyPresent ? s.supplyMa : null, cal1: info.ai1Calibrated, cal2: info.ai2Calibrated,
+                        end1: d.samples.some((x) => x.ai1AtEnd), end2: d.samples.some((x) => x.ai2AtEnd) };
                 }
             },
             onState: (s, r) => { if (s === 'error') say('warn', 'Analog In read failed: ' + r); }

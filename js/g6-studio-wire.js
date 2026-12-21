@@ -205,6 +205,22 @@
 
     const OPERATING_MODE_BYTES = 16;
 
+    // Board id, byte 15 of the 0x1E record: the board the firmware was BUILT for (it comes
+    // from the build flags, not from the hardware). 0 = not reported. A number is never
+    // reused; a value this table does not know is shown as its number.
+    const BOARDS = {
+        1: '10-10 v1.1.7',
+        2: '10-10 v2',
+        3: '10-14',
+        4: '12-18',
+        5: 'G6_2x10 (10-10 board)'
+    };
+    // → the board's name, 'board N' for a number this page does not know, null for 0.
+    function boardName(id) {
+        if (!Number.isInteger(id) || id <= 0) return null;
+        return BOARDS[id] || 'board ' + id;
+    }
+
     // Reply of 0x1E, and of an accepted 0x1D.
     function decodeOperatingMode(resp) {
         const p = okPayload(resp, OPERATING_MODE_BYTES);
@@ -227,7 +243,9 @@
             ticksPerFrame: u16(p, 10),
             pairsPerFrame: p[12],
             allOnRange: p[13],
-            rangeMax: p[14]
+            rangeMax: p[14],
+            boardId: p[15],
+            boardName: boardName(p[15])
         };
     }
 
@@ -602,6 +620,8 @@
         encodeSetOperatingMode,
         encodeGetOperatingMode,
         decodeOperatingMode,
+        BOARDS,
+        boardName,
         OPERATING_MODE_BYTES,
         encodeGetMetronome,
         encodeClearMetronome,

@@ -56,6 +56,7 @@
      *                                  (default: a mixed arena, as on the bench)
      * @param {Array} [opts.patterns]   [{name, bytes, frames, gs, storedByte}]
      * @param {number} [opts.features]  override the feature bitmap (uint32)
+     * @param {number} [opts.boardId=2] board id in the 0x1E record (2 = arena_10-10 v2)
      */
     function createController(opts) {
         const o = opts || {};
@@ -64,6 +65,7 @@
         const cols = o.cols || 10;
         const nPanels = rows * cols;
         const absent = new Set(o.absent || []);
+        const boardId = o.boardId !== undefined ? o.boardId & 0xff : 2;
         const t0 = now();
         const features =
             o.features !== undefined
@@ -192,7 +194,7 @@
                 pairsPerFrame(),
                 st.allOnRange,
                 RANGE_MAX,
-                0
+                boardId
             ];
         }
         function metronomeRecord() {
@@ -355,9 +357,17 @@
                 case 0x1b: // low-level: panel display mode (another tool) → custom
                     st.panelDisplay = b[2] & 3;
                     return reply(cmd, 0, []);
-                case 0x16: // low-level: refresh rate
-                    st.refreshHz = b[2] | (b[3] << 8);
+                case 0x16: {
+                    // low-level: refresh rate (another tool) → custom. It must divide the
+                    // metronome rate and leave one tick per panel pair; 0 is refused.
+                    const hz = b[2] | (b[3] << 8);
+                    if (hz === 0) return reply(cmd, 1, 'refresh rate must not be 0');
+                    if (8000 % hz !== 0 || 8000 / hz < pairsPerFrame()) {
+                        return reply(cmd, 1, 'refresh rate does not fit the metronome');
+                    }
+                    st.refreshHz = hz;
                     return reply(cmd, 0, []);
+                }
                 case 0x1d: {
                     if (st.displayActive) return reply(cmd, 1, NEEDS_STOP);
                     if (b[2] > 3) return reply(cmd, 1, 'mode must be 0 to 3');

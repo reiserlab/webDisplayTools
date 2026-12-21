@@ -161,8 +161,10 @@ async def run(args):
         rep.check(ok, 'Connect: connected and the card list is read')
         await asyncio.sleep(1.6)  # one status poll
         status = await text('#status')
-        for want in ('connected', '10-10 v2 (inferred)', '51a0c0de', '19 of 20 panels', 'Standard (400 per second)', ' A, about ', 'busy'):
+        for want in ('connected', '10-10 v2, 10 columns x 2 rows', '51a0c0de', '19 of 20 panels', 'Standard (400 per second)', ' A, about ', 'busy'):
             rep.check(want in status, f'status line shows "{want}"', status)
+        rep.check('inferred' not in status and 'not reported' not in status,
+                  'the board name is the one the controller reports', status)
         await p.shot(os.path.join(out, '01-connected.jpg'))
 
         print('\n== mode and range (rows 7 to 10) ==')

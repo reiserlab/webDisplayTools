@@ -121,8 +121,17 @@ console.log('\n=== wire: feature gates ===');
 // ───────────────────────── wire: replies ─────────────────────────
 console.log('\n=== wire: replies ===');
 {
-    const rec = [1, 1, 1, 0, ...le16(100), 0, 0x01, ...le16(8000), ...le16(80), 10, 2, 6, 0];
+    const rec = [1, 1, 1, 0, ...le16(100), 0, 0x01, ...le16(8000), ...le16(80), 10, 2, 6, 3];
     const m = GW.decodeOperatingMode(frame(0x1e, 0, rec));
+    check('board id is byte 15 of the record', [m.boardId, m.boardName], [3, '10-14']);
+    check(
+        'board names of the contract',
+        [1, 2, 3, 4, 5].map((id) => GW.boardName(id)),
+        ['10-10 v1.1.7', '10-10 v2', '10-14', '12-18', 'G6_2x10 (10-10 board)']
+    );
+    check('board id 0 is "not reported"', GW.boardName(0), null);
+    check('an unknown board id is shown as its number', GW.boardName(9), 'board 9');
+    check('no board id at all', [GW.boardName(undefined), GW.boardName(null)], [null, null]);
     check(
         'Dim record',
         [
@@ -147,6 +156,7 @@ console.log('\n=== wire: replies ===');
         [c.custom, c.label, c.selectedLabel, c.panelDisplayName, c.refreshHz],
         [true, 'custom', 'High brightness', 'gated', 500]
     );
+    check('a record with board id 0', [c.boardId, c.boardName], [0, null]);
     check(
         'a refused reply decodes to null',
         GW.decodeOperatingMode(frame(0x1d, 1, [0x73, 0x74])),
@@ -415,19 +425,26 @@ console.log('\n=== core: status line ===');
         dirty: false
     };
     check(
-        'board, no id, no power input',
-        Core.boardText(fw, { power: false }),
+        'board id 0: not reported',
+        Core.boardText(fw, 0),
         '10 columns x 2 rows, board not reported'
     );
     check(
-        'board inferred from the power input',
-        Core.boardText(fw, { power: true }),
-        '10-10 v2 (inferred), 10 columns x 2 rows'
+        'firmware without the mode record: not reported',
+        Core.boardText(fw, undefined),
+        '10 columns x 2 rows, board not reported'
     );
+    check('board id 2', Core.boardText(fw, 2), '10-10 v2, 10 columns x 2 rows');
+    check('board id 3', Core.boardText(fw, 3), '10-14, 10 columns x 2 rows');
     check(
-        'board with an id',
-        Core.boardText(fw, { power: true }, '10-14'),
-        '10-14, 10 columns x 2 rows'
+        'a board id the page does not know: the number',
+        Core.boardText(fw, 17),
+        'board 17, 10 columns x 2 rows'
+    );
+    check('no firmware reply and no id', Core.boardText(null, 0), 'board not reported');
+    checkBool(
+        'the board is never inferred',
+        !/inferred/.test(Core.boardText(fw, 0) + Core.boardText(fw, 2))
     );
     check('firmware text', Core.firmwareText(fw), 'abc12345 2026-12-21 main');
     const inv = {
@@ -859,6 +876,34 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         [mode.label, mode.refreshHz, mode.running, mode.rangeMax],
         ['Standard', 400, false, 6]
     );
+    check('the simulated board is the 10-10 v2', [mode.boardId, mode.boardName], [2, '10-10 v2']);
+    {
+        const other = Sim.createController({ now: () => clock, patterns: pats, boardId: 3 });
+        check(
+            'a simulated board id can be set',
+            GW.decodeOperatingMode(other.handle(GW.encodeGetOperatingMode())).boardName,
+            '10-14'
+        );
+        // The low-level refresh rate (0x16): 0 and a rate that does not fit are refused.
+        const rate = (hz) => Wire.decodeResponse(other.handle([3, 0x16, hz & 0xff, hz >> 8])).ok;
+        const hzNow = () => GW.decodeOperatingMode(other.handle(GW.encodeGetOperatingMode()));
+        check('refresh rate 0 is refused', [rate(0), hzNow().refreshHz], [false, 400]);
+        check(
+            'a rate that does not divide 8000 is refused',
+            [rate(300), hzNow().refreshHz],
+            [false, 400]
+        );
+        check(
+            'a rate with less than one tick per panel pair is refused',
+            [rate(1000), hzNow().refreshHz],
+            [false, 400]
+        );
+        check(
+            'a rate that fits is accepted and reads back as custom',
+            [rate(200), hzNow().refreshHz, hzNow().custom],
+            [true, 200, true]
+        );
+    }
     mode = GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(1)));
     check('Dim selected', [mode.label, mode.refreshHz, mode.ticksPerFrame], ['Dim', 100, 80]);
     checkBool('all-on at range 2', ok(GW.encodeAllOnRange(2)));
@@ -1223,5 +1268,100 @@ console.log('\n=== page ===');
     }
 }
 
-console.log(`\n=== Summary ===\n${total - failures} / ${total} checks passed`);
-process.exit(failures > 0 ? 1 : 0);
+// ───────────────────────── 1 kHz samples: the reader keeps up ─────────────────────────
+(async () => {
+    console.log('\n=== samples: a late read catches up (contract section 7) ===');
+    let clock = 2000000;
+    const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+    const ctl = Sim.createController({ now: () => clock, patterns: pats });
+    clock += 3000; // the controller has been sampling for 3 s
+    const cur = Core.createSampleCursor();
+    let asks = 0;
+    const readOne = async (first) => {
+        asks++;
+        return GW.decodeAnalogSamples(ctl.handle(GW.encodeGetAnalogSamples(first, GW.SAMPLES_MAX)));
+    };
+    let r = await Core.drainSamples(cur, readOne);
+    check('first read: the latest 26, then nothing more', [r.samples.length, r.lost], [26, 0]);
+
+    // 50 reads a second for 2 s: every sample arrives, one reply per read.
+    asks = 0;
+    let got = 0;
+    let lost = 0;
+    for (let i = 0; i < 100; i++) {
+        clock += 20;
+        r = await Core.drainSamples(cur, readOne);
+        got += r.samples.length;
+        lost += r.lost;
+    }
+    check('50 reads a second for 2 s: 2000 samples, none lost', [got, lost, asks], [2000, 0, 100]);
+
+    // 40 reads a second WITHOUT asking again (the old page): one late tick is never made up.
+    {
+        const c2 = Core.createSampleCursor();
+        const one = () =>
+            c2.accept(
+                GW.decodeAnalogSamples(ctl.handle(GW.encodeGetAnalogSamples(c2.first(), 26)))
+            );
+        one();
+        const t0 = clock;
+        clock += 500; // one stall of half a second
+        let n = 0;
+        for (let i = 0; i < 40; i++) {
+            n += one().samples.length;
+            clock += 25;
+        }
+        const behind = clock - t0 - n;
+        checkBool(
+            'one reply per tick at 40 a second stays behind after a stall (' + behind + ' samples)',
+            behind > 400
+        );
+    }
+
+    // The same stall with the drain: one read makes it up.
+    clock += 500;
+    asks = 0;
+    r = await Core.drainSamples(cur, readOne);
+    // 500 ms of the stall + the 1500 ms the comparison above let pass
+    check('a stall is made up in one read', [r.samples.length, r.lost], [2000, 0]);
+    checkBool('… by asking again while a reply is full (' + asks + ' requests)', asks === 77);
+    clock += 20;
+    r = await Core.drainSamples(cur, readOne);
+    check('… and the next read is one reply again', [r.samples.length, r.replies], [20, 1]);
+
+    // Longer than the controller's 4 s store: the gap is counted, never hidden.
+    clock += 6000;
+    r = await Core.drainSamples(cur, readOne);
+    check(
+        'after 6 s the store has wrapped: 4096 samples and the loss',
+        [r.samples.length, r.lost],
+        [4096, 1904]
+    );
+
+    // A reader that stops (a disconnect) ends the drain without an error.
+    clock += 1000;
+    let n = 0;
+    r = await Core.drainSamples(cur, async (first) => (n++ < 3 ? readOne(first) : null));
+    check('the drain stops when the reader stops', [r.replies, r.samples.length], [3, 78]);
+    let threw = false;
+    try {
+        await Core.drainSamples(cur, async () => null);
+    } catch (e) {
+        threw = /could not be read/.test(e.message);
+    }
+    checkBool('a first reply that cannot be read is an error', threw);
+    r = await Core.drainSamples(cur, readOne, 2);
+    check('the number of replies in one read is limited', r.replies, 2);
+
+    {
+        const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+        checkBool('the page reads samples with the drain', /Core\.drainSamples\(cursor/.test(html));
+        const ms = /const SAMPLE_POLL_MS = (\d+);/.exec(html);
+        checkBool('the page reads at least 50 times a second', ms && Number(ms[1]) <= 20);
+        checkBool('the page shows the board id of the mode record', /st\.mode\.boardId/.test(html));
+        checkBool('no inferred board name on the page', !/inferred/.test(html));
+    }
+
+    console.log(`\n=== Summary ===\n${total - failures} / ${total} checks passed`);
+    process.exit(failures > 0 ? 1 : 0);
+})();
