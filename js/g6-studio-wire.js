@@ -169,20 +169,30 @@
 
     const MODE_CUSTOM = 0xff;
     const PANEL_DISPLAY_NAMES = ['one-shot', 'persistent', 'triggered', 'gated'];
-    // The table of the contract, section 5. `refreshHz` is the mode's own rate; the
-    // rate in force comes from the 0x1E record.
+    // The table of the contract, section 5: two modes (Michael, 2026-12-21). The
+    // brightness range is the one way to dim. THE mode values live here only; they
+    // belong to version 2 of the 0x1E record (in version 1, value 1 was another mode).
+    const OPERATING_MODE_VERSION = 2;
     const MODES = [
-        { value: 0, key: 'standard', label: 'Standard', panelDisplay: 0, refreshHz: 400 },
-        { value: 1, key: 'dim', label: 'Dim', panelDisplay: 0, refreshHz: 100 },
         {
-            value: 2,
-            key: 'high_brightness',
-            label: 'High brightness',
-            panelDisplay: 1,
-            refreshHz: 400
+            value: 0,
+            key: 'standard',
+            label: 'Standard',
+            panelDisplay: 0,
+            refreshHz: 400,
+            darkOnError: false
         },
-        { value: 3, key: '2p_imaging', label: '2P imaging', panelDisplay: 2, refreshHz: 400 }
+        {
+            value: 1,
+            key: '2p_imaging',
+            label: '2P imaging',
+            panelDisplay: 2,
+            refreshHz: 400,
+            darkOnError: true
+        }
     ];
+    // In 2P imaging (panels triggered) ranges above this are dimmer but not exact halvings.
+    const RANGE_MAX_EXACT_2P = 4;
 
     function modeByValue(value) {
         for (const m of MODES) if (m.value === value) return m;
@@ -196,7 +206,8 @@
     }
 
     function encodeSetOperatingMode(mode) {
-        return Uint8Array.from([0x02, OPCODES.SET_OPERATING_MODE, intIn(mode, 0, 3, 'mode')]);
+        if (!modeByValue(mode)) throw new RangeError('mode must be one of the table, got ' + mode);
+        return Uint8Array.from([0x02, OPCODES.SET_OPERATING_MODE, mode]);
     }
 
     function encodeGetOperatingMode() {
@@ -204,6 +215,66 @@
     }
 
     const OPERATING_MODE_BYTES = 16;
+
+    /**
+     * Is a mode record what this page's table says? The contract asks for this check
+     * before a display starts: firmware with another table would otherwise run another
+     * mode under the same value.
+     * @param {object|null} rec    decodeOperatingMode() result
+     * @param {number} [wanted]    the value just requested with 0x1D
+     * @returns {string} '' = no problem, else the reason
+     */
+    function modeProblem(rec, wanted) {
+        if (!rec) return 'the controller did not report its mode';
+        if (!rec.versionKnown) {
+            return (
+                'the mode record of this firmware is version ' +
+                rec.version +
+                '; this page knows version ' +
+                OPERATING_MODE_VERSION
+            );
+        }
+        if (wanted !== undefined && rec.mode !== wanted) {
+            return (
+                'the controller reports ' + rec.label + ' after a request for ' + modeLabel(wanted)
+            );
+        }
+        if (rec.custom) return '';
+        const m = modeByValue(rec.mode);
+        if (!m)
+            return 'the controller reports mode ' + rec.mode + ', which this page does not know';
+        const diff = [];
+        if (rec.panelDisplay !== m.panelDisplay) {
+            diff.push(
+                'panel display mode ' +
+                    rec.panelDisplayName +
+                    ' (expected ' +
+                    PANEL_DISPLAY_NAMES[m.panelDisplay] +
+                    ')'
+            );
+        }
+        if (rec.refreshHz !== m.refreshHz) {
+            diff.push(rec.refreshHz + ' frames per second (expected ' + m.refreshHz + ')');
+        }
+        if (rec.darkOnError !== m.darkOnError) {
+            diff.push(
+                'dark on error ' +
+                    (rec.darkOnError ? 'on' : 'off') +
+                    ' (expected ' +
+                    (m.darkOnError ? 'on' : 'off') +
+                    ')'
+            );
+        }
+        if (!diff.length) return '';
+        return (
+            "the controller's " +
+            m.label +
+            " is not this page's " +
+            m.label +
+            ': ' +
+            diff.join(', ')
+        );
+    }
 
     // Board id, byte 15 of the 0x1E record: the board the firmware was BUILT for (it comes
     // from the build flags, not from the hardware). 0 = not reported. A number is never
@@ -224,15 +295,21 @@
     // Reply of 0x1E, and of an accepted 0x1D.
     function decodeOperatingMode(resp) {
         const p = okPayload(resp, OPERATING_MODE_BYTES);
-        if (!p || p[0] !== 1) return null;
+        // Versions 1 and 2 have the same layout. The mode VALUES mean something else in
+        // version 1 (the four-mode table), so they get no name there: `versionKnown`.
+        if (!p || (p[0] !== 1 && p[0] !== OPERATING_MODE_VERSION)) return null;
+        const known = p[0] === OPERATING_MODE_VERSION;
         const mode = p[1];
+        const name = (v) =>
+            known || v === MODE_CUSTOM ? modeLabel(v) : 'mode ' + v + ' of record version ' + p[0];
         return {
             version: p[0],
+            versionKnown: known,
             mode,
             custom: mode === MODE_CUSTOM,
-            label: modeLabel(mode),
+            label: name(mode),
             selected: p[2],
-            selectedLabel: modeLabel(p[2]),
+            selectedLabel: name(p[2]),
             panelDisplay: p[3],
             panelDisplayName: PANEL_DISPLAY_NAMES[p[3]] || 'unknown',
             refreshHz: u16(p, 4),
@@ -623,6 +700,9 @@
         BOARDS,
         boardName,
         OPERATING_MODE_BYTES,
+        OPERATING_MODE_VERSION,
+        RANGE_MAX_EXACT_2P,
+        modeProblem,
         encodeGetMetronome,
         encodeClearMetronome,
         decodeMetronome,

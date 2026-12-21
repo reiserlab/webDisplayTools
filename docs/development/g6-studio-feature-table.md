@@ -1,8 +1,13 @@
 # G6 Studio: feature table (2026-12-21)
 
-**Status: revision 5. The page is built (`g6_studio.html`) and checked against a simulated controller; nothing
-has run on hardware. What was checked and what was not is in "Built and checked". Revision 3 was reviewed by
-Michael on 2026-12-21 (see "Review").**
+**Status: revision 6. The page is built (`g6_studio.html`) and checked against a simulated controller, and
+it ran once on the bench arena with the firmware that was on it (without the new modes and range). What was
+checked and what was not is in "Built and checked". Revision 3 was reviewed by Michael on 2026-12-21 (see
+"Review").**
+
+Revision 6 has Michael's two decisions of 2026-12-21, evening: **two modes only** (Standard and 2P imaging;
+Dim and High brightness are gone, the range is the one way to dim), and **Stop keeps Analog Out at 0 V**. It
+also has the first hardware pass.
 
 Revision 5 follows section 9 of the wire contract (changes after the firmware review): the board id is read
 from the mode record (row 2), the 1 kHz record is read without falling behind (row 17), and the simulated
@@ -44,8 +49,8 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 4 | Supply power and current | Status line: supply current. Inputs and outputs: one row with mA, the USB-C contract (volts, amps) and power-good, and the current in the strip chart of row 17. | `P`: all-on at range 0 raises the current, all-off lowers it; the value agrees with a USB-C meter within its stated accuracy (the reading is not calibrated). | `0x9B`; `0x97` for the 1 kHz record | wire, gate bit 16; `0x97` is contract (bit 15) |
 | 5 | Controller load | Status line: busy share in percent, once per second, also during a run. | `A`: low when stopped, higher while a pattern plays. `N`: `tests/test-studio-load.js`. | `0xCA` | ready |
 | 6 | Stop | One red **Stop** in the top bar, always enabled while connected. Ends a run, a played pattern and a test frame, and turns every output off. | `P`: panels dark; Analog Out 0 V, Digital IO low, PWM off on a meter or scope. `A`: every output row reads back off. | `0x30` | ready for the display; outputs off is contract (bit 14) |
-| 7 | Mode picker | **Display → Mode**: Standard, Dim, High brightness, 2P imaging. The page darkens the display (All off; outputs stay) before it changes the mode. | `A`: read-back equals the choice. `P`: frame-start output at 400 or 100 per second on a scope; Dim is visibly dimmer than Standard. | `0x1D`, `0x1E` | contract (bit 15) |
-| 8 | Brightness range | **Display → Range**: 0 to 6 (0 = full, each step half). One control; all-on, the test frame and a played pattern all use it. The largest value comes from the controller. | `P`: each step halves the light (photodiode) and the supply current falls. `A`: the all-on range read back equals the control. `N`: the range encoding tests. | `[02 FF range]`; last byte of each `0x32` block; `0x08` param 11 (range + 1) | contract (bit 14) |
+| 7 | Mode picker | **Display → Mode**: Standard or 2P imaging (the panels wait for the microscope's trigger). The page darkens the display (All off; outputs stay) before it changes the mode. It checks the record the controller returns against its own table (panel display mode, refresh rate, dark on error) and starts no display when they differ, or when the record is not version 2. | `A`: read-back equals the choice. `P`: in 2P imaging the panels light only on the trigger (scope on the trigger line and a photodiode). | `0x1D`, `0x1E` (record version 2) | contract (bit 15) |
+| 8 | Brightness range | **Display → Range**: 0 to 6 (0 = full, each step half). One control; all-on, the test frame and a played pattern all use it. The largest value comes from the controller. In 2P imaging the page notes that ranges 5 and 6 are dimmer but not exact halvings. | `P`: each step halves the light (photodiode) and the supply current falls. `A`: the all-on range read back equals the control. `N`: the range encoding tests. | `[02 FF range]`; last byte of each `0x32` block; `0x08` param 11 (range + 1) | contract (bit 14) |
 | 9 | All on, all off | **Display → All on** and **All off**. All-on is sent in the selected mode at the current range. All off blanks the panels and leaves the outputs as they are (Stop is row 6). | `P`: every LED lit, then dark. `A`: supply current rises and falls. | `0xFF`, `0x00` | ready; mode and range as rows 7 and 8 |
 | 10 | Test frame | **Display → Test frame**: pick one of a few built-in frames (panel numbers, checkerboard, gray steps, one color bank, one panel), then **Show**. | `P`: the frame on the arena matches the preview on the page, with panel numbers in the right places. `N`: `tests/test-studio-stream-geometry.js`. | `0x32` | ready |
 | 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile`) | ready; the old-file mark is contract (bit 14) |
@@ -108,8 +113,8 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 
 | Check | Result |
 |---|---|
-| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 263 checks pass |
-| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 86 checks pass |
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 285 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 94 checks pass |
 | `pixi run test` | 86 of 86 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -191,6 +196,9 @@ Contract changes after the firmware review (section 9), and what the page does w
 | `0x97`: 40 reads a second only just keep up | 50 reads a second (the shared poller's fastest tick), and each read asks again at once while a reply is full. |
 | A replaced display finishes its frame in flight; playback takes its clock from the first frame | No page change. |
 | Supply power, bit 16 | Unchanged. |
+| Evening of 2026-12-21: two modes, values 0 (Standard) and 1 (2P imaging); `0x1E` record version 2 | The mode values are in one table (`MODES` in `js/g6-studio-wire.js`). A version 1 record is read for its other fields, its mode values get no name, the picker is off and no display is started. |
+| Stop sets Analog Out to 0 V, by decision | No page change. |
+| Ranges 5 and 6 in 2P imaging are not exact halvings | A note beside the range control. |
 
 ## Review (Michael, 2026-12-21)
 
@@ -209,10 +217,9 @@ Contract changes after the firmware review (section 9), and what the page does w
    Storing stays off the page.
 2. **Patterns (rows 11 and 12)** are not in the six scope items of the brief, but a pattern from the card is
    the main display output. List, preview and play are on the page; load and delete wait for stage 2.
-3. **What Stop does to Analog Out.** Not decided by Michael. The firmware sets 0 V today (one constant). On a
-   rig whose LED driver is dark at 5 V, 0 V is full light, and the contract says the page must then set its
-   own level after Stop. The page does not: it has no rig file, so it cannot know the dark level. It shows
-   the level read back after Stop, whatever it is.
+3. **What Stop does to Analog Out.** Decided by Michael on 2026-12-21: 0 V is the off level ("Keep 0V as off
+   level"; the LEDs are to move to PWM). The page needs no per-rig level: it shows the level read back after
+   Stop.
 4. **Range of a played pattern (rows 8 and 12).** The page always names its range in the trial, so the one
    control decides and an old file that stores a duty still plays. A protocol run (row 22) uses the range in
    the protocol; a trial without one plays the byte stored in the pattern, and an old file is refused there.

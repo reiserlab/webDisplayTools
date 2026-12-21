@@ -48,6 +48,7 @@
     const GATE_REASONS = {
         range: 'This controller firmware has no brightness range (feature 14).',
         modes: 'This controller firmware has no operating modes (feature 15).',
+        modeSelect: 'This controller firmware has no operating modes (feature 15).',
         power: 'This board or firmware does not report its supply (feature 16).',
         qwiic: 'This board has no Qwiic jack, or its firmware does not report one.',
         pwm: 'This controller firmware has no PWM on Digital IO 3 and 4.',
@@ -63,7 +64,9 @@
 
     function gateReason(g, name) {
         if (!g) return 'Not connected.';
-        return g[name] ? '' : GATE_REASONS[name] || 'Not available on this controller.';
+        if (g[name]) return '';
+        // `why`: a reason the page found on this connection (a record it cannot use).
+        return (g.why && g.why[name]) || GATE_REASONS[name] || 'Not available on this controller.';
     }
 
     // ───────────────────────── status line (rows 2 to 5, 25) ─────────────────────────
@@ -182,6 +185,12 @@
     // The text and level of the mode in the status line.
     function modeStatus(rec) {
         if (!rec) return { text: 'mode not reported', level: 'none' };
+        if (rec.versionKnown === false) {
+            return {
+                text: 'mode record version ' + rec.version + ': not known to this page',
+                level: 'warn'
+            };
+        }
         if (rec.custom) {
             return {
                 text:
@@ -196,6 +205,19 @@
             };
         }
         return { text: rec.label + ' (' + rec.refreshHz + ' per second)', level: 'ok' };
+    }
+
+    // Row 8. In 2P imaging the panels use their Triggered table: ranges above 4 are
+    // dimmer, but not an exact halving each (a limit, by decision). '' = nothing to say.
+    function rangeLimitNote(rec, range) {
+        if (!rec || rec.custom || rec.versionKnown === false) return '';
+        const m = GW.modeByValue(rec.mode);
+        if (!m || m.key !== '2p_imaging' || !(range > GW.RANGE_MAX_EXACT_2P)) return '';
+        return (
+            'In 2P imaging, ranges above ' +
+            GW.RANGE_MAX_EXACT_2P +
+            ' are dimmer but not exact halvings.'
+        );
     }
 
     // Row 23. null = no problem or nothing to compare with.
@@ -876,6 +898,7 @@
         metronomeSince,
         metronomeText,
         modeStatus,
+        rangeLimitNote,
         rateProblem,
         TEST_FRAMES,
         testFrame,

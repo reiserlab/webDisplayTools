@@ -167,31 +167,51 @@ async def run(args):
         await p.shot(os.path.join(out, '01-connected.jpg'))
 
         print('\n== mode and range (rows 7 to 10) ==')
+        opts = await p.js("[...document.getElementById('modeSel').options].map(o => o.textContent)")
+        rep.check(len(opts) == 3 and opts[0].startswith('Standard') and opts[1].startswith('2P imaging') and opts[2] == 'custom',
+                  'the mode picker has two modes (and the read-only custom)', opts)
         await set_value(p, '#modeSel', 1)
         await asyncio.sleep(0.3)
-        rep.check(await p.js(f'{SIM}.selected === 1 && {SIM}.refreshHz === 100'), 'mode Dim reached the controller')
+        rep.check(await p.js(f'{SIM}.selected === 1 && {SIM}.panelDisplay === 2 && {SIM}.refreshHz === 400'),
+                  'mode 2P imaging reached the controller (panels triggered)')
         await asyncio.sleep(1.2)
-        rep.check('Dim (100 per second)' in await text('#stMode'), 'the status line reads Dim back')
+        rep.check('2P imaging (400 per second)' in await text('#stMode'), 'the status line reads 2P imaging back')
         await set_value(p, '#rangeSel', 3)
         await click(p, '#btnAllOn')
         rep.check(await p.js(f'{SIM}.displayActive && {SIM}.allOnRange === 3'), 'All on at range 3')
+        rep.check('halvings' not in await text('#rangeNote'), 'range 3 in 2P imaging: no limit note', await text('#rangeNote'))
         await set_value(p, '#rangeSel', 5)
         await asyncio.sleep(0.3)
         rep.check(await p.js(f'{SIM}.allOnRange === 5'), 'a new range is applied to the all-on that is showing')
-        await set_value(p, '#modeSel', 2)
+        rep.check('not exact halvings' in await text('#rangeNote'), 'range 5 in 2P imaging: the limit is named', await text('#rangeNote'))
+        await set_value(p, '#modeSel', 0)
         await asyncio.sleep(0.4)
-        rep.check(await p.js(f'{SIM}.selected === 2 && !{SIM}.displayActive'),
+        rep.check(await p.js(f'{SIM}.selected === 0 && !{SIM}.displayActive'),
                   'a mode change while the display runs: the page darkens the display first, then the mode changes')
+        rep.check('halvings' not in await text('#rangeNote'), 'range 5 in Standard: no limit note', await text('#rangeNote'))
         await p.js('window.G6SimController.handle(Uint8Array.from([2, 0xff, 0])); true')  # another tool starts the display
         await set_value(p, '#modeSel', 1)
         await asyncio.sleep(0.4)
         note = await text('#modeNote')
-        rep.check('stop the display first' in note and await p.js(f'{SIM}.selected === 2'),
+        rep.check('stop the display first' in note and await p.js(f'{SIM}.selected === 0'),
                   'a refusal by the controller is shown with its reason', note)
         await asyncio.sleep(1.2)  # the next status read sees the running display
         await set_value(p, '#modeSel', 1)
         await asyncio.sleep(0.4)
         rep.check(await p.js(f'{SIM}.selected === 1'), 'and the mode changes once the page knows the display runs')
+        # Firmware whose mode record is another version: its mode values are not this page's.
+        await p.js(f'{SIM}.modeVersion = 1; true')
+        await asyncio.sleep(1.4)
+        rep.check('mode record version 1' in await text('#stMode'), 'a mode record of another version is named in the status line', await text('#stMode'))
+        rep.check(await p.js("document.getElementById('modeSel').disabled"), 'and the mode picker is off')
+        await click(p, '#btnAllOn')
+        await asyncio.sleep(0.4)
+        rep.check(await p.js(f'!{SIM}.displayActive') and 'version 1' in await text('#notice'),
+                  'no display is started while the mode record is not the page\'s', await text('#notice'))
+        await p.js(f'{SIM}.modeVersion = 2; true')
+        await asyncio.sleep(1.4)
+        rep.check(await p.js("!document.getElementById('modeSel').disabled") and '2P imaging' in await text('#stMode'),
+                  'with a version 2 record the picker is back', await text('#stMode'))
         await click(p, '#btnAllOn')
         await click(p, '#btnAllOff')
         rep.check(await p.js(f'!{SIM}.displayActive'), 'All off')
@@ -215,7 +235,7 @@ async def run(args):
         await asyncio.sleep(0.3)
         rep.check(await p.js(f'{SIM}.pattern === 2 && {SIM}.displayActive && {SIM}.range === 5'), 'Play: pattern 2 at range 5')
         note = await text('#patNote')
-        rep.check('100' in note and 'skips frames' in note, 'a rate above the refresh rate is warned about', note)
+        rep.check('400' in note and 'skips frames' in note, 'a rate above the refresh rate is warned about', note)
         rep.check('skips frames' in await p.js(LOG), 'and the warning is in the log')
         await set_value(p, '#patList', 3)
         await wait_for(p, "document.getElementById('patInfo').textContent.includes('old file')", 5)

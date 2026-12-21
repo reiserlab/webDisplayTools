@@ -92,6 +92,7 @@
         const st = {
             mode: 0,
             selected: 0,
+            modeVersion: 2,
             panelDisplay: 0,
             refreshHz: 400,
             allOnRange: 0,
@@ -148,10 +149,8 @@
         }
         function isCustom() {
             const rowsOf = [
-                [0, 400],
-                [0, 100],
-                [1, 400],
-                [2, 400]
+                [0, 400], // Standard: one-shot
+                [2, 400] // 2P imaging: triggered
             ];
             const r = rowsOf[st.selected];
             return st.panelDisplay !== r[0] || st.refreshHz !== r[1];
@@ -182,13 +181,13 @@
 
         function opModeRecord() {
             return [
-                1,
+                st.modeVersion, // 2 = the two-mode table
                 isCustom() ? 0xff : st.selected,
                 st.selected,
                 st.panelDisplay,
                 ...le16(st.refreshHz),
                 0,
-                (st.displayActive ? 1 : 0) | (st.selected === 3 ? 2 : 0),
+                (st.displayActive ? 1 : 0) | (st.selected === 1 ? 2 : 0), // 2P imaging: dark on error
                 ...le16(8000),
                 ...le16(Math.round(8000 / st.refreshHz)),
                 pairsPerFrame(),
@@ -370,10 +369,10 @@
                 }
                 case 0x1d: {
                     if (st.displayActive) return reply(cmd, 1, NEEDS_STOP);
-                    if (b[2] > 3) return reply(cmd, 1, 'mode must be 0 to 3');
+                    if (b[2] > 1) return reply(cmd, 1, 'mode must be 0 or 1');
                     st.selected = b[2];
-                    st.panelDisplay = [0, 0, 1, 2][b[2]];
-                    st.refreshHz = [400, 100, 400, 400][b[2]];
+                    st.panelDisplay = [0, 2][b[2]];
+                    st.refreshHz = 400;
                     return reply(cmd, 0, opModeRecord());
                 }
                 case 0x1e:

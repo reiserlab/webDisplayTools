@@ -156,7 +156,7 @@ footer a { color: var(--dim); }
         <h2>Display</h2>
         <div class="row">
             <label for="modeSel">Mode</label>
-            <select id="modeSel" data-gate="modes" data-norun title="Operating mode: Standard, Dim, High brightness or 2P imaging. The display goes dark first; outputs stay as they are."></select>
+            <select id="modeSel" data-gate="modeSelect" data-norun title="Operating mode: Standard, or 2P imaging (the panels wait for the microscope's trigger). The display goes dark first; outputs stay as they are. Use the range to dim."></select>
             <span class="note" id="modeNote"></span>
         </div>
         <div class="row">
@@ -486,10 +486,25 @@ function refuseIfRunning(what) {
     if (session.running) throw new Error(what + ': a protocol is running. Stop it first.');
     if (st.busy) throw new Error(what + ': wait for "' + st.busy + '" to finish.');
 }
+// '' or why the controller's mode record is not what this page's table says (contract,
+// section 5). No display is started then: the same value could be another mode.
+function modeBad() {
+    return st.g && st.g.modes ? GW.modeProblem(st.mode) : '';
+}
+function refuseIfModeBad(what) {
+    const bad = modeBad();
+    if (bad) throw new Error(what + ': ' + bad + '.');
+}
 
 // ───────────── gates: a control is enabled only when its command exists ─────────────
 function applyGates() {
     const c = session.connected;
+    if (st.g) {
+        // The mode select needs a mode record whose version this page knows (its values
+        // mean something else in another version).
+        st.g.modeSelect = !!(st.g.modes && st.mode && st.mode.versionKnown);
+        st.g.why = st.g.modes && !st.g.modeSelect ? { modeSelect: 'Modes are off: ' + GW.modeProblem(st.mode) + '.' } : null;
+    }
     const running = session.running || !!st.busy;
     document.querySelectorAll('[data-conn],[data-gate]').forEach((el) => {
         if (!el.dataset.title) el.dataset.title = el.title;
@@ -775,6 +790,8 @@ function startPollers(gen) {
             if (!live(gen)) return;
             renderStatus();
             renderMode();
+            renderDisplayNotes();
+            applyGates();
             renderIoNow();
         },
         onState: (s, r) => { if (s === 'error') say('warn', 'Status read failed: ' + r); }
@@ -954,7 +971,7 @@ function fillSelects() {
         }
         if (keep && was !== '') el.value = was;
     };
-    fill('modeSel', GW.MODES.map((m) => [String(m.value), m.label + ' (' + m.refreshHz + ' per second)']).concat([['custom', 'custom']]));
+    fill('modeSel', GW.MODES.map((m) => [String(m.value), m.label + ' (' + GW.PANEL_DISPLAY_NAMES[m.panelDisplay] + ', ' + m.refreshHz + ' per second)']).concat([['custom', 'custom']]));
     $('modeSel').querySelector('option[value="custom"]').disabled = true;
     const ranges = [];
     for (let r = 0; r <= GW.RANGE_MAX; r++) ranges.push([String(r), r + ' · ' + GW.rangeLabel(r)]);
@@ -990,7 +1007,11 @@ function renderMode() {
     if (!st.g) { note.textContent = ''; return; }
     if (!st.g.modes) { note.textContent = Core.gateReason(st.g, 'modes'); note.className = 'note'; return; }
     if (!st.mode || note.dataset.keep === '1') return; // a refusal stays readable for a few seconds
-    if (st.mode.custom) {
+    const bad = modeBad();
+    if (bad) {
+        note.textContent = 'No display is started: ' + bad + '.';
+        note.className = 'note err';
+    } else if (st.mode.custom) {
         note.textContent = 'Custom settings (' + st.mode.panelDisplayName + ', ' + st.mode.refreshHz + ' per second). Select a mode to end them. A protocol does not run in custom.';
         note.className = 'note warn';
     } else {
@@ -1001,7 +1022,9 @@ function renderMode() {
 function renderDisplayNotes() {
     const rn = $('rangeNote');
     if (!st.g) { rn.textContent = ''; return; }
-    rn.textContent = st.g.range ? 'light: ' + GW.rangeLabel(st.range) + (st.showing === 'pattern' ? ' · press Play again to use it' : '') : Core.gateReason(st.g, 'range');
+    const limit = st.g.range ? Core.rangeLimitNote(st.mode, st.range) : '';
+    rn.textContent = st.g.range ? 'light: ' + GW.rangeLabel(st.range) + (st.showing === 'pattern' ? ' · press Play again to use it' : '') + (limit ? ' · ' + limit : '') : Core.gateReason(st.g, 'range');
+    rn.className = 'note' + (limit ? ' warn' : '');
 }
 function displayStarted(kind) {
     st.showing = kind;
@@ -1025,7 +1048,12 @@ on('modeSel', 'change', async () => {
         }
         const resp = await command('Mode: ' + GW.modeLabel(v), GW.encodeSetOperatingMode(v));
         st.mode = GW.decodeOperatingMode(resp) || st.mode;
+        // The record the controller returns is checked against this page's table: firmware
+        // with another table would run another mode under the same value.
+        const bad = GW.modeProblem(st.mode, v);
+        if (bad) throw new Error('Mode ' + GW.modeLabel(v) + ' is not in force: ' + bad + '.');
         say('info', 'Mode in force: ' + Core.modeStatus(st.mode).text + '.');
+        renderDisplayNotes();
     } catch (e) {
         note.textContent = errText(e);
         note.className = 'note err';
@@ -1046,6 +1074,7 @@ on('rangeSel', 'change', async () => {
 });
 async function allOn() {
     refuseIfRunning('All on');
+    refuseIfModeBad('All on');
     if (st.g.range) await command('All on at range ' + st.range, GW.encodeAllOnRange(st.range));
     else await command('All on', Wire.encodeAllOn());
     displayStarted('allon');
@@ -1059,6 +1088,7 @@ on('btnAllOff', 'click', async () => {
 });
 async function showFrame() {
     refuseIfRunning('Test frame');
+    refuseIfModeBad('Test frame');
     const geom = frameGeom();
     const key = $('testSel').value;
     const panels = geom.rows * geom.cols;
@@ -1208,6 +1238,7 @@ function rateCheck(rate) {
 }
 on('btnPlay', 'click', async () => {
     refuseIfRunning('Play');
+    refuseIfModeBad('Play');
     const p = selectedPattern();
     if (!p) throw new Error('Play: select a pattern first.');
     const rate = Number($('patRate').value);
@@ -1219,6 +1250,7 @@ on('btnPlay', 'click', async () => {
 });
 on('btnShowOne', 'click', async () => {
     refuseIfRunning('Show frame');
+    refuseIfModeBad('Show frame');
     const p = selectedPattern();
     if (!p) throw new Error('Show frame: select a pattern first.');
     const f = Number($('patFrame').value) || 0;
@@ -1723,6 +1755,7 @@ function checkProtocol() {
 }
 on('btnRun', 'click', async () => {
     refuseIfRunning('Run');
+    refuseIfModeBad('Run');
     if (!st.exp) throw new Error('Run: open a protocol first.');
     const plan = checkProtocol();
     if (plan.blockers.length) {

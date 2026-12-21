@@ -43,9 +43,19 @@ const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) &
 
 // ───────────────────────── wire: requests ─────────────────────────
 console.log('\n=== wire: requests (contract bytes) ===');
-check('set mode Dim = [02 1D 01]', bytes(GW.encodeSetOperatingMode(1)), [0x02, 0x1d, 0x01]);
+check('set mode Standard = [02 1D 00]', bytes(GW.encodeSetOperatingMode(0)), [0x02, 0x1d, 0x00]);
+check('set mode 2P imaging = [02 1D 01]', bytes(GW.encodeSetOperatingMode(1)), [0x02, 0x1d, 0x01]);
 check('get mode = [01 1E]', bytes(GW.encodeGetOperatingMode()), [0x01, 0x1e]);
-throws('mode 4 is refused', () => GW.encodeSetOperatingMode(4));
+check(
+    'two modes only: Standard and 2P imaging, values 0 and 1',
+    GW.MODES.map((m) => [m.value, m.label, m.panelDisplay, m.refreshHz, m.darkOnError]),
+    [
+        [0, 'Standard', 0, 400, false],
+        [1, '2P imaging', 2, 400, true]
+    ]
+);
+throws('mode 2 is refused (Dim and High brightness are gone)', () => GW.encodeSetOperatingMode(2));
+throws('mode 3 is refused', () => GW.encodeSetOperatingMode(3));
 throws('mode 0xFF (custom) cannot be selected', () => GW.encodeSetOperatingMode(0xff));
 check('all-on at range 3 = [02 FF 03]', bytes(GW.encodeAllOnRange(3)), [0x02, 0xff, 0x03]);
 throws('all-on range 7 is refused', () => GW.encodeAllOnRange(7));
@@ -121,7 +131,7 @@ console.log('\n=== wire: feature gates ===');
 // ───────────────────────── wire: replies ─────────────────────────
 console.log('\n=== wire: replies ===');
 {
-    const rec = [1, 1, 1, 0, ...le16(100), 0, 0x01, ...le16(8000), ...le16(80), 10, 2, 6, 3];
+    const rec = [2, 1, 1, 2, ...le16(400), 0, 0x03, ...le16(8000), ...le16(20), 10, 2, 6, 3];
     const m = GW.decodeOperatingMode(frame(0x1e, 0, rec));
     check('board id is byte 15 of the record', [m.boardId, m.boardName], [3, '10-14']);
     check(
@@ -133,8 +143,12 @@ console.log('\n=== wire: replies ===');
     check('an unknown board id is shown as its number', GW.boardName(9), 'board 9');
     check('no board id at all', [GW.boardName(undefined), GW.boardName(null)], [null, null]);
     check(
-        'Dim record',
+        '2P imaging record (version 2)',
         [
+            m.version,
+            m.versionKnown,
+            m.darkOnError,
+            m.panelDisplayName,
             m.mode,
             m.label,
             m.custom,
@@ -146,15 +160,74 @@ console.log('\n=== wire: replies ===');
             m.allOnRange,
             m.rangeMax
         ],
-        [1, 'Dim', false, 100, true, 8000, 80, 10, 2, 6]
+        [2, true, true, 'triggered', 1, '2P imaging', false, 400, true, 8000, 20, 10, 2, 6]
     );
     const c = GW.decodeOperatingMode(
-        frame(0x1e, 0, [1, 0xff, 2, 3, ...le16(500), 0, 0, ...le16(8000), ...le16(16), 10, 0, 6, 0])
+        frame(0x1e, 0, [2, 0xff, 1, 3, ...le16(500), 0, 2, ...le16(8000), ...le16(16), 10, 0, 6, 0])
     );
     check(
         'custom record',
         [c.custom, c.label, c.selectedLabel, c.panelDisplayName, c.refreshHz],
-        [true, 'custom', 'High brightness', 'gated', 500]
+        [true, 'custom', '2P imaging', 'gated', 500]
+    );
+
+    // The check the contract asks for before a display starts.
+    check('a record that matches the table: no problem', GW.modeProblem(m), '');
+    check('… also as the answer to a request for 1', GW.modeProblem(m, 1), '');
+    check('custom is not a table problem', GW.modeProblem(c), '');
+    checkBool(
+        'custom after a request for a mode is one',
+        /reports custom after a request for 2P imaging/.test(GW.modeProblem(c, 1))
+    );
+    checkBool('no record', /did not report/.test(GW.modeProblem(null)));
+    // A version 1 build (four modes): value 1 was Dim, one-shot at 100 frames per second.
+    const v1 = GW.decodeOperatingMode(
+        frame(0x1e, 0, [1, 1, 1, 0, ...le16(100), 0, 1, ...le16(8000), ...le16(80), 10, 0, 6, 2])
+    );
+    check(
+        'a version 1 record decodes, but its mode values get no name',
+        [v1.version, v1.versionKnown, v1.label, v1.refreshHz, v1.boardName],
+        [1, false, 'mode 1 of record version 1', 100, '10-10 v2']
+    );
+    checkBool(
+        'a version 1 record is a problem',
+        /version 1; this page knows version 2/.test(GW.modeProblem(v1))
+    );
+    // Version 2 by number, but the controller's value 1 is not this page's 2P imaging.
+    const odd = GW.decodeOperatingMode(
+        frame(0x1e, 0, [2, 1, 1, 0, ...le16(100), 0, 0, ...le16(8000), ...le16(80), 10, 0, 6, 2])
+    );
+    const why = GW.modeProblem(odd, 1);
+    checkBool(
+        "a mode whose settings are not the table's is named, with each difference",
+        /not this page's 2P imaging/.test(why) &&
+            /panel display mode one-shot \(expected triggered\)/.test(why) &&
+            /100 frames per second \(expected 400\)/.test(why) &&
+            /dark on error off \(expected on\)/.test(why)
+    );
+    checkBool(
+        'a mode value the page does not know',
+        /does not know/.test(
+            GW.modeProblem(
+                GW.decodeOperatingMode(
+                    frame(0x1e, 0, [
+                        2,
+                        2,
+                        2,
+                        1,
+                        ...le16(400),
+                        0,
+                        0,
+                        ...le16(8000),
+                        ...le16(20),
+                        10,
+                        0,
+                        6,
+                        2
+                    ])
+                )
+            )
+        )
     );
     check('a record with board id 0', [c.boardId, c.boardName], [0, null]);
     check(
@@ -169,7 +242,7 @@ console.log('\n=== wire: replies ===');
     );
     check(
         'an unknown version decodes to null',
-        GW.decodeOperatingMode(frame(0x1e, 0, [2].concat(rec.slice(1)))),
+        GW.decodeOperatingMode(frame(0x1e, 0, [3].concat(rec.slice(1)))),
         null
     );
     check(
@@ -466,9 +539,45 @@ console.log('\n=== core: status line ===');
             custom: true,
             panelDisplayName: 'gated',
             refreshHz: 500,
-            selectedLabel: 'Dim'
+            selectedLabel: '2P imaging'
         }).level,
         'warn'
+    );
+    check(
+        'a mode record of another version is a warning',
+        Core.modeStatus({
+            versionKnown: false,
+            version: 1,
+            custom: false,
+            label: 'x',
+            refreshHz: 100
+        }),
+        { text: 'mode record version 1: not known to this page', level: 'warn' }
+    );
+    const twoP = { versionKnown: true, custom: false, mode: 1 };
+    check('range 4 in 2P imaging: nothing to say', Core.rangeLimitNote(twoP, 4), '');
+    checkBool(
+        'ranges 5 and 6 in 2P imaging: not exact halvings',
+        /not exact halvings/.test(Core.rangeLimitNote(twoP, 5)) &&
+            /not exact halvings/.test(Core.rangeLimitNote(twoP, 6))
+    );
+    check(
+        'range 6 in Standard: nothing to say',
+        Core.rangeLimitNote({ versionKnown: true, custom: false, mode: 0 }, 6),
+        ''
+    );
+    check('no record: nothing to say', Core.rangeLimitNote(null, 6), '');
+    check(
+        'a gate reason found on this connection wins',
+        [
+            Core.gateReason(
+                { modeSelect: false, why: { modeSelect: 'Modes are off: x.' } },
+                'modeSelect'
+            ),
+            Core.gateReason({ modeSelect: false }, 'modeSelect'),
+            Core.gateReason({ modeSelect: true }, 'modeSelect')
+        ],
+        ['Modes are off: x.', 'This controller firmware has no operating modes (feature 15).', '']
     );
     const base = { frames: 100, lateSlots: 5, skippedSlots: 1, skippedFrames: 0 };
     const now = { frames: 500, lateSlots: 7, skippedSlots: 1, skippedFrames: 0, frameSendUs: 1860 };
@@ -904,8 +1013,26 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
             [true, 200, true]
         );
     }
+    check(
+        'the simulated record is version 2 and matches the table',
+        [mode.version, GW.modeProblem(mode)],
+        [2, '']
+    );
     mode = GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(1)));
-    check('Dim selected', [mode.label, mode.refreshHz, mode.ticksPerFrame], ['Dim', 100, 80]);
+    check(
+        '2P imaging selected: triggered, 400 per second, dark on error',
+        [mode.label, mode.panelDisplayName, mode.refreshHz, mode.ticksPerFrame, mode.darkOnError],
+        ['2P imaging', 'triggered', 400, 20, true]
+    );
+    check('… and it matches the table', GW.modeProblem(mode, 1), '');
+    check(
+        'the simulated controller refuses mode 2',
+        [
+            Wire.decodeResponse(ask(Uint8Array.from([2, 0x1d, 2]))).ok,
+            GW.refusalText(ask(Uint8Array.from([2, 0x1d, 2])))
+        ],
+        [false, 'mode must be 0 or 1']
+    );
     checkBool('all-on at range 2', ok(GW.encodeAllOnRange(2)));
     mode = GW.decodeOperatingMode(ask(GW.encodeGetOperatingMode()));
     check('all-on range read back, display running', [mode.allOnRange, mode.running], [2, true]);
@@ -923,8 +1050,14 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
     checkBool('all off', ok(Wire.encodeAllOff()));
     checkBool(
         'the mode can change after all off',
-        GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(3))).label === '2P imaging'
+        GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(1))).label === '2P imaging'
     );
+    check(
+        'Standard is not dark on error',
+        GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(0))).darkOnError,
+        false
+    );
+    ask(GW.encodeSetOperatingMode(1));
     ask(Uint8Array.from([2, 0x1b, 3]));
     check(
         'a low-level display-mode change reads back as custom',
