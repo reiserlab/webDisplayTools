@@ -34,6 +34,29 @@
  *   queues behind a sweep. FIFO within each lane. Nothing on the wire is
  *   preempted: a request already in flight (a bulk read included) finishes first.
  *
+ * A request belongs to its connection: send() on a link that is closed, closing
+ *   or lost is refused at once, and when a connection ends (close() or a lost
+ *   port) the request in flight and every queued request are rejected. Nothing
+ *   queued for one connection is written on the next. A request that is rejected
+ *   before any byte of it was written (refused at once, still queued when the
+ *   connection ended, or its write failed) carries the code ARENA_NOT_SENT: the
+ *   controller never saw it. A request that was written and then lost its reply
+ *   (timeout, close, lost port) does not.
+ *
+ * One teardown, with a limit: close() and a lost connection run the same
+ *   teardown, which closes the port. Its port I/O gets `closeTimeoutMs` (2 s);
+ *   a port whose close has not settled by then is not opened again, and not
+ *   closed a second time, until it has.
+ *
+ * One port at a time: connect() / open() / reconnect() on a link that is
+ *   connected return the port in use (no chooser), and a call made while
+ *   another one is in progress joins it. requestPort() is refused in both
+ *   cases. The port in use is never replaced before it is closed.
+ *
+ * Any serial read error ends the connection (a BreakError too: bytes were lost,
+ *   and with no request id in the replies the stream cannot be trusted again).
+ *   The port is closed, so the caller can open it again.
+ *
  * Gotchas (from the reference README — all still apply):
  *   - Web Serial is Chromium-only (Chrome / Edge / Opera / Brave / Arc) on a
  *     desktop OS. Firefox and Safari do NOT implement navigator.serial — gate
@@ -69,6 +92,9 @@ const ArenaLink = (function () {
     const DEFAULT_BAUD_RATE = 115200; // ignored by USB CDC; conventional placeholder
     const DEFAULT_TIMEOUT_MS = 500; // controller replies in well under 1 ms
     const DEFAULT_BUFFER_SIZE = 1 << 20; // Web Serial read buffer (Chrome default 255 B loses bulk bytes)
+    const LATE_REPLY_MS = 5000; // a reply this long after its request timed out is late, not a desync
+    const CLOSE_TIMEOUT_MS = 2000; // a reader cancel or port close that has not settled by then is given up
+    const ORPHAN_BULK_MS = 3000; // how long a rejected bulk read's header and body are still expected
     const DEFAULT_BULK_IDLE_MS = 5000; // a bulk body that stops arriving for this long has lost bytes
     const HEX_LOG_LIMIT = 32; // truncate longer payloads in the trace log
 
@@ -104,6 +130,17 @@ const ArenaLink = (function () {
         return 'VID ' + h(info.usbVendorId) + ' PID ' + h(info.usbProductId);
     }
 
+    // The rejection of a request that never reached the wire (see the header).
+    function notSent(message, cause) {
+        const e = new Error(message);
+        e.code = 'ARENA_NOT_SENT';
+        if (cause) {
+            if (cause.name) e.name = cause.name;
+            e.cause = cause;
+        }
+        return e;
+    }
+
     // Truncate long payloads (e.g. future stream frames) so the log stays readable.
     const hexDump = (bytes) =>
         bytes.length > HEX_LOG_LIMIT
@@ -116,6 +153,7 @@ const ArenaLink = (function () {
          * @param {function():void}        [options.onDisconnect] device unplugged / port lost
          * @param {function(Error):void}   [options.onError]      background read-loop error
          * @param {function(string):void}  [options.onLog]        line-oriented trace log
+         * @param {number}                 [options.closeTimeoutMs=2000] limit for the port I/O of a teardown
          */
         constructor(options) {
             options = options || {};
@@ -129,6 +167,25 @@ const ArenaLink = (function () {
             this._readLoopPromise = null;
             this._connected = false;
             this._closing = false;
+            this._closePromise = null; // a teardown in progress (open/connect/reconnect wait for it)
+            this._closeIsLoss = false; // …and whether it is the one of a lost connection
+            this._closeTimeoutMs =
+                options.closeTimeoutMs > 0 ? options.closeTimeoutMs : CLOSE_TIMEOUT_MS;
+            // The port this link has open: open() sets it, and the teardown that ends that
+            // connection takes it and closes it. One open, one close.
+            this._openPort = null;
+            // The connect() / open() / reconnect() in progress (a promise for the port),
+            // or null. A second call joins it: two of them would share `_port`.
+            this._opening = null;
+            // Ports whose teardown was given up (their close has not settled): not opened
+            // again until it has.
+            this._stuckPorts = new WeakSet();
+            // The connection generation. It ends at close() and at a lost connection; a
+            // request belongs to the generation it was queued in and is never written in
+            // another one (a command for the old connection must not reach the next one).
+            // A connect() / open() / reconnect() notes it too: a close() while it still
+            // chooses, looks for or opens its port ends that attempt (see _closedSince).
+            this._gen = 0;
 
             // Accumulator for incoming bytes — complete [length, ...] frames are
             // pulled off the front as they arrive.
@@ -141,10 +198,19 @@ const ArenaLink = (function () {
             // non-null, _consumeIncoming routes bytes here instead of frame-parsing.
             // Shape: { remaining, total, chunks, resolve, reject, timer, deadline, idleMs }
             this._bulkRead = null;
+            // Opcodes sent as bulk reads on this link. An ok header of one of them that
+            // arrives when no bulk read waits for it still has its file body behind it.
+            this._bulkCmds = new Set();
+            // Requests that timed out a moment ago: opcode → time until which a reply to it
+            // is a LATE reply, dropped, and not a desync of the request then in flight.
+            this._lateUntil = new Map();
+            // A bulk read rejected before its header arrived still gets its header and
+            // body: until this time, the next header of a bulk opcode is that orphan.
+            this._orphanBulkUntil = 0;
             // Serializes concurrent send() callers into one-at-a-time requests:
             // two FIFO lanes, the foreground one always served first (see _pump).
             this._lanes = { fg: [], bg: [] };
-            this._busy = false;
+            this._busy = null; // the job on the wire, or null
 
             // Bind so add/removeEventListener share one reference.
             this._handleSerialDisconnect = this._handleSerialDisconnect.bind(this);
@@ -180,49 +246,140 @@ const ArenaLink = (function () {
          * Prompt the OS serial-port chooser and remember the selection. MUST be
          * called from a user gesture (click). Optional `options` is passed
          * straight to navigator.serial.requestPort() (e.g. { filters }).
+         * Refused, before the chooser, while the link is connected or a port is being
+         * opened: the port in use is not replaced (close() first).
          */
         async requestPort(options) {
             this._assertSupported();
-            this._port = await navigator.serial.requestPort(options || {});
+            if (this._connected || this._opening) {
+                throw new Error(
+                    'ArenaLink.requestPort: a port is open or being opened — close it first'
+                );
+            }
+            return this._choosePort(options, false);
+        }
+
+        // `own`: the caller is connect(), which is the open in progress itself.
+        async _choosePort(options, own) {
+            const gen = this._gen;
+            const picked = await navigator.serial.requestPort(options || {});
+            await this._closed(); // a teardown still running would clear the new port
+            // close() while the chooser was up: the selection is dropped. A standalone
+            // requestPort() whose chooser was still up when another call connected, or
+            // began to: the port in use is not replaced.
+            this._closedSince(gen, 'requestPort', 'the port was being chosen');
+            if (!own && (this._connected || this._opening)) {
+                throw new Error(
+                    'ArenaLink.requestPort: a port is open or being opened — close it first'
+                );
+            }
+            this._port = picked;
             return this._port;
         }
 
+        // close() was called since `gen` was noted: the attempt that noted it is over.
+        _closedSince(gen, what, when) {
+            if (gen === this._gen) return;
+            throw new Error('ArenaLink.' + what + ': closed while ' + when);
+        }
+
+        // One connect() / open() / reconnect() at a time: `start` runs unless one is in
+        // progress, and then the caller gets that one (a promise for the port).
+        _exclusive(start) {
+            if (this._opening) return this._opening;
+            const p = start(); // an async function: the chooser is called in this turn
+            const done = () => {
+                if (this._opening === p) this._opening = null;
+            };
+            this._opening = p;
+            p.then(done, done);
+            return p;
+        }
+
         /**
-         * Open the selected port and start the background reader.
+         * Open the selected port and start the background reader. On a link that is
+         * connected it does nothing; while a port is being opened it joins that open.
          * @param {object} [opts]
          * @param {number} [opts.baudRate=115200]
          * @param {number} [opts.bufferSize=1048576] Web Serial read buffer, bytes
          */
         async open(opts) {
             this._assertSupported();
-            if (!this._port) {
+            if (this._connected) return;
+            await this._exclusive(() => this._open(opts));
+        }
+
+        // A close() from here on ends the attempt (the generation moves on): no port is
+        // opened, and one that was opening is closed again.
+        async _open(opts) {
+            const gen = this._gen;
+            await this._closed();
+            this._closedSince(gen, 'open', 'the port was about to be opened');
+            const port = this._port;
+            if (!port) {
                 throw new Error('No port selected — call requestPort() first (in a user gesture).');
             }
-            if (this._connected) return;
+            if (this._connected) return port;
+            if (this._stuckPorts.has(port)) {
+                throw new Error(
+                    'That serial port has not closed yet and cannot be opened again. ' +
+                        'Replug the controller or reload the page, then connect again.'
+                );
+            }
 
             const baudRate = (opts && opts.baudRate) || DEFAULT_BAUD_RATE;
             const bufferSize = (opts && opts.bufferSize) || DEFAULT_BUFFER_SIZE;
-            await this._port.open({ baudRate, bufferSize });
+            await port.open({ baudRate, bufferSize });
+            // close() was called while the port was opening (it forgot the port): the
+            // port must not stay open with nobody to close it.
+            if (this._port !== port || gen !== this._gen) {
+                await this._withinCloseLimit(
+                    Promise.resolve()
+                        .then(() => port.close())
+                        .catch(() => {
+                            /* best-effort */
+                        }),
+                    port
+                );
+                throw new Error('ArenaLink.open: closed while the port was opening');
+            }
             // Remember the USB identity (VID/PID — all Web Serial exposes) so
             // reconnect() can find this device among the granted ports after a
             // firmware reset re-enumerates it.
-            this._portInfo = portInfo(this._port);
+            this._portInfo = portInfo(port);
 
+            // Take the two stream locks. One that cannot be taken (or anything else that
+            // fails before the link is connected) rolls the open back completely: a lock
+            // already taken is released (a port with a locked stream does not close), then
+            // the port is closed, within the close limit like every close. Nothing of a
+            // failed open is left: no lock, no open port, no writer or reader on the link.
+            let writer = null;
+            let reader = null;
             try {
-                this._writer = this._port.writable.getWriter();
-                this._reader = this._port.readable.getReader();
+                writer = port.writable.getWriter();
+                reader = port.readable.getReader();
             } catch (err) {
-                // Roll back the open so we don't leak an opened-but-unusable port.
-                this._writer = null;
-                this._reader = null;
-                try {
-                    await this._port.close();
-                } catch (_) {
-                    /* best-effort */
+                for (const lock of [writer, reader]) {
+                    try {
+                        if (lock) lock.releaseLock();
+                    } catch (_) {
+                        /* best-effort */
+                    }
                 }
+                await this._withinCloseLimit(
+                    Promise.resolve()
+                        .then(() => port.close())
+                        .catch(() => {
+                            /* best-effort */
+                        }),
+                    port
+                );
                 throw err;
             }
+            this._writer = writer;
+            this._reader = reader;
 
+            this._openPort = port;
             this._rxBuf = new Uint8Array(0);
             this._closing = false;
             this._connected = true;
@@ -230,16 +387,24 @@ const ArenaLink = (function () {
             // Surface the device being physically unplugged.
             navigator.serial.addEventListener('disconnect', this._handleSerialDisconnect);
 
-            this._readLoopPromise = this._readLoop();
+            this._readLoopPromise = this._readLoop(this._reader);
             this._log('-- connected');
+            return port;
         }
 
-        /** Convenience: requestPort() then open(). Must run in a user gesture. */
+        /**
+         * Convenience: requestPort() then open(). Must run in a user gesture. On a link
+         * that is connected it resolves with the port in use, without the chooser; while
+         * a connect() / open() / reconnect() is in progress it joins that one.
+         */
         async connect(opts) {
-            opts = opts || {};
-            await this.requestPort(opts.filters ? { filters: opts.filters } : undefined);
-            await this.open(opts);
-            return this._port;
+            this._assertSupported();
+            if (this._connected) return this._port;
+            return this._exclusive(async () => {
+                opts = opts || {};
+                await this._choosePort(opts.filters ? { filters: opts.filters } : undefined, true);
+                return this._open(opts);
+            });
         }
 
         /**
@@ -261,12 +426,26 @@ const ArenaLink = (function () {
          */
         async reconnect(opts) {
             this._assertSupported();
-            opts = opts || {};
             if (this._connected) return this._port;
+            return this._exclusive(() => this._reconnect(opts || {}));
+        }
+
+        async _reconnect(opts) {
+            // A close() from here on ends the search: no further round, no close or open
+            // of a candidate, and the port stays forgotten (close() forgets it, and this
+            // search does not bring one back).
+            const gen = this._gen;
+            const stopIfClosed = () =>
+                this._closedSince(gen, 'reconnect', 'the port was being looked for');
+            await this._closed(); // then `_port` below is what the teardown left
+            stopIfClosed();
             const timeoutMs = opts.timeoutMs > 0 ? opts.timeoutMs : 10000;
             const pollMs = opts.pollMs > 0 ? opts.pollMs : 500;
             const want = this._portInfo || null;
             const old = this._port;
+            // Ports whose close this call gave up on: never closed a second time, also not
+            // once that close has settled (they are then opened as they are).
+            const gaveUp = new Set();
             const deadline = Date.now() + timeoutMs;
             let lastErr = null;
             for (;;) {
@@ -276,7 +455,13 @@ const ArenaLink = (function () {
                 } catch (e) {
                     lastErr = e;
                 }
-                const matching = granted.filter((p) => p !== old && infoMatches(portInfo(p), want));
+                stopIfClosed();
+                // A port whose close has not settled is no candidate: asked on EVERY
+                // round, the port used before included (its close can time out here).
+                const usable = (p) => !!p && !this._stuckPorts.has(p);
+                const matching = granted.filter(
+                    (p) => p !== old && usable(p) && infoMatches(portInfo(p), want)
+                );
                 if (matching.length > 1 && !opts.allowAmbiguous) {
                     throw new Error(
                         'reconnect: ' +
@@ -286,23 +471,33 @@ const ArenaLink = (function () {
                             ' — ambiguous, pick the port manually'
                     );
                 }
-                const candidates = (old ? [old] : []).concat(matching);
+                const candidates = (usable(old) ? [old] : []).concat(matching);
                 for (const p of candidates) {
                     try {
                         // A port whose device vanished may still be "open" from
                         // the OS's point of view — release it before re-opening.
-                        try {
-                            await p.close();
-                        } catch (_) {
-                            /* already closed / never opened */
+                        // (Within the close limit: a close that does not settle marks the
+                        // port, and it is no candidate until that close has settled.)
+                        if (!gaveUp.has(p)) {
+                            const closed = await this._withinCloseLimit(
+                                Promise.resolve()
+                                    .then(() => p.close())
+                                    .catch(() => {
+                                        /* already closed / never opened */
+                                    }),
+                                p
+                            );
+                            if (!closed) gaveUp.add(p);
                         }
+                        stopIfClosed();
                         this._port = p;
-                        await this.open(opts);
+                        await this._open(opts);
                         this._log(
                             '-- reconnected' + (p === old ? ' (same port)' : ' (re-enumerated)')
                         );
                         return p;
                     } catch (e) {
+                        if (gen !== this._gen) throw e; // closed meanwhile: no other candidate, no retry
                         lastErr = e;
                         this._port = old;
                     }
@@ -317,6 +512,7 @@ const ArenaLink = (function () {
                     );
                 }
                 await new Promise((r) => setTimeout(r, pollMs));
+                stopIfClosed();
             }
         }
 
@@ -334,10 +530,12 @@ const ArenaLink = (function () {
          *   carries its opcode at byte 0 (byte 1 is a length), so pass 0x32.
          * @param {boolean} [opts.background=false] queue in the background lane:
          *   sent only when no foreground send is waiting (sweeps, prefetches).
+         * @param {boolean} [opts.quiet=false] no trace-log line for this request and its
+         *   reply (a poll sent several times a second whose caller logs the changes).
          * @returns {Promise<Uint8Array>}
          */
         send(bytes, opts) {
-            return this._enqueue(() => this._sendOne(bytes, opts), opts);
+            return this._enqueue((gen) => this._sendOne(bytes, opts, gen), opts, 'send');
         }
 
         /**
@@ -348,17 +546,43 @@ const ArenaLink = (function () {
             return {
                 foreground: this._lanes.fg.length,
                 background: this._lanes.bg.length,
-                inFlight: this._busy
+                inFlight: !!this._busy
             };
         }
 
-        // Queue `run` (a () => Promise) in its lane; resolves/rejects with it.
-        _enqueue(run, opts) {
+        // Queue `run` (a (gen) => Promise) in its lane; resolves/rejects with it. Refused
+        // at once when the link is not usable (closed, closing, lost): a request queued
+        // then would wait for the NEXT connection.
+        _enqueue(run, opts, what) {
+            if (!this._usable()) {
+                return Promise.reject(notSent('ArenaLink.' + what + ': not connected'));
+            }
+            const gen = this._gen;
             const lane = opts && opts.background ? this._lanes.bg : this._lanes.fg;
             return new Promise((resolve, reject) => {
-                lane.push({ run, resolve, reject });
+                lane.push({ run: () => run(gen), resolve, reject });
                 this._pump();
             });
+        }
+
+        // May a request go on the wire? Not from the moment close() is called (or the
+        // connection fails): the writer stays there while the reader is being cancelled,
+        // and a request written in that window reached the controller during teardown.
+        _usable() {
+            return !!this._writer && this._connected && !this._closing;
+        }
+
+        // The end of a connection (close() or a lost port): every request still queued,
+        // in both lanes, is rejected now, and the generation moves on, so a request of
+        // this connection that is still on its way to the writer is never written (the
+        // generation moved on when the end began: in close(), in _failConnection).
+        _endGeneration(why) {
+            this._busy = null;
+            for (const lane of [this._lanes.fg, this._lanes.bg]) {
+                while (lane.length) {
+                    lane.shift().reject(notSent('ArenaLink: not connected (' + why + ')'));
+                }
+            }
         }
 
         // Start the next queued request when none is in flight: foreground lane
@@ -367,13 +591,15 @@ const ArenaLink = (function () {
             if (this._busy) return;
             const job = this._lanes.fg.shift() || this._lanes.bg.shift();
             if (!job) return;
-            this._busy = true;
+            this._busy = job;
             // Settle the caller first and start the next request a microtask later,
             // so a caller sees its reply before anything else goes on the wire (the
-            // order the old single promise chain gave).
+            // order the old single promise chain gave). A job of an earlier connection
+            // that settles late does not start anything.
             const next = () =>
                 Promise.resolve().then(() => {
-                    this._busy = false;
+                    if (this._busy !== job) return;
+                    this._busy = null;
                     this._pump();
                 });
             let p;
@@ -411,15 +637,22 @@ const ArenaLink = (function () {
          * @returns {Promise<Uint8Array>}
          */
         sendBulkRead(bytes, opts) {
-            return this._enqueue(() => this._sendOneBulkRead(bytes, opts), opts);
+            return this._enqueue(
+                (gen) => this._sendOneBulkRead(bytes, opts, gen),
+                opts,
+                'sendBulkRead'
+            );
         }
 
-        async _sendOneBulkRead(bytes, opts) {
-            if (!this._writer) throw new Error('ArenaLink.sendBulkRead: not connected');
+        async _sendOneBulkRead(bytes, opts, gen) {
+            if (!this._usable() || gen !== this._gen) {
+                throw notSent('ArenaLink.sendBulkRead: not connected');
+            }
             const timeoutMs = (opts && opts.timeoutMs) || 30000;
             const idleMs = (opts && opts.idleTimeoutMs) || DEFAULT_BULK_IDLE_MS;
             const payload = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
             const expectedCmd = opts && opts.expectedCmd != null ? opts.expectedCmd : payload[1];
+            this._bulkCmds.add(expectedCmd);
 
             // Create the data promise now so bulkInit can hold its resolve/reject.
             let dataResolve, dataReject;
@@ -427,6 +660,10 @@ const ArenaLink = (function () {
                 dataResolve = res;
                 dataReject = rej;
             });
+
+            // A read that fails at its header never hands this promise to the caller: its
+            // rejection must not surface as an unhandled one.
+            dataPromise.catch(() => {});
 
             // Wait for the header frame. The inflight entry carries bulkInit so
             // _consumeIncoming switches to bulk-drain mode atomically when the
@@ -450,15 +687,23 @@ const ArenaLink = (function () {
             });
 
             this._log('->', hexDump(payload));
+            // As in _sendOne: the write is raced against the header promise, so a write
+            // that stalls ends with its request (the timeout, a close, a lost port) and the
+            // caller is not left pending after its connection has ended.
+            const settled = headerPromise.then(
+                () => undefined,
+                () => undefined
+            );
+            const entry = this._inflight;
             try {
-                await this._writer.write(payload);
+                await Promise.race([this._writer.write(payload), settled]);
             } catch (err) {
-                if (this._inflight) {
-                    clearTimeout(this._inflight.timer);
+                if (this._inflight === entry) {
+                    clearTimeout(entry.timer);
                     this._inflight = null;
                 }
                 dataReject(err);
-                throw err;
+                throw notSent((err && err.message) || String(err), err); // the write failed
             }
 
             // Wait for _consumeIncoming to resolve the header and set up _bulkRead.
@@ -476,7 +721,7 @@ const ArenaLink = (function () {
             const br = this._bulkRead;
             if (!br || br.remaining <= 0) return 0;
             const take = Math.min(chunk.length, br.remaining);
-            if (take > 0) br.chunks.push(chunk.slice(0, take));
+            if (take > 0 && !br.discard) br.chunks.push(chunk.slice(0, take));
             br.remaining -= take;
             if (br.remaining > 0 && take > 0) this._armBulkTimer(br); // still arriving
             if (br.remaining <= 0) {
@@ -526,8 +771,10 @@ const ArenaLink = (function () {
             );
         }
 
-        async _sendOne(bytes, opts) {
-            if (!this._writer) throw new Error('ArenaLink.send: not connected');
+        async _sendOne(bytes, opts, gen) {
+            if (!this._usable() || gen !== this._gen) {
+                throw notSent('ArenaLink.send: not connected');
+            }
             const timeoutMs = (opts && opts.timeoutMs) || DEFAULT_TIMEOUT_MS;
             const payload = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
             // Binary commands are [length, cmd, ...] so the cmd is byte 1; a
@@ -540,13 +787,21 @@ const ArenaLink = (function () {
             // `_inflight` is set before we write.
             let entry = null;
             const respPromise = new Promise((resolve, reject) => {
-                entry = { expectedCmd, resolve, reject, timer: null };
+                entry = {
+                    expectedCmd,
+                    resolve,
+                    reject,
+                    timer: null,
+                    quiet: !!(opts && opts.quiet)
+                };
                 entry.timer = setTimeout(() => {
                     if (this._inflight !== entry) return;
                     this._inflight = null;
                     // Flush partial/late bytes so a tardy reply can't be
                     // mis-matched to the NEXT request.
                     this._rxBuf = new Uint8Array(0);
+                    if (expectedCmd !== undefined)
+                        this._lateUntil.set(expectedCmd, Date.now() + LATE_REPLY_MS);
                     reject(
                         new Error(
                             'response timeout after ' +
@@ -560,7 +815,7 @@ const ArenaLink = (function () {
                 this._inflight = entry;
             });
 
-            this._log('->', hexDump(payload));
+            if (!entry.quiet) this._log('->', hexDump(payload));
             // The deadline covers the WRITE too: a stalled USB write (host stack
             // wedged, device half-gone) used to leave the caller pending forever
             // while the response timer fired into the void. Race the write against
@@ -577,7 +832,7 @@ const ArenaLink = (function () {
                     clearTimeout(entry.timer);
                     this._inflight = null;
                 }
-                throw err;
+                throw notSent((err && err.message) || String(err), err); // the write failed
             }
             return respPromise;
         }
@@ -596,52 +851,143 @@ const ArenaLink = (function () {
             return n;
         }
 
-        /** Close the port and tear down I/O. Safe to call when already closed. */
-        async close() {
+        /**
+         * Close the port and tear down I/O. Safe to call when already closed. A call
+         * while a close is in progress returns that same teardown: it awaits the
+         * reader's cancellation and then clears reader, writer and port, so a second
+         * one, or an open() that did not wait for it, would have its NEW reader and
+         * writer cleared by the old teardown (a link that says connected and cannot send).
+         */
+        close() {
+            // The generation ends NOW, at every call (also one that returns the teardown
+            // in progress or waits behind one): a connect() / reconnect() that still
+            // chooses, looks for or opens its port sees it and gives up.
+            this._gen++;
+            if (this._closePromise && !this._closeIsLoss) return this._closePromise;
+            return this._startTeardown(null);
+        }
+
+        // Resolves when no teardown (close() or a lost connection) is in progress.
+        async _closed() {
+            while (this._closePromise) await this._closePromise;
+        }
+
+        // Start the teardown: for close() (`lost` null) or for a lost connection (`lost`
+        // = { err }). The state changes of _teardown happen before this returns. A
+        // close() that is called while the port of a lost connection is still being
+        // closed runs after it, never beside it.
+        _startTeardown(lost) {
+            const prev = this._closePromise;
+            const run = prev ? prev.then(() => this._teardown(lost)) : this._teardown(lost);
+            const done = () => {
+                if (this._closePromise === p) this._closePromise = null;
+            };
+            const p = run.then(done, done);
+            this._closePromise = p;
+            this._closeIsLoss = !!lost;
+            return p;
+        }
+
+        // The ONE teardown, for close() and for a lost connection: no request can be
+        // sent from its first line on, the request in flight and every queued request
+        // are rejected, then reader and writer are released and the port is CLOSED (a
+        // port left open cannot be opened again: the next Connect then fails with "The
+        // port is already open" until the page is reloaded or the device is unplugged).
+        // After a lost connection the port object stays known (reconnect() tries it
+        // first); after close() it is forgotten.
+        async _teardown(lost) {
             const wasConnected = this._connected;
             this._closing = true;
             this._connected = false;
             if (ArenaLink.isSupported()) {
                 navigator.serial.removeEventListener('disconnect', this._handleSerialDisconnect);
             }
-            this._rejectInflight(new Error('port closed'));
+            this._rejectInflight(lost ? lost.err : new Error('port closed'));
+            this._endGeneration(lost ? 'connection lost' : 'port closed');
 
-            try {
-                if (this._reader) {
-                    await this._reader.cancel();
+            // The port I/O of this teardown, on its own references: when it is given up
+            // below it goes on in the background and must not touch a later connection.
+            const reader = this._reader;
+            const writer = this._writer;
+            const loop = this._readLoopPromise;
+            // The teardown that ends a connection closes the port that connection opened
+            // (`_openPort`, whatever `_port` is by now). It takes that job HERE, once: the
+            // I/O below closes the port it was given even when its reader's cancel settles
+            // after the limit, and a later teardown (a close() after a lost connection)
+            // neither closes it again nor beside this one.
+            const port = this._openPort;
+            const closesPort = !!port;
+            this._openPort = null;
+            this._reader = null;
+            this._writer = null;
+            this._readLoopPromise = null;
+            this._rxBuf = new Uint8Array(0);
+            // `_lateUntil` and `_orphanBulkUntil` are NOT cleared here, on purpose: a
+            // controller that did not reset still sends what it owed the old connection
+            // (the reply to a request that timed out, the header and body of a bulk read
+            // nobody waits for), and after a quick reconnect that arrives on the new one.
+            // Both marks run out by themselves (LATE_REPLY_MS, ORPHAN_BULK_MS). Kept, the
+            // worst case is a download that times out; cleared, a bulk read on the new
+            // connection would be answered with the OLD file (the header names no file).
+            const io = (async () => {
+                if (reader) {
                     try {
-                        this._reader.releaseLock();
+                        await reader.cancel();
+                    } catch (_) {
+                        /* best-effort (the stream of a lost port is errored) */
+                    }
+                    try {
+                        reader.releaseLock();
                     } catch (_) {
                         /* already released */
                     }
                 }
-            } catch (_) {
-                /* best-effort */
-            }
-            this._reader = null;
-
-            try {
-                if (this._writer) this._writer.releaseLock();
-            } catch (_) {
-                /* best-effort */
-            }
-            this._writer = null;
-
-            try {
-                if (this._readLoopPromise) await this._readLoopPromise;
-            } catch (_) {
-                /* read loop ended */
-            }
-            this._readLoopPromise = null;
-
-            try {
-                if (this._port) await this._port.close();
-            } catch (_) {
-                /* best-effort */
-            }
-            this._port = null;
+                try {
+                    if (writer) writer.releaseLock();
+                } catch (_) {
+                    /* best-effort */
+                }
+                try {
+                    if (loop) await loop;
+                } catch (_) {
+                    /* read loop ended */
+                }
+                try {
+                    if (closesPort) await port.close();
+                } catch (_) {
+                    /* best-effort: already closed when the device was unplugged */
+                }
+            })();
+            await this._withinCloseLimit(io, closesPort ? port : null);
+            if (!lost) this._port = null;
             this._closing = false;
-            if (wasConnected) this._log('-- disconnected');
+            if (wasConnected && !lost) this._log('-- disconnected');
+        }
+
+        // Wait for `io` (port I/O of a teardown; it never rejects), but not longer than
+        // the close limit: a reader cancel or a port close that never settles (a wedged
+        // USB stack) must not keep close(), and every connect() after it, waiting
+        // forever. Given up: `port` is not opened again until that I/O has settled (if it
+        // ever does). Resolves true when it finished in time.
+        async _withinCloseLimit(io, port) {
+            let timer = null;
+            const gaveUp = await Promise.race([
+                io.then(() => false),
+                new Promise((resolve) => {
+                    timer = setTimeout(() => resolve(true), this._closeTimeoutMs);
+                })
+            ]);
+            clearTimeout(timer);
+            if (gaveUp && port) {
+                this._stuckPorts.add(port);
+                io.then(() => this._stuckPorts.delete(port));
+                this._log(
+                    '-- the port did not close within ' +
+                        this._closeTimeoutMs +
+                        ' ms: given up, choose the port again'
+                );
+            }
+            return !gaveUp;
         }
 
         // ───────────────────────── internals ─────────────────────────
@@ -658,13 +1004,13 @@ const ArenaLink = (function () {
             // Fast path: bulk-read mode — drain raw bytes without frame parsing.
             if (this._bulkRead) {
                 const taken = this._drainToBulk(chunk);
-                if (taken < chunk.length) {
-                    // More bytes than expected (shouldn't happen in practice).
-                    const leftover = chunk.slice(taken);
-                    const merged = new Uint8Array(this._rxBuf.length + leftover.length);
-                    merged.set(this._rxBuf, 0);
-                    merged.set(leftover, this._rxBuf.length);
-                    this._rxBuf = merged;
+                // Bytes after the end of the body are frames again: the reply to the
+                // next request can arrive in the same chunk as the last bytes of a body
+                // that is being skipped (the request behind it was already sent). Parse
+                // them now; left in the buffer they would wait for another chunk, and
+                // that reply would time out. (The body ended, so `_bulkRead` is null.)
+                if (taken < chunk.length && !this._bulkRead) {
+                    this._consumeIncoming(chunk.slice(taken));
                 }
                 return;
             }
@@ -674,32 +1020,103 @@ const ArenaLink = (function () {
             merged.set(chunk, this._rxBuf.length);
             this._rxBuf = merged;
 
+            // Stray bytes are COUNTED and reported in one line per chunk, never one log line
+            // each: a file body read as frames is tens of thousands of them, and the Studio
+            // writes every log line into the page (it froze: issue 311, 2026-12-18).
+            let runts = 0;
+            let unsolicited = 0;
+            const report = () => {
+                if (runts) this._log('  !! ignored ' + runts + ' stray byte(s)');
+                if (unsolicited) this._log('  !! dropped ' + unsolicited + ' unsolicited frame(s)');
+                runts = unsolicited = 0;
+            };
             while (this._rxBuf.length >= 1) {
                 const claimedLen = this._rxBuf[0];
                 const totalNeeded = 1 + claimedLen;
                 if (this._rxBuf.length < totalNeeded) break;
 
+                // A real response is [len>=2, status, echo_cmd, ...]. Anything shorter is
+                // stray bytes (e.g. DEBUG noise): skip the whole run of them in one step.
+                if (claimedLen < 2) {
+                    let at = 0;
+                    const buf = this._rxBuf;
+                    while (at < buf.length && buf[at] < 2 && at + buf[at] < buf.length) {
+                        at += 1 + buf[at];
+                        runts++;
+                    }
+                    this._rxBuf = buf.slice(at);
+                    continue;
+                }
+
                 // Independent copy so the resolved frame doesn't alias rxBuf.
                 const frame = this._rxBuf.slice(0, totalNeeded);
                 this._rxBuf = this._rxBuf.slice(totalNeeded);
 
-                // A real response is [len>=2, status, echo_cmd, ...]. Anything
-                // shorter is a stray/runt byte (e.g. DEBUG noise) — ignore it.
-                if (claimedLen < 2) {
-                    this._log('  !! ignoring runt frame', hexDump(frame));
+                const entry = this._inflight;
+
+                // The ok header of a bulk read that nobody waits for any more (it was
+                // rejected by a late reply to an earlier request, or it timed out): its
+                // file body follows. Swallow the body as raw bytes; read as frames it is
+                // garbage that can also answer the next request by accident. The request
+                // in flight, if any, stays in flight: its own reply comes after the body.
+                if (
+                    this._bulkCmds.has(frame[2]) &&
+                    frame[1] === 0 &&
+                    frame.length >= 11 &&
+                    (Date.now() < this._orphanBulkUntil ||
+                        !(entry && entry.bulkInit && entry.expectedCmd === frame[2]))
+                ) {
+                    this._orphanBulkUntil = 0;
+                    const size =
+                        (frame[3] | (frame[4] << 8) | (frame[5] << 16) | (frame[6] << 24)) >>> 0;
+                    report();
+                    this._log('  !! bulk header nobody waits for, skipping its ' + size + ' bytes');
+                    if (size > 0) {
+                        const noop = () => {};
+                        this._bulkRead = {
+                            remaining: size,
+                            total: size,
+                            chunks: [],
+                            discard: true,
+                            resolve: noop,
+                            reject: noop,
+                            timer: null,
+                            deadline: Date.now() + 30000,
+                            idleMs: DEFAULT_BULK_IDLE_MS
+                        };
+                        this._armBulkTimer(this._bulkRead);
+                        const rest = this._rxBuf;
+                        this._rxBuf = new Uint8Array(0);
+                        if (rest.length > 0) {
+                            const taken = this._drainToBulk(rest);
+                            if (taken < rest.length) this._consumeIncoming(rest.slice(taken));
+                        }
+                        return;
+                    }
                     continue;
                 }
 
-                this._log('  <-', hexDump(frame));
+                // The reply to a quiet request is not traced (its caller logs what changed).
+                if (!(entry && entry.quiet && frame[2] === entry.expectedCmd)) {
+                    this._log('  <-', hexDump(frame));
+                }
 
-                const entry = this._inflight;
                 if (!entry) {
                     // No request is waiting — late/unsolicited frame.
-                    this._log('  !! unsolicited frame, dropped');
+                    unsolicited++;
+                    this._lateUntil.delete(frame[2]); // the late reply came: the next one is not late
                     continue;
                 }
 
                 const echoCmd = frame[2];
+                if (echoCmd !== entry.expectedCmd && this._lateUntil.get(echoCmd) > Date.now()) {
+                    // The reply to a request that timed out a moment ago (a controller busy
+                    // with its SD card right after a reset answers late). It is not the
+                    // answer to the request in flight, and not a desync: drop it, keep waiting.
+                    this._lateUntil.delete(echoCmd);
+                    this._log('  !! late reply to 0x' + echoCmd.toString(16) + ', dropped');
+                    continue;
+                }
                 if (echoCmd !== entry.expectedCmd) {
                     // Response opcode doesn't match the in-flight request: a
                     // host/firmware desync. Surface it rather than hide it.
@@ -707,18 +1124,21 @@ const ArenaLink = (function () {
                     this._inflight = null;
                     if (entry.bulkInit) {
                         entry.bulkInit.dataReject(new Error('desync during bulk-read header'));
+                        this._orphanBulkUntil = Date.now() + ORPHAN_BULK_MS; // its header and body still come
                     }
-                    entry.reject(
-                        new Error(
-                            'response echo 0x' +
-                                echoCmd.toString(16) +
-                                ' does not match in-flight request 0x' +
-                                (entry.expectedCmd === undefined
-                                    ? '??'
-                                    : entry.expectedCmd.toString(16)) +
-                                ' (desync)'
-                        )
+                    const desync = new Error(
+                        'response echo 0x' +
+                            echoCmd.toString(16) +
+                            ' does not match in-flight request 0x' +
+                            (entry.expectedCmd === undefined
+                                ? '??'
+                                : entry.expectedCmd.toString(16)) +
+                            ' (desync)'
                     );
+                    // For a caller that must tell "a frame came, the wrong one" from "nothing
+                    // came" (the session's boot gate).
+                    desync.code = 'ARENA_LINK_DESYNC';
+                    entry.reject(desync);
                     continue;
                 }
 
@@ -762,27 +1182,42 @@ const ArenaLink = (function () {
                     const leftover = this._rxBuf;
                     this._rxBuf = new Uint8Array(0);
                     entry.resolve(frame);
+                    report();
                     if (leftover.length > 0) this._drainToBulk(leftover);
                     return; // bulk mode active — stop frame parsing
                 }
 
                 entry.resolve(frame);
             }
+            report();
         }
 
-        async _readLoop() {
+        // Bound to ITS reader: the loop of a connection whose teardown was given up may
+        // still be parked on a read, and neither its bytes nor its error belong to the
+        // connection that came after it.
+        // ANY read error ends the connection, a BreakError (bytes were lost) as much as a
+        // NetworkError (the device is gone): the replies carry no request id, so after
+        // lost bytes nothing that arrives can be matched to a request again. Nothing is
+        // read after the error: the request in flight and the queued ones are rejected,
+        // the port is closed (the shared teardown), and the caller connects again. A
+        // stream that ends while the link is connected is the same case.
+        async _readLoop(reader) {
+            let err;
             try {
-                while (this._port && this._port.readable && this._reader) {
-                    const { value, done } = await this._reader.read();
-                    if (done) break;
+                for (;;) {
+                    const { value, done } = await reader.read();
+                    if (this._reader !== reader) return; // teardown, or an earlier connection
+                    if (done) {
+                        err = new Error('the serial read stream ended');
+                        break;
+                    }
                     if (value && value.length) this._consumeIncoming(value);
                 }
-            } catch (err) {
-                if (this._closing) return; // intentional teardown via close()
-                if (err && err.name !== 'AbortError') {
-                    this._failConnection(err, true);
-                }
+            } catch (e) {
+                err = e || new Error('serial read error');
             }
+            if (this._closing || !this._connected || this._reader !== reader) return;
+            this._failConnection(err, true);
         }
 
         _rejectInflight(err) {
@@ -818,30 +1253,12 @@ const ArenaLink = (function () {
 
         // Shared failure path for read-loop errors and device disconnects.
         // Idempotent: once disconnected (or after an explicit close()), it's a
-        // no-op. Does NOT close the port (the caller may still want to), just
-        // drops I/O state and notifies.
+        // no-op. The link is unusable when this returns; its port is then closed by
+        // the same teardown as close() (open() / reconnect() wait for it).
         _failConnection(err, reportError) {
             if (!this._connected) return;
-            this._connected = false;
-            this._rejectInflight(err);
-
-            if (ArenaLink.isSupported()) {
-                navigator.serial.removeEventListener('disconnect', this._handleSerialDisconnect);
-            }
-            try {
-                if (this._reader) this._reader.releaseLock();
-            } catch (_) {
-                /* best-effort */
-            }
-            this._reader = null;
-            try {
-                if (this._writer) this._writer.releaseLock();
-            } catch (_) {
-                /* best-effort */
-            }
-            this._writer = null;
-            this._rxBuf = new Uint8Array(0);
-            this._readLoopPromise = null;
+            this._gen++;
+            this._startTeardown({ err });
 
             this._log('-- connection lost:', (err && err.message) || err);
             if (reportError && this._onError) this._onError(err);

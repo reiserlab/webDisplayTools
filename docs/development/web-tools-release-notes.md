@@ -3,6 +3,11 @@
 Newest first. Each entry is one Production release (see `releases/` for the exact
 candidate manifest: main commit + the PRs and their head SHAs).
 
+## Arena Console v13 (2026-12-21) · Analog In calibration, Panels info, PWM on Digital IO 3/4, rig applied on change (LAB-390) · The Lyrical rehearsal jobs no longer gate a candidate or a release · G6_2x10_v2 draft for the arena 10-10 v2 board · Studio link: start-up gate, recovery, and block reads on macOS
+
+<!-- #312 -->
+- **Pattern and SD archive downloads use block reads on a Mac,** the same as in Studio.
+
 ## Arena Console v12 (2026-12-16) · Fetch firmware from reiserlab.org to avoid CORS-blocked redirect (#301) · Align comments, names and the telemetry request size with the firmware (LAB-360) · Digital IO 3/4 edge logging, controller load, active panel rows, analog-in wire layer (LAB-367) · Remote-control mode, run requests over ROS 2 or WebSocket
 
 - Maintenance release (no user-visible notes).

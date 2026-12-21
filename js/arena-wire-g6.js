@@ -63,6 +63,10 @@ const ArenaWireG6 = (function () {
         GET_PATTERN_FILENAME: 0x82, // [03 82 idx_lo idx_hi] 1-based; returns 1-byte-len + filename
         GET_PATTERN_INFO: 0x88, // [03 88 idx_lo idx_hi] 1-based; framed reply: header metadata + frame-0 duty cycle (cheap preview)
         SET_PATTERN_FILENAME: 0x83, // [0x83, idx_lo, idx_hi, len, chars…] rename; returns new uint16 LE index
+        // [08 8C idx_lo idx_hi off(4) len] 1-based; framed reply: file size u32 LE, offset u32 LE
+        // (echo), pattern-list generation u16 LE, index u16 LE (echo), then up to len (max 184)
+        // bytes from offset. One small reply per request (feature 'pattern_block_read').
+        GET_PATTERN_BLOCK: 0x8c,
         GET_PATTERN_FILE: 0x84, // [03 84 idx_lo idx_hi] 1-based; response: uint64 LE size, then raw bytes
         SET_PATTERN_FILE: 0x85, // [0x85, idx_lo, idx_hi, len64 LE, data…] upload file (bulk stream)
         DELETE_PATTERN_FILE: 0x86, // [03 86 idx_lo idx_hi] delete 1-based pattern; idx=0 deletes pattern.temp
@@ -98,6 +102,8 @@ const ArenaWireG6 = (function () {
         SET_DIO_ROLE: 0xac, // [03 AC port role] "Digital IO 1/2 (5V)" role (io_ext fw)
         GET_DIO_ROLE: 0xad, // [01 AD] returns [role1, level1, role2, level2] (io_ext fw)
         SET_DIO34: 0xae, // [03 AE mode edges] "Digital IO 3/4 (5V)" pair: mode 0 inputs / 1 outputs; edges bits 1:0 port 3, 3:2 port 4 (gate on 0xCB flags bit 7)
+        GET_DIO34_PWM: 0x93, // [01 93] returns [ver, flags, duty3 u16, duty4 u16, period_us u32, periods u32, timeout_s u8, timeouts u8] (gate: feature bit 9)
+        SET_DIO34_PWM: 0x92, // [04 92 ch duty u16] | [05 92 period_us u32] | [08 92 ch duty u16 period_us u32]; same reply (gate: feature bit 9, pair in output mode)
         GET_DIO34: 0xaf, // [01 AF] returns [flags, mode, edges, level3, level4, overflow_episodes u16 LE] (gate on 0xCB flags bit 7)
         SET_FRAME_POSITION: 0x70, // Mode 3: host-commanded frame index
         GET_FRAME_POSITION: 0x72, // [01 72] returns cur_frame_index + frame_count, both uint16 LE
@@ -111,6 +117,8 @@ const ArenaWireG6 = (function () {
         // Active panel rows (fw src/ArenaRows.h): how many of the build's panel rows the controller
         // drives, stored in its EEPROM. Gate BOTH on GET_FIRMWARE_VERSION ver >= 2 (`rowsSetting`).
         GET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.get, // [01 D2] returns [active rows, rows of this build, cols, source]
+        GET_PANEL_REPLY_STATS: 0xd4, // [01 D4] summary | [02 D4 panel] one panel (1-based). Allowed while the display runs. Gate: feature bit 3
+        GET_PANEL_TAIL: 0xd8, // [01 D8] table of every panel | [02 D8 panel] one panel (1-based). Controller memory only, allowed while the display runs. Gate: feature bit 8
         GET_PANEL_DIAG: 0xd6, // [02 D6 panel] 1-based; ONE panel's diagnostics record (temperature, counters). Display stopped. Gate: feature bit 6
         SET_ACTIVE_ROWS: ACTIVE_ROWS_OPCODES.set, // [02 D3 rows] rows 1..build rows, 0 = erase the setting; display must be stopped; same 4-byte reply
         // Qwiic / STEMMA QT I2C bridge (feature bit 1, arena_12-18 jack J2 = Wire1). Sensor-agnostic:
@@ -167,13 +175,27 @@ const ArenaWireG6 = (function () {
     // signalled by payload length, like the MAC (g6_03-controller.md § 0xC2).
     const FEATURE_BITS = [
         [0, 'panel_inventory'], // PANEL_INVENTORY_SCAN 0xD0 / GET_PANEL_INVENTORY 0xD1
-        [1, 'qwiic_i2c'], // GET_I2C_SCAN 0xB0 / I2C_TRANSFER 0xB1 (arena_12-18 only)
+        [1, 'qwiic_i2c'], // GET_I2C_SCAN 0xB0 / I2C_TRANSFER 0xB1 (boards with the Qwiic jack: arena_12-18, arena_10-14)
         [2, 'ai_sampler'], // background analog-in sampler: SET/GET_ANALOG_IN_CONFIG + STATE kind 18 (was reserved as ai_stream)
         [3, 'panel_reply_check'], // GET_PANEL_REPLY_STATS 0xD4 / SET_PANEL_REPLY_CHECK 0xD5 + STATE kinds 16/17
         [4, 'mode4_input'], // trial params 13th byte (loop input) + STATE kind 19. Decided 2026-12-13: this
         // feature keeps bit 4; PSRAM duty and panel diagnostics take bits 5 and 6.
         [5, 'psram_duty'], // PSRAM replay takes [index u16, duty u8] (fw issue #40)
-        [6, 'panel_diag'] // GET_PANEL_DIAG 0xD6: one panel's diagnostics record
+        [6, 'panel_diag'], // GET_PANEL_DIAG 0xD6: one panel's diagnostics record
+        // Analog-in calibration from Analog Out: the 0xA6 commit takes a method byte and
+        // accepts points 3 V apart (methods 2 and 3).
+        [7, 'ai_cal_short_span'],
+        [8, 'panel_tail'], // GET_PANEL_TAIL 0xD8: every panel's latest temperature + status flags (decided 2026-12-14)
+        [9, 'dio34_pwm'], // GET_DIO34_PWM 0x93 / SET_DIO34_PWM 0x92: PWM on Digital IO 3/4 in output mode
+        // The 0xD0/0xD1 flags byte reports the boot panel scan that has not run yet
+        // (PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING). Bits 10 and 11 belong to firmware
+        // features this module does not use yet.
+        [12, 'boot_scan_flag'],
+        // GET_PATTERN_BLOCK 0x8C: a pattern file, or a manifest file (SD_ROOT_FILES), is read in
+        // small framed blocks. Chrome's serial layer on macOS holds about 1 KB of input and
+        // drops the rest, so the 0x84 and 0x8A streams lose bytes there (and a lost byte next
+        // to 0xFF reads as "Break received").
+        [13, 'pattern_block_read']
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -191,7 +213,11 @@ const ArenaWireG6 = (function () {
         FP_VALID: 0x02,
         FP_IN_PROGRESS: 0x04,
         REF_PRESENT: 0x08,
-        FP_PREFIX: 0x10
+        FP_PREFIX: 0x10,
+        // The boot blank + presence scan, or its one retry, has not run yet (feature
+        // 'boot_scan_flag'). The controller is ready for commands when this bit and
+        // FP_IN_PROGRESS are both clear (js/arena-session.js, boot gate).
+        BOOT_SCAN_PENDING: 0x20
     };
 
     // ───────────────────────── validation helpers ─────────────────────────
@@ -636,6 +662,166 @@ const ArenaWireG6 = (function () {
         return frame(OPCODES.GET_PATTERN_INFO, u16le(index, 'index')); // 03 88 lo hi
     }
 
+    // get-pattern-block (0x8C) — up to `length` bytes of the 1-based pattern from `offset`.
+    // A normal framed request (link.send()). Read a whole file with
+    // ArenaSession.readPatternFile(), which asks block after block.
+    // The reply: file size u32, the request's offset u32, pattern-list generation u16 (it
+    // changes when a file on the card is added, deleted, renamed or rewritten), the request's
+    // index u16, then the bytes. Index and offset are echoed so that a reply that belongs to
+    // an earlier request is not taken for this one.
+    const PATTERN_BLOCK_HEADER = 12;
+    const PATTERN_BLOCK_MAX = 184; // firmware kBlockMaxBytes: 12 B header + 184 B = the largest reply payload
+    function encodeGetPatternBlock(index, offset, length) {
+        requireInt(index, 'index');
+        requireInt(offset, 'offset');
+        if (index < 1) throw new RangeError('index must be >= 1 (1-based), got ' + index);
+        if (offset < 0 || offset > 0xffffffff)
+            throw new RangeError('offset out of range: ' + offset);
+        const n = length == null ? PATTERN_BLOCK_MAX : length;
+        requireInt(n, 'length');
+        if (n < 0 || n > PATTERN_BLOCK_MAX)
+            throw new RangeError('length must be 0..' + PATTERN_BLOCK_MAX + ', got ' + n);
+        return frame(OPCODES.GET_PATTERN_BLOCK, [
+            ...u16le(index, 'index'),
+            offset & 0xff,
+            (offset >>> 8) & 0xff,
+            (offset >>> 16) & 0xff,
+            (offset >>> 24) & 0xff,
+            n
+        ]); // 08 8C idx(2) off(4) len
+    }
+    // → { ok, status, fileSize, data (Uint8Array), message } or null (no frame, wrong echo).
+    function decodePatternBlock(resp) {
+        const r = asResponse(resp);
+        if (!r || r.echoCmd !== OPCODES.GET_PATTERN_BLOCK) return null;
+        if (!r.ok) {
+            return {
+                ok: false,
+                status: r.status,
+                fileSize: null,
+                offset: null,
+                generation: null,
+                index: null,
+                data: new Uint8Array(0),
+                message: String.fromCharCode.apply(null, r.payload)
+            };
+        }
+        if (r.payload.length < PATTERN_BLOCK_HEADER) return null;
+        const p = r.payload;
+        const u32 = (i) => (p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | (p[i + 3] << 24)) >>> 0;
+        return {
+            ok: true,
+            status: 0,
+            fileSize: u32(0),
+            offset: u32(4),
+            generation: p[8] | (p[9] << 8),
+            index: p[10] | (p[11] << 8),
+            data: p.slice(PATTERN_BLOCK_HEADER),
+            message: ''
+        };
+    }
+
+    // Block-read indexes from 0xFF00 up are not patterns but the manifest files in the card's
+    // root, in the order GET_SD_ARCHIVE stores them (firmware kBlockRootFileBase). A file that
+    // is not on the card answers SD_FILE_NOT_FOUND_STATUS, and the archive leaves it out.
+    const SD_ROOT_FILES = [
+        { index: 0xff00, name: 'MANIFEST.bin' },
+        { index: 0xff01, name: 'MANIFEST.txt' }
+    ];
+    const SD_FILE_NOT_FOUND_STATUS = 5; // ControllerError CE_SD_FILE_ERROR
+    const SD_ARCHIVE_MAX_ENTRIES = 258; // firmware kArchiveMaxEntries: 2 manifests + 256 patterns
+
+    let crc32Table = null;
+    function crc32(bytes) {
+        if (!crc32Table) {
+            crc32Table = new Uint32Array(256);
+            for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+                crc32Table[n] = c >>> 0;
+            }
+        }
+        let c = 0xffffffff;
+        for (let i = 0; i < bytes.length; i++) c = crc32Table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+    }
+
+    /**
+     * The ZIP that GET_SD_ARCHIVE (0x8A) streams, built on the host from files read in
+     * blocks: byte for byte what the firmware sends for the same files in the same order
+     * (CommandProcessor::serviceArchive). Stored entries (no compression) with data
+     * descriptors; all dates and attributes are zero, so the same card gives the same bytes
+     * and the same content hash on every host.
+     * @param {{name: string, bytes: Uint8Array}[]} entries  names of 1..79 one-byte characters
+     * @returns {Uint8Array}
+     */
+    function buildSdArchiveZip(entries) {
+        if (!Array.isArray(entries)) throw new TypeError('entries must be an array');
+        if (entries.length > SD_ARCHIVE_MAX_ENTRIES)
+            throw new RangeError('at most ' + SD_ARCHIVE_MAX_ENTRIES + ' entries');
+        const names = entries.map((e) => {
+            const n = new Uint8Array(e.name.length);
+            for (let i = 0; i < e.name.length; i++) {
+                const ch = e.name.charCodeAt(i);
+                // One byte per character, as decodePatternFilename() gives the name.
+                if (ch < 1 || ch > 0xff)
+                    throw new RangeError('entry name has a character outside one byte: ' + e.name);
+                n[i] = ch;
+            }
+            if (n.length < 1 || n.length > 79)
+                throw new RangeError('entry name must be 1..79 characters: ' + e.name);
+            return n;
+        });
+        let total = 22;
+        entries.forEach((e, i) => {
+            total += 30 + names[i].length + e.bytes.length + 16 + 46 + names[i].length;
+        });
+        if (total > 0xffffffff) throw new RangeError('archive over 4 GiB');
+        const out = new Uint8Array(total);
+        const dv = new DataView(out.buffer);
+        const crcs = [];
+        const offsets = [];
+        let o = 0;
+        entries.forEach((e, i) => {
+            const crc = crc32(e.bytes);
+            crcs.push(crc);
+            offsets.push(o);
+            dv.setUint32(o, 0x04034b50, true); // local file header
+            dv.setUint16(o + 4, 20, true); // version needed
+            dv.setUint16(o + 6, 0x0008, true); // flags: sizes follow in a data descriptor
+            dv.setUint16(o + 26, names[i].length, true);
+            out.set(names[i], o + 30);
+            o += 30 + names[i].length;
+            out.set(e.bytes, o);
+            o += e.bytes.length;
+            dv.setUint32(o, 0x08074b50, true); // data descriptor
+            dv.setUint32(o + 4, crc, true);
+            dv.setUint32(o + 8, e.bytes.length, true);
+            dv.setUint32(o + 12, e.bytes.length, true);
+            o += 16;
+        });
+        const cdOffset = o;
+        entries.forEach((e, i) => {
+            dv.setUint32(o, 0x02014b50, true); // central directory entry
+            dv.setUint16(o + 4, 20, true); // version made by
+            dv.setUint16(o + 6, 20, true); // version needed
+            dv.setUint16(o + 8, 0x0008, true);
+            dv.setUint32(o + 16, crcs[i], true);
+            dv.setUint32(o + 20, e.bytes.length, true);
+            dv.setUint32(o + 24, e.bytes.length, true);
+            dv.setUint16(o + 28, names[i].length, true);
+            dv.setUint32(o + 42, offsets[i], true);
+            out.set(names[i], o + 46);
+            o += 46 + names[i].length;
+        });
+        dv.setUint32(o, 0x06054b50, true); // end of central directory
+        dv.setUint16(o + 8, entries.length, true);
+        dv.setUint16(o + 10, entries.length, true);
+        dv.setUint32(o + 12, o - cdOffset, true);
+        dv.setUint32(o + 16, cdOffset, true);
+        return out;
+    }
+
     // get-pattern-file (0x84) — request raw content of the 1-based pattern.
     // Use link.sendBulkRead() (not link.send()) to receive the streaming response.
     function encodeGetPatternFile(index) {
@@ -772,6 +958,77 @@ const ArenaWireG6 = (function () {
             throw new RangeError('edge logging needs input mode (outputs take edges off/off)');
         return frame(OPCODES.SET_DIO34, [m, edges]); // 03 AE mode edges
     }
+    // PWM on Digital IO 3/4 (firmware README "PWM on Digital IO 3/4", src/DioPair.h). Gate on
+    // 0xC2 feature bit 9 (`dio34_pwm`) AND the reply's `present` flag (arena_12-18 has no such
+    // ports). The pair must be in output mode (SET_DIO34 mode 1), else 0x92 is refused with
+    // status 1 and a text. Duty is in thousandths (0 = static LOW, 1000 = static HIGH); the
+    // period (100..1,000,000 us) is shared by both ports. Nothing is stored: a controller
+    // reset gives 1000 us, duty 0, inputs. HOST TIMEOUT: a duty set with 0x92 drops to 0 when
+    // the controller gets no command for `timeout_s` (10 s after a reset; the 14-byte reply of
+    // the first PWM build has no timeout and keeps the duty). A level set with
+    // SET_DIGITAL_OUT 0xAA on channel 3|4 (duty 0 / 1000) is not subject to the timeout.
+    const DIO34_PWM_DUTY_MAX = 1000;
+    const DIO34_PWM_PERIOD_MIN_US = 100;
+    const DIO34_PWM_PERIOD_MAX_US = 1000000;
+    const DIO34_PWM_PAYLOAD_BYTES = 14; // first PWM build: no host timeout
+    const DIO34_PWM_PAYLOAD_BYTES_TIMEOUT = 16; // + timeout_s u8, timeouts u8
+    function pwmChannel(ch) {
+        if (ch !== 3 && ch !== 4) throw new RangeError('PWM channel must be 3 or 4, got ' + ch);
+        return ch;
+    }
+    function pwmDuty(duty) {
+        if (!Number.isInteger(duty) || duty < 0 || duty > DIO34_PWM_DUTY_MAX)
+            throw new RangeError('PWM duty must be 0..1000 thousandths, got ' + duty);
+        return [duty & 0xff, duty >> 8];
+    }
+    function pwmPeriod(us) {
+        if (!Number.isInteger(us) || us < DIO34_PWM_PERIOD_MIN_US || us > DIO34_PWM_PERIOD_MAX_US)
+            throw new RangeError('PWM period must be 100..1000000 us, got ' + us);
+        return [us & 0xff, (us >>> 8) & 0xff, (us >>> 16) & 0xff, (us >>> 24) & 0xff];
+    }
+    function encodeGetDio34Pwm() {
+        return frame(OPCODES.GET_DIO34_PWM); // 01 93
+    }
+    /** Duty of one port: [04 92 ch duty_lo duty_hi]. */
+    function encodeSetDio34PwmDuty(ch, duty) {
+        return frame(OPCODES.SET_DIO34_PWM, [pwmChannel(ch)].concat(pwmDuty(duty)));
+    }
+    /** Period of BOTH ports: [05 92 period_us u32]. */
+    function encodeSetDio34PwmPeriod(us) {
+        return frame(OPCODES.SET_DIO34_PWM, pwmPeriod(us));
+    }
+    /** Duty of one port and the shared period in one step: [08 92 ch duty u16 period_us u32]. */
+    function encodeSetDio34Pwm(ch, duty, us) {
+        return frame(OPCODES.SET_DIO34_PWM, [pwmChannel(ch)].concat(pwmDuty(duty), pwmPeriod(us)));
+    }
+    // Host timeout: a duty set with 0x92 drops to 0 when the controller gets no command
+    // for this many seconds (0 = off, 0..255). Allowed in every mode; not stored.
+    function encodeSetDio34PwmTimeout(seconds) {
+        if (!Number.isInteger(seconds) || seconds < 0 || seconds > 255)
+            throw new RangeError('PWM host timeout must be 0..255 s (got ' + seconds + ')');
+        return frame(OPCODES.SET_DIO34_PWM, [seconds]); // 02 92 s
+    }
+    function decodeDio34Pwm(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < DIO34_PWM_PAYLOAD_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        return {
+            ver: p[0],
+            present: !!(p[1] & 0x01), // this board has the ports
+            outputs: !!(p[1] & 0x02), // the pair is in output mode
+            running: !!(p[1] & 0x04), // the PWM timer is running
+            duty3: dv.getUint16(2, true),
+            duty4: dv.getUint16(4, true),
+            periodUs: dv.getUint32(6, true),
+            periods: dv.getUint32(10, true), // periods started since boot (diagnostic)
+            // Host timeout (16-byte reply). null = a build without it: outputs keep running.
+            timedOut: !!(p[1] & 0x08), // a duty was dropped by the timeout and none was set since
+            timeoutS: p.length >= DIO34_PWM_PAYLOAD_BYTES_TIMEOUT ? p[14] : null, // 0 = off
+            timeouts: p.length >= DIO34_PWM_PAYLOAD_BYTES_TIMEOUT ? p[15] : null // drops since boot (stops at 255)
+        };
+    }
     function encodeGetDio34() {
         return frame(OPCODES.GET_DIO34); // 01 AF
     }
@@ -853,12 +1110,16 @@ const ArenaWireG6 = (function () {
     }
 
     /**
-     * get-controller-info (0xC2) reply -> {version, capability, capabilities[]}.
-     * Payload is {version_byte, capability_bitmap}.
+     * get-controller-info (0xC2) reply -> {version, capability, capabilities[], mac,
+     * featureBits, features[], featuresTruncated}, or null for a reply that is none of the
+     * three shapes the firmware sends: {version, capability} (2 bytes), the same plus the
+     * MAC (8 bytes), the same plus the feature bitmap [N, features[N]] (9 bytes or more).
+     * A payload of 3 to 7 bytes is a reply that was cut, not old firmware: null.
      */
     function decodeControllerInfo(resp) {
         const r = asResponse(resp);
         if (!r || !r.ok || r.payload.length < 2) return null;
+        if (r.payload.length > 2 && r.payload.length < 8) return null;
         const version = r.payload[0];
         const capability = r.payload[1];
         const capabilities = CAPABILITY_BITS.filter(([bit]) => capability & (1 << bit)).map(
@@ -875,11 +1136,14 @@ const ArenaWireG6 = (function () {
                 .join(':');
         }
         // Optional feature bitmap [N, features[N]] after the MAC. Valid only when
-        // the payload holds all N bytes; a truncated bitmap reads as no features.
+        // the payload holds all N bytes; a truncated bitmap reads as no features, and
+        // `featuresTruncated` says so (a reply that was cut is not old firmware).
         let featureBits = null;
         let features = [];
+        let featuresTruncated = false;
         if (r.payload.length >= 9) {
             const n = r.payload[8];
+            featuresTruncated = n > 0 && r.payload.length < 9 + n;
             if (n > 0 && r.payload.length >= 9 + n) {
                 featureBits = 0;
                 for (let i = 0; i < Math.min(n, 4); i++) {
@@ -891,7 +1155,7 @@ const ArenaWireG6 = (function () {
                 );
             }
         }
-        return { version, capability, capabilities, mac, featureBits, features };
+        return { version, capability, capabilities, mac, featureBits, features, featuresTruncated };
     }
 
     /**
@@ -1342,6 +1606,193 @@ const ArenaWireG6 = (function () {
         };
     }
 
+    // get-panel-reply-stats (0xD4) — the controller's count of what every panel answered
+    // to every frame (firmware README "Panel reply check"). Gate on feature bit 3
+    // (`panel_reply_check`). Nothing is clear-on-read; the counters are 32-bit and wrap,
+    // so a poller takes differences. Allowed while the display runs.
+    function encodeGetPanelReplyStats(panel) {
+        if (panel === undefined || panel === null) return frame(OPCODES.GET_PANEL_REPLY_STATS); // 01 D4
+        if (!Number.isInteger(panel) || panel < 1 || panel > 255)
+            throw new Error('encodeGetPanelReplyStats: panel must be 1..255');
+        return frame(OPCODES.GET_PANEL_REPLY_STATS, [panel]); // 02 D4 panel
+    }
+    const PANEL_REPLY_CLASS_NAMES = {
+        0: 'match',
+        1: 'empty',
+        2: 'none',
+        3: 'mismatch',
+        5: 'psram_empty',
+        6: 'psram_none',
+        7: 'psram_mismatch'
+    };
+    const PANEL_REPLY_SUMMARY_FIXED_BYTES = 69;
+    const PANEL_REPLY_ONE_BYTES = 43;
+    const hexBytes = (p, o, n) =>
+        Array.from(p.subarray(o, o + n), (b) => b.toString(16).padStart(2, '0')).join(' ');
+    // Summary: 69 + 2 × panels_max bytes. → null unless ok, version 1 and the exact length.
+    // `badPerPanel[i]` = empty + none + mismatch of panel i + 1, saturating at 65535.
+    function decodePanelReplySummary(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < PANEL_REPLY_SUMMARY_FIXED_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1 || p.length !== PANEL_REPLY_SUMMARY_FIXED_BYTES + 2 * p[3]) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const u = (o) => dv.getUint32(o, true);
+        const badPerPanel = [];
+        for (let i = 0; i < p[3]; i++)
+            badPerPanel.push(dv.getUint16(PANEL_REPLY_SUMMARY_FIXED_BYTES + 2 * i, true));
+        return {
+            ver: p[0],
+            checkOn: !!(p[1] & 1),
+            panels: p[2],
+            panelsMax: p[3],
+            checked: u(4),
+            match: u(8),
+            empty: u(12),
+            none: u(16),
+            mismatch: u(20),
+            psramEmpty: u(24),
+            psramNone: u(28),
+            psramMismatch: u(32),
+            absent: u(36),
+            unchecked: u(40),
+            shift: [u(44), u(48), u(52)],
+            lastBadPanel: p[56] === 0xff ? null : p[56] + 1, // 1-based here; 0-based on the wire
+            lastBadClass: p[57] === 0xff ? null : p[57],
+            lastBadRawHex: hexBytes(p, 58, 4),
+            lastBadExpHex: hexBytes(p, 62, 3),
+            lastBadMs: u(65),
+            badPerPanel
+        };
+    }
+    // One panel, 43 bytes. → null unless ok, version 1 and 43 bytes.
+    function decodePanelReplyOne(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length !== PANEL_REPLY_ONE_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const u = (o) => dv.getUint32(o, true);
+        return {
+            ver: p[0],
+            panel: p[1],
+            addressed: !!(p[2] & 1),
+            known: !!(p[2] & 2),
+            inventoryAbsent: !!(p[2] & 4),
+            lastClass: p[3] === 0xff ? null : p[3],
+            lastClassName: p[3] === 0xff ? null : PANEL_REPLY_CLASS_NAMES[p[3]] || 'class ' + p[3],
+            match: u(4),
+            empty: u(8),
+            none: u(12),
+            mismatch: u(16),
+            psramEmpty: u(20),
+            psramNone: u(24),
+            psramMismatch: u(28),
+            absent: u(32),
+            lastRawHex: hexBytes(p, 36, 4),
+            lastExpHex: hexBytes(p, 40, 3)
+        };
+    }
+
+    // get-panel-tail (0xD8) — the latest values every panel sent in its reply tail:
+    // temperature, status flags, error events (firmware README "GET_PANEL_TAIL"). Gate on
+    // feature bit 8 (`panel_tail`). The controller answers from memory: no panel traffic,
+    // allowed while the display runs. The values are current only while the display runs
+    // with the reply check on, so read the age. Every request writes a CMD record to the
+    // telemetry ring: poll about once a second, not faster.
+    function encodeGetPanelTail(panel) {
+        if (panel === undefined || panel === null) return frame(OPCODES.GET_PANEL_TAIL); // 01 D8
+        if (!Number.isInteger(panel) || panel < 1 || panel > 255)
+            throw new Error('encodeGetPanelTail: panel must be 1..255');
+        return frame(OPCODES.GET_PANEL_TAIL, [panel]); // 02 D8 panel
+    }
+    // Status flags a panel reports (bit → name), in bit order.
+    const PANEL_TAIL_FLAGS = [
+        [0x01, 'restarted'],
+        [0x02, 'error_showing'],
+        [0x04, 'error_event'],
+        [0x08, 'queue_drop'],
+        [0x10, 'scan_fault'],
+        [0x20, 'psram_missing']
+    ];
+    const panelTailFlagNames = (flags) =>
+        PANEL_TAIL_FLAGS.filter(([bit]) => flags & bit).map(([, name]) => name);
+    // The glyph a panel shows for an error event code (null = no event).
+    function panelErrorName(code) {
+        if (code === null || code === undefined) return null;
+        if (code === 0) return 'ERR';
+        return code < 100 ? 'PE' + String(code).padStart(2, '0') : 'CE';
+    }
+    const PANEL_TAIL_ONE_BYTES = 41;
+    // Table: 4-byte header + 4 bytes per panel of the build. → null unless ok, version 1
+    // and a whole number of records. A row's tempC / flags / tempAgeS are null while the
+    // panel has not sent that value; tempAgeS 25.4 means 25.4 s or more.
+    function decodePanelTailTable(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length < 4) return null;
+        const p = r.payload;
+        if (p[0] !== 1 || (p.length - 4) % 4) return null;
+        const panelsMax = (p.length - 4) / 4;
+        if (p[3] > panelsMax) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const rows = [];
+        for (let i = 0; i < panelsMax; i++) {
+            const temp = dv.getUint16(4 + 4 * i, true);
+            const status = p[6 + 4 * i];
+            const age = p[7 + 4 * i];
+            if ((temp === 0xffff) !== (age === 0xff)) return null;
+            rows.push({
+                panel: i + 1,
+                tempC: temp === 0xffff ? null : temp / 10,
+                flags: status === 0xff ? null : status,
+                flagNames: status === 0xff ? [] : panelTailFlagNames(status),
+                tempAgeS: age === 0xff ? null : age / 10
+            });
+        }
+        return {
+            ver: p[0],
+            checkOn: !!(p[1] & 1),
+            logging: !!(p[1] & 2),
+            tempPeriod: p[2],
+            panels: p[3],
+            panelsMax,
+            rows
+        };
+    }
+    // One panel, 41 bytes. Ages are milliseconds, null = never. → null unless ok,
+    // version 1 and 41 bytes.
+    function decodePanelTailOne(resp) {
+        const r = asResponse(resp);
+        if (!r || !r.ok || r.payload.length !== PANEL_TAIL_ONE_BYTES) return null;
+        const p = r.payload;
+        if (p[0] !== 1) return null;
+        const dv = new DataView(p.buffer, p.byteOffset, p.length);
+        const u = (o) => dv.getUint32(o, true);
+        const age = (o) => (u(o) === 0xffffffff ? null : u(o));
+        const temp = dv.getUint16(3, true);
+        const err = p[6] === 0xff ? null : p[6];
+        return {
+            ver: p[0],
+            panel: p[1],
+            addressed: !!(p[2] & 1),
+            inventoryAbsent: !!(p[2] & 2),
+            tempC: temp === 0xffff ? null : temp / 10,
+            flags: p[5] === 0xff ? null : p[5],
+            flagNames: p[5] === 0xff ? [] : panelTailFlagNames(p[5]),
+            lastError: err,
+            lastErrorName: panelErrorName(err),
+            tempAgeMs: age(7),
+            statusAgeMs: age(11),
+            errorAgeMs: age(15),
+            accepted: u(19),
+            rejected: u(23),
+            stale: u(27),
+            unknown: u(31),
+            errorEvents: dv.getUint16(35, true),
+            match: u(37)
+        };
+    }
+
     // get-panel-diag (0xD6) — ONE panel's diagnostics record: die temperature and
     // counters. Gate on 0xC2 feature bit 6 (`panel_diag`). Two more rules the
     // controller cannot enforce for the host:
@@ -1675,6 +2126,13 @@ const ArenaWireG6 = (function () {
         discard: 4,
         clear: 0xff
     };
+    // How a calibration was made. The commit sends it (methods 2 and 3 need feature bit 7
+    // `ai_cal_short_span`); the record returns it in the per-channel `valid` byte, so
+    // "calibrated" is `valid !== 0`, never `=== 1`.
+    //   1 driven points (bench supply, meter reading typed): span >= 8 V, gain within 3 %
+    //   2 Analog Out loopback, meter reading typed:          span >= 3 V, gain within 3 %
+    //   3 Analog Out loopback, commanded values:             span >= 3 V, gain within 5 %
+    const ANALOG_CAL_METHODS = { driven: 1, aoMeter: 2, aoCommanded: 3 };
     function calChannel(ch) {
         requireInt(ch, 'channel');
         if (ch !== 1 && ch !== 2) throw new RangeError('channel must be 1 or 2, got ' + ch);
@@ -1700,18 +2158,26 @@ const ArenaWireG6 = (function () {
             ...u16le(mv, 'deadband mv')
         ]);
     }
-    // Commit the two held points; unixTime (seconds, u32) dates the record.
-    function encodeAnalogCalCommit(ch, unixTime) {
+    // Commit the two held points; unixTime (seconds, u32) dates the record. `method`
+    // (ANALOG_CAL_METHODS) is optional: without it the frame is the one every ai_cal
+    // firmware knows (driven points). Send 2 or 3 only to firmware with `ai_cal_short_span`.
+    function encodeAnalogCalCommit(ch, unixTime, method) {
         requireInt(unixTime, 'unixTime');
         if (unixTime < 0 || unixTime > 0xffffffff) throw new RangeError('unixTime must be a u32');
-        return frame(OPCODES.SET_ANALOG_CAL, [
+        const body = [
             calChannel(ch),
             ANALOG_CAL_ACTIONS.commit,
             unixTime & 0xff,
             (unixTime >>> 8) & 0xff,
             (unixTime >>> 16) & 0xff,
             (unixTime >>> 24) & 0xff
-        ]);
+        ];
+        if (method !== undefined && method !== null) {
+            requireInt(method, 'method');
+            if (method < 1 || method > 3) throw new RangeError('method must be 1, 2 or 3');
+            body.push(method);
+        }
+        return frame(OPCODES.SET_ANALOG_CAL, body);
     }
     // Drop the points held in RAM (start every calibration with this).
     function encodeAnalogCalDiscard(ch) {
@@ -1761,6 +2227,7 @@ const ArenaWireG6 = (function () {
             const held = (flags >> (1 + 2 * i)) & 3;
             return {
                 valid: p[o] !== 0,
+                method: p[o], // 0 none; 1-3 = ANALOG_CAL_METHODS (1 on firmware before the method byte)
                 rawA: u16(o + 1) / 16,
                 mvA: i16(o + 3),
                 rawB: u16(o + 5) / 16,
@@ -2009,6 +2476,14 @@ const ArenaWireG6 = (function () {
         encodeGetPatternInfo,
         encodeSetPatternFilename,
         encodeGetPatternFile,
+        encodeGetPatternBlock,
+        decodePatternBlock,
+        PATTERN_BLOCK_MAX,
+        SD_ROOT_FILES,
+        SD_FILE_NOT_FOUND_STATUS,
+        SD_ARCHIVE_MAX_ENTRIES,
+        crc32,
+        buildSdArchiveZip,
         encodeSetPatternFile,
         encodeDeletePatternFile,
         encodePurgeMemory,
@@ -2028,6 +2503,15 @@ const ArenaWireG6 = (function () {
         DIO_ROLE_NAMES,
         encodeSetDioRole,
         encodeGetDioRole,
+        encodeGetDio34Pwm,
+        encodeSetDio34PwmDuty,
+        encodeSetDio34PwmPeriod,
+        encodeSetDio34Pwm,
+        encodeSetDio34PwmTimeout,
+        decodeDio34Pwm,
+        DIO34_PWM_DUTY_MAX,
+        DIO34_PWM_PERIOD_MIN_US,
+        DIO34_PWM_PERIOD_MAX_US,
         DIO34_MODE_CODES,
         DIO34_MODE_NAMES,
         DIO34_EDGE_CODES,
@@ -2041,6 +2525,7 @@ const ArenaWireG6 = (function () {
         encodeSetAoMode,
         encodeGetAnalogIn,
         encodeGetAnalogInRaw,
+        ANALOG_CAL_METHODS,
         encodeGetAnalogCal,
         encodeAnalogCalSample,
         encodeAnalogCalDeadband,
@@ -2066,6 +2551,16 @@ const ArenaWireG6 = (function () {
         isDisplayCommand,
         encodeGetPanelDiag,
         decodePanelDiag,
+        encodeGetPanelReplyStats,
+        decodePanelReplySummary,
+        decodePanelReplyOne,
+        PANEL_REPLY_CLASS_NAMES,
+        encodeGetPanelTail,
+        decodePanelTailTable,
+        decodePanelTailOne,
+        PANEL_TAIL_FLAGS,
+        panelTailFlagNames,
+        panelErrorName,
         PANEL_DIAG_PAYLOAD_BYTES,
         ACTIVE_ROWS_SOURCE_NAMES,
         decodeSdInfo,
