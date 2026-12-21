@@ -59,9 +59,35 @@ def fetch_pr(n: int, cwd=None) -> dict:
     return gh_json('pr', 'view', str(n), '--json', PR_FIELDS, cwd=cwd)
 
 
+# Advisory checks: an exact list, not a naming convention. Only the rig-graph workflow's
+# Lyrical rehearsal jobs (continue-on-error there) are left out of the release gate; any
+# other check, whatever its name says, still gates. Edit this list to change the policy.
+ADVISORY_CHECKS = (re.compile(r'^lyrical rehearsal \([^()]+, allowed to fail\)$'),)
+
+
+def is_advisory_check(check: dict) -> bool:
+    """True for a check run whose full name is on the ADVISORY_CHECKS list. GitHub reports
+    such a job's own check as FAILURE even with continue-on-error, so the gate has to
+    leave it out by name. Commit-status contexts are never advisory."""
+    name = check.get('name')
+    return isinstance(name, str) and any(rx.match(name) for rx in ADVISORY_CHECKS)
+
+
+def advisory_problems(pr: dict) -> list:
+    """Names of advisory checks that are not SUCCESS / NEUTRAL / SKIPPED: shown, never gating."""
+    out = []
+    for c in pr.get('statusCheckRollup') or []:
+        if is_advisory_check(c):
+            concl = (c.get('conclusion') or '').upper() or 'PENDING'
+            if concl not in CI_OK:
+                out.append(f"{c['name']}: {concl.lower()}")
+    return out
+
+
 def ci_state(pr: dict) -> str:
-    """'green' | 'pending' | 'red' | 'none' from a statusCheckRollup."""
-    checks = pr.get('statusCheckRollup') or []
+    """'green' | 'pending' | 'red' | 'none' from a statusCheckRollup. Checks on the
+    ADVISORY_CHECKS list are left out; if nothing else ran, the answer is 'none'."""
+    checks = [c for c in (pr.get('statusCheckRollup') or []) if not is_advisory_check(c)]
     if not checks:
         return 'none'
     states = []
@@ -542,6 +568,8 @@ def cmd_status(a, root: Path) -> int:
             moved = cur['headRefOid'] != p['head_sha']
             print(f"  #{p['number']} {cur['state']:<6} CI {ci_state(cur):<7} "
                   f"{'HEAD MOVED → rebuild (validation resets)' if moved else 'head pinned'}  {p['title']}")
+            for adv in advisory_problems(cur):
+                print(f"      advisory, not gating: {adv}")
         comments = gh_json('pr', 'view', str(rp['number']), '--json', 'comments', cwd=root)['comments']
         v = validation_ok(comments, sha)
         print(f"  validation notes on {sha[:7]}: {len(v)}" + ('' if v or man['kind'] == 'hotfix' else '  ← needed before release'))
@@ -595,15 +623,19 @@ def cmd_release(a, root: Path) -> int:
     sha = rp['headRefOid']
     man = _manifest_for(root, sha)
     problems = []
+    advisory = []
     for p in man['prs']:
         cur = fetch_pr(p['number'], cwd=root)
+        advisory += [f"#{p['number']} {x}" for x in advisory_problems(cur)]
         if cur['headRefOid'] != p['head_sha']:
             problems.append(f"#{p['number']} changed since the candidate was built — rebuild (validation resets)")
         if cur['state'] != 'OPEN':
             problems.append(f"#{p['number']} is {cur['state']}")
         if ci_state(cur) != 'green':
             problems.append(f"#{p['number']} CI is {ci_state(cur)} (an indirect merge would bypass its checks)")
-    if ci_state(fetch_pr(rp['number'], cwd=root)) != 'green':
+    rp_cur = fetch_pr(rp['number'], cwd=root)
+    advisory += [f"release PR #{rp['number']} {x}" for x in advisory_problems(rp_cur)]
+    if ci_state(rp_cur) != 'green':
         problems.append(f"release PR #{rp['number']} CI is not green")
     drift, ok = _main_drift(root, man)
     if drift and not ok:
@@ -620,6 +652,8 @@ def cmd_release(a, root: Path) -> int:
 
     rigs = _recent_rigs(a.data_repo)
     print(f'Release {man["name"]} ({sha[:10]}) — checks passed.')
+    if advisory:
+        print('  Advisory checks that did not pass (not gating):\n    ' + '\n    '.join(advisory))
     if '__error__' in rigs:
         print(f"  (could not read recent runs from {a.data_repo}: {rigs['__error__']})")
     elif rigs:

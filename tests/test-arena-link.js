@@ -120,6 +120,7 @@ class FakePort {
     async open(opts) {
         this.opened = true;
         this.openOpts = opts;
+        this._reader.canceled = false; // a real port has a new stream at every open
     }
     async close() {
         this.closed = true;
@@ -189,6 +190,15 @@ function fileHeader(size) {
 }
 const fileBody = (n) => Uint8Array.from({ length: n }, (_, i) => i & 0xff);
 
+let finishedAll = false;
+// A promise that never settles ends Node with exit code 0 and no summary: a failure.
+process.on('exit', () => {
+    if (!finishedAll) {
+        console.error('FAIL  the test ended before its summary (a promise never settled)');
+        process.exitCode = 1;
+    }
+});
+
 async function main() {
     console.log('=== feature detection ===');
     delete global.navigator;
@@ -231,6 +241,13 @@ async function main() {
         await flush();
         reader.push(RESP_SPI); // echo 0xC6 — wrong
         await checkRejects('mismatched echo rejects as desync', p, /desync/);
+        // A caller that must tell "a frame came, the wrong one" from "nothing came" (the
+        // session's boot gate) reads the code.
+        const code = await p.then(
+            () => null,
+            (e) => e.code
+        );
+        checkBool('…with the code ARENA_LINK_DESYNC', code === 'ARENA_LINK_DESYNC');
         await link.close();
     }
 
@@ -319,7 +336,7 @@ async function main() {
 
     console.log('\n=== read-loop error -> connection failure ===');
     {
-        const { link, reader, events } = setup();
+        const { link, reader, port, events } = setup();
         await link.connect();
         const p = link.send(Wire.encodeGetControllerInfo());
         await flush();
@@ -328,6 +345,8 @@ async function main() {
         checkBool('onError fired', events.errors.length === 1);
         checkBool('onDisconnect fired', events.disconnects === 1);
         checkBool('not connected after read error', link.connected === false);
+        await flush();
+        checkBool('port closed after read error', port.closed === true);
         await link.close();
     }
 
@@ -439,6 +458,154 @@ async function main() {
         reader.cancel();
         await link.close();
     }
+    console.log('\n=== a late reply during a bulk read (issue 311: the Studio froze) ===');
+    {
+        // A 0x88 times out (a controller busy with its SD card right after a reset), the
+        // thumbnail download goes out next, and the 0x88 reply arrives then.
+        const { link, reader } = setup();
+        let logs = 0;
+        link._onLog = () => logs++;
+        await link.connect();
+        const slow = link.send(Wire.encodeGetPatternInfo(2), { timeoutMs: 30 });
+        await checkRejects('the slow request times out', slow, /response timeout/);
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        await flush();
+        logs = 0;
+        reader.push([4, 0, 0x88, 1, 0]); // the late reply
+        await flush();
+        const body = new Uint8Array(60000); // a dark pattern: zeros
+        body[59999] = 7;
+        reader.push(fileHeader(60000));
+        for (let o = 0; o < 60000; o += 16384) reader.push(body.subarray(o, o + 16384));
+        const data = await p;
+        checkBool(
+            'the late reply is dropped and the download completes',
+            data.length === 60000 && data[59999] === 7
+        );
+        checkBool('a handful of log lines, not one per byte', logs < 10);
+        reader.cancel();
+        await link.close();
+    }
+    {
+        // A frame that is a real desync (no request timed out) still rejects the bulk read,
+        // and its header + body, which arrive anyway, are swallowed: not read as frames.
+        const { link, reader } = setup();
+        let logs = 0;
+        link._onLog = () => logs++;
+        await link.connect();
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        p.catch(() => {});
+        await flush();
+        reader.push([4, 0, 0xc6, 1, 0]);
+        await checkRejects('desync rejects the bulk read', p, /desync/);
+        const q = link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 1000 });
+        await flush();
+        logs = 0;
+        const N = 178000;
+        const body = new Uint8Array(N); // zeros: every byte a one-byte "frame" before the fix
+        body.fill(4, 1000, 2000); // and bytes that look like frame lengths
+        const t0 = Date.now();
+        const first = new Uint8Array(11 + 5000);
+        first.set(fileHeader(N), 0);
+        reader.push(first); // header + the first body bytes in one chunk
+        for (let o = 5000; o < N; o += 16384) reader.push(body.subarray(o, o + 16384));
+        await flush(20);
+        checkBool('the orphan body costs a few log lines (was ' + N + ')', logs < 10);
+        checkBool('and no time', Date.now() - t0 < 500);
+        reader.push(RESP_INFO); // the reply of the request that was in flight during the body
+        checkBytes(
+            'the request in flight during the orphan body gets its own reply',
+            await q,
+            '04 00 c2 02 11'
+        );
+        reader.cancel();
+        await link.close();
+    }
+    {
+        // The same skipped body, but its last bytes and the reply to the request in
+        // flight arrive in ONE serial chunk. The reply must be parsed at once: left in
+        // the buffer it would wait for another chunk and the request would time out.
+        const { link, reader } = setup();
+        link._onLog = () => {};
+        await link.connect();
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        p.catch(() => {});
+        await flush();
+        reader.push([4, 0, 0xc6, 1, 0]);
+        await checkRejects('desync rejects the bulk read (one-chunk case)', p, /desync/);
+        const q = link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 300 });
+        await flush();
+        const N = 40000;
+        const body = new Uint8Array(N);
+        reader.push(fileHeader(N));
+        reader.push(body.subarray(0, 30000));
+        const last = new Uint8Array(10000 + RESP_INFO.length);
+        last.set(body.subarray(30000), 0);
+        last.set(RESP_INFO, 10000); // the end of the body and the next reply, together
+        reader.push(last);
+        checkBytes(
+            'a reply in the same chunk as the end of a skipped body is delivered',
+            await q,
+            '04 00 c2 02 11'
+        );
+        checkBool('nothing is left in the receive buffer', link._rxBuf.length === 0);
+        reader.cancel();
+        await link.close();
+    }
+    {
+        // A bulk read that was rejected (desync), then a quick close and reopen of the
+        // same port, then a download of ANOTHER file. The controller did not reset: the
+        // old file's header and body still arrive, now on the new connection. They are
+        // skipped (the skip window outlives the connection) and the new download gets
+        // its own bytes. The bulk header names no file, so nothing else could tell.
+        const { link, reader } = setup();
+        link._onLog = () => {};
+        await link.connect();
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        p.catch(() => {});
+        await flush();
+        reader.push([4, 0, 0xc6, 1, 0]);
+        await checkRejects('desync rejects the bulk read (reconnect case)', p, /desync/);
+        reader.cancel();
+        await link.close();
+        await link.connect();
+        const q = link.sendBulkRead(Wire.encodeGetPatternFile(2), { timeoutMs: 2000 });
+        await flush();
+        const oldFile = new Uint8Array(3000).fill(1);
+        const newFile = new Uint8Array(2000).fill(2);
+        reader.push(fileHeader(oldFile.length)); // what the old connection was owed
+        reader.push(oldFile);
+        reader.push(fileHeader(newFile.length));
+        reader.push(newFile);
+        const data = await q;
+        checkBool(
+            'after a reconnect the old file is skipped and the new download gets its own bytes',
+            data.length === 2000 && data[0] === 2 && data[1999] === 2,
+            data.length + ' bytes, first ' + data[0]
+        );
+        reader.cancel();
+        await link.close();
+    }
+    {
+        // Stray bytes with nothing in flight: counted, one line.
+        const { link, reader } = setup();
+        const lines = [];
+        link._onLog = (m) => lines.push(m);
+        await link.connect();
+        lines.length = 0;
+        reader.push(new Uint8Array(50000));
+        await flush();
+        checkBool(
+            '50000 stray bytes → one log line',
+            lines.length === 1 && /50000 stray/.test(lines[0])
+        );
+        const q = link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 1000 });
+        await flush();
+        reader.push(RESP_INFO);
+        checkBytes('the link still works after them', await q, '04 00 c2 02 11');
+        reader.cancel();
+        await link.close();
+    }
     {
         // A slow but steady stream that outlasts the idle limit still completes.
         const { link, reader } = setup();
@@ -455,6 +622,47 @@ async function main() {
         }
         const data = await p.catch((e) => e);
         checkBool('steady slow body completes', data instanceof Uint8Array && data.length === 500);
+        reader.cancel();
+        await link.close();
+    }
+
+    console.log('\n=== quiet requests (a poll): not in the trace ===');
+    {
+        const { link, reader, writer } = setup();
+        const lines = [];
+        link._onLog = (m) => lines.push(m);
+        await link.connect();
+        lines.length = 0;
+        const p = link.send(Wire.encodeGetControllerInfo(), { quiet: true });
+        await flush();
+        checkBytes('a quiet request is written all the same', writer.writes[0], REQ_INFO);
+        reader.push(RESP_INFO);
+        checkBytes('…and resolves with its reply', await p, '04 00 c2 02 11');
+        checkBool(
+            'no trace line for the request or its reply',
+            lines.length === 0,
+            lines.join('|')
+        );
+        const q = link.send(Wire.encodeGetControllerInfo());
+        await flush();
+        reader.push(RESP_INFO);
+        await q;
+        checkBool(
+            'the next request is traced as before: one "->" line, one "<-" line',
+            lines.length === 2 && /^->/.test(lines[0]) && /^\s+<-/.test(lines[1]),
+            lines.join('|')
+        );
+        // A frame that is NOT the quiet request's reply is still traced (a desync must show).
+        lines.length = 0;
+        const r = link.send(Wire.encodeGetControllerInfo(), { quiet: true });
+        await flush();
+        reader.push(RESP_SPI);
+        await r.catch(() => {});
+        checkBool(
+            'a wrong frame during a quiet request is traced',
+            lines.some((m) => /<-/.test(m)),
+            lines.join('|')
+        );
         reader.cancel();
         await link.close();
     }
@@ -609,6 +817,7 @@ async function main() {
     }
 
     console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
+    finishedAll = true;
     process.exit(failures > 0 ? 1 : 0);
 }
 

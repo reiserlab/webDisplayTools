@@ -29,6 +29,12 @@
       "arena": "G6_2x10"
     },
     {
+      "name": "g6_2x10_v2",
+      "label": "G6 — 2×10 (360°), 10-10 v2 board (draft)",
+      "path": "./configs/rigs/g6_2x10_v2.yaml",
+      "arena": "G6_2x10"
+    },
+    {
       "name": "cshl_g6_2x8",
       "label": "CSHL G6 — 2×8 of 10 (288°)",
       "path": "./configs/rigs/cshl_g6_2x8.yaml",
