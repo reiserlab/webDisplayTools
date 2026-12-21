@@ -1636,9 +1636,8 @@
             // Bridge for the ES-module preview code: fetch a pattern file from the
             // controller via 0x84. Returns a Uint8Array of the raw .pat bytes.
             window.__fetchSdPatternBytes = async function (sdIdx) {
-                return session.sendBulkRead(Wire.encodeGetPatternFile(sdIdx), {
-                    timeoutMs: 60000
-                });
+                // Block by block where the raw stream loses bytes (Chrome on macOS).
+                return session.readPatternFile(sdIdx, { timeoutMs: 60000, timeoutPerMiBMs: 60000 });
             };
 
             // Bridge for the ES-module preview code: cheap pattern metadata via
@@ -2632,10 +2631,10 @@
                     btn.disabled = true;
                     log('download ' + idx + ' (' + name + ')…', 'dim');
                     try {
-                        const data = await session.sendBulkRead(
-                            Wire.encodeGetPatternFile(idx),
-                            { timeoutMs: 60000 }
-                        );
+                        const data = await session.readPatternFile(idx, {
+                            timeoutMs: 60000,
+                            timeoutPerMiBMs: 60000
+                        });
                         log('download complete: ' + data.length + ' bytes → ' + name, 'info');
                         const blob = new Blob([data], { type: 'application/octet-stream' });
                         const url = URL.createObjectURL(blob);
@@ -3324,7 +3323,18 @@
                 $('sd-archive-btn').disabled = true;
                 status.textContent = 'downloading…';
                 try {
-                    const zipBytes = await session.sendBulkRead(Wire.encodeGetSdArchive(), { timeoutMs: 300000 });
+                    let shown = -1;
+                    const zipBytes = await session.readSdArchive({
+                        timeoutMs: 300000,
+                        timeoutPerMiBMs: 60000,
+                        onProgress: (got, total) => {
+                            const pct = total ? Math.floor((100 * got) / total) : 100;
+                            if (pct !== shown) {
+                                shown = pct;
+                                status.textContent = 'downloading… ' + pct + ' %';
+                            }
+                        }
+                    });
                     const blob = new Blob([zipBytes], { type: 'application/zip' });
                     const url = URL.createObjectURL(blob);
                     const a = document.createElement('a');

@@ -135,6 +135,39 @@
     // The largest pattern file readPatternFile() reads in blocks: the size comes from the
     // controller's reply and is not trusted with an allocation beyond this.
     const PATTERN_FILE_MAX_BYTES = 256 * 1024 * 1024;
+    // The whole card as one archive: the sum of all files, before anything is allocated.
+    // The page holds the files and the finished ZIP at once (twice this), and at 184 bytes
+    // per request a larger card would take the better part of an hour.
+    const SD_ARCHIVE_MAX_BYTES = 256 * 1024 * 1024;
+    const SD_PATTERN_MAX_COUNT = 256; // firmware pattern list
+
+    /**
+     * Does this host lose bytes in a raw serial stream from the controller (0x84, 0x8A)?
+     * Chrome on macOS does (its tty input queue holds about 1 KB); Windows and Linux do not,
+     * and there the stream is much faster than one request per 184 bytes. So block reads
+     * are used on macOS only. localStorage 'arena.blockReads' = 'on' | 'off' overrides the
+     * choice on this browser (bench tests on either kind of host).
+     * @param {'on'|'off'} [forced] the session's own override (tests)
+     */
+    function hostLosesStreamBytes(forced) {
+        if (forced === 'on') return true;
+        if (forced === 'off') return false;
+        try {
+            // window.localStorage only: Node has a global of that name that warns when read.
+            const v =
+                typeof window !== 'undefined' &&
+                window.localStorage &&
+                window.localStorage.getItem('arena.blockReads');
+            if (v === 'on') return true;
+            if (v === 'off') return false;
+        } catch (_) {
+            /* storage blocked: fall through to the platform */
+        }
+        const nav = typeof navigator !== 'undefined' ? navigator : null;
+        if (!nav) return false;
+        const platform = (nav.userAgentData && nav.userAgentData.platform) || nav.platform || '';
+        return /mac/i.test(platform) || /Mac OS X/.test(nav.userAgent || '');
+    }
 
     const BOOT_GATE_DEFAULTS = {
         pollMs: 300, // pause between readiness polls
@@ -238,10 +271,16 @@
          * @param {object} [opts.wire]      ArenaWireG6-like encoder set (default window.ArenaWireG6)
          * @param {Function} [opts.LinkClass]  ArenaLink ctor (default window.ArenaLink) — injectable for tests
          * @param {object} [opts.RunnerLib]    ArenaRunnerG6 module (default window.ArenaRunnerG6) — injectable for tests
+         * @param {'on'|'off'} [opts.blockReads] force block reads on or off (default: on macOS only)
          */
         constructor(opts) {
             const o = opts || {};
             this._wire = o.wire || (typeof window !== 'undefined' ? window.ArenaWireG6 : undefined);
+            // 'on' | 'off': force block reads on or off for this session (tests); else the host decides.
+            this._blockReadsForced =
+                o.blockReads === 'on' || o.blockReads === 'off' ? o.blockReads : null;
+            this._blockReads = null; // {conn, value}: usesBlockReads() of the current connection
+            this._archiveBusy = false; // readSdArchive() by blocks is running
             const LinkClass =
                 o.LinkClass || (typeof window !== 'undefined' ? window.ArenaLink : undefined);
             const RunnerLib =
@@ -1378,45 +1417,123 @@
         async readPatternFile(index, opts) {
             const o = opts || {};
             const W = this._wire;
-            const conn = this._connections;
             const lane = { background: !!o.background, silent: true, quiet: true };
-            // The caller says whether the controller has the feature (the page knows the
-            // feature list from its connect). It is not probed here: an old firmware shows
-            // an error pattern on the arena for a command it does not know.
-            if (!o.blocks) return this.sendBulkRead(W.encodeGetPatternFile(index), o);
+            // `blocks` given: the caller knows the feature list from its connect. Left out:
+            // usesBlockReads() asks the controller once per connection. The block opcode
+            // itself is never sent as a probe: an old firmware shows an error pattern on
+            // the arena for a command it does not know.
+            const blocks = o.blocks === undefined ? await this.usesBlockReads(lane) : !!o.blocks;
+            if (!blocks) return this.sendBulkRead(W.encodeGetPatternFile(index), o);
             const t0 = Date.now();
-            let size = null;
-            let generation = null;
-            let buf = null;
-            let got = 0;
-            const overtime = () => {
-                if (!o.timeoutMs) return;
-                const extra = size === null ? 0 : (size / 1048576) * (o.timeoutPerMiBMs || 0);
-                if (Date.now() - t0 > o.timeoutMs + extra) {
-                    throw new Error('pattern read timed out after ' + got + '/' + size + ' bytes');
-                }
-            };
-            while (size === null || got < size) {
+            const file = await this._readFileBlocks(index, {
+                what: 'pattern read',
+                lane,
+                conn: this._connections,
+                overtime: (got, size) => {
+                    if (!o.timeoutMs) return;
+                    const extra = size === null ? 0 : (size / 1048576) * (o.timeoutPerMiBMs || 0);
+                    if (Date.now() - t0 > o.timeoutMs + extra) {
+                        throw new Error(
+                            'pattern read timed out after ' + got + '/' + size + ' bytes'
+                        );
+                    }
+                },
+                onBlock: o.onProgress ? (n, got, size) => o.onProgress(got, size) : null
+            });
+            return file.bytes;
+        }
+
+        /**
+         * Are files read in blocks on this connection? Yes when this host loses bytes in a
+         * raw stream (hostLosesStreamBytes: Chrome on macOS) and the controller reports
+         * 'pattern_block_read' (which covers the manifest indexes too). The controller is
+         * asked once per connection (0xC2); a reply that cannot be read is an error, not a
+         * "no" (the stream would lose bytes here), and the next call asks again.
+         * @param {object} [lane] {background?} for that one request
+         * @returns {Promise<boolean>}
+         */
+        async usesBlockReads(lane) {
+            if (!hostLosesStreamBytes(this._blockReadsForced)) return false;
+            const conn = this._connections;
+            const known = this._blockReads;
+            if (known && known.conn === conn) return known.value; // a boolean, or the request under way
+            const W = this._wire;
+            const asked = (async () => {
+                // The same reader as the boot gate. A reply that is cut or cannot be read
+                // is not "old firmware": falling back to the stream would lose bytes on
+                // this host, so it is an error and the next call asks again.
+                const boot = readBootReply(
+                    W,
+                    'info',
+                    await this.send(W.encodeGetControllerInfo(), {
+                        background: !!(lane && lane.background),
+                        silent: true,
+                        quiet: true
+                    })
+                );
                 if (this._connections !== conn)
-                    throw new Error('pattern read stopped: the connection changed');
-                overtime();
+                    throw new Error('feature list not read: the connection changed');
+                if (!boot) throw new Error('the controller feature list could not be read');
+                return (boot.info.features || []).includes('pattern_block_read');
+            })();
+            // Calls that arrive while the request is under way share it.
+            const mine = { conn, value: asked };
+            this._blockReads = mine;
+            try {
+                const value = await asked;
+                if (this._blockReads === mine) mine.value = value;
+                return value;
+            } catch (e) {
+                if (this._blockReads === mine) this._blockReads = null;
+                throw e;
+            }
+        }
+
+        /**
+         * One file by blocks (GET_PATTERN_BLOCK): a pattern (1-based index) or a manifest
+         * file (Wire.SD_ROOT_FILES). Stops with an error on a connection change, a reply for
+         * another index or offset, a file size or generation that differs from the first
+         * block (or from `c.size` / `c.generation` when the caller already knows them), a
+         * block that is not exactly the bytes asked for, or a file over the size limit.
+         * @param {number} index
+         * @param {object} c {what (start of every error text), lane, conn, overtime(got, size)
+         *   (throws when the time is up), onBlock?(n, got, size), size?, generation?}
+         * @returns {Promise<{bytes: Uint8Array, generation: number}>}
+         */
+        async _readFileBlocks(index, c) {
+            const W = this._wire;
+            let size = c.size === undefined ? null : c.size;
+            let generation = c.generation === undefined ? null : c.generation;
+            let buf = size === null ? null : new Uint8Array(size);
+            let got = 0;
+            let first = true;
+            while (first || got < size) {
+                if (this._connections !== c.conn)
+                    throw new Error(c.what + ' stopped: the connection changed');
+                c.overtime(got, size);
                 const b = W.decodePatternBlock(
-                    await this.send(W.encodeGetPatternBlock(index, got, W.PATTERN_BLOCK_MAX), lane)
+                    await this.send(
+                        W.encodeGetPatternBlock(index, got, W.PATTERN_BLOCK_MAX),
+                        c.lane
+                    )
                 );
                 // Again after the reply: the request may have waited in the queue.
-                if (this._connections !== conn)
-                    throw new Error('pattern read stopped: the connection changed');
-                if (!b) throw new Error('pattern read failed at byte ' + got + ': no block reply');
-                if (!b.ok)
+                if (this._connections !== c.conn)
+                    throw new Error(c.what + ' stopped: the connection changed');
+                if (!b) throw new Error(c.what + ' failed at byte ' + got + ': no block reply');
+                if (!b.ok) {
                     throw new Error(
-                        'pattern read failed at byte ' +
+                        c.what +
+                            ' failed at byte ' +
                             got +
                             ': ' +
                             (b.message || 'status ' + b.status)
                     );
+                }
                 if (b.index !== index || b.offset !== got) {
                     throw new Error(
-                        'pattern read failed at byte ' +
+                        c.what +
+                            ' failed at byte ' +
                             got +
                             ': the reply is for pattern ' +
                             b.index +
@@ -1427,26 +1544,34 @@
                 if (size === null) {
                     if (b.fileSize > PATTERN_FILE_MAX_BYTES) {
                         throw new Error(
-                            'pattern read refused: the controller reports a file of ' +
+                            c.what +
+                                ' refused: the controller reports a file of ' +
                                 b.fileSize +
                                 ' bytes'
                         );
                     }
                     size = b.fileSize;
-                    generation = b.generation;
                     buf = new Uint8Array(size);
-                } else if (b.fileSize !== size || b.generation !== generation) {
+                } else if (b.fileSize !== size) {
                     throw new Error(
-                        'pattern read stopped: the files on the card changed while it was being read'
+                        c.what + ' stopped: the files on the card changed while it was being read'
                     );
                 }
-                overtime(); // with the size known: the request may have waited in the queue
+                if (generation === null) generation = b.generation;
+                else if (b.generation !== generation) {
+                    throw new Error(
+                        c.what + ' stopped: the files on the card changed while it was being read'
+                    );
+                }
+                first = false;
+                c.overtime(got, size); // with the size known: the request may have waited in the queue
                 // Exactly the bytes asked for, or what the file has left: fewer would never
                 // end, more is not this file.
                 const want = Math.min(W.PATTERN_BLOCK_MAX, size - got);
                 if (b.data.length !== want) {
                     throw new Error(
-                        'pattern read stopped at ' +
+                        c.what +
+                            ' stopped at ' +
                             got +
                             '/' +
                             size +
@@ -1458,9 +1583,153 @@
                 }
                 buf.set(b.data, got);
                 got += want;
-                if (o.onProgress) o.onProgress(got, size);
+                if (c.onBlock) c.onBlock(want, got, size);
             }
-            return buf;
+            return { bytes: buf, generation };
+        }
+
+        /**
+         * The whole SD card as one ZIP: both manifest files, then every pattern.
+         *
+         * With block reads (see usesBlockReads) every file is read by blocks and the ZIP is
+         * built here (Wire.buildSdArchiveZip): byte for byte the archive that
+         * GET_SD_ARCHIVE streams, so its content hash is the same on every host. The raw
+         * 0x8A stream loses bytes in Chrome on macOS like the 0x84 stream does. All replies
+         * must carry one pattern-list generation: a file that is added, deleted, renamed or
+         * rewritten during the read stops it with an error. The display must be stopped
+         * (the controller refuses block reads while it runs).
+         * Without block reads this is the old stream (sendBulkRead).
+         * @param {object} [opts] {blocks? (default: usesBlockReads()), timeoutMs? (whole
+         *   archive), timeoutPerMiBMs? (with blocks: added per MiB once the sizes are known),
+         *   onProgress? (with blocks: (bytesRead, bytesTotal, fileName) after every block),
+         *   background?}
+         * @returns {Promise<Uint8Array>}
+         */
+        async readSdArchive(opts) {
+            const o = opts || {};
+            const W = this._wire;
+            const lane = { background: !!o.background, silent: true, quiet: true };
+            const blocks = o.blocks === undefined ? await this.usesBlockReads(lane) : !!o.blocks;
+            if (!blocks) return this.sendBulkRead(W.encodeGetSdArchive(), o);
+            const what = 'archive read';
+            // One at a time: two would interleave thousands of requests and hold the card twice.
+            if (this._archiveBusy) throw new Error(what + ' refused: another one is running');
+            this._archiveBusy = true;
+            try {
+                return await this._readSdArchiveBlocks(o, lane, what);
+            } finally {
+                this._archiveBusy = false;
+            }
+        }
+
+        /** readSdArchive() with block reads: see there. */
+        async _readSdArchiveBlocks(o, lane, what) {
+            const W = this._wire;
+            const conn = this._connections;
+            const t0 = Date.now();
+            let total = null;
+            let done = 0;
+            const live = () => {
+                if (this._connections !== conn)
+                    throw new Error(what + ' stopped: the connection changed');
+            };
+            const overtime = () => {
+                if (!o.timeoutMs) return;
+                const extra = total === null ? 0 : (total / 1048576) * (o.timeoutPerMiBMs || 0);
+                if (Date.now() - t0 > o.timeoutMs + extra) {
+                    throw new Error(what + ' timed out after ' + done + '/' + total + ' bytes');
+                }
+            };
+            const ask = async (bytes) => {
+                live();
+                overtime();
+                const r = await this.send(bytes, lane);
+                live();
+                return r;
+            };
+            let generation = null;
+            // Size and generation of one file, without its bytes (a block request for none).
+            const head = async (index, label, optional) => {
+                const b = W.decodePatternBlock(await ask(W.encodeGetPatternBlock(index, 0, 0)));
+                if (!b) throw new Error(what + ' failed at ' + label + ': no block reply');
+                if (!b.ok) {
+                    if (optional && b.status === W.SD_FILE_NOT_FOUND_STATUS) return null;
+                    throw new Error(
+                        what + ' failed at ' + label + ': ' + (b.message || 'status ' + b.status)
+                    );
+                }
+                if (b.index !== index || b.offset !== 0)
+                    throw new Error(
+                        what + ' failed at ' + label + ': the reply is for another request'
+                    );
+                if (generation === null) generation = b.generation;
+                else if (b.generation !== generation) {
+                    throw new Error(
+                        what + ' stopped: the files on the card changed while it was being read'
+                    );
+                }
+                if (b.fileSize > PATTERN_FILE_MAX_BYTES)
+                    throw new Error(
+                        what + ' refused: ' + label + ' is reported as ' + b.fileSize + ' bytes'
+                    );
+                return b.fileSize;
+            };
+
+            // Which files, and how large. Every reply that carries the generation must carry
+            // the same one, and what carries none is read between two that do: each name
+            // after the head of its own file, and the file count once more after the last
+            // head (blocks follow). So a file that is added, deleted or renamed anywhere
+            // from the first request on stops the read, also before the first block.
+            const readCount = async () => {
+                const n = W.decodeFileCount(await ask(W.encodeGetFileCount()));
+                if (n === null) throw new Error(what + ' failed: no file count');
+                if (n > SD_PATTERN_MAX_COUNT)
+                    throw new Error(what + ' refused: the controller reports ' + n + ' patterns');
+                return n;
+            };
+            const count = await readCount();
+            const files = [];
+            for (const rf of W.SD_ROOT_FILES) {
+                const size = await head(rf.index, rf.name, true);
+                if (size !== null) files.push({ index: rf.index, name: rf.name, size });
+            }
+            const seen = new Set();
+            for (let i = 1; i <= count; i++) {
+                const size = await head(i, 'pattern ' + i, false);
+                const name = W.decodePatternFilename(await ask(W.encodeGetPatternFilename(i)));
+                // A plain file name: it becomes a path in the ZIP.
+                if (!name || /[\\/]/.test(name) || name === '.' || name === '..' || seen.has(name))
+                    throw new Error(what + ' failed: no usable name for pattern ' + i);
+                seen.add(name);
+                files.push({ index: i, name: 'patterns/' + name, size });
+            }
+            if ((await readCount()) !== count) {
+                throw new Error(
+                    what + ' stopped: the files on the card changed while it was being read'
+                );
+            }
+            let sum = 0;
+            for (const f of files) sum += f.size;
+            if (sum > SD_ARCHIVE_MAX_BYTES)
+                throw new Error(what + ' refused: the card holds ' + sum + ' bytes of files');
+            total = sum;
+            overtime();
+            for (const f of files) {
+                const file = await this._readFileBlocks(f.index, {
+                    what,
+                    lane,
+                    conn,
+                    overtime,
+                    size: f.size,
+                    generation,
+                    onBlock: (n) => {
+                        done += n;
+                        if (o.onProgress) o.onProgress(done, total, f.name);
+                    }
+                });
+                f.bytes = file.bytes;
+            }
+            return W.buildSdArchiveZip(files.map((f) => ({ name: f.name, bytes: f.bytes })));
         }
 
         /** Convenience accessor for the wire encoder set (callers may also use window.ArenaWireG6). */

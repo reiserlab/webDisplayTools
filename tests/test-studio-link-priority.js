@@ -74,7 +74,7 @@ check(
 check('no 60 s thumbnail fetch', !/timeoutMs: 60000/.test(src));
 check(
     'the thumbnail read is block by block where the firmware can',
-    /const blocks = \(Studio\.features \|\| \[\]\)\.includes\('pattern_block_read'\);/.test(src) &&
+    /const blocks = await s\.usesBlockReads\(\{ background: true \}\);/.test(src) &&
         /readPatternFile\(p\.index, \{\s*blocks,/.test(src)
 );
 check(
@@ -89,6 +89,15 @@ check(
     (studio.match(/readPatternFile\(/g) || []).length === 2 &&
         (studio.match(/sendBulkRead\(Wire\.encodeGetPatternFile\(/g) || []).length === 0,
     'expected exactly patByteSource + the SD table Download button'
+);
+const consolePage = fs.readFileSync(path.join(__dirname, '..', 'arena_console.html'), 'utf8');
+check(
+    'no page reads a raw 0x84 or 0x8A stream itself (session.readPatternFile / readSdArchive decide)',
+    (studio.match(/sendBulkRead\(/g) || []).length === 0 &&
+        (consolePage.match(/sendBulkRead\(/g) || []).length === 0 &&
+        (studio.match(/readSdArchive\(/g) || []).length === 2 &&
+        (consolePage.match(/readSdArchive\(/g) || []).length === 1 &&
+        (consolePage.match(/readPatternFile\(/g) || []).length === 2
 );
 
 console.log('\n=== the listing is locked during the connect-time SD scan (issue 311) ===');

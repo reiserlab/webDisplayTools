@@ -13,10 +13,15 @@
  * With 0x8C the host asks for at most 184 bytes per request, so never more than one
  * framed reply is in flight. Each reply names its index, its offset and the card's pattern-list
  * generation, so a late reply or a file that changed between two blocks stops the read
- * instead of ending up in the file. session.readPatternFile() uses it when the caller says
- * the controller reports feature bit 13 (pattern_block_read), else the 0x84 stream.
- * The caller decides from the feature list of the connect (0xC2): an unknown opcode
- * shows an error on the arena, so the opcode is never sent as a probe.
+ * instead of ending up in the file. session.readPatternFile() uses it when the controller
+ * reports feature bit 13 (pattern_block_read) AND the host is one that loses bytes in a
+ * stream (macOS; session.usesBlockReads()), else the 0x84 stream: Windows and Linux do not
+ * lose bytes, and one request per 184 bytes is much slower there. The feature list comes
+ * from 0xC2: an unknown opcode shows an error on the arena, so 0x8C is never sent as a probe.
+ *
+ * The whole-card archive (0x8A) is the same kind of raw stream. session.readSdArchive() reads
+ * both manifest files (block-read indexes 0xFF00, 0xFF01) and every pattern by blocks and
+ * builds the ZIP itself (Wire.buildSdArchiveZip), byte for byte the firmware's archive.
  *
  * The Studio call sites are pinned in tests/test-studio-link-priority.js.
  */
@@ -323,6 +328,303 @@ async function rejects(p) {
         e10 && /the connection changed/.test(e10.message),
         e10 ? e10.message : 'no error'
     );
+
+    console.log('\n=== wire: the archive ZIP built on the host ===');
+    check('crc32 of "123456789"', Wire.crc32(Buffer.from('123456789')) === 0xcbf43926);
+    const a768 = new Uint8Array(768);
+    for (let i = 0; i < a768.length; i++) a768[i] = i & 255;
+    // The same sample and hash as tests/test_pattern_block.py in the arena firmware repo
+    // (STORE_ZIP_SAMPLE / STORE_ZIP_GOLDEN), whose builder is compared on hardware with the
+    // ZIP that GET_SD_ARCHIVE streams.
+    const sampleZip = Wire.buildSdArchiveZip([
+        { name: 'MANIFEST.bin', bytes: Uint8Array.from([2, 0, 0, 0, 0, 0]) },
+        { name: 'MANIFEST.txt', bytes: Uint8Array.from(Buffer.from('Pattern Set\n')) },
+        { name: 'patterns/a.pat', bytes: a768 },
+        { name: 'patterns/empty.pat', bytes: new Uint8Array(0) }
+    ]);
+    check(
+        'the sample archive has the bytes the firmware test expects',
+        require('crypto').createHash('sha256').update(sampleZip).digest('hex') ===
+            '9a58610a070061001022025493a0fe988f97614575a7b29803ef2119ef2d553d'
+    );
+    const emptyZip = Wire.buildSdArchiveZip([]);
+    check(
+        'an empty card is the 22-byte end record alone',
+        emptyZip.length === 22 && emptyZip[0] === 0x50 && emptyZip[3] === 0x06
+    );
+    check(
+        'a name with a character outside one byte is refused',
+        throws(() => Wire.buildSdArchiveZip([{ name: 'p/\u20ac.pat', bytes: new Uint8Array(0) }]))
+    );
+    check(
+        'the manifest files are block-read indexes 0xFF00 and 0xFF01',
+        Wire.SD_ROOT_FILES.map((f) => f.index + ':' + f.name).join() ===
+            '65280:MANIFEST.bin,65281:MANIFEST.txt'
+    );
+
+    console.log('\n=== session.readSdArchive and the choice of block reads ===');
+    // A card: MANIFEST.bin, no MANIFEST.txt, two patterns (one empty).
+    const card = {
+        gen: 7,
+        features: 0x20, // byte 1 of the feature bitmap: bit 13
+        root: { 0xff00: Uint8Array.from([2, 0, 0, 0, 0, 0]) },
+        patterns: [
+            { name: 'b.pat', bytes: file },
+            { name: 'zero.pat', bytes: new Uint8Array(0) }
+        ],
+        log: [],
+        bumpAt: -1 // number of data blocks after which the generation moves
+    };
+    let dataBlocks = 0;
+    const reply = (status, cmd, payload) =>
+        Uint8Array.from([2 + payload.length, status, cmd, ...payload]);
+    class CardLink {
+        constructor() {
+            this.connected = true;
+        }
+        static isSupported() {
+            return true;
+        }
+        on() {}
+        off() {}
+        async send(bytes) {
+            const cmd = bytes[1];
+            card.log.push(cmd);
+            if (cmd === 0xc2) {
+                if (card.cutInfo) return Uint8Array.from([2, 0, cmd]); // a reply with no body
+                return reply(0, cmd, [1, 0, 1, 2, 3, 4, 5, 6, 4, 0, card.features, 0, 0]);
+            }
+            if (cmd === 0x80) {
+                const n = card.count === undefined ? card.patterns.length : card.count;
+                const r = reply(0, cmd, [n & 255, n >> 8]);
+                if (card.afterCount) {
+                    const f = card.afterCount;
+                    card.afterCount = null;
+                    f(); // the card changes right after this reply
+                }
+                return r;
+            }
+            if (cmd === 0x82) {
+                const n = card.patterns[(bytes[2] | (bytes[3] << 8)) - 1].name;
+                return reply(0, cmd, [n.length, ...Buffer.from(n)]);
+            }
+            if (cmd !== 0x8c) throw new Error('unexpected command ' + cmd);
+            const idx = bytes[2] | (bytes[3] << 8);
+            const off = (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
+            const f = idx >= 0xff00 ? card.root[idx] : card.patterns[idx - 1].bytes;
+            if (!f) return reply(5, cmd, Array.from(Buffer.from('File not found')));
+            const d = f.subarray(off, off + bytes[8]);
+            if (d.length && dataBlocks++ === card.bumpAt) card.gen++;
+            return reply(0, cmd, [
+                f.length & 255,
+                f.length >> 8,
+                0,
+                0,
+                off & 255,
+                off >> 8,
+                0,
+                0,
+                card.gen,
+                0,
+                idx & 255,
+                idx >> 8,
+                ...d
+            ]);
+        }
+        async sendBulkRead(bytes) {
+            card.log.push('bulk:' + bytes[1]);
+            return Uint8Array.from([9, 9]);
+        }
+    }
+    const mk = (blockReads) =>
+        new ArenaSession({
+            wire: Wire,
+            LinkClass: CardLink,
+            blockReads,
+            RunnerLib: {
+                ArenaRunner: class {
+                    on() {}
+                }
+            }
+        });
+    const expected = Wire.buildSdArchiveZip([
+        { name: 'MANIFEST.bin', bytes: card.root[0xff00] },
+        { name: 'patterns/b.pat', bytes: file },
+        { name: 'patterns/zero.pat', bytes: new Uint8Array(0) }
+    ]);
+
+    const on = mk('on');
+    let last = null;
+    const zip = await on.readSdArchive({
+        onProgress: (got, total, name) => (last = [got, total, name])
+    });
+    check(
+        'the archive from blocks is the ZIP of the manifest and both patterns',
+        zip.length === expected.length && zip.every((v, i) => v === expected[i])
+    );
+    check('no raw stream was used', !card.log.some((c) => String(c).startsWith('bulk')));
+    check(
+        'progress ends at the total of all files',
+        last && last[0] === 1006 && last[1] === 1006 && last[2] === 'patterns/zero.pat',
+        JSON.stringify(last)
+    );
+    check(
+        'the controller was asked once for its features',
+        card.log.filter((c) => c === 0xc2).length === 1
+    );
+    card.log.length = 0;
+    const one = await on.readPatternFile(1);
+    check(
+        'readPatternFile without `blocks` follows the same choice, with no second feature request',
+        one.length === file.length && !card.log.includes(0xc2) && card.log.every((c) => c === 0x8c)
+    );
+
+    card.bumpAt = dataBlocks + 2;
+    const eg = await rejects(on.readSdArchive());
+    check(
+        'a card that changes during the archive read stops it',
+        eg && /the files on the card changed/.test(eg.message),
+        eg ? eg.message : 'no error'
+    );
+    card.bumpAt = -1;
+
+    // A pattern that arrives between the file count and the first block: every later
+    // reply carries the new generation, so only the second count shows it.
+    const added = { name: 'new.pat', bytes: Uint8Array.from([1, 2, 3]) };
+    const addAfterCount = () => {
+        card.afterCount = () => {
+            card.patterns.push(added);
+            card.gen++;
+        };
+    };
+    addAfterCount();
+    const ea = await rejects(on.readSdArchive());
+    check(
+        'a pattern added right after the file count stops the archive',
+        ea && /the files on the card changed/.test(ea.message),
+        ea ? ea.message : 'no error'
+    );
+    card.patterns.pop();
+    const rootKept = card.root;
+    card.root = {};
+    addAfterCount();
+    const eb = await rejects(on.readSdArchive());
+    check(
+        'also on a card without manifest files',
+        eb && /the files on the card changed/.test(eb.message),
+        eb ? eb.message : 'no error'
+    );
+    card.patterns.pop();
+    card.root = rootKept;
+
+    card.count = 300;
+    const ec = await rejects(on.readSdArchive());
+    check(
+        'a file count over the pattern list limit is refused',
+        ec && /reports 300 patterns/.test(ec.message),
+        ec ? ec.message : 'no error'
+    );
+    delete card.count;
+    for (const bad of ['a/b.pat', '..', 'zero.pat']) {
+        const keep = card.patterns[0].name;
+        card.patterns[0].name = bad;
+        const en = await rejects(on.readSdArchive());
+        check(
+            'a pattern name that is no plain, unique file name is refused: ' + bad,
+            en && /no usable name for pattern/.test(en.message),
+            en ? en.message : 'no error'
+        );
+        card.patterns[0].name = keep;
+    }
+
+    const two = await Promise.allSettled([on.readSdArchive(), on.readSdArchive()]);
+    check(
+        'a second archive read while one runs is refused, and the first one ends',
+        two[0].status === 'fulfilled' &&
+            two[0].value.length === expected.length &&
+            two[1].status === 'rejected' &&
+            /another one is running/.test(two[1].reason.message)
+    );
+    const again = await on.readSdArchive();
+    check('and the next one runs', again.length === expected.length);
+
+    // The feature list: one request for calls that arrive together, and a reply that
+    // cannot be read is an error (never the stream on this host), asked again next time.
+    card.log.length = 0;
+    const both = mk('on');
+    const answers = await Promise.all([both.usesBlockReads(), both.usesBlockReads()]);
+    check(
+        'two calls at once share one feature request',
+        answers[0] === true &&
+            answers[1] === true &&
+            card.log.filter((c) => c === 0xc2).length === 1
+    );
+    const cut = mk('on');
+    card.cutInfo = true;
+    card.log.length = 0;
+    const ecut = await rejects(cut.readPatternFile(1));
+    const ecutArchive = await rejects(cut.readSdArchive());
+    check(
+        'a feature reply that cannot be read is an error, not the stream',
+        ecut &&
+            /feature list could not be read/.test(ecut.message) &&
+            ecutArchive &&
+            /feature list could not be read/.test(ecutArchive.message) &&
+            !card.log.some((c) => String(c).startsWith('bulk')),
+        ecut ? ecut.message : 'no error'
+    );
+    card.cutInfo = false;
+    check('and the next call asks again', (await cut.usesBlockReads()) === true);
+
+    card.features = 0;
+    check(
+        'without the firmware feature: no block reads',
+        (await mk('on').usesBlockReads()) === false
+    );
+    card.log.length = 0;
+    const streamed = await mk('on').readSdArchive();
+    check(
+        'and the archive is the old 0x8A stream',
+        streamed.length === 2 && card.log.includes('bulk:' + Wire.OPCODES.GET_SD_ARCHIVE)
+    );
+    card.features = 0x20;
+
+    card.log.length = 0;
+    check(
+        'block reads forced off: the stream, and the controller is not asked',
+        (await mk('off').usesBlockReads()) === false && card.log.length === 0
+    );
+    // Node has its own global navigator (and it names this machine's platform), so every
+    // case sets the one it means.
+    const setNavigator = (value) =>
+        Object.defineProperty(globalThis, 'navigator', {
+            value,
+            configurable: true,
+            writable: true
+        });
+    const realNavigator = globalThis.navigator;
+    setNavigator(undefined);
+    card.log.length = 0;
+    check(
+        'no navigator: the stream, and the controller is not asked',
+        (await mk().usesBlockReads()) === false && card.log.length === 0
+    );
+    setNavigator({
+        platform: 'MacIntel',
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'
+    });
+    check('Chrome on macOS reads in blocks', (await mk().usesBlockReads()) === true);
+    setNavigator({ userAgentData: { platform: 'macOS' }, platform: '', userAgent: '' });
+    check('macOS by userAgentData alone', (await mk().usesBlockReads()) === true);
+    setNavigator({ platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' });
+    check('Windows keeps the stream', (await mk().usesBlockReads()) === false);
+    setNavigator({
+        userAgentData: { platform: 'Linux' },
+        platform: 'Linux x86_64',
+        userAgent: 'X11; Linux x86_64'
+    });
+    check('Linux keeps the stream', (await mk().usesBlockReads()) === false);
+    setNavigator(realNavigator);
 
     console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
     process.exit(failures > 0 ? 1 : 0);

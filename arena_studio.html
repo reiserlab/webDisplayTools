@@ -3650,7 +3650,7 @@
 <!-- ============================================================ -->
 <!-- (1) CLASSIC SUBSTRATE — window globals, dodges ES-import gotcha -->
 <!-- ============================================================ -->
-<script src="js/arena-wire-g6.js?v=20261220-boot-gate"></script> <!-- ?v=: the boot gate needs this module's boot_scan_flag feature, BOOT_SCAN_PENDING flag and featuresTruncated; same key as the boot gate modules -->
+<script src="js/arena-wire-g6.js?v=20261221-block-archive"></script> <!-- ?v=: the boot gate needs this module's boot_scan_flag feature, BOOT_SCAN_PENDING flag and featuresTruncated; same key as the boot gate modules -->
 <script src="js/controller-settings.js"></script>
 <script src="js/studio-analog-in.js"></script>
 <script src="js/studio-panel-inventory.js"></script>
@@ -3664,11 +3664,11 @@
 <script src="js/studio-panels-info.js"></script> <!-- Console "Panels info": cell health, live values, detail text, programming selection (pure helpers) -->
 <script src="js/studio-stream-geometry.js"></script>
 <script src="js/panel-color.js"></script> <!-- color-bank test figure (PanelColor.bankAt) -->
-<script src="js/arena-link.js?v=20261220-boot-gate"></script>
+<script src="js/arena-link.js?v=20261221-block-archive"></script>
 <script src="js/arena-runner-g6.js?v=20261018-worker-timer"></script> <!-- ?v= forces a fresh load: a cached runner/client/session silently keeps the old behavior (closed-loop start, bridge-loss stop, throttled setTimeout waits → hidden-window 4 s steps) -->
 <script src="js/run-log.js?v=20261015-bridge-lost"></script>
 <script src="js/fictrac-bridge-client.js?v=20261109-remote"></script>
-<script src="js/arena-session.js?v=20261220-boot-gate"></script>
+<script src="js/arena-session.js?v=20261221-block-archive"></script>
 <script src="js/pat-encoder.js"></script>
 <script src="js/pattern-set.js?v=1006-partial-cols"></script>
 <script src="js/pat-preview.js"></script>
@@ -3689,7 +3689,7 @@ function studioMarkerCurrent(stored, current) {
 <script src="js/studio-url-state.js?v=20261109-remote"></script>
 <script src="js/studio-runlog-adapter.js?v=20261015-bridge-lost"></script>
 <script src="js/studio-preview-sources.js?v=20261015-s2"></script> <!-- pattern-preview byte sources, layered (builtin < shared < colocated < uploaded) -->
-<script src="js/studio-postmortem.js?v=20261220-boot-gate"></script>
+<script src="js/studio-postmortem.js?v=20261221-block-archive"></script>
 <script src="js/arena-telemetry.js?v=20261211-dio34"></script> <!-- ?v=: dio_edge records + the drain-interval presets -->
 <script src="js/trial-quality.js"></script>
 <script src="js/kinematics.js"></script> <!-- shared scope/dashboard kinematic derivations -->
@@ -4215,8 +4215,9 @@ function studioMarkerCurrent(stored, current) {
         if (!cs.archivePatterns) return { skipped: 'archiving off (enable via ⚙ Settings → Archive SD patterns)' };
         if (!session || !session.connected) return { skipped: 'arena disconnected' };
         if (!Wire || typeof Wire.encodeGetSdArchive !== 'function') return { skipped: 'firmware has no SD-archive command' };
-        await Studio.quiesceDisplay(); // 0x8A requires the display stopped
-        const zip = await session.sendBulkRead(Wire.encodeGetSdArchive(), { timeoutMs: 300000 });
+        await Studio.quiesceDisplay(); // the archive read requires the display stopped
+        // Block by block where the raw 0x8A stream loses bytes (Chrome on macOS); same ZIP bytes.
+        const zip = await session.readSdArchive({ timeoutMs: 300000, timeoutPerMiBMs: 60000 });
         if (!zip || !zip.length) return { skipped: 'empty SD archive' };
         const hash = (await _sha256hex(zip)).slice(0, 16);
         const path = 'pattern-sets/' + hash + '/patterns.zip';
@@ -9144,10 +9145,18 @@ function studioMarkerCurrent(stored, current) {
         csdup_repo_folder: () => Studio.uploadFromSource && Studio.uploadFromSource('repo', 'folder'),
         csdarchive: async () => {
             if (!connected()) return;
-            await quiesceDisplay(); // 0x8A requires the display stopped
+            await quiesceDisplay(); // the archive read requires the display stopped
             $('cSdUpStatus').textContent = 'downloading ZIP…';
             try {
-                const zip = await session.sendBulkRead(Wire.encodeGetSdArchive(), { timeoutMs: 300000 });
+                let shown = -1;
+                const zip = await session.readSdArchive({
+                    timeoutMs: 300000,
+                    timeoutPerMiBMs: 60000,
+                    onProgress: (got, total) => {
+                        const pct = total ? Math.floor((100 * got) / total) : 100;
+                        if (pct !== shown) { shown = pct; $('cSdUpStatus').textContent = 'downloading ZIP… ' + pct + ' %'; }
+                    }
+                });
                 downloadBlob(zip, 'sd_card.zip', 'application/zip');
                 $('cSdUpStatus').textContent = 'downloaded ' + (zip.length / 1024).toFixed(1) + ' KB';
             } catch (e) { $('cSdUpStatus').textContent = 'archive failed: ' + e.message; clog('archive failed: ' + e.message, 'err'); }
@@ -9576,12 +9585,13 @@ function studioMarkerCurrent(stored, current) {
             const name = tr.dataset.name || 'pattern_' + idx + '.pat';
             clog('download ' + idx + ' (' + name + ')…', 'info');
             try {
-                // Block by block where the firmware can: 60 s plus 60 s per MiB (a file is
-                // thousands of small requests), with a line in the log at every quarter of
-                // a large one. Without the feature: the old stream, 60 s.
+                // Block by block where the stream loses bytes (Chrome on macOS, firmware with
+                // the feature): 60 s plus 60 s per MiB (a file is thousands of small
+                // requests), with a line in the log at every quarter of a large one.
+                // Elsewhere: the old stream, 60 s.
                 let quarter = 0;
                 const data = await session.readPatternFile(idx, {
-                    blocks: (Studio.features || []).includes('pattern_block_read'),
+                    blocks: await session.usesBlockReads(),
                     timeoutMs: 60000,
                     timeoutPerMiBMs: 60000,
                     onProgress: (got, size) => {
@@ -12068,10 +12078,10 @@ async function patByteSource(p, refusal) {
         if (refusal) Object.assign(refusal, v, { fileSize: card && card.fileSize });
         return null;
     }
-    // Block by block where the firmware can (no stream to lose bytes from): 30 s for the
-    // whole file, and every other request goes ahead between two blocks. Without the
-    // feature the old stream, which holds the link until it ends: 10 s, as before.
-    const blocks = (Studio.features || []).includes('pattern_block_read');
+    // Block by block where the stream loses bytes (Chrome on macOS, firmware with the
+    // feature): 30 s for the whole file, and every other request goes ahead between two
+    // blocks. Elsewhere the old stream, which holds the link until it ends: 10 s, as before.
+    const blocks = await s.usesBlockReads({ background: true });
     const u8 = await s.readPatternFile(p.index, { blocks, timeoutMs: blocks ? 30000 : 10000, background: true });
     return u8.buffer;
 }

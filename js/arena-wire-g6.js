@@ -191,9 +191,10 @@ const ArenaWireG6 = (function () {
         // (PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING). Bits 10 and 11 belong to firmware
         // features this module does not use yet.
         [12, 'boot_scan_flag'],
-        // GET_PATTERN_BLOCK 0x8C: a pattern file is read in small framed blocks. Chrome's serial
-        // layer on macOS holds about 1 KB of input and drops the rest, so the 0x84 stream loses
-        // bytes there (and a lost byte next to 0xFF reads as "Break received").
+        // GET_PATTERN_BLOCK 0x8C: a pattern file, or a manifest file (SD_ROOT_FILES), is read in
+        // small framed blocks. Chrome's serial layer on macOS holds about 1 KB of input and
+        // drops the rest, so the 0x84 and 0x8A streams lose bytes there (and a lost byte next
+        // to 0xFF reads as "Break received").
         [13, 'pattern_block_read']
     ];
 
@@ -718,6 +719,107 @@ const ArenaWireG6 = (function () {
             data: p.slice(PATTERN_BLOCK_HEADER),
             message: ''
         };
+    }
+
+    // Block-read indexes from 0xFF00 up are not patterns but the manifest files in the card's
+    // root, in the order GET_SD_ARCHIVE stores them (firmware kBlockRootFileBase). A file that
+    // is not on the card answers SD_FILE_NOT_FOUND_STATUS, and the archive leaves it out.
+    const SD_ROOT_FILES = [
+        { index: 0xff00, name: 'MANIFEST.bin' },
+        { index: 0xff01, name: 'MANIFEST.txt' }
+    ];
+    const SD_FILE_NOT_FOUND_STATUS = 5; // ControllerError CE_SD_FILE_ERROR
+    const SD_ARCHIVE_MAX_ENTRIES = 258; // firmware kArchiveMaxEntries: 2 manifests + 256 patterns
+
+    let crc32Table = null;
+    function crc32(bytes) {
+        if (!crc32Table) {
+            crc32Table = new Uint32Array(256);
+            for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+                crc32Table[n] = c >>> 0;
+            }
+        }
+        let c = 0xffffffff;
+        for (let i = 0; i < bytes.length; i++) c = crc32Table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+    }
+
+    /**
+     * The ZIP that GET_SD_ARCHIVE (0x8A) streams, built on the host from files read in
+     * blocks: byte for byte what the firmware sends for the same files in the same order
+     * (CommandProcessor::serviceArchive). Stored entries (no compression) with data
+     * descriptors; all dates and attributes are zero, so the same card gives the same bytes
+     * and the same content hash on every host.
+     * @param {{name: string, bytes: Uint8Array}[]} entries  names of 1..79 one-byte characters
+     * @returns {Uint8Array}
+     */
+    function buildSdArchiveZip(entries) {
+        if (!Array.isArray(entries)) throw new TypeError('entries must be an array');
+        if (entries.length > SD_ARCHIVE_MAX_ENTRIES)
+            throw new RangeError('at most ' + SD_ARCHIVE_MAX_ENTRIES + ' entries');
+        const names = entries.map((e) => {
+            const n = new Uint8Array(e.name.length);
+            for (let i = 0; i < e.name.length; i++) {
+                const ch = e.name.charCodeAt(i);
+                // One byte per character, as decodePatternFilename() gives the name.
+                if (ch < 1 || ch > 0xff)
+                    throw new RangeError('entry name has a character outside one byte: ' + e.name);
+                n[i] = ch;
+            }
+            if (n.length < 1 || n.length > 79)
+                throw new RangeError('entry name must be 1..79 characters: ' + e.name);
+            return n;
+        });
+        let total = 22;
+        entries.forEach((e, i) => {
+            total += 30 + names[i].length + e.bytes.length + 16 + 46 + names[i].length;
+        });
+        if (total > 0xffffffff) throw new RangeError('archive over 4 GiB');
+        const out = new Uint8Array(total);
+        const dv = new DataView(out.buffer);
+        const crcs = [];
+        const offsets = [];
+        let o = 0;
+        entries.forEach((e, i) => {
+            const crc = crc32(e.bytes);
+            crcs.push(crc);
+            offsets.push(o);
+            dv.setUint32(o, 0x04034b50, true); // local file header
+            dv.setUint16(o + 4, 20, true); // version needed
+            dv.setUint16(o + 6, 0x0008, true); // flags: sizes follow in a data descriptor
+            dv.setUint16(o + 26, names[i].length, true);
+            out.set(names[i], o + 30);
+            o += 30 + names[i].length;
+            out.set(e.bytes, o);
+            o += e.bytes.length;
+            dv.setUint32(o, 0x08074b50, true); // data descriptor
+            dv.setUint32(o + 4, crc, true);
+            dv.setUint32(o + 8, e.bytes.length, true);
+            dv.setUint32(o + 12, e.bytes.length, true);
+            o += 16;
+        });
+        const cdOffset = o;
+        entries.forEach((e, i) => {
+            dv.setUint32(o, 0x02014b50, true); // central directory entry
+            dv.setUint16(o + 4, 20, true); // version made by
+            dv.setUint16(o + 6, 20, true); // version needed
+            dv.setUint16(o + 8, 0x0008, true);
+            dv.setUint32(o + 16, crcs[i], true);
+            dv.setUint32(o + 20, e.bytes.length, true);
+            dv.setUint32(o + 24, e.bytes.length, true);
+            dv.setUint16(o + 28, names[i].length, true);
+            dv.setUint32(o + 42, offsets[i], true);
+            out.set(names[i], o + 46);
+            o += 46 + names[i].length;
+        });
+        dv.setUint32(o, 0x06054b50, true); // end of central directory
+        dv.setUint16(o + 8, entries.length, true);
+        dv.setUint16(o + 10, entries.length, true);
+        dv.setUint32(o + 12, o - cdOffset, true);
+        dv.setUint32(o + 16, cdOffset, true);
+        return out;
     }
 
     // get-pattern-file (0x84) — request raw content of the 1-based pattern.
@@ -2377,6 +2479,11 @@ const ArenaWireG6 = (function () {
         encodeGetPatternBlock,
         decodePatternBlock,
         PATTERN_BLOCK_MAX,
+        SD_ROOT_FILES,
+        SD_FILE_NOT_FOUND_STATUS,
+        SD_ARCHIVE_MAX_ENTRIES,
+        crc32,
+        buildSdArchiveZip,
         encodeSetPatternFile,
         encodeDeletePatternFile,
         encodePurgeMemory,

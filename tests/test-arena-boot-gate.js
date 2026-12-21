@@ -4648,9 +4648,10 @@ async function main() {
             };
             const gate = body('_runBootGate');
             checkBool(
-                'the gate reads 0xC2 and 0xD1 through readBootReply() only, and nothing else does',
+                'the gate reads 0xC2 and 0xD1 through readBootReply() only; the one other reader of 0xC2 (usesBlockReads) uses it too',
                 /readBootReply\(W, what, resp\)/.test(gate) &&
-                    (ses.match(/readBootReply\(/g) || []).length === 2 &&
+                    (ses.match(/readBootReply\(/g) || []).length === 3 &&
+                    /readBootReply\(\s*W,\s*'info',/.test(body('usesBlockReads')) &&
                     !/decodeControllerInfo|decodePanelInventory|featuresTruncated/.test(gate) &&
                     // No bit is numbered in the session: the wire module's names are used.
                     !/featureBit|pendingFlag|busyFlag|healthCapabilityBit|info\.capability\b|info\.featureBits/.test(
