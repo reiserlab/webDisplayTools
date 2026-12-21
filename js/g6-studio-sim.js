@@ -50,7 +50,8 @@
     /**
      * @param {object} [opts]
      * @param {function} [opts.now]     clock in ms (default Date.now)
-     * @param {number} [opts.rows=2] [opts.cols=10]
+     * @param {number} [opts.rows=2] [opts.cols=10]  the rows the controller drives, and its columns
+     * @param {number} [opts.buildRows=rows]  the rows of the firmware build (GET_ACTIVE_ROWS)
      * @param {number[]} [opts.absent]  panel numbers (1-based) with no panel
      * @param {boolean} [opts.uniform]  every panel has the same firmware and tables
      *                                  (default: a mixed arena, as on the bench)
@@ -63,6 +64,7 @@
         const now = o.now || (() => Date.now());
         const rows = o.rows || 2;
         const cols = o.cols || 10;
+        const buildRows = Math.max(rows, o.buildRows || rows);
         const nPanels = rows * cols;
         const absent = new Set(o.absent || []);
         const boardId = o.boardId !== undefined ? o.boardId & 0xff : 2;
@@ -322,6 +324,11 @@
                     if (idx < 1 || idx > patterns.length) return reply(cmd, 1, 'No such pattern');
                     if (param11 > RANGE_MAX + 1) return reply(cmd, 1, 'range must be 0 to 6');
                     const pat = patterns[idx - 1];
+                    // The firmware plays a pattern only when it is exactly the driven
+                    // rows x columns (SdManager).
+                    if ((pat.rows || rows) !== rows) {
+                        return reply(cmd, 1, 'TRIAL_PARAMS: load failed');
+                    }
                     const stored = pat.storedByte || 0;
                     if (param11 === 0 && stored > RANGE_MAX) {
                         return reply(
@@ -528,6 +535,9 @@
                         ...le32(features)
                     ]);
                 }
+                case 0xd2:
+                    // [active rows, rows of this build, cols, source (1 = stored)]
+                    return reply(cmd, 0, [rows, buildRows, cols, rows < buildRows ? 1 : 0]);
                 case 0xcb:
                     return reply(cmd, 0, [
                         2,
@@ -679,7 +689,7 @@
                     return reply(cmd, 0, [
                         ...le16(pat.frames),
                         pat.gs === 2 ? 1 : 2,
-                        rows,
+                        pat.rows || rows,
                         cols,
                         0,
                         0,
@@ -716,6 +726,8 @@
             const body = payload.length - 4;
             const block = body / nBlocks;
             if (block !== 53 && block !== 203) return reply(0x32, 1, 'frame size');
+            st.streamed = (st.streamed || 0) + 1;
+            st.lastStream = payload.slice();
             let lit = 0;
             let range = 0;
             for (let i = 0; i < nBlocks; i++) {
@@ -729,17 +741,18 @@
             return reply(0x32, 0, []);
         }
 
-        return { handle, state: st, panels, patterns, rows, cols };
+        return { handle, state: st, panels, patterns, rows, cols, buildRows };
     }
 
     /**
-     * Two small patterns for the simulated card, built with PatEncoder (js/pat-encoder.js).
+     * Small patterns for the simulated card, built with PatEncoder (js/pat-encoder.js).
      * The third entry stands for an old file that stores a duty.
      */
     function defaultPatterns(PatEncoder, rows, cols) {
-        const R = rows * 20;
         const C = cols * 20;
-        const mk = (name, numFrames, fn, stored) => {
+        const mk = (name, numFrames, fn, stored, patRows) => {
+            const nRows = patRows || rows;
+            const R = nRows * 20;
             const frames = [];
             for (let f = 0; f < numFrames; f++) {
                 const g = new Uint8Array(R * C);
@@ -750,7 +763,7 @@
                 generation: 'G6',
                 gs_val: 16,
                 numFrames,
-                rowCount: rows,
+                rowCount: nRows,
                 colCount: cols,
                 pixelRows: R,
                 pixelCols: C,
@@ -763,13 +776,23 @@
                 frames: numFrames,
                 gs: 16,
                 storedByte: stored,
+                rows: nRows,
                 lit: 0.5
             };
         };
         return [
             mk('001_grating_20px.pat', 20, (f, r, c) => ((c + f) % 20 < 10 ? 15 : 0), 0),
             mk('002_bar_4px.pat', 16, (f, r, c) => ((c + 4 * f) % 64 < 4 ? 15 : 0), 2),
-            mk('003_old_duty_file.pat', 4, (f, r, c) => ((r + f) % 8 < 4 ? 15 : 0), 128)
+            mk('003_old_duty_file.pat', 4, (f, r, c) => ((r + f) % 8 < 4 ? 15 : 0), 128),
+            // Two more panel rows than the controller drives. Each panel row has its own
+            // level (row 1 = 1, row 2 = 2, ...), and one bright column moves with the frame.
+            mk(
+                '004_tall_' + (rows + 2) + 'x' + cols + '.pat',
+                8,
+                (f, r, c) => ((c + 5 * f) % 40 < 5 ? 15 : 1 + Math.floor(r / 20)),
+                0,
+                rows + 2
+            )
         ];
     }
 

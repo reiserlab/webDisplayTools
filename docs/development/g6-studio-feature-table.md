@@ -1,9 +1,14 @@
 # G6 Studio: feature table (2026-12-21)
 
-**Status: revision 6. The page is built (`g6_studio.html`) and checked against a simulated controller, and
+**Status: revision 7. The page is built (`g6_studio.html`) and checked against a simulated controller, and
 it ran once on the bench arena with the firmware that was on it (without the new modes and range). What was
 checked and what was not is in "Built and checked". Revision 3 was reviewed by Michael on 2026-12-21 (see
 "Review").**
+
+Revision 7 has Michael's answers of 2026-12-21, late evening: the page **reads the rows the controller
+drives** (row 2), **a pattern with more panel rows than that is not refused** (row 12: the page sends the
+driven rows itself, with a prominent warning), and ranges 5 and 6 **keep the names 1/32 and 1/64 with an
+asterisk** when the panels are triggered (row 8).
 
 Revision 6 has Michael's two decisions of 2026-12-21, evening: **two modes only** (Standard and 2P imaging;
 Dim and High brightness are gone, the range is the one way to dim), and **Stop keeps Analog Out at 0 V**. It
@@ -44,17 +49,17 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | # | Feature | How a user reaches it in G6 Studio | What proves it works | Controller commands | State today |
 |---|---|---|---|---|---|
 | 1 | Connect and disconnect | **Connect** in the top bar. A notice shows while the controller starts up; every control is off and the Connect button reads Cancel. | `A`: the status line fills in. A controller that is not ready gives one message and no connection. `N`: the session's boot-gate tests. | `0xC2`, `0xD1`, `0xCB` | ready |
-| 2 | Status line: board, controller firmware, panel count | Always visible in the top bar after Connect. Read only. | `A`: firmware commit and date equal the flashed build; panel count equals the panels fitted. `P`: remove one panel, reconnect, the count drops by one. | `0xCB`, `0xC2`, `0xD1`; board: byte 15 of the `0x1E` record | ready; the board id is contract (bit 15). It is the board the firmware was built for, not a reading of the hardware. `A`: the board named equals the board on the bench. |
+| 2 | Status line: board, controller firmware, panel count | Always visible in the top bar after Connect. Read only. The board chip names the rows of the firmware build and, when fewer, the rows the controller drives ("4 rows, 2 driven"); the panel count is of the driven rows. When no panel answers in a whole row, the log and the panel chip's tooltip say so and name the row setting that would fit. | `A`: firmware commit and date equal the flashed build; panel count equals the panels fitted. `P`: remove one panel, reconnect, the count drops by one. | `0xCB`, `0xC2`, `0xD1`, `0xD2` (rows driven, when the version record says the firmware has the setting); board: byte 15 of the `0x1E` record | ready; the board id is contract (bit 15). It is the board the firmware was built for, not a reading of the hardware. `A`: the board named equals the board on the bench. |
 | 3 | Status line: mode | Same line. Shows the mode name, or `custom` in amber, with the refresh rate in force. | `A`: equals the mode last selected; `custom` after another tool changes the panel display mode or the refresh rate. | `0x1E` | contract (bit 15) |
 | 4 | Supply power and current | Status line: supply current. Inputs and outputs: one row with mA, the USB-C contract (volts, amps) and power-good, and the current in the strip chart of row 17. | `P`: all-on at range 0 raises the current, all-off lowers it; the value agrees with a USB-C meter within its stated accuracy (the reading is not calibrated). | `0x9B`; `0x97` for the 1 kHz record | wire, gate bit 16; `0x97` is contract (bit 15) |
 | 5 | Controller load | Status line: busy share in percent, once per second, also during a run. | `A`: low when stopped, higher while a pattern plays. `N`: `tests/test-studio-load.js`. | `0xCA` | ready |
 | 6 | Stop | One red **Stop** in the top bar, always enabled while connected. Ends a run, a played pattern and a test frame, and turns every output off. | `P`: panels dark; Analog Out 0 V, Digital IO low, PWM off on a meter or scope. `A`: every output row reads back off. | `0x30` | ready for the display; outputs off is contract (bit 14) |
 | 7 | Mode picker | **Display → Mode**: Standard or 2P imaging (the panels wait for the microscope's trigger). The page darkens the display (All off; outputs stay) before it changes the mode. It checks the record the controller returns against its own table (panel display mode, refresh rate, dark on error) and starts no display when they differ, or when the record is not version 2. | `A`: read-back equals the choice. `P`: in 2P imaging the panels light only on the trigger (scope on the trigger line and a photodiode). | `0x1D`, `0x1E` (record version 2) | contract (bit 15) |
-| 8 | Brightness range | **Display → Range**: 0 to 6 (0 = full, each step half). One control; all-on, the test frame and a played pattern all use it. The largest value comes from the controller. With triggered panels (2P imaging) the page recommends ranges 0 to 4 and names ranges 5 and 6 "below 1/16", not 1/32 and 1/64 (a measured limit of the default Triggered table; the ranges stay valid). | `P`: each step halves the light (photodiode) and the supply current falls. `A`: the all-on range read back equals the control. `N`: the range encoding tests. | `[02 FF range]`; last byte of each `0x32` block; `0x08` param 11 (range + 1) | contract (bit 14) |
+| 8 | Brightness range | **Display → Range**: 0 to 6 (0 = full, each step half). One control; all-on, the test frame and a played pattern all use it. The largest value comes from the controller. With triggered panels (2P imaging) ranges 5 and 6 read "1/32*" and "1/64*"; the note beside the control is the legend (not exact halvings there, use 0 to 4 when the light level matters; a measured limit of the default Triggered table). | `P`: each step halves the light (photodiode) and the supply current falls. `A`: the all-on range read back equals the control. `N`: the range encoding tests. | `[02 FF range]`; last byte of each `0x32` block; `0x08` param 11 (range + 1) | contract (bit 14) |
 | 9 | All on, all off | **Display → All on** and **All off**. All-on is sent in the selected mode at the current range. All off blanks the panels and leaves the outputs as they are (Stop is row 6). | `P`: every LED lit, then dark. `A`: supply current rises and falls. | `0xFF`, `0x00` | ready; mode and range as rows 7 and 8 |
 | 10 | Test frame | **Display → Test frame**: pick one of a few built-in frames (panel numbers, checkerboard, gray steps, one color bank, one panel), then **Show**. | `P`: the frame on the arena matches the preview on the page, with panel numbers in the right places. `N`: `tests/test-studio-stream-geometry.js`. | `0x32` | ready |
 | 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile`) | ready; the old-file mark is contract (bit 14) |
-| 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Show frame** to hold one frame, then the slider or the two arrow buttons step it. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72` | ready; range as row 8 |
+| 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Show frame** to hold one frame, then the slider or the two arrow buttons step it. **A pattern with more panel rows than the controller drives** (same columns) is not refused: a warning block names both sizes, and Play, Show frame and the slider send panel rows 1 to N of each frame from the browser as streamed frames (the preview dims the rows that do not reach the arena). The frame timing is then the browser's. A pattern of any other size gets the same kind of warning; the controller refuses it. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72`; a larger pattern: `0x32` | ready; range as row 8. A larger pattern needs the file on the page (read for the preview, up to 1 MiB) |
 | 13 | Analog Out | **Inputs and outputs → Analog Out**: a voltage field and **Set**. The row shows the level the controller confirms. | `P`: meter on the BNC. `A`: read-back equals the value set; with a cable to Analog In 1, that row follows. | `0xA0`, `0xA1` | ready |
 | 14 | Digital IO 1 and 2 | One row each: live level; a choice of Input, Output or Frame start; **Low** and **High** when it is an output. | `P`: scope or meter on the BNC; Frame start rises at the first send of a frame and falls after the last. `A`: the level read-back follows Low and High; an input row follows a driven signal. | `0xAA`, `0xAC`, `0xAD` | ready |
 | 15 | Digital IO 3 and 4 | One row each, one direction choice for the pair (a confirmation before they become outputs); live level; **Low** and **High** as outputs. (An edge count for inputs is not built: edges reach the host only through telemetry.) | `P`: as row 14. `A`: level read-back; edges counted when a signal is applied. | `0xAE`, `0xAF`, `0xAA` | ready |
@@ -113,8 +118,8 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 
 | Check | Result |
 |---|---|
-| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 292 checks pass |
-| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 96 checks pass |
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 331 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 113 checks pass |
 | `pixi run test` | 86 of 86 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -153,10 +158,13 @@ showed its unit twice; a refused trial in a run did not show the controller's re
 
 Found and not changed:
 
-- **Active panel rows.** On a 4-row build with 2 rows fitted the page counts 40 positions and draws 4 rows.
-  It does not read the controller's active rows (`0xD3`), which Arena Studio does.
-- **A pattern built for another display size** (2 x 10 on this 4 x 10 build) can be played; the controller
-  refuses it ("load failed") and the page shows that. The page does not refuse it first.
+- **Active panel rows.** On a 4-row build with 2 rows fitted the page counted 40 positions and drew 4 rows.
+  Changed in revision 7: the page reads the rows the controller drives (`0xD2`) and says when a whole row
+  does not answer. The controller of that arena was set to drive all 4 rows, so the count of 40 was the
+  controller's own; the page does not change the setting (Arena Studio does).
+- **A pattern built for another display size.** Changed in revision 7 for a pattern with more rows (row 12).
+  A pattern with fewer rows or other columns (2 x 10 on this 4 x 10 build) is still refused by the
+  controller ("load failed"); the page now warns before Play.
 - **Several files with one name** (`conftest.pat`, `X001_conftest.pat` ...): a protocol cannot name them (the
   page refuses, by design); `pattern_ID` with a name the card does not have works.
 
@@ -172,6 +180,13 @@ Not checked:
 - **All on, Digital IO 2 to 4, PWM and the window-table test** on hardware.
 - **Pattern preview on Windows and Linux**, where the session reads the file as a stream (the simulator
   answers block reads only).
+- **A larger pattern on an arena** (revision 7): sending the driven rows from the browser is checked against
+  the simulated controller only (20 of 20 frames a second there). The rate a real link reaches, and what
+  the arena shows, are open.
+- **A run with a larger pattern.** A protocol run goes through the shared runner, which has the controller
+  play the pattern from the card, and the controller refuses a pattern that is not exactly the rows it
+  drives. The page names such a pattern when the protocol is opened and again at Run, and does not block
+  the run. Playing it in a run needs the firmware to accept a larger pattern and send the driven rows.
 - **The frame number a held pattern shows** (`0x70`): the page sends the slider's 0-based value.
 - **The Browser pane** of the desktop app: its server could not start (a macOS folder-access prompt), so the
   browser check ran in headless Chrome.
@@ -198,7 +213,7 @@ Contract changes after the firmware review (section 9), and what the page does w
 | Supply power, bit 16 | Unchanged. |
 | Evening of 2026-12-21: two modes, values 0 (Standard) and 1 (2P imaging); `0x1E` record version 2 | The mode values are in one table (`MODES` in `js/g6-studio-wire.js`). A version 1 record is read for its other fields, its mode values get no name, the picker is off and no display is started. |
 | Stop sets Analog Out to 0 V, by decision | No page change. |
-| Ranges 5 and 6 in 2P imaging are not exact halvings (measured: range 6 is about 1/24 to 1/35 of range 0; `panel-triggered-range-limit-2026-12-21.md`) | A note beside the range control recommends 0 to 4; the picker names 5 and 6 "below 1/16" there. The page goes by the panel display mode the controller reports, so a `custom` mode with triggered panels reads the same. The page does not read the Triggered table, so it cannot tell when a rig has set a longer one. |
+| Ranges 5 and 6 in 2P imaging are not exact halvings (measured: range 6 is about 1/24 to 1/35 of range 0; `panel-triggered-range-limit-2026-12-21.md`) | Ranges 5 and 6 read "1/32*" and "1/64*" there (Michael, 2026-12-21: keep the names, add an asterisk); the note beside the range control is the legend and recommends 0 to 4. The page goes by the panel display mode the controller reports, so a `custom` mode with triggered panels reads the same. The page does not read the Triggered table, so it cannot tell when a rig has set a longer one. |
 
 ## Review (Michael, 2026-12-21)
 

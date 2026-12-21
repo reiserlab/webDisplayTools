@@ -40,7 +40,9 @@
             range: has(F.RANGE),
             modes: has(F.MODES),
             power: has(F.POWER_INPUT),
-            dio34: !!(fw && fw.dio34)
+            dio34: !!(fw && fw.dio34),
+            // GET_ACTIVE_ROWS 0xD2: the version record says whether the firmware has it.
+            rows: !!(fw && fw.rowsSetting)
         };
     }
 
@@ -73,11 +75,158 @@
 
     // Row 2. The board id is byte 15 of the 0x1E record (firmware with feature 15): the
     // board the firmware was built for. 0, or firmware without the record: "not reported".
-    function boardText(fw, boardId) {
+    // The rows and columns the controller drives. `rowsState` is the reply of
+    // GET_ACTIVE_ROWS 0xD2 (Wire.decodeActiveRows) or null: firmware without the setting
+    // drives every row of its build, and its version record gives that count.
+    function displayGeom(fw, rowsState) {
+        if (rowsState) {
+            return { rows: rowsState.rows, cols: rowsState.cols, buildRows: rowsState.buildRows };
+        }
+        if (fw && fw.rows > 0 && fw.cols > 0) {
+            return { rows: fw.rows, cols: fw.cols, buildRows: fw.rows };
+        }
+        return null;
+    }
+
+    function boardText(fw, boardId, rowsState) {
         const name = GW.boardName(boardId);
-        const shape = fw ? fw.cols + ' columns x ' + fw.rows + ' rows' : '';
+        const g = displayGeom(fw, rowsState);
+        let shape = '';
+        if (g) {
+            shape = g.cols + ' columns x ' + g.buildRows + ' rows';
+            if (g.rows < g.buildRows) shape += ', ' + g.rows + ' driven';
+        }
         if (name) return shape ? name + ', ' + shape : name;
         return shape ? shape + ', board not reported' : 'board not reported';
+    }
+
+    // '' or what is wrong with the controller's stored row setting.
+    function rowsProblem(rowsState) {
+        if (rowsState && rowsState.source === 2) {
+            return 'The stored panel-rows setting is damaged: the controller drives all its rows.';
+        }
+        return '';
+    }
+
+    const listText = (a) =>
+        a.length < 2 ? String(a[0]) : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1];
+
+    // Rows (1-based) in which no panel answered while another row has one that did.
+    function emptyRows(inv, geom) {
+        if (!inv || !Array.isArray(inv.entries) || !geom) return [];
+        if (inv.entries.length !== geom.rows * geom.cols) return [];
+        const byPanel = inv.entries.slice().sort((a, b) => a.panel - b.panel);
+        const out = [];
+        for (let r = 0; r < geom.rows; r++) {
+            const row = byPanel.slice(r * geom.cols, (r + 1) * geom.cols);
+            if (!row.some((e) => e.status >= 2)) out.push(r + 1);
+        }
+        return out.length < geom.rows ? out : [];
+    }
+
+    // '' when every driven row has a panel that answers.
+    function emptyRowsText(inv, geom) {
+        const empty = emptyRows(inv, geom);
+        if (!empty.length) return '';
+        const top = empty.every((r, i) => r === geom.rows - empty.length + 1 + i);
+        return (
+            'No panel answers in row ' +
+            listText(empty) +
+            ', and the controller drives ' +
+            geom.rows +
+            ' rows.' +
+            (top
+                ? ' If the row' +
+                  (empty.length > 1 ? 's are' : ' is') +
+                  ' not fitted, the controller can be set to drive ' +
+                  (geom.rows - empty.length) +
+                  ' (active panel rows, in Arena Studio).'
+                : '')
+        );
+    }
+
+    // How a pattern on the card fits the rows and columns the controller drives.
+    // 'larger' = the same columns and more rows: the page sends the driven rows itself.
+    function patternFit(info, geom) {
+        if (!info || !geom || !(info.rows > 0) || !(info.cols > 0))
+            return { fit: 'unknown', text: '' };
+        if (info.rows === geom.rows && info.cols === geom.cols) return { fit: 'exact', text: '' };
+        const sizes =
+            'This pattern is ' +
+            info.rows +
+            ' x ' +
+            info.cols +
+            ' panels and the controller drives ' +
+            geom.rows +
+            ' x ' +
+            geom.cols +
+            '.';
+        if (info.cols === geom.cols && info.rows > geom.rows) {
+            return {
+                fit: 'larger',
+                text:
+                    sizes +
+                    ' Only panel row' +
+                    (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') +
+                    ' of ' +
+                    info.rows +
+                    " reach the arena. The page sends them from the browser, frame by frame: the frame timing is the browser's, not the controller's."
+            };
+        }
+        return { fit: 'other', text: sizes + ' The controller refuses a pattern of another size.' };
+    }
+
+    // Where the frames are in a G6 pattern file. Version 2 files have an 18-byte header
+    // and a 2-byte check after each frame, version 1 files a 17-byte header and none.
+    const PAT_FRAME_PREFIX = 4;
+    // Gray levels of a pattern. The info reply carries the byte of the file header:
+    // 1 = 2 levels, 2 = 16 levels.
+    function patternLevels(info) {
+        return info && info.gsVal === 1 ? 2 : 16;
+    }
+    function patternLayout(bytes, info) {
+        const block = patternLevels(info) === 2 ? 53 : 203;
+        const panels = info.rows * info.cols;
+        for (const [headerSize, trailer] of [
+            [18, 2],
+            [17, 0]
+        ]) {
+            const frameSize = PAT_FRAME_PREFIX + panels * block + trailer;
+            if (bytes.length !== headerSize + info.frameCount * frameSize) continue;
+            if (bytes[headerSize] !== 0x46 || bytes[headerSize + 1] !== 0x52) continue;
+            return { headerSize, frameSize, block, panels, frameCount: info.frameCount };
+        }
+        throw new Error(
+            'the file size (' +
+                bytes.length +
+                ' bytes) does not fit its frame count and panel count'
+        );
+    }
+
+    // The streamed frame for frame `f`: the blocks of the first `panels` panels (the file
+    // is row by row, so these are the first rows). `range` null = the byte in the file.
+    function streamPayload(bytes, layout, f, panels, range) {
+        if (!(f >= 0 && f < layout.frameCount))
+            throw new RangeError('frame ' + f + ' is not in the file');
+        if (!(panels >= 1 && panels <= layout.panels))
+            throw new RangeError('the file has ' + layout.panels + ' panels');
+        const at = layout.headerSize + f * layout.frameSize + PAT_FRAME_PREFIX;
+        const out = new Uint8Array(PAT_FRAME_PREFIX + panels * layout.block);
+        out[0] = 0x46; // "FR" and frame index 0, as every streamed frame
+        out[1] = 0x52;
+        out.set(bytes.subarray(at, at + panels * layout.block), PAT_FRAME_PREFIX);
+        if (range !== null && range !== undefined) {
+            for (let i = 1; i <= panels; i++) out[PAT_FRAME_PREFIX + i * layout.block - 1] = range;
+        }
+        return out;
+    }
+
+    // The frame a pattern is at after `elapsedMs` at `rate` frames per second (negative =
+    // backward), from frame `start` of `n`.
+    function streamFrameAt(elapsedMs, rate, start, n) {
+        const steps = Math.floor((Math.max(0, elapsedMs) * Math.abs(rate)) / 1000);
+        const f = (start + (rate < 0 ? -steps : steps)) % n;
+        return f < 0 ? f + n : f;
     }
 
     function firmwareText(fw) {
@@ -217,19 +366,19 @@
         return rec.panelDisplay === twoP.panelDisplay && range > GW.RANGE_MAX_EXACT_2P;
     }
 
-    // The light of a range in words, for the picker and the note beside it.
+    // The light of a range in words, for the picker and the note beside it. With
+    // triggered panels ranges 5 and 6 keep their names and get an asterisk.
     function rangeText(rec, range) {
-        if (rangeInexact(rec, range)) return 'below 1/' + (1 << GW.RANGE_MAX_EXACT_2P);
-        return GW.rangeLabel(range);
+        return GW.rangeLabel(range) + (rangeInexact(rec, range) ? '*' : '');
     }
 
-    // '' = nothing to say.
+    // The legend of the asterisk. '' = nothing to say.
     function rangeLimitNote(rec, range) {
         if (!rangeInexact(rec, range)) return '';
         return (
-            'With triggered panels (2P imaging) use ranges 0 to ' +
+            '* With triggered panels (2P imaging) ranges 5 and 6 are not exact halvings: use ranges 0 to ' +
             GW.RANGE_MAX_EXACT_2P +
-            ': ranges 5 and 6 are dimmer but not exact halvings.'
+            ' when the light level matters.'
         );
     }
 
@@ -903,6 +1052,15 @@
         gateReason,
         GATE_REASONS,
         boardText,
+        displayGeom,
+        rowsProblem,
+        emptyRows,
+        emptyRowsText,
+        patternFit,
+        patternLevels,
+        patternLayout,
+        streamPayload,
+        streamFrameAt,
         firmwareText,
         panelCount,
         panelCountText,

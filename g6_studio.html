@@ -79,6 +79,8 @@ select:focus, input:focus, button:focus-visible { outline: 1px solid var(--accen
 .notice { margin: 10px 16px 0; padding: 8px 12px; border: 1px solid var(--warn); border-radius: 3px; color: var(--warn); background: var(--surface); }
 .notice.info { border-color: var(--accent); color: var(--accent); }
 .notice.err { border-color: var(--danger); color: var(--danger); }
+#protoLines li.size { font-weight: 600; }
+.alert { margin: 6px 0; padding: 8px 12px; border: 1px solid var(--warn); border-left-width: 5px; border-radius: 3px; color: var(--warn); background: color-mix(in srgb,var(--warn) 12%,transparent); font-weight: 600; }
 
 main { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 12px; padding: 12px 16px; align-items: start; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 12px 14px; min-width: 0; }
@@ -161,7 +163,7 @@ footer a { color: var(--dim); }
         </div>
         <div class="row">
             <label for="rangeSel">Range</label>
-            <select id="rangeSel" data-gate="range" title="Brightness range: 0 = full, each step halves the light, 6 = 1/64. With triggered panels (2P imaging) use 0 to 4: ranges 5 and 6 are dimmer, but not 1/32 and 1/64. Used for all-on, the test frame and a played pattern."></select>
+            <select id="rangeSel" data-gate="range" title="Brightness range: 0 = full, each step halves the light, 6 = 1/64. With triggered panels (2P imaging) ranges 5 and 6 are marked *: they are dimmer, but not exactly 1/32 and 1/64. Used for all-on, the test frame and a played pattern."></select>
             <span class="note" id="rangeNote"></span>
         </div>
         <div class="row">
@@ -186,20 +188,21 @@ footer a { color: var(--dim); }
         </div>
         <select id="patList" size="6" data-conn title="Patterns on the controller's SD card. Select one to see its preview and to play it."></select>
         <div class="row"><span class="note" id="patInfo">No pattern selected.</span></div>
-        <canvas id="patCanvas" width="200" height="40" title="Preview of the selected pattern, read from the card"></canvas>
+        <div id="patWarn" class="alert" role="alert" hidden></div>
+        <canvas id="patCanvas" width="200" height="40" title="Preview of the selected pattern, read from the card. Rows that do not reach the arena are dimmed."></canvas>
         <div class="row">
             <label for="patFrame">Frame</label>
             <input id="patFrame" type="range" min="0" max="0" value="0" data-conn title="Frame of the selected pattern shown in the preview: 0 to the last frame">
             <span class="note" id="patFrameNote">0</span>
             <button id="btnFramePrev" data-conn title="One frame back">&#9664;</button>
             <button id="btnFrameNext" data-conn title="One frame forward">&#9654;</button>
-            <button id="btnShowOne" data-conn data-norun title="Show this one frame of the pattern on the arena and hold it. Move the slider to step.">Show frame</button>
+            <button id="btnShowOne" data-conn data-norun title="Show this one frame of the pattern on the arena and hold it. Move the slider to step. A pattern with more panel rows than the controller drives is sent from the browser.">Show frame</button>
         </div>
         <div class="row">
             <label for="patRate">Rate</label>
             <input id="patRate" type="number" min="-1000" max="1000" step="1" value="20" data-conn data-norun title="Pattern rate in frames per second: -1000 to 1000 (negative plays backward)">
             <span class="note">frames/s</span>
-            <button id="btnPlay" data-conn data-norun title="Play the selected pattern at this rate in the selected mode and range, until Stop">Play</button>
+            <button id="btnPlay" data-conn data-norun title="Play the selected pattern at this rate in the selected mode and range, until Stop. A pattern with more panel rows than the controller drives is sent from the browser, frame by frame.">Play</button>
         </div>
         <div class="row"><span class="note" id="patNote"></span></div>
     </section>
@@ -390,7 +393,9 @@ const sim = !!window.G6StudioSim;
 if (sim) {
     const ctl = window.G6StudioSim.createController({
         patterns: window.G6StudioSim.defaultPatterns(PatEncoder, 2, 10),
-        absent: [8]
+        absent: [8],
+        // ?sim=1&build=4: a build with 4 rows that is set to drive 2
+        buildRows: Number(new URLSearchParams(location.search).get('build')) || undefined
     });
     window.G6StudioSim.installFakeSerial(ctl);
     window.G6SimController = ctl;
@@ -404,11 +409,13 @@ const st = {
     gen: 0, // connection number: a reply of an older connection is dropped
     wasConnected: false,
     info: null, fw: null, g: null, inv: null,
+    rows: null, // GET_ACTIVE_ROWS: the rows the controller drives, of the rows of its build
     mode: null, met: null, metBase: null, power: null, health: null,
     dio: null, d34: null, pwm: null, ao: null,
     range: 0,
-    showing: null, // 'allon' | 'frame' | 'pattern' | 'hold' | null
+    showing: null, // 'allon' | 'frame' | 'pattern' | 'hold' | 'stream' | null
     patterns: [], lookup: null, pat: null, patToken: 0,
+    patBytes: null, // { index, bytes }: the file of the selected pattern, as read for the preview
     panels: [], panelSel: null, winBefore: new Map(),
     exp: null, protoName: '', plan: null, runStart: 0,
     busy: '', // a multi-step operation that owns the controls
@@ -574,11 +581,14 @@ function renderStatus() {
         ['stBoard', 'stFw', 'stPanels', 'stMode', 'stPower', 'stLoad', 'stTiming'].forEach((id) => { $(id).hidden = true; });
         return;
     }
-    chip('stBoard', 'board', st.g ? Core.boardText(st.fw, st.mode ? st.mode.boardId : 0) : null);
+    const rowsBad = Core.rowsProblem(st.rows);
+    chip('stBoard', 'board', st.g ? Core.boardText(st.fw, st.mode ? st.mode.boardId : 0, st.rows) : null, rowsBad ? 'warn' : '');
+    $('stBoard').title = $('stBoard').title.split('\n')[0] + (rowsBad ? '\n' + rowsBad : st.rows ? '\nThe controller drives ' + st.rows.rows + ' of the ' + st.rows.buildRows + ' panel rows of its firmware build.' : '');
     chip('stFw', 'firmware', st.fw ? Core.firmwareText(st.fw) : st.g ? 'version not reported' : null);
     const pc = Core.panelCount(st.inv);
     chip('stPanels', '', st.g ? Core.panelCountText(st.inv) : null, pc && pc.present < pc.total ? 'warn' : '');
-    if (pc && pc.missing.length) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\nNo answer from panel ' + Core.rangesText(pc.missing);
+    const emptyRows = st.g ? Core.emptyRowsText(st.inv, Core.displayGeom(st.fw, st.rows)) : '';
+    if (pc && pc.missing.length) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\nNo answer from panel ' + Core.rangesText(pc.missing) + (emptyRows ? '\n' + emptyRows : '');
     if (st.g && st.g.modes) {
         const ms = Core.modeStatus(st.mode);
         chip('stMode', 'mode', ms ? ms.text : 'not read', ms && ms.level === 'warn' ? 'warn' : 'ok');
@@ -623,6 +633,7 @@ async function letGo() {
     }
 }
 async function stopAll(why) {
+    await endStream(); // no frame of the browser's may follow the STOP
     say('cmd', 'STOP' + (why ? ' (' + why + ')' : '') + '   [01 30]');
     try {
         await session.stop();
@@ -667,12 +678,14 @@ session.on('disconnect', (d) => {
 
 function teardown() {
     stopPollers();
-    st.info = st.fw = st.g = st.inv = st.mode = st.met = st.metBase = st.power = st.health = null;
+    stopStream();
+    st.info = st.fw = st.g = st.inv = st.rows = st.mode = st.met = st.metBase = st.power = st.health = null;
     st.dio = st.d34 = st.pwm = st.ao = null;
     st.showing = null;
     st.patterns = [];
     st.lookup = null;
     st.pat = null;
+    st.patBytes = null;
     st.patToken++;
     st.busy = '';
     st.qw = [];
@@ -697,7 +710,17 @@ async function initController(gen) {
         st.g = Core.gates(st.info, st.fw);
         const missing = ['range', 'modes', 'power', 'identity', 'windows'].filter((k) => !st.g[k]);
         say('info', 'Controller ' + ((st.info && st.info.mac) || '') + ': firmware ' + Core.firmwareText(st.fw) + (missing.length ? '. Not on this firmware: ' + missing.join(', ') + '.' : '.'));
-        if (st.g.inventory) st.inv = await readInventory();
+        if (st.g.rows) {
+            st.rows = Wire.decodeActiveRows(await ask(Wire.encodeGetActiveRows()));
+            if (st.rows && st.rows.rows < st.rows.buildRows) say('info', 'The controller drives ' + st.rows.rows + ' of its ' + st.rows.buildRows + ' panel rows.');
+            const bad = Core.rowsProblem(st.rows);
+            if (bad) say('warn', bad);
+        }
+        if (st.g.inventory) {
+            st.inv = await readInventory();
+            const empty = Core.emptyRowsText(st.inv, Core.displayGeom(st.fw, st.rows));
+            if (empty) say('warn', empty);
+        }
         if (st.g.modes) {
             st.mode = GW.decodeOperatingMode(await ask(GW.encodeGetOperatingMode()));
             st.met = GW.decodeMetronome(await ask(GW.encodeGetMetronome()));
@@ -993,7 +1016,8 @@ function fillSelects() {
 fillSelects();
 
 function frameGeom() {
-    return { rows: (st.fw && st.fw.rows) || 2, cols: (st.fw && st.fw.cols) || 10 };
+    // The rows the controller drives (not the rows of its build): a streamed frame has exactly these.
+    return Core.displayGeom(st.fw, st.rows) || { rows: 2, cols: 10, buildRows: 2 };
 }
 function renderTestInputs() {
     const k = $('testSel').value;
@@ -1045,6 +1069,7 @@ on('modeSel', 'change', async () => {
         refuseIfRunning('Mode');
         // The controller changes the mode only while the display is stopped. All off
         // darkens the display and leaves the outputs as they are.
+        await endStream();
         if ((st.mode && st.mode.running) || st.showing) {
             await command('All off (before the mode change)', Wire.encodeAllOff());
             st.showing = null;
@@ -1076,10 +1101,13 @@ on('rangeSel', 'change', async () => {
     if (session.running || st.busy) return;
     if (st.showing === 'allon') await allOn();
     else if (st.showing === 'frame') await showFrame();
+    else if (st.showing === 'hold' && stream.held) await sendStreamFrame(stream.held, Number($('patFrame').value) || 0);
+    // a pattern the browser is playing takes the new range with its next frame
 });
 async function allOn() {
     refuseIfRunning('All on');
     refuseIfModeBad('All on');
+    await endStream();
     if (st.g.range) await command('All on at range ' + st.range, GW.encodeAllOnRange(st.range));
     else await command('All on', Wire.encodeAllOn());
     displayStarted('allon');
@@ -1087,6 +1115,7 @@ async function allOn() {
 on('btnAllOn', 'click', allOn);
 on('btnAllOff', 'click', async () => {
     refuseIfRunning('All off');
+    await endStream();
     await command('All off', Wire.encodeAllOff());
     st.showing = null;
     renderDisplayNotes();
@@ -1109,6 +1138,7 @@ async function showFrame() {
     });
     const payload = new Uint8Array(buf).subarray(PatEncoder.G6_HEADER_SIZE, PatEncoder.G6_HEADER_SIZE + Wire.streamFrameBytes(panels, 16));
     const label = Core.TEST_FRAMES.find((t) => t.key === key).label;
+    await endStream();
     await command('Test frame: ' + label + (st.g.range ? ' at range ' + st.range : ''), Wire.encodeStreamFrame(payload, { panels }), { expectedCmd: 0x32, timeoutMs: 1500 });
     displayStarted('frame');
 }
@@ -1131,6 +1161,7 @@ async function loadPatterns(gen) {
     renderPatternList();
     say('info', 'Card: ' + n + ' pattern' + (n === 1 ? '' : 's') + '.');
     checkProtocol();
+    showProtocolSizes();
 }
 function renderPatternList() {
     const el = $('patList');
@@ -1145,7 +1176,19 @@ function renderPatternList() {
     st.pat = null;
     $('patInfo').textContent = 'No pattern selected.';
     $('patNote').textContent = '';
+    renderPatWarn(null);
     drawPattern();
+}
+// How the selected pattern fits the rows the controller drives. A pattern with more
+// rows is not refused: the page sends the driven rows itself, and says so here.
+function patternFit(p) {
+    return Core.patternFit(p && p.info, st.g ? Core.displayGeom(st.fw, st.rows) : null);
+}
+function renderPatWarn(p) {
+    const fit = patternFit(p);
+    const el = $('patWarn');
+    el.hidden = fit.fit !== 'larger' && fit.fit !== 'other';
+    el.textContent = el.hidden ? '' : fit.text;
 }
 function selectedPattern() {
     const i = Number($('patList').value);
@@ -1163,6 +1206,8 @@ async function selectPattern() {
     const token = ++st.patToken;
     const gen = st.gen;
     st.pat = null;
+    st.patBytes = null;
+    renderPatWarn(null);
     drawPattern();
     if (!p) return;
     $('patInfo').textContent = 'Reading ' + p.name + ' …';
@@ -1172,9 +1217,10 @@ async function selectPattern() {
     const fl = GW.decodePatternInfoFlags(resp);
     if (!info) { $('patInfo').textContent = 'The controller could not read ' + p.name + '.'; return; }
     p.info = info;
+    renderPatWarn(p);
     p.oldFile = !!(st.g.range && fl && fl.oldFile); // without ranges every file stores a duty
     const stored = p.oldFile ? 'an old file: it stores a duty (' + info.dutyCycle + '), not a range' : st.g.range ? 'stored range ' + info.dutyCycle : 'stored duty ' + info.dutyCycle;
-    const head = info.frameCount + ' frame' + (info.frameCount === 1 ? '' : 's') + ', ' + info.gsVal + ' levels, ' + info.rows + ' x ' + info.cols + ' panels, ' + stored + '.';
+    const head = info.frameCount + ' frame' + (info.frameCount === 1 ? '' : 's') + ', ' + Core.patternLevels(info) + ' levels, ' + info.rows + ' x ' + info.cols + ' panels, ' + stored + '.';
     $('patInfo').textContent = head;
     $('patFrame').max = String(Math.max(0, info.frameCount - 1));
     $('patFrame').value = '0';
@@ -1192,6 +1238,7 @@ async function selectPattern() {
         const bytes = await session.readPatternFile(p.index, opts);
         if (token !== st.patToken || !live(gen)) return;
         const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        st.patBytes = { index: p.index, bytes: u8 };
         st.pat = window.G6Parsers.parsePat(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength));
         $('patInfo').textContent = head;
         drawPattern();
@@ -1219,9 +1266,12 @@ function drawPattern() {
     const max = pat.maxValue || 15;
     // One hue, as the panels are: the accent color scaled by the level.
     const rgb = css('--accent').match(/[0-9a-f]{2}/gi).map((x) => parseInt(x, 16));
+    // Rows of a larger pattern that do not reach the arena are dimmed (panel row 1 is at the bottom).
+    const sel = selectedPattern();
+    const sent = patternFit(sel).fit === 'larger' ? frameGeom().rows * Core.PANEL_PX : h;
     for (let r = 0; r < h; r++) {
         for (let c = 0; c < w; c++) {
-            const v = frame[r * w + c] / max;
+            const v = (frame[r * w + c] / max) * (r < sent ? 1 : 0.25);
             const o = ((h - 1 - r) * w + c) * 4; // row 0 is the bottom row of the arena
             img.data[o] = rgb[0] * v;
             img.data[o + 1] = rgb[1] * v;
@@ -1230,6 +1280,82 @@ function drawPattern() {
         }
     }
     ctx.putImageData(img, 0, 0);
+}
+// ───────────── a pattern with more panel rows than the controller drives ─────────────
+// The controller plays a pattern from the card only when it is exactly the rows it drives.
+// The page has the file (read for the preview), so it sends the driven rows itself as
+// streamed frames. One player at a time; `token` ends it.
+const stream = { token: 0, done: Promise.resolve(), held: null };
+function stopStream() {
+    stream.token++;
+    stream.held = null;
+}
+// Ends the player and waits for its last frame, so that nothing of it follows the next command.
+async function endStream() {
+    stopStream();
+    await stream.done;
+}
+function streamSource(p, what) {
+    if (!st.patBytes || st.patBytes.index !== p.index) {
+        throw new Error(what + ': ' + p.name + ' has more panel rows than the controller drives, and the page has not read the file (it reads files up to 1 MiB): it cannot send it.');
+    }
+    const geom = frameGeom();
+    return { name: p.name, index: p.index, geom, panels: geom.rows * geom.cols, bytes: st.patBytes.bytes, layout: Core.patternLayout(st.patBytes.bytes, p.info) };
+}
+// `quiet`: the frames of a playing pattern are not written to the log one by one.
+async function sendStreamFrame(src, f, quiet) {
+    const payload = Core.streamPayload(src.bytes, src.layout, f, src.panels, st.g && st.g.range ? st.range : null);
+    IO.checkReply(Wire, await session.send(Wire.encodeStreamFrame(payload, { panels: src.panels }), { silent: true, quiet: !!quiet, expectedCmd: 0x32, timeoutMs: 1500 }), src.name + ' frame ' + f);
+}
+const streamSleep = (ms) => new Promise((res) => {
+    const t = Runner.sleepTimer ? Runner.sleepTimer() : null; // a Worker timer: not slowed in a hidden window
+    if (t) t.set(ms, res);
+    else setTimeout(res, ms);
+});
+async function playStream(p, rate) {
+    const src = streamSource(p, 'Play');
+    const n = src.layout.frameCount;
+    const start = Math.min(n - 1, Number($('patFrame').value) || 0);
+    const my = ++stream.token;
+    say('cmd', 'Play ' + p.name + ' from the browser (panel rows 1 to ' + src.geom.rows + ' of ' + p.info.rows + ') at ' + rate + ' frames/s' + (st.g.range ? ', range ' + st.range : ''));
+    say('warn', patternFit(p).text);
+    await sendStreamFrame(src, start);
+    displayStarted('stream');
+    const note = $('patNote');
+    note.className = 'note warn';
+    note.textContent = 'Sent from the browser.';
+    if (!rate || n < 2) return;
+    const t0 = performance.now();
+    stream.done = (async () => {
+        let last = start;
+        let sent = 1;
+        let shown = t0;
+        try {
+            while (my === stream.token && session.connected && !session.running) {
+                const now = performance.now();
+                const f = Core.streamFrameAt(now - t0, rate, start, n);
+                if (f !== last) {
+                    await sendStreamFrame(src, f, true);
+                    last = f;
+                    sent++;
+                    if (now - shown >= 1000 && my === stream.token) {
+                        shown = now;
+                        note.textContent = 'Sent from the browser: ' + Math.round((sent * 1000) / (now - t0)) + ' of ' + Math.abs(rate) + ' frames/s.';
+                    }
+                } else {
+                    const next = t0 + ((Math.floor(((now - t0) * Math.abs(rate)) / 1000) + 1) * 1000) / Math.abs(rate);
+                    await streamSleep(Math.max(1, next - performance.now()));
+                }
+            }
+        } catch (e) {
+            if (my === stream.token) {
+                say('error', 'Play from the browser stopped: ' + errText(e));
+                notice('Play from the browser stopped: ' + errText(e), 'err', 8000);
+            }
+        }
+        const secs = (performance.now() - t0) / 1000;
+        say('info', p.name + ' from the browser: ' + sent + ' frames in ' + Core.formatSeconds(secs) + (secs > 0.5 ? ', ' + Math.round(sent / secs) + ' of ' + Math.abs(rate) + ' frames/s.' : '.'));
+    })();
 }
 function patternRange(p) {
     // The page always names its range for a pattern it plays (param 12: range + 1).
@@ -1248,6 +1374,8 @@ on('btnPlay', 'click', async () => {
     if (!p) throw new Error('Play: select a pattern first.');
     const rate = Number($('patRate').value);
     if (!Number.isFinite(rate) || Math.abs(rate) > 1000) throw new Error('Play: the rate is -1000 to 1000 frames per second.');
+    await endStream();
+    if (patternFit(p).fit === 'larger') { await playStream(p, rate); return; }
     rateCheck(rate);
     await command('Play ' + p.name + ' at ' + rate + ' frames/s' + (st.g.range ? ', range ' + st.range : ''),
         Wire.encodeTrialParams({ mode: 2, patternId: p.index, frameRate: rate, duty: patternRange(p) }));
@@ -1259,6 +1387,17 @@ on('btnShowOne', 'click', async () => {
     const p = selectedPattern();
     if (!p) throw new Error('Show frame: select a pattern first.');
     const f = Number($('patFrame').value) || 0;
+    await endStream();
+    if (patternFit(p).fit === 'larger') {
+        const src = streamSource(p, 'Show frame');
+        say('cmd', 'Hold ' + p.name + ' from the browser (panel rows 1 to ' + src.geom.rows + ' of ' + p.info.rows + ')' + (st.g.range ? ', range ' + st.range : ''));
+        await sendStreamFrame(src, f);
+        stream.held = src;
+        st.held = p.index;
+        displayStarted('hold');
+        return;
+    }
+    stream.held = null;
     await command('Hold ' + p.name + (st.g.range ? ', range ' + st.range : ''),
         Wire.encodeTrialParams({ mode: 3, patternId: p.index, frameRate: 0, duty: patternRange(p) }));
     await command('Frame ' + f, Wire.encodeSetFramePosition(f));
@@ -1282,6 +1421,11 @@ $('patFrame').addEventListener('input', () => {
             while (stepWant !== null && session.connected) {
                 const want = stepWant;
                 stepWant = null;
+                if (stream.held) {
+                    await sendStreamFrame(stream.held, want);
+                    $('patFrameNote').textContent = want + ' · sent from the browser';
+                    continue;
+                }
                 IO.checkReply(Wire, await session.send(Wire.encodeSetFramePosition(want), { silent: true }), 'Frame ' + want);
                 const pos = Wire.decodeFramePosition(await poll(Wire.encodeGetFramePosition()));
                 if (pos) $('patFrameNote').textContent = want + ' · arena: frame ' + pos.index + ' of ' + pos.frameCount;
@@ -1720,8 +1864,40 @@ function openProtocol(text, name) {
     $('protoName').textContent = name;
     say('info', 'Opened ' + name + '.');
     checkProtocol();
+    showProtocolSizes();
 }
 window.G6Studio.openProtocol = openProtocol;
+// A run plays patterns from the card, and the controller refuses one that is not exactly
+// the rows it drives. The page does not block the run: it says so, before the run starts.
+async function protocolSizeWarnings(plan) {
+    const geom = st.g ? Core.displayGeom(st.fw, st.rows) : null;
+    const out = [];
+    if (!plan || !geom || !session.connected) return out;
+    for (const pp of plan.patterns) {
+        const p = st.patterns.find((x) => x.index === pp.index);
+        if (!p) continue;
+        if (!p.info) p.info = Wire.decodePatternInfo(await poll(Wire.encodeGetPatternInfo(p.index)));
+        const fit = Core.patternFit(p.info, geom).fit;
+        if (fit !== 'larger' && fit !== 'other') continue;
+        out.push(p.name + ' is ' + p.info.rows + ' x ' + p.info.cols + ' panels and the controller drives ' + geom.rows + ' x ' + geom.cols + '. In a run the controller plays the pattern itself and refuses one of another size.' +
+            (fit === 'larger' ? ' "Play" under Patterns on the card shows its first ' + geom.rows + (geom.rows === 1 ? ' row.' : ' rows.') : ''));
+    }
+    return out;
+}
+function showProtocolSizes() {
+    const plan = st.plan;
+    if (!plan || session.running) return;
+    protocolSizeWarnings(plan).then((list) => {
+        if (st.plan !== plan) return;
+        plan.sizeWarnings = list;
+        for (const text of list) {
+            const li = document.createElement('li');
+            li.textContent = text;
+            li.className = 'diff size';
+            $('protoLines').appendChild(li);
+        }
+    }).catch((e) => say('error', 'Checking the pattern sizes: ' + errText(e)));
+}
 // Check the open protocol against the card and the controller, and show the result.
 function checkProtocol() {
     const ul = $('protoLines');
@@ -1762,6 +1938,7 @@ on('btnRun', 'click', async () => {
     refuseIfRunning('Run');
     refuseIfModeBad('Run');
     if (!st.exp) throw new Error('Run: open a protocol first.');
+    await endStream();
     const plan = checkProtocol();
     if (plan.blockers.length) {
         plan.blockers.forEach((b) => say('error', 'Run refused: ' + b));
@@ -1769,6 +1946,9 @@ on('btnRun', 'click', async () => {
     }
     // Row 23: a rate above the refresh rate is a warning and an event in the log.
     plan.warnings.forEach((w) => say('warn', w));
+    const sizes = await protocolSizeWarnings(plan);
+    sizes.forEach((w) => say('warn', w));
+    if (sizes.length) notice(sizes[0], '', 15000);
     const modeText = st.mode ? Core.modeStatus(st.mode).text : 'the controller\'s settings';
     say('info', 'Run ' + st.protoName + ' in ' + modeText + ': ' + plan.trials + ' trials, about ' + Core.formatSeconds(plan.seconds) + '. Not recorded.');
     st.runStart = Date.now();
