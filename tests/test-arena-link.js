@@ -120,6 +120,7 @@ class FakePort {
     async open(opts) {
         this.opened = true;
         this.openOpts = opts;
+        this._reader.canceled = false; // a real port has a new stream at every open
     }
     async close() {
         this.closed = true;
@@ -189,6 +190,15 @@ function fileHeader(size) {
 }
 const fileBody = (n) => Uint8Array.from({ length: n }, (_, i) => i & 0xff);
 
+let finishedAll = false;
+// A promise that never settles ends Node with exit code 0 and no summary: a failure.
+process.on('exit', () => {
+    if (!finishedAll) {
+        console.error('FAIL  the test ended before its summary (a promise never settled)');
+        process.exitCode = 1;
+    }
+});
+
 async function main() {
     console.log('=== feature detection ===');
     delete global.navigator;
@@ -231,6 +241,13 @@ async function main() {
         await flush();
         reader.push(RESP_SPI); // echo 0xC6 — wrong
         await checkRejects('mismatched echo rejects as desync', p, /desync/);
+        // A caller that must tell "a frame came, the wrong one" from "nothing came" (the
+        // session's boot gate) reads the code.
+        const code = await p.then(
+            () => null,
+            (e) => e.code
+        );
+        checkBool('…with the code ARENA_LINK_DESYNC', code === 'ARENA_LINK_DESYNC');
         await link.close();
     }
 
@@ -319,7 +336,7 @@ async function main() {
 
     console.log('\n=== read-loop error -> connection failure ===');
     {
-        const { link, reader, events } = setup();
+        const { link, reader, port, events } = setup();
         await link.connect();
         const p = link.send(Wire.encodeGetControllerInfo());
         await flush();
@@ -328,6 +345,8 @@ async function main() {
         checkBool('onError fired', events.errors.length === 1);
         checkBool('onDisconnect fired', events.disconnects === 1);
         checkBool('not connected after read error', link.connected === false);
+        await flush();
+        checkBool('port closed after read error', port.closed === true);
         await link.close();
     }
 
@@ -542,6 +561,47 @@ async function main() {
         await link.close();
     }
 
+    console.log('\n=== quiet requests (a poll): not in the trace ===');
+    {
+        const { link, reader, writer } = setup();
+        const lines = [];
+        link._onLog = (m) => lines.push(m);
+        await link.connect();
+        lines.length = 0;
+        const p = link.send(Wire.encodeGetControllerInfo(), { quiet: true });
+        await flush();
+        checkBytes('a quiet request is written all the same', writer.writes[0], REQ_INFO);
+        reader.push(RESP_INFO);
+        checkBytes('…and resolves with its reply', await p, '04 00 c2 02 11');
+        checkBool(
+            'no trace line for the request or its reply',
+            lines.length === 0,
+            lines.join('|')
+        );
+        const q = link.send(Wire.encodeGetControllerInfo());
+        await flush();
+        reader.push(RESP_INFO);
+        await q;
+        checkBool(
+            'the next request is traced as before: one "->" line, one "<-" line',
+            lines.length === 2 && /^->/.test(lines[0]) && /^\s+<-/.test(lines[1]),
+            lines.join('|')
+        );
+        // A frame that is NOT the quiet request's reply is still traced (a desync must show).
+        lines.length = 0;
+        const r = link.send(Wire.encodeGetControllerInfo(), { quiet: true });
+        await flush();
+        reader.push(RESP_SPI);
+        await r.catch(() => {});
+        checkBool(
+            'a wrong frame during a quiet request is traced',
+            lines.some((m) => /<-/.test(m)),
+            lines.join('|')
+        );
+        reader.cancel();
+        await link.close();
+    }
+
     console.log('\n=== background lane: user commands go first ===');
     {
         const { link, reader, writer } = setup();
@@ -692,6 +752,7 @@ async function main() {
     }
 
     console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
+    finishedAll = true;
     process.exit(failures > 0 ? 1 : 0);
 }
 
