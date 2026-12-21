@@ -59,6 +59,9 @@
      * @param {number} [opts.features]  override the feature bitmap (uint32)
      * @param {number} [opts.boardId=2] board id in the 0x1E record (2 = arena_10-10 v2)
      */
+    // Feature bits 0 to 4 and 6 to 17.
+    const DEFAULT_FEATURES = (0x3ffff & ~(1 << 5)) >>> 0;
+
     function createController(opts) {
         const o = opts || {};
         const now = o.now || (() => Date.now());
@@ -69,11 +72,8 @@
         const absent = new Set(o.absent || []);
         const boardId = o.boardId !== undefined ? o.boardId & 0xff : 2;
         const t0 = now();
-        const features =
-            o.features !== undefined
-                ? o.features >>> 0
-                : // bits 0-4, 6-16
-                  (0x1ffff & ~(1 << 5)) >>> 0;
+        const features = o.features !== undefined ? o.features >>> 0 : DEFAULT_FEATURES;
+        const largerPattern = !!((features >>> 17) & 1);
 
         const panels = [];
         for (let p = 1; p <= nPanels; p++) {
@@ -326,9 +326,27 @@
                     const pat = patterns[idx - 1];
                     // The firmware plays a pattern only when it is exactly the driven
                     // rows x columns (SdManager).
-                    if ((pat.rows || rows) !== rows) {
-                        return reply(cmd, 1, 'TRIAL_PARAMS: load failed');
+                    // With feature bit 17 it also plays one with more rows (contract
+                    // section 10): rows 1 to the driven rows of each frame.
+                    const patRows = pat.rows || rows;
+                    if (largerPattern ? patRows < rows || patRows * cols > 48 : patRows !== rows) {
+                        return reply(
+                            cmd,
+                            1,
+                            largerPattern
+                                ? 'TRIAL_PARAMS: load failed: the pattern is ' +
+                                      patRows +
+                                      ' x ' +
+                                      cols +
+                                      ' panels, the controller drives ' +
+                                      rows +
+                                      ' x ' +
+                                      cols +
+                                      ' (it plays the same columns with as many rows or more, up to 48 panels)'
+                                : 'TRIAL_PARAMS: load failed'
+                        );
                     }
+                    st.rowsSkipped = patRows - rows;
                     const stored = pat.storedByte || 0;
                     if (param11 === 0 && stored > RANGE_MAX) {
                         return reply(
@@ -873,7 +891,7 @@
         return serial;
     }
 
-    const api = { createController, defaultPatterns, installFakeSerial };
+    const api = { createController, defaultPatterns, installFakeSerial, DEFAULT_FEATURES };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     if (root) root.G6StudioSim = api;
 })(typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);

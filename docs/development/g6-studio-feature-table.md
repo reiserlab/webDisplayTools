@@ -1,9 +1,14 @@
 # G6 Studio: feature table (2026-12-21)
 
-**Status: revision 7. The page is built (`g6_studio.html`) and checked against a simulated controller, and
+**Status: revision 8. The page is built (`g6_studio.html`) and checked against a simulated controller, and
 it ran once on the bench arena with the firmware that was on it (without the new modes and range). What was
 checked and what was not is in "Built and checked". Revision 3 was reviewed by Michael on 2026-12-21 (see
 "Review").**
+
+Revision 8 follows section 10 of the wire contract (feature bit 17, asked for by Michael on 2026-12-21:
+"controller should skip the uneccessary frames"): with the bit, **the controller plays a pattern with more
+rows than it drives** and leaves out the other rows, also in a protocol run; the page keeps its warning.
+Without the bit the page sends the driven rows from the browser, as in revision 7.
 
 Revision 7 has Michael's answers of 2026-12-21, late evening: the page **reads the rows the controller
 drives** (row 2), **a pattern with more panel rows than that is not refused** (row 12: the page sends the
@@ -59,7 +64,7 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 9 | All on, all off | **Display → All on** and **All off**. All-on is sent in the selected mode at the current range. All off blanks the panels and leaves the outputs as they are (Stop is row 6). | `P`: every LED lit, then dark. `A`: supply current rises and falls. | `0xFF`, `0x00` | ready; mode and range as rows 7 and 8 |
 | 10 | Test frame | **Display → Test frame**: pick one of a few built-in frames (panel numbers, checkerboard, gray steps, one color bank, one panel), then **Show**. | `P`: the frame on the arena matches the preview on the page, with panel numbers in the right places. `N`: `tests/test-studio-stream-geometry.js`. | `0x32` | ready |
 | 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile`) | ready; the old-file mark is contract (bit 14) |
-| 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Show frame** to hold one frame, then the slider or the two arrow buttons step it. **A pattern with more panel rows than the controller drives** (same columns) is not refused: a warning block names both sizes, and Play, Show frame and the slider send panel rows 1 to N of each frame from the browser as streamed frames (the preview dims the rows that do not reach the arena). The frame timing is then the browser's. A pattern of any other size gets the same kind of warning; the controller refuses it. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72`; a larger pattern: `0x32` | ready; range as row 8. A larger pattern needs the file on the page (read for the preview, up to 1 MiB) |
+| 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Show frame** to hold one frame, then the slider or the two arrow buttons step it. **A pattern with more panel rows than the controller drives** (same columns) is not refused: a warning block names both sizes and the rows that reach the arena, and the preview dims the others. Firmware with feature bit 17 plays it and leaves out the other rows. On firmware without the bit, Play, Show frame and the slider send panel rows 1 to N of each frame from the browser as streamed frames; the frame timing is then the browser's. A pattern of any other size gets the same kind of warning; the controller refuses it. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72`; a larger pattern without feature bit 17: `0x32` | ready; range as row 8. A larger pattern: contract (bit 17); without the bit it needs the file on the page (read for the preview, up to 1 MiB) |
 | 13 | Analog Out | **Inputs and outputs → Analog Out**: a voltage field and **Set**. The row shows the level the controller confirms. | `P`: meter on the BNC. `A`: read-back equals the value set; with a cable to Analog In 1, that row follows. | `0xA0`, `0xA1` | ready |
 | 14 | Digital IO 1 and 2 | One row each: live level; a choice of Input, Output or Frame start; **Low** and **High** when it is an output. | `P`: scope or meter on the BNC; Frame start rises at the first send of a frame and falls after the last. `A`: the level read-back follows Low and High; an input row follows a driven signal. | `0xAA`, `0xAC`, `0xAD` | ready |
 | 15 | Digital IO 3 and 4 | One row each, one direction choice for the pair (a confirmation before they become outputs); live level; **Low** and **High** as outputs. (An edge count for inputs is not built: edges reach the host only through telemetry.) | `P`: as row 14. `A`: level read-back; edges counted when a signal is applied. | `0xAE`, `0xAF`, `0xAA` | ready |
@@ -118,8 +123,8 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 
 | Check | Result |
 |---|---|
-| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 331 checks pass |
-| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 113 checks pass |
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 338 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 118 checks pass |
 | `pixi run test` | 86 of 86 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -180,13 +185,17 @@ Not checked:
 - **All on, Digital IO 2 to 4, PWM and the window-table test** on hardware.
 - **Pattern preview on Windows and Linux**, where the session reads the file as a stream (the simulator
   answers block reads only).
-- **A larger pattern on an arena** (revision 7): sending the driven rows from the browser is checked against
-  the simulated controller only (20 of 20 frames a second there). The rate a real link reaches, and what
-  the arena shows, are open.
-- **A run with a larger pattern.** A protocol run goes through the shared runner, which has the controller
-  play the pattern from the card, and the controller refuses a pattern that is not exactly the rows it
-  drives. The page names such a pattern when the protocol is opened and again at Run, and does not block
-  the run. Playing it in a run needs the firmware to accept a larger pattern and send the driven rows.
+- **A larger pattern on an arena** (revisions 7 and 8): both paths are checked against the simulated
+  controller only. The firmware with feature bit 17 (firmware commit 95c4eb3) is not flashed on a
+  controller. For the browser path, the rate a real link reaches is open (20 of 20 frames a second on the
+  simulated controller).
+- **A run with a larger pattern.** A protocol run has the controller play the pattern from the card. With
+  feature bit 17 the controller plays the driven rows; the page names the pattern and the rows when the
+  protocol is opened and again at Run. Without the bit the controller refuses it in a run, and the page
+  says that before the run; it does not block the run.
+- **Run records.** The firmware session asks that a recorded run stores the file's rows (`0x88`) and the
+  driven rows (`0xD2`): the controller's telemetry only says that rows were left out. This page does not
+  record runs; it writes both numbers to its log at Run. The final page must put them in the run metadata.
 - **The frame number a held pattern shows** (`0x70`): the page sends the slider's 0-based value.
 - **The Browser pane** of the desktop app: its server could not start (a macOS folder-access prompt), so the
   browser check ran in headless Chrome.
@@ -213,6 +222,7 @@ Contract changes after the firmware review (section 9), and what the page does w
 | Supply power, bit 16 | Unchanged. |
 | Evening of 2026-12-21: two modes, values 0 (Standard) and 1 (2P imaging); `0x1E` record version 2 | The mode values are in one table (`MODES` in `js/g6-studio-wire.js`). A version 1 record is read for its other fields, its mode values get no name, the picker is off and no display is started. |
 | Stop sets Analog Out to 0 V, by decision | No page change. |
+| Section 10, feature bit 17: `0x08` plays a pattern with the build's columns and the driven rows or more; fewer rows or other columns stay refused, with both sizes in the text | Gate `largerPattern` (`js/g6-studio-wire.js`, `FEATURE.LARGER_PATTERN`): with it the page lets the controller play a larger pattern; without it the page sends the rows itself. The warning stays in both cases. |
 | Ranges 5 and 6 in 2P imaging are not exact halvings (measured: range 6 is about 1/24 to 1/35 of range 0; `panel-triggered-range-limit-2026-12-21.md`) | Ranges 5 and 6 read "1/32*" and "1/64*" there (Michael, 2026-12-21: keep the names, add an asterisk); the note beside the range control is the legend and recommends 0 to 4. The page goes by the panel display mode the controller reports, so a `custom` mode with triggered panels reads the same. The page does not read the Triggered table, so it cannot tell when a rig has set a longer one. |
 
 ## Review (Michael, 2026-12-21)

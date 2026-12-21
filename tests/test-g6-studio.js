@@ -1533,26 +1533,52 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
         [0, 7, 6]
     );
 
-    // The simulated controller: a build of 4 rows that drives 2.
+    // Firmware with feature bit 17: the controller leaves out the rows itself.
+    const byCtl = Core.patternFit({ rows: 4, cols: 10 }, g2, true);
+    check(
+        'with feature bit 17 the controller plays a larger pattern',
+        [byCtl.fit, byCtl.by],
+        ['larger', 'controller']
+    );
+    checkBool(
+        'its warning names the rows and not the browser',
+        /rows 1 to 2 of 4/.test(byCtl.text) &&
+            /controller leaves out/.test(byCtl.text) &&
+            !/browser/.test(byCtl.text)
+    );
+    check('without the bit the page sends the rows', larger.by, 'browser');
+    check(
+        'the gate is feature bit 17',
+        [
+            Core.gates({ featureBits: 1 << 17 }, null).largerPattern,
+            Core.gates({ featureBits: 0xffff }, null).largerPattern
+        ],
+        [true, false]
+    );
+
+    // The simulated controller: a build of 4 rows that drives 2, without feature bit 17.
     const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
-    const ctl = Sim.createController({ patterns: pats, buildRows: 4 });
-    const rowsRec = Wire.decodeActiveRows(ctl.handle(Wire.encodeGetActiveRows()));
+    const old = Sim.createController({
+        patterns: pats,
+        buildRows: 4,
+        features: (Sim.DEFAULT_FEATURES & ~(1 << 17)) >>> 0
+    });
+    const rowsRec = Wire.decodeActiveRows(old.handle(Wire.encodeGetActiveRows()));
     check(
         'simulator: active rows reply',
         [rowsRec.rows, rowsRec.buildRows, rowsRec.cols, rowsRec.stored],
         [2, 4, 10, true]
     );
-    const tallInfo = Wire.decodePatternInfo(ctl.handle(Wire.encodeGetPatternInfo(4)));
+    const tallInfo = Wire.decodePatternInfo(old.handle(Wire.encodeGetPatternInfo(4)));
     check(
         'simulator: the fourth file has 4 rows',
         [tallInfo.rows, tallInfo.cols, tallInfo.frameCount],
         [4, 10, 8]
     );
-    const refused = Wire.decodeResponse(
-        ctl.handle(Wire.encodeTrialParams({ mode: 2, patternId: 4, frameRate: 10, duty: 1 }))
-    );
+    const playTall = Wire.encodeTrialParams({ mode: 2, patternId: 4, frameRate: 10, duty: 1 });
+    const refused = Wire.decodeResponse(old.handle(playTall));
     check(
-        'simulator: the controller refuses to play it',
+        'simulator without bit 17: the controller refuses to play it',
         [refused.ok, GW.refusalText(refused)],
         [false, 'TRIAL_PARAMS: load failed']
     );
@@ -1560,22 +1586,46 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
     const sent = Core.streamPayload(pats[3].bytes, sLay, 1, 20, 2);
     checkBool(
         'simulator: its first two rows are accepted as a streamed frame',
-        Wire.decodeResponse(ctl.handle(Wire.encodeStreamFrame(sent, { panels: 20 }))).ok
+        Wire.decodeResponse(old.handle(Wire.encodeStreamFrame(sent, { panels: 20 }))).ok
     );
     check(
         'simulator: the display runs at the range sent',
-        [ctl.state.displayActive, ctl.state.streamed],
+        [old.state.displayActive, old.state.streamed],
         [true, 1]
     );
     checkBool(
         'simulator: all 4 rows as one streamed frame are refused',
         !Wire.decodeResponse(
-            ctl.handle(
+            old.handle(
                 Wire.encodeStreamFrame(Core.streamPayload(pats[3].bytes, sLay, 1, 40, 2), {
                     panels: 40
                 })
             )
         ).ok
+    );
+
+    // With feature bit 17 (the default of the simulator, as the contract's other bits).
+    const ctl = Sim.createController({ patterns: pats, buildRows: 4 });
+    checkBool(
+        'simulator: feature bit 17 is in the list',
+        GW.hasFeature(Wire.decodeControllerInfo(ctl.handle(Wire.encodeGetControllerInfo())), 17)
+    );
+    check(
+        'simulator with bit 17: the controller plays the larger pattern and skips 2 rows',
+        [Wire.decodeResponse(ctl.handle(playTall)).ok, ctl.state.pattern, ctl.state.rowsSkipped],
+        [true, 4, 2]
+    );
+    // A build that drives 4 rows: a 2-row pattern has fewer rows and stays refused.
+    const four = Sim.createController({ patterns: pats, rows: 4 });
+    const small = Wire.decodeResponse(
+        four.handle(Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 10, duty: 1 }))
+    );
+    checkBool(
+        'simulator with bit 17: fewer rows stay refused, and the text names both sizes',
+        !small.ok &&
+            /^TRIAL_PARAMS: load failed: the pattern is 2 x 10 panels, the controller drives 4 x 10/.test(
+                GW.refusalText(small)
+            )
     );
 }
 

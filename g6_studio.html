@@ -196,13 +196,13 @@ footer a { color: var(--dim); }
             <span class="note" id="patFrameNote">0</span>
             <button id="btnFramePrev" data-conn title="One frame back">&#9664;</button>
             <button id="btnFrameNext" data-conn title="One frame forward">&#9654;</button>
-            <button id="btnShowOne" data-conn data-norun title="Show this one frame of the pattern on the arena and hold it. Move the slider to step. A pattern with more panel rows than the controller drives is sent from the browser.">Show frame</button>
+            <button id="btnShowOne" data-conn data-norun title="Show this one frame of the pattern on the arena and hold it. Move the slider to step. Of a pattern with more panel rows than the controller drives, only the driven rows are shown.">Show frame</button>
         </div>
         <div class="row">
             <label for="patRate">Rate</label>
             <input id="patRate" type="number" min="-1000" max="1000" step="1" value="20" data-conn data-norun title="Pattern rate in frames per second: -1000 to 1000 (negative plays backward)">
             <span class="note">frames/s</span>
-            <button id="btnPlay" data-conn data-norun title="Play the selected pattern at this rate in the selected mode and range, until Stop. A pattern with more panel rows than the controller drives is sent from the browser, frame by frame.">Play</button>
+            <button id="btnPlay" data-conn data-norun title="Play the selected pattern at this rate in the selected mode and range, until Stop. Of a pattern with more panel rows than the controller drives, only the driven rows are shown.">Play</button>
         </div>
         <div class="row"><span class="note" id="patNote"></span></div>
     </section>
@@ -395,7 +395,9 @@ if (sim) {
         patterns: window.G6StudioSim.defaultPatterns(PatEncoder, 2, 10),
         absent: [8],
         // ?sim=1&build=4: a build with 4 rows that is set to drive 2
-        buildRows: Number(new URLSearchParams(location.search).get('build')) || undefined
+        buildRows: Number(new URLSearchParams(location.search).get('build')) || undefined,
+        // ?sim=1&bit17=0: firmware that refuses a pattern with more rows than it drives
+        features: new URLSearchParams(location.search).get('bit17') === '0' ? (window.G6StudioSim.DEFAULT_FEATURES & ~(1 << 17)) >>> 0 : undefined
     });
     window.G6StudioSim.installFakeSerial(ctl);
     window.G6SimController = ctl;
@@ -1180,10 +1182,12 @@ function renderPatternList() {
     drawPattern();
 }
 // How the selected pattern fits the rows the controller drives. A pattern with more
-// rows is not refused: the page sends the driven rows itself, and says so here.
+// rows is not refused: the controller leaves out the other rows when its firmware can
+// (feature bit 17), else the page sends the driven rows itself. Either way it says so.
 function patternFit(p) {
-    return Core.patternFit(p && p.info, st.g ? Core.displayGeom(st.fw, st.rows) : null);
+    return Core.patternFit(p && p.info, st.g ? Core.displayGeom(st.fw, st.rows) : null, !!(st.g && st.g.largerPattern));
 }
+const fromBrowser = (fit) => fit.fit === 'larger' && fit.by === 'browser';
 function renderPatWarn(p) {
     const fit = patternFit(p);
     const el = $('patWarn');
@@ -1282,9 +1286,9 @@ function drawPattern() {
     ctx.putImageData(img, 0, 0);
 }
 // ───────────── a pattern with more panel rows than the controller drives ─────────────
-// The controller plays a pattern from the card only when it is exactly the rows it drives.
-// The page has the file (read for the preview), so it sends the driven rows itself as
-// streamed frames. One player at a time; `token` ends it.
+// Firmware without feature bit 17 plays a pattern from the card only when it is exactly
+// the rows it drives. The page has the file (read for the preview), so it sends the
+// driven rows itself as streamed frames. One player at a time; `token` ends it.
 const stream = { token: 0, done: Promise.resolve(), held: null };
 function stopStream() {
     stream.token++;
@@ -1375,8 +1379,10 @@ on('btnPlay', 'click', async () => {
     const rate = Number($('patRate').value);
     if (!Number.isFinite(rate) || Math.abs(rate) > 1000) throw new Error('Play: the rate is -1000 to 1000 frames per second.');
     await endStream();
-    if (patternFit(p).fit === 'larger') { await playStream(p, rate); return; }
+    const fit = patternFit(p);
+    if (fromBrowser(fit)) { await playStream(p, rate); return; }
     rateCheck(rate);
+    if (fit.fit === 'larger') say('warn', fit.text);
     await command('Play ' + p.name + ' at ' + rate + ' frames/s' + (st.g.range ? ', range ' + st.range : ''),
         Wire.encodeTrialParams({ mode: 2, patternId: p.index, frameRate: rate, duty: patternRange(p) }));
     displayStarted('pattern');
@@ -1388,7 +1394,7 @@ on('btnShowOne', 'click', async () => {
     if (!p) throw new Error('Show frame: select a pattern first.');
     const f = Number($('patFrame').value) || 0;
     await endStream();
-    if (patternFit(p).fit === 'larger') {
+    if (fromBrowser(patternFit(p))) {
         const src = streamSource(p, 'Show frame');
         say('cmd', 'Hold ' + p.name + ' from the browser (panel rows 1 to ' + src.geom.rows + ' of ' + p.info.rows + ')' + (st.g.range ? ', range ' + st.range : ''));
         await sendStreamFrame(src, f);
@@ -1867,8 +1873,9 @@ function openProtocol(text, name) {
     showProtocolSizes();
 }
 window.G6Studio.openProtocol = openProtocol;
-// A run plays patterns from the card, and the controller refuses one that is not exactly
-// the rows it drives. The page does not block the run: it says so, before the run starts.
+// A run plays patterns from the card. A pattern with more rows than the controller drives
+// is played in part (firmware with feature bit 17) or refused; one of any other size is
+// refused. The page does not block the run: it says so, before the run starts.
 async function protocolSizeWarnings(plan) {
     const geom = st.g ? Core.displayGeom(st.fw, st.rows) : null;
     const out = [];
@@ -1879,7 +1886,9 @@ async function protocolSizeWarnings(plan) {
         if (!p.info) p.info = Wire.decodePatternInfo(await poll(Wire.encodeGetPatternInfo(p.index)));
         const fit = Core.patternFit(p.info, geom).fit;
         if (fit !== 'larger' && fit !== 'other') continue;
-        out.push(p.name + ' is ' + p.info.rows + ' x ' + p.info.cols + ' panels and the controller drives ' + geom.rows + ' x ' + geom.cols + '. In a run the controller plays the pattern itself and refuses one of another size.' +
+        const sizes = p.name + ' is ' + p.info.rows + ' x ' + p.info.cols + ' panels and the controller drives ' + geom.rows + ' x ' + geom.cols + '.';
+        if (fit === 'larger' && st.g.largerPattern) out.push(sizes + ' Only panel row' + (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') + ' of ' + p.info.rows + ' reach the arena: the controller leaves out the other rows.');
+        else out.push(sizes + ' In a run the controller plays the pattern itself and refuses one of another size.' +
             (fit === 'larger' ? ' "Play" under Patterns on the card shows its first ' + geom.rows + (geom.rows === 1 ? ' row.' : ' rows.') : ''));
     }
     return out;

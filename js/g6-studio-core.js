@@ -40,6 +40,7 @@
             range: has(F.RANGE),
             modes: has(F.MODES),
             power: has(F.POWER_INPUT),
+            largerPattern: has(F.LARGER_PATTERN),
             dio34: !!(fw && fw.dio34),
             // GET_ACTIVE_ROWS 0xD2: the version record says whether the firmware has it.
             rows: !!(fw && fw.rowsSetting)
@@ -146,8 +147,10 @@
     }
 
     // How a pattern on the card fits the rows and columns the controller drives.
-    // 'larger' = the same columns and more rows: the page sends the driven rows itself.
-    function patternFit(info, geom) {
+    // 'larger' = the same columns and more rows. `by` says who leaves out the other rows:
+    // the controller when its firmware plays such a pattern (feature bit 17, contract
+    // section 10), else the page, which sends the driven rows itself as streamed frames.
+    function patternFit(info, geom, controllerPlays) {
         if (!info || !geom || !(info.rows > 0) || !(info.cols > 0))
             return { fit: 'unknown', text: '' };
         if (info.rows === geom.rows && info.cols === geom.cols) return { fit: 'exact', text: '' };
@@ -162,15 +165,21 @@
             geom.cols +
             '.';
         if (info.cols === geom.cols && info.rows > geom.rows) {
+            const shown =
+                ' Only panel row' +
+                (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') +
+                ' of ' +
+                info.rows +
+                ' reach the arena.';
             return {
                 fit: 'larger',
+                by: controllerPlays ? 'controller' : 'browser',
                 text:
                     sizes +
-                    ' Only panel row' +
-                    (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') +
-                    ' of ' +
-                    info.rows +
-                    " reach the arena. The page sends them from the browser, frame by frame: the frame timing is the browser's, not the controller's."
+                    shown +
+                    (controllerPlays
+                        ? ' The controller leaves out the other rows.'
+                        : " The page sends them from the browser, frame by frame: the frame timing is the browser's, not the controller's.")
             };
         }
         return { fit: 'other', text: sizes + ' The controller refuses a pattern of another size.' };
