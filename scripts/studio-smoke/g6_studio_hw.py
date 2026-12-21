@@ -531,7 +531,13 @@ async def run(args):
             return await p.js(f'{ST}.mode ? {ST}.mode.running : null')
 
         n0 = await log_len()
-        if await act('#btnAllOn', 'All on'):
+        # Without the range feature the FIRMWARE picks the last byte of an all-on block, and
+        # panel firmware that reads that byte as a range may show full power. Send it only
+        # on a firmware commit that was checked by hand (--allon-sha).
+        allon_ok = bool(g.get('range')) or (args.allon_sha and not fw.get('dirty') and str(fw.get('sha', '')).startswith(args.allon_sha))
+        if not allon_ok:
+            rep.skip('All on', 'firmware without ranges, and its commit %s is not the one named with --allon-sha' % fw.get('sha'))
+        elif await act('#btnAllOn', 'All on'):
             await asyncio.sleep(1.6)
             bad = 'failed' in (await log_since(n0)).lower() or 'refused' in (await log_since(n0)).lower()
             rep.check(not bad, 'All on is accepted', await log_since(n0))
@@ -565,25 +571,65 @@ async def run(args):
         # ───────────── patterns ─────────────
         rep.head('Patterns on the card (rows 11, 12)')
         pats = st['patterns']
-        pick = pats[min(args.pattern, len(pats)) - 1] if pats else None
+        play_ok = False
+        pick = None
+        if pats and args.pattern:
+            pick = pats[min(args.pattern, len(pats)) - 1]
+        elif pats:
+            # A pattern a protocol can name (its name without the X001_ prefix is unique on the
+            # card), built for this controller's display size, small enough for a preview.
+            import re
+            logical = lambda nm: re.sub(r'^X\d{3}_', '', nm)  # noqa: E731
+            names = [logical(x['name']) for x in pats]
+            for cand in [x for x in pats if names.count(logical(x['name'])) == 1] + pats[:1]:
+                await set_value('#patList', cand['index'])
+                await wait_for(p, f"(()=>{{const q={ST}.patterns.find(x=>x.index==={cand['index']}); return q && q.info && !document.getElementById('patInfo').textContent.includes('Reading');}})()", 30, 0.2)
+                ci = await p.js(f"(()=>{{const q={ST}.patterns.find(x=>x.index==={cand['index']}); return q && q.info ? {{rows:q.info.rows, cols:q.info.cols, text: document.getElementById('patInfo').textContent}} : null;}})()")
+                fits = ci and ci['rows'] == fw.get('rows') and ci['cols'] == fw.get('cols') and 'No preview' not in ci['text']
+                rep.note('card pattern %d %s' % (cand['index'], cand['name']), (ci or {}).get('text', 'no reply') + ('' if fits else '  (not used)'))
+                if fits:
+                    pick = cand
+                    break
+            pick = pick or pats[0]
         if not pick:
             rep.skip('pattern preview and play', 'the card lists no pattern')
         else:
             t0 = time.monotonic()
             await set_value('#patList', pick['index'])
-            got = await wait_for(p, f'{ST}.pat && {ST}.pat.frames && {ST}.pat.frames.length > 0', 60, 0.25)
+            got = await wait_for(p, f"({ST}.pat && {ST}.pat.frames && {ST}.pat.frames.length > 0) || document.getElementById('patInfo').textContent.includes('No preview')", 60, 0.25)
             dt = time.monotonic() - t0
             info = await text('#patInfo')
-            if rep.check(got, 'the preview of "%s" is read through the session (%.1f s)' % (pick['name'], dt), info or await log_tail()):
-                pat = await p.js(f'({{frames: {ST}.pat.frames.length, rows: {ST}.pat.pixelRows || null, cols: {ST}.pat.pixelCols || null}})')
-                obs['pattern'] = {'name': pick['name'], 'index': pick['index'], **pat, 'read_s': round(dt, 2)}
+            has_preview = bool(await p.js(f'!!({ST}.pat && {ST}.pat.frames && {ST}.pat.frames.length)'))
+            if rep.check(got, 'the pattern "%s" is read through the session (%.1f s)' % (pick['name'], dt), info or await log_tail()):
                 rep.note('pattern', info)
-                rep.note('pattern file read in blocks (0x8C)', await p.js('Promise.resolve(window.G6Studio.session.usesBlockReads()).then(String)'))
-                lit = await p.js("(()=>{const c=document.getElementById('patCanvas'); const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data; let n=0; for(let i=0;i<d.length;i+=4) if(d[i]+d[i+1]+d[i+2]>0) n++; return n;})()")
-                rep.check(lit and lit > 0, 'the preview draws lit pixels', lit)
+                if has_preview:
+                    pat = await p.js(f'({{frames: {ST}.pat.frames.length, rows: {ST}.pat.pixelRows || null, cols: {ST}.pat.pixelCols || null}})')
+                    obs['pattern'] = {'name': pick['name'], 'index': pick['index'], **pat, 'read_s': round(dt, 2)}
+                    rep.note('pattern file read in blocks (0x8C)', await p.js('Promise.resolve(window.G6Studio.session.usesBlockReads()).then(String)'))
+                    lit = await p.js("(()=>{const c=document.getElementById('patCanvas'); const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data; let n=0; for(let i=0;i<d.length;i+=4) if(d[i]+d[i+1]+d[i+2]>0) n++; return n;})()")
+                    rep.check(lit and lit > 0, 'the preview draws lit pixels', lit)
+                else:
+                    rep.note('no preview', 'the page does not read a file above 1 MiB')
+                # Power limit of a bench supply: on firmware without ranges the byte stored in
+                # the file reaches the panels, and range panel firmware reads 0 as full power.
+                pw = await p.js("""(()=>{const s=window.G6Studio.st; const q=s.patterns.find(x=>x.index===%d); const info=q&&q.info;
+                    if(!info) return null; if(!s.pat) return {stored: info.dutyCycle, lit: 1};
+                    let top=1, worst=0;
+                    for(const fr of s.pat.frames) for(let i=0;i<fr.length;i++) if(fr[i]>top) top=fr[i];
+                    for(const fr of s.pat.frames){let sum=0; for(let i=0;i<fr.length;i++) sum+=fr[i]; worst=Math.max(worst,sum/(fr.length*top));}
+                    return {stored: info.dutyCycle, lit: worst};})()""" % pick['index'])
+                byte = args.range if g.get('range') else (pw or {}).get('stored')
+                scale = 0.0 if byte is None or byte > 6 else 0.5 ** byte
+                power = None if not pw else pw['lit'] * scale
+                obs['pattern_power'] = {'byte': byte, 'lit_fraction': pw and pw['lit'], 'power_fraction': power}
+                rep.note('light of this pattern', 'last byte %s, brightest frame is %.0f %% of all LEDs at their brightest: %.1f %% of full arena power'
+                         % (byte, 100 * (pw or {'lit': 0})['lit'], 100 * (power or 0)))
+                play_ok = power is not None and power <= args.max_power
                 await set_value('#patRate', 20, 'input')
                 n0 = await log_len()
-                if await act('#btnPlay', 'Play'):
+                if not play_ok:
+                    rep.skip('Play, hold and the protocol run', 'above the power limit of this pass (--max-power %.2f)' % args.max_power)
+                elif await act('#btnPlay', 'Play'):
                     await asyncio.sleep(2.5)
                     since = await log_since(n0)
                     rep.check('failed' not in since.lower() and 'refused' not in since.lower(), 'Play is accepted', since)
@@ -593,7 +639,7 @@ async def run(args):
                     rep.note('frame timing while playing', await text('#stTiming'))
                     await shot('hw-03-pattern.jpg')
                 n0 = await log_len()
-                if await act('#btnShowOne', 'Show one frame'):
+                if play_ok and await act('#btnShowOne', 'Show one frame'):
                     await asyncio.sleep(0.8)
                     if await act('#btnFrameNext', 'one frame forward'):
                         await asyncio.sleep(0.8)
@@ -632,14 +678,25 @@ async def run(args):
             if await act('#btnAoSet', 'Analog Out'):
                 await asyncio.sleep(0.8)
                 now = await text('#aoNow')
-                rep.check(('%d mV' % args.ao) in now, 'Analog Out %d mV is read back' % args.ao, now + ' / ' + await log_since(n0))
+                import re
+                got = re.search(r'(-?\d+) mV', now or '')
+                # the controller reports the level its 12-bit converter holds: a few mV off is right
+                rep.check(got and abs(int(got.group(1)) - args.ao) <= 5, 'Analog Out %d mV is read back (within 5 mV)' % args.ao, now)
+                rep.note('Analog Out as the controller reports it', now)
                 await asyncio.sleep(1.2)
                 rep.note('Analog In 1 / 2 with Analog Out at %d mV' % args.ao, '%s / %s' % (await text('#ai1Val'), await text('#ai2Val')))
                 rep.note('Analog Out before', ao_before)
+                m = re.search(r'(-?\d+) mV', ao_before or '')
+                if m:
+                    await set_value('#aoMv', int(m.group(1)), 'input')
+                    await act('#btnAoSet', 'Analog Out back to its level')
+                    await asyncio.sleep(0.8)
+                    rep.check(('%s mV' % m.group(1)) in await text('#aoNow'), 'Analog Out is put back to %s mV' % m.group(1), await text('#aoNow'))
         else:
             rep.skip('Analog Out', 'not asked for (--ao MV)')
         if args.dio:
-            for n in (1, 2):
+            for n in sorted(set(int(c) for c in args.dio if c in '12')):
+                role_before = await p.js(f"document.getElementById('d{n}Role').value")
                 if not await set_value(f'#d{n}Role', 'out_programmable'):
                     rep.skip(f'Digital IO {n}', (await usable(f'#d{n}Role'))['why'])
                     continue
@@ -655,8 +712,11 @@ async def run(args):
                     rep.check('failed' not in since.lower() and 'refused' not in since.lower(),
                               f'Digital IO {n}: Output, HIGH then LOW are accepted', since)
                     rep.note(f'Digital IO {n} read back', 'after HIGH: %s; after LOW: %s' % (hi, lo))
+                await set_value(f'#d{n}Role', role_before)
+                await asyncio.sleep(0.5)
+                rep.note(f'Digital IO {n} role put back to "{role_before}"', await text(f'#d{n}Now'))
         else:
-            rep.skip('Digital IO 1 and 2', 'not asked for (--dio)')
+            rep.skip('Digital IO 1 and 2', 'not asked for (--dio 1, --dio 2 or --dio 12)')
         if args.d34:
             if await set_value('#d34Mode', 'outputs'):
                 await asyncio.sleep(0.6)
@@ -728,17 +788,24 @@ async def run(args):
 
         # ───────────── protocol run ─────────────
         rep.head('Protocol run (rows 22, 23)')
-        if not pats:
-            rep.skip('protocol run', 'the card lists no pattern')
+        if not pats or not play_ok:
+            rep.skip('protocol run', 'the card lists no pattern' if not pats else 'the pattern was not played (see above)')
         else:
-            a = pick
-            bpat = pats[0] if pats[0]['index'] != a['index'] or len(pats) == 1 else pats[1]
+            a = bpat = pick  # both trials use the pattern whose light was checked
+            import re as _re
+            base = _re.sub(r'^X\d{3}_', '', a['name'])
+            same = sum(1 for x in pats if _re.sub(r'^X\d{3}_', '', x['name']) == base)
+            # A name that several files on the card share cannot be used: the page refuses it.
+            # Then the protocol names the card index (pattern_ID) and a name the card does not have.
+            pname = a['name'].replace('.pat', '') if same == 1 else 'by_card_index_%d' % a['index']
+            if same > 1:
+                rep.note('protocol addresses the pattern by its card index', '%d files on the card are named %s' % (same, base))
             rng = ('\n        range: %d' % args.range) if g.get('range') else ''
             cond = lambda nm, q, rate: (  # noqa: E731
                 '  - name: "%s"\n    commands:\n      - type: "controller"\n        command_name: "trialParams"\n'
                 '        pattern: "%s"\n        pattern_ID: %d\n        duration: 2\n        mode: 2\n        frame_index: 0\n'
                 '        frame_rate: %d\n        gain: 0%s\n      - type: "wait"\n        duration: 2\n'
-                % (nm, q['name'].replace('.pat', ''), q['index'], rate, rng))
+                % (nm, pname, q['index'], rate, rng))
             proto = ('version: 3\nexperiment_info:\n  name: "G6 Studio hardware pass"\n  date_created: "2026-12-21"\n'
                      '  author: "g6_studio_hw.py"\nrig: "./configs/rigs/cshl_g6_2x10.yaml"\nexperiment:\n  - name: "block"\n'
                      '    trials: ["first", "second"]\n    repetitions: 1\nconditions:\n' + cond('first', a, 20) + cond('second', bpat, 10))
@@ -760,7 +827,9 @@ async def run(args):
                     note = await text('#runNote')
                     rep.check(done and note.startswith('Run finished'), 'the run finishes', note)
                     since = await log_since(n0)
-                    rep.check('Step 1 of' in since and 'failed' not in since.lower(), 'each step is in the log, none failed', since[-600:])
+                    bad = [ln for ln in since.split('\n') if 'rejected' in ln or 'refused' in ln or 'failed' in ln.lower()]
+                    rep.check('Step 1 of' in since and not bad and 'error(s)' not in note, 'each step is in the log, none was refused', ' / '.join(bad) or note)
+                    rep.note('run result', note)
                     r = await display_running()
                     if r is not None:
                         rep.check(not r, 'the display is stopped after the run')
@@ -830,11 +899,13 @@ def main():
     ap.add_argument('--device', required=True, help='serial device of the controller, or "sim" for the simulated controller')
     ap.add_argument('--out', required=True, help='directory for the report, the screenshots and the wire trace')
     ap.add_argument('--range', type=int, default=3, help='brightness range for the display checks, 0 to 6 (default 3; needs firmware with ranges)')
-    ap.add_argument('--pattern', type=int, default=1, help='card index of the pattern to preview and play (default 1)')
+    ap.add_argument('--pattern', type=int, default=0, help='card index of the pattern to preview and play (default: the first one a protocol can name that fits the controller)')
     ap.add_argument('--listen', type=float, default=5.0, help='seconds to watch the inputs (default 5)')
     ap.add_argument('--connect-timeout', type=float, default=130.0, help='seconds to wait for the controller to be ready (default 130)')
     ap.add_argument('--ao', type=int, default=0, metavar='MV', help='set Analog Out to MV millivolts (off by default)')
-    ap.add_argument('--dio', action='store_true', help='drive Digital IO 1 and 2 as outputs (off by default)')
+    ap.add_argument('--dio', default='', metavar='PORTS', help='drive these of Digital IO 1 and 2 as outputs: 1, 2 or 12 (off by default)')
+    ap.add_argument('--allon-sha', default='', metavar='SHA', help='on firmware WITHOUT ranges, send All on only when the firmware commit starts with SHA')
+    ap.add_argument('--max-power', type=float, default=0.25, help='do not play a pattern above this fraction of full arena power (default 0.25)')
     ap.add_argument('--d34', action='store_true', help='switch Digital IO 3 / 4 to outputs and set PWM (off by default)')
     ap.add_argument('--windows', action='store_true', help='apply and revert a session-only window table on one panel (off by default)')
     ap.add_argument('--chrome', help='Chrome/Edge executable (default: auto-detect or $CHROME)')

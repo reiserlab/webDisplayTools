@@ -1137,7 +1137,7 @@ async function selectPattern() {
     const fl = GW.decodePatternInfoFlags(resp);
     if (!info) { $('patInfo').textContent = 'The controller could not read ' + p.name + '.'; return; }
     p.info = info;
-    p.oldFile = !!(fl && fl.oldFile);
+    p.oldFile = !!(st.g.range && fl && fl.oldFile); // without ranges every file stores a duty
     const stored = p.oldFile ? 'an old file: it stores a duty (' + info.dutyCycle + '), not a range' : st.g.range ? 'stored range ' + info.dutyCycle : 'stored duty ' + info.dutyCycle;
     const head = info.frameCount + ' frame' + (info.frameCount === 1 ? '' : 's') + ', ' + info.gsVal + ' levels, ' + info.rows + ' x ' + info.cols + ' panels, ' + stored + '.';
     $('patInfo').textContent = head;
@@ -1430,7 +1430,7 @@ function renderQw(rebuild) {
         const li = document.createElement('li');
         let text = e.label;
         if (e.live && e.K.display) {
-            text += ': ' + e.K.display.map((f) => f.label + ' ' + SQ.formatField(f, e.reading) + (f.unit && e.reading ? ' ' + f.unit : '')).join(' · ');
+            text += ': ' + e.K.display.map((f) => [f.label, SQ.formatField(f, e.reading)]).filter((x) => x[1] !== '').map((x) => x.join(' ')).join(' · '); // formatField adds the unit; a bar field has no text
         }
         if (e.error) text += ' (' + e.error + ')';
         li.textContent = text;
@@ -1771,7 +1771,11 @@ function runProgress(s) {
         note.textContent = 'Step ' + (s.index + 1) + ' of ' + s.total + ': ' + name + (left === null ? '' : ' · about ' + Core.formatSeconds(left) + ' left');
         say('info', 'Step ' + (s.index + 1) + ' of ' + s.total + ': ' + name);
     } else if (s.phase === 'warn') say('warn', 'Run: ' + (s.reason || 'warning'));
-    else if (s.phase === 'error') say('error', 'Run: ' + errText(s.error || s.reason || 'error'));
+    else if (s.phase === 'error') {
+        let why = '';
+        try { why = s.response ? GW.refusalText(s.response) : ''; } catch (_) { why = ''; }
+        say('error', 'Run: ' + errText(s.error || s.reason || 'error') + (why ? ' (the controller says: ' + why + ')' : ''));
+    }
     else if (s.phase === 'skip') say('warn', 'Run: skipped ' + (s.op || s.reason || 'a step'));
     else if (s.phase === 'log') say('info', 'Protocol: ' + s.message);
 }

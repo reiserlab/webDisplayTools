@@ -112,13 +112,59 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 | `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 86 checks pass |
 | `pixi run test` | 86 of 86 files pass |
 
+### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
+
+Michael allowed the check once the arena was free. `scripts/studio-smoke/g6_studio_hw.py` ran the page in
+headless Chrome against the controller through a local serial bridge (the script owns the port; the page's
+session, boot gate, link and runner are the real ones). Last pass: 27 checks passed, 0 failed, 5 skipped;
+999 requests, none refused. Report, screenshots and the wire trace are in the notes folder
+(`g6-studio-hw-10-10-2026-12-21/`).
+
+The arena as found: controller firmware `8b1ef693` (a modified build of `feat/panel-trig-identity`, built for
+4 x 10 panels, 20 fitted), **without** feature bits 14, 15 and 16; panels on test images that read the last
+byte of a display block as a range, so every display of this pass was dark by design. Nobody looked at the
+arena.
+
+| Row | Result on the arena |
+|---|---|
+| 1, 2, 3, 5 | Connect in 0.2 s; firmware commit, date, branch and the modified mark; "20 of 40 panels"; "board not reported" and "mode not on this firmware", as the gates say; controller load. |
+| 6 | Stop is acknowledged by the controller; Analog Out reads 0 mV after it. This firmware has no read-back of the display state. |
+| 7, 8, 4, 25 | Not on this firmware: the controls are off with the reason, and nothing was sent. |
+| 9 | All off accepted. **All on was not sent:** the firmware picks the brightness byte, the build is modified, and the supply is limited to 5 A. |
+| 10 | Three streamed test frames accepted (40 panel blocks). |
+| 11, 12 | 18 files listed; a 4 x 10 file read as a stream in 0.3 s and drawn; Play, hold and one step accepted; the position read back (`0x72`) equals the frame sent. |
+| 13 | Analog Out 1500 mV reads back 1499 mV (the converter's step); put back to 0 mV. |
+| 14 | Digital IO 1: Output, HIGH and LOW read back. Digital IO 2 was not driven (an instrument is wired to it). |
+| 15, 16 | Not driven. |
+| 17 | Analog In at 10 readings a second (no 1 kHz record on this firmware); both inputs marked not calibrated. |
+| 18 | An AS7343 light sensor found on the Qwiic jack and read twice a second. |
+| 19, 20 | Read panels in 1.8 s: 20 present, firmware, window tables, Triggered tables, trigger edge, checksum and temperature per panel; "not the same on every panel", which is right for this arena (two panel firmware images). |
+| 21 | Not run: the session that uses this arena asked that the session-only table command not be sent. |
+| 22 | A two-trial protocol ran through the runner and finished; a trial the controller refuses is in the log with the controller's reason. |
+| 24 | Disconnect, and Connect again without a reload. |
+
+Found on the arena and fixed: a file was called "an old file" on firmware that has no ranges; a Qwiic value
+showed its unit twice; a refused trial in a run did not show the controller's reason.
+
+Found and not changed:
+
+- **Active panel rows.** On a 4-row build with 2 rows fitted the page counts 40 positions and draws 4 rows.
+  It does not read the controller's active rows (`0xD3`), which Arena Studio does.
+- **A pattern built for another display size** (2 x 10 on this 4 x 10 build) can be played; the controller
+  refuses it ("load failed") and the page shows that. The page does not refuse it first.
+- **Several files with one name** (`conftest.pat`, `X001_conftest.pat` ...): a protocol cannot name them (the
+  page refuses, by design); `pattern_ID` with a name the card does not have works.
+
 Not checked:
 
-- **Anything on hardware.** No serial port was opened. Every `A` and `P` proof in the table is still open. The
-  simulator was written from the same contract as the page, so it cannot show a misreading of the contract.
-- **Sections 5 to 7 of the contract** (modes, counters, 1 kHz samples) have not run on a controller either.
-- **Qwiic live values with a real sensor.** The simulator has an empty bus; the scan, the "nothing answered"
-  path and the drivers' own tests are what ran.
+- **Everything the new firmware adds** (range, modes, board id, frame-timing counts, 1 kHz samples, supply
+  power: contract sections 2 to 7) has still not run on a controller. The simulator was written from the
+  same contract as the page, so it cannot show a misreading of the contract.
+- **What the arena shows.** Every `P` proof in the table is still open: the arena was dark and nobody looked.
+- **Chrome's own Web Serial path.** The hardware pass uses a serial bridge, because a headless browser cannot
+  answer the port chooser. Reading a pattern file in blocks (`0x8C`) did not run either: this firmware does
+  not have it.
+- **All on, Digital IO 2 to 4, PWM and the window-table test** on hardware.
 - **Pattern preview on Windows and Linux**, where the session reads the file as a stream (the simulator
   answers block reads only).
 - **The frame number a held pattern shows** (`0x70`): the page sends the slider's 0-based value.
@@ -127,7 +173,8 @@ Not checked:
 
 - **The trigger edge of a panel** (`0xDE` page 1): the page reads offset 2 (active flags) and offset 11
   (stored flags) of the 20-byte page. The firmware session confirms this reading (the controller's reply has
-  one status byte in front, which gives the contract's [3] and [12]). Not confirmed on a panel.
+  one status byte in front, which gives the contract's [3] and [12]). On the arena all 20 panels read
+  "falling"; whether that is the edge these panels are set to is not confirmed.
 - **The 1 kHz record in a real browser tab under load.** The reader was checked against the simulated
   controller: 50 reads a second lose nothing, and a stall is made up in one read. How many reads a second
   Chrome and the link reach on a real controller is not measured.
