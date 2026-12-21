@@ -159,6 +159,7 @@ has no copy of a bit number; do not add one to `BOOT_GATE_DEFAULTS`.
 | `not_needed` | Firmware without bit 12, read from a 0xC2 reply that decodes: at that reply | resolves |
 | `timeout` | Answers, but the panel scan is still pending 25 s after the port opened (also: no 0xC2 reply that decodes), or not "ready" 120 s after it opened (the fingerprint sweep) | the port is closed, then rejects with `ARENA_NOT_READY` (below) |
 | `no_reply` | Nothing from the controller for 25 s in a row at any point of the gate (29 s for a request under way; also when every write failed), a gate request that failed on a link that is no longer connected, or an exception inside the gate (fail closed, plus an `'error'` event) | the port is closed, then rejects with `ARENA_NO_REPLY` |
+| `wrong_controller` | The caller named a unit (`expectMac`) and the first 0xC2 reply that decodes names another MAC, or none | the port is closed, then rejects with `ARENA_WRONG_CONTROLLER` |
 | `cancelled` | `disconnect()`, or the port went away | rejects with `ARENA_CONNECT_CANCELLED` or `ARENA_CONNECTION_LOST` |
 
 `'state'` is emitted when the gate ends, in each case. A failed gate emits no `'disconnect'`
@@ -259,11 +260,38 @@ The fault post-mortem
 controller that has started up (a gate that had to wait goes into the record as `bootWait`),
 and a rejected `reconnect()` ends the recovery as not recovered, with the error and its code
 in the record (`reconnectCode`: `ARENA_NO_REPLY`, `ARENA_NOT_READY`,
-`ARENA_CONNECT_CANCELLED`). For `ARENA_NOT_READY` the page shows the message above as well.
-A SYSTEM_RESET that the controller answered with an error status (`resetRefused`), or that
-the session refused to send (`resetUnsent`: `ARENA_STARTING_UP`, `ARENA_OUTPUT_INHIBITED`),
-did not reset anything: the outcome is `reset-failed` whatever the probes say afterwards. A
-reset whose acknowledgement is lost is still judged by the probes.
+`ARENA_WRONG_CONTROLLER`, `ARENA_CONNECT_CANCELLED`).
+
+**Automatic recovery** (the post-mortem's reconnect, after a SYSTEM_RESET or after the link
+dropped by itself). Four rules, each of which keeps a soak from going on with a controller
+that was not reset or is not the one it was:
+
+- **Identity before "connected".** The post-mortem passes the MAC of the connection it is
+  recovering: `session.reconnect({ expectMac })`. The gate compares it with the first 0xC2
+  reply that decodes, before anything else is sent. Another MAC, or a reply without one,
+  ends the gate as `wrong_controller`: the port is closed and `reconnect()` rejects with
+  `ARENA_WRONG_CONTROLLER`. The session never was connected, so no subscriber initializes
+  that controller and only GET_CONTROLLER_INFO was written to it. The record has
+  `identityOk: false` and the message. A manual Connect passes no MAC and connects to what
+  is there. Without the gate the session does not ask; the post-mortem's own check after
+  the reconnect is still there.
+- **A reset that was not sent is no reset.** A SYSTEM_RESET that the controller answered
+  with an error status (`resetRefused`), that the session refused to send (`resetUnsent`:
+  `ARENA_STARTING_UP`, `ARENA_OUTPUT_INHIBITED`), or that the link rejected before any byte
+  of it was written (`resetUnsent`: `ARENA_NOT_SENT`; refused because the link is not
+  connected, still queued when the connection ended, or a write that failed) did not reset
+  anything: the outcome is `reset-failed` whatever the probes say afterwards. A reset that
+  was written and lost its acknowledgement (a timeout, or the port went away with the
+  request in flight) is still judged by the probes.
+- **A display that is still running means no reset.** When the gate of that reconnect ends
+  `display_active`, the controller did not reset (one that has reset runs no display): the
+  record has `displayActive: true`, the log says "a display is still running: the controller
+  did not reset", and the outcome is `reset-failed` or `self-reset-failed`. This is for the
+  automatic recovery only; a manual Connect to a controller with a running display still
+  connects.
+- **One message.** For `ARENA_NOT_READY` the page shows the message above (`#bootAlert`,
+  from the gate) and `Studio.handleControllerFault` shows no banner of its own beside it.
+  For `ARENA_WRONG_CONTROLLER` it shows one banner that says another controller answered.
 
 **The dialog** (`#bootWaitOverlay`, `bootWaitDialog` in the classic shell) only shows the wait. It
 opens once the controller has said "not ready" or has left a gate request unanswered for 500 ms
@@ -297,7 +325,11 @@ then or until the open limit, whichever comes first.
   queued request, in both lanes, are rejected and the connection generation moves on; a
   request of an earlier generation is never written. The write of a bulk read is raced against
   its request, as an ordinary write is, so a write that stalls in the USB stack ends with its
-  connection.
+  connection. A request rejected before any byte of it was written (refused at once, still
+  queued when the connection ended, a request of an earlier generation, or a write that
+  failed) carries the code `ARENA_NOT_SENT`, with the message it had before; a request that
+  was written and then lost its reply does not. (A write that Web Serial rejects is taken as
+  not written: at most part of a frame went out, which the controller does not act on.)
 - **One teardown, with a limit.** `close()` and a lost connection (`_failConnection`) run the
   same teardown: the link is unusable at once, then the reader is cancelled, reader and writer
   are released and the port is CLOSED (a port left open makes every later Connect fail with

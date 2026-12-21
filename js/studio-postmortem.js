@@ -35,8 +35,9 @@
         controllerBusyUs: 50000
     };
 
-    // The session refused to send (ArenaSession.send): the request never left the page.
-    const UNSENT_CODES = ['ARENA_STARTING_UP', 'ARENA_OUTPUT_INHIBITED'];
+    // The request never left the page: the session refused to send (ArenaSession.send), or
+    // the link rejected it before any byte of it was written (ArenaLink: ARENA_NOT_SENT).
+    const UNSENT_CODES = ['ARENA_STARTING_UP', 'ARENA_OUTPUT_INHIBITED', 'ARENA_NOT_SENT'];
 
     const hex = (u8) =>
         u8 && u8.length
@@ -352,7 +353,9 @@
                     out.resetDt = Math.round(now() - t0);
                     out.resetError = (e && e.message) || String(e);
                     // The session refused the request (starting up, replay holds the
-                    // outputs): no reset was sent. Not recovered either.
+                    // outputs) or the link never wrote it (not connected): no reset was
+                    // sent. Not recovered either. A reset that WAS written and lost its
+                    // acknowledgement (the controller reset before it answered) is sent.
                     if (e && UNSENT_CODES.indexOf(e.code) >= 0) out.resetUnsent = true;
                 }
                 record(Object.assign({ name: 'system_reset' }, out));
@@ -373,8 +376,14 @@
                 await sleep(opts.resetSettleMs);
             }
             const t1 = now();
+            const bootBefore = session.bootGateResult || null;
             try {
-                await session.reconnect({ timeoutMs: opts.reconnectTimeoutMs });
+                // The session's boot gate checks the unit before the session is connected
+                // (`expectMac`): another controller is never initialized or written to.
+                await session.reconnect({
+                    timeoutMs: opts.reconnectTimeoutMs,
+                    expectMac: a.expectMac || undefined
+                });
                 out.reconnected = true;
                 out.reconnectDt = Math.round(now() - t1);
             } catch (e) {
@@ -384,8 +393,14 @@
                 // The session's boot gate: ARENA_NO_REPLY (the controller never answered
                 // after the reset), ARENA_NOT_READY (it answered, but did not report ready
                 // within the gate's limit: the port is closed again),
+                // ARENA_WRONG_CONTROLLER (another unit answered: the port is closed again),
                 // ARENA_CONNECT_CANCELLED (the operator disconnected).
                 if (e && e.code) out.reconnectCode = e.code;
+                if (e && e.code === 'ARENA_WRONG_CONTROLLER') {
+                    out.identityOk = false;
+                    out.identityError = out.reconnectError;
+                    say('⚠ ' + out.identityError, 'err');
+                }
                 record(Object.assign({ name: 'reconnect' }, out));
                 return out;
             }
@@ -396,6 +411,13 @@
             const boot = session.bootGateResult || null;
             if (boot && boot.waited) {
                 out.bootWait = { outcome: boot.outcome, ms: boot.elapsedMs };
+            }
+            // The gate of THIS reconnect found a display running. A controller that has
+            // reset runs none: it did not reset, so this is no recovery (isRecovered). The
+            // probes below still run, for the record.
+            if (boot && boot !== bootBefore && boot.outcome === 'display_active') {
+                out.displayActive = true;
+                say('⚠ a display is still running: the controller did not reset', 'err');
             }
             // Identity check — VID/PID names a product, the MAC names the unit.
             const c = await confirm();
@@ -454,9 +476,10 @@
 
         /**
          * "Recovered" = the reset was carried out (the controller did not refuse it and the
-         * session did not refuse to send it), reconnected to the SAME controller (with the
+         * request was sent), reconnected to the SAME controller (with the
          * session's boot gate on, reconnect() resolves only for a controller that has
-         * started up; one that never reported ready is a failed reconnect),
+         * started up; one that never reported ready is a failed reconnect), no display was
+         * still running at that reconnect (a controller that has reset runs none),
          * every required probe answered ok, no timeouts / errors, and the controller is not
          * slow BY ITS OWN ACCOUNT. Slow replies (summary.degraded) veto recovery only when the
          * health probe says the controller loop is slow too, or when there is no health
@@ -469,6 +492,7 @@
             return !!(
                 !reset.resetRefused &&
                 !reset.resetUnsent &&
+                !reset.displayActive &&
                 reset.reconnected &&
                 reset.identityOk &&
                 (!ps.degraded || hostSideOnly) &&
@@ -517,7 +541,9 @@
                           (reset.prevBreadcrumb || '?') +
                           ')' +
                           slowNote(reset)
-                    : 'controller reset itself but did NOT come back healthy — halting',
+                    : reset.displayActive
+                      ? 'a display is still running: the controller did not reset — halting'
+                      : 'controller reset itself but did NOT come back healthy — halting',
                 recovered ? 'warn' : 'err'
             );
             return { confirmed: true, selfReset: true, reset, outcome, recovered };
@@ -594,7 +620,9 @@
                       ? 'the controller was NOT reset (SYSTEM_RESET ' +
                         (reset.resetRefused ? 'refused' : 'not sent') +
                         ') — halting'
-                      : 'controller did NOT recover after SYSTEM_RESET — halting',
+                      : reset.displayActive
+                        ? 'a display is still running: the controller did not reset — halting'
+                        : 'controller did NOT recover after SYSTEM_RESET — halting',
                 recovered ? 'warn' : 'err'
             );
             return {

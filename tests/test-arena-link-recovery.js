@@ -12,6 +12,8 @@
  *      A2  close(): nothing reaches the port once it has begun
  *      A3  a request queued before the connection ended is never written after a reopen
  *      A4  a request of an earlier connection that reaches the sender is refused
+ *      A5  a request rejected before any byte of it was written carries the code
+ *          ARENA_NOT_SENT; one that was written and lost its reply does not
  * B. One teardown, with a time limit, for close() and for a lost connection.
  *      B1  close() twice is one teardown; a new connection waits for it
  *      B2  a teardown that never finishes is given up; that port is not opened again
@@ -204,6 +206,12 @@ class FakePort {
                 port.writerLocked = true;
                 return {
                     async write(bytes) {
+                        if (port.writeError) {
+                            // The write fails: nothing reaches the device.
+                            const e = port.writeError;
+                            port.writeError = null;
+                            throw e;
+                        }
                         port.writes.push(Uint8Array.from(bytes));
                         if (port.stallWrite) {
                             port.stallWrite = false;
@@ -487,6 +495,87 @@ async function main() {
         port.failRead('BreakError', 'Break received');
         await sleep();
         check('the generation moves on at a lost connection', link._gen === gen1 + 1, link._gen);
+        await link.close();
+    });
+
+    await section('A5. ARENA_NOT_SENT: a request the link never wrote', async () => {
+        const code = (r) => (r.ok === false && r.error ? r.error.code : 'no error');
+        const NOT_SENT = 'ARENA_NOT_SENT';
+        // Refused at once: never opened, and closed.
+        const { link, port } = setup();
+        const never = await settled(link.send(STOP()), 50);
+        const neverBulk = await settled(link.sendBulkRead(FILE(1)), 50);
+        check(
+            'refused on a link that was never opened: the code, the message as before',
+            code(never) === NOT_SENT &&
+                never.error.message === 'ArenaLink.send: not connected' &&
+                code(neverBulk) === NOT_SENT &&
+                neverBulk.error.message === 'ArenaLink.sendBulkRead: not connected',
+            why(never) + ' / ' + why(neverBulk)
+        );
+        // Queued when the connection ended: by close(), and by a lost port.
+        for (const how of ['close()', 'a read error']) {
+            await link.connect();
+            const before = port.writes.length;
+            const inflight = link.send(INFO(), { timeoutMs: 1000 });
+            const queued = link.send(STOP());
+            const queuedBg = link.sendBulkRead(FILE(1), { background: true });
+            await sleep();
+            if (how === 'close()') await link.close();
+            else port.failRead('BreakError', 'Break received');
+            const r = await Promise.all([inflight, queued, queuedBg].map((p) => settled(p, 200)));
+            check(
+                how + ': the queued requests carry the code',
+                code(r[1]) === NOT_SENT &&
+                    code(r[2]) === NOT_SENT &&
+                    /^ArenaLink: not connected \(/.test(r[1].error.message),
+                why(r[1]) + ' / ' + why(r[2])
+            );
+            check(
+                how + ': the request in flight was written, so it does NOT',
+                r[0].ok === false && code(r[0]) !== NOT_SENT && port.writes.length === before + 1,
+                why(r[0]) + ' / code ' + code(r[0])
+            );
+            await link.close();
+            await sleep(20);
+        }
+        // A request of an earlier connection that reaches the sender.
+        await link.connect();
+        const stale = await settled(link._sendOne(STOP(), {}, link._gen - 1), 50);
+        const staleBulk = await settled(link._sendOneBulkRead(FILE(1), {}, link._gen - 1), 50);
+        check(
+            'a request of an earlier connection: the code',
+            code(stale) === NOT_SENT && code(staleBulk) === NOT_SENT,
+            code(stale) + ' / ' + code(staleBulk)
+        );
+        // The write itself fails: nothing reached the device.
+        const before = port.writes.length;
+        port.writeError = namedError('NetworkError', 'The device has been lost.');
+        const failed = await settled(link.send(STOP()), 100);
+        check(
+            'a write that fails: the code, the message and the name of the write error',
+            code(failed) === NOT_SENT &&
+                failed.error.message === 'The device has been lost.' &&
+                failed.error.name === 'NetworkError' &&
+                port.writes.length === before,
+            why(failed) + ' / code ' + code(failed)
+        );
+        port.writeError = namedError('NetworkError', 'The device has been lost.');
+        const failedBulk = await settled(link.sendBulkRead(FILE(1)), 100);
+        check(
+            '…a bulk read whose write fails too',
+            code(failedBulk) === NOT_SENT && port.writes.length === before,
+            why(failedBulk) + ' / code ' + code(failedBulk)
+        );
+        // Written, then no reply: sent. (A reset whose acknowledgement is lost.)
+        const lost = await settled(link.send(STOP(), { timeoutMs: 20 }), 200);
+        check(
+            'a request that was written and timed out does NOT carry the code',
+            rejectedWith(lost, /response timeout/) &&
+                code(lost) === undefined &&
+                port.writes.length === before + 1,
+            why(lost) + ' / code ' + code(lost)
+        );
         await link.close();
     });
 

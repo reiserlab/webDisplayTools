@@ -96,6 +96,8 @@
  * to: the port is closed and connect() rejects with ARENA_NOT_READY. So the session has three
  * states only: disconnected, starting, connected (and ready). There is no "connected for
  * diagnostics" state; a page that must look at such a controller does not turn the gate on.
+ * An automatic reconnect names the controller it expects (`expectMac`): another one is
+ * refused the same way (ARENA_WRONG_CONTROLLER), before the session is connected.
  * See _open and _runBootGate; the whole lifecycle is in
  * docs/development/arena-studio-rules-detail.md ("Controller boot gate").
  *
@@ -515,7 +517,13 @@
          * (ARENA_OPEN_TIMEOUT). 'state' is emitted when it settles. A controller that
          * answered but never reported ready by the limit is not connected to: the port is
          * closed and connect() rejects with ARENA_NOT_READY.
-         * @param {object} [opts] {filters?, baudRate?} — forwarded to ArenaLink.connect
+         * `expectMac` (gate on; an automatic reconnect passes it, a manual Connect does
+         * not): the MAC the controller must report in its GET_CONTROLLER_INFO reply. Another
+         * MAC, or a reply without one, is a refused connect: the port is closed and
+         * connect() rejects with ARENA_WRONG_CONTROLLER. The session never was connected,
+         * so no subscriber initializes that controller.
+         * @param {object} [opts] {filters?, baudRate?, expectMac?} — forwarded to
+         *        ArenaLink.connect
          */
         async connect(opts) {
             this._assertOutputAllowed('connect');
@@ -533,7 +541,9 @@
                     () =>
                         link.requestPort(
                             opts && opts.filters ? { filters: opts.filters } : undefined
-                        )
+                        ),
+                    0,
+                    opts && opts.expectMac
                 );
                 return;
             }
@@ -544,7 +554,7 @@
          * Re-open the controller from the already-granted ports, no user gesture
          * (see ArenaLink.reconnect — fw #50 recovery / soak continuation). Emits
          * 'state' on success; rejects with the link's reason (ambiguous / timeout), or,
-         * with the boot gate on, as connect() does.
+         * with the boot gate on, as connect() does (`opts.expectMac`: see connect()).
          */
         async reconnect(opts) {
             this._assertOutputAllowed('reconnect');
@@ -553,7 +563,12 @@
             }
             // The link looks for the port for `timeoutMs` first: the open limit comes on top.
             const searchMs = opts && opts.timeoutMs > 0 ? opts.timeoutMs : LINK_RECONNECT_MS;
-            return this._open(() => this._link.reconnect(opts), null, searchMs);
+            return this._open(
+                () => this._link.reconnect(opts),
+                null,
+                searchMs,
+                opts && opts.expectMac
+            );
         }
 
         // Open the link with `openLink` (a () => Promise). With the boot gate on, and only
@@ -564,7 +579,9 @@
         // `choose` (connect() only): the port chooser, before the open and without a limit.
         // The open itself is given up after openMs (+ `searchMs`, the link's own search
         // for a port in reconnect()): see _openWithin.
-        _open(openLink, choose, searchMs) {
+        // `expectMac`: the controller this gate must find (see connect()). A call that
+        // joins a gate in progress gets that gate's answer, with that gate's expectation.
+        _open(openLink, choose, searchMs, expectMac) {
             if (this._boot) return this._boot.opened;
             if (!this._bootCfg || this._link.connected) {
                 const wasConnected = this._link.connected;
@@ -584,6 +601,7 @@
             }
             this._bootResult = null;
             const gate = this._newBootGate();
+            gate.expectMac = expectMac ? String(expectMac).toUpperCase() : null;
             gate.opened = (async () => {
                 let port;
                 try {
@@ -983,6 +1001,12 @@
                 await this._bootSleep(gate, Math.min(cfg.pollMs, left()));
                 if (!live()) return;
             }
+            // Is this the controller the caller expects (an automatic reconnect)? Asked
+            // at the first reply that decodes, before anything else is sent: another unit,
+            // or one that names no MAC, is not connected to.
+            if (gate.expectMac && (got.info.mac || null) !== gate.expectMac) {
+                return this._finishBootGate(gate, 'wrong_controller', got.info.mac || null);
+            }
             if (!got.reportsScan) return this._finishBootGate(gate, 'not_needed');
             // GET_HEALTH is never sent blind (an unknown opcode draws an error glyph on
             // the arena): only with the `health` capability bit of this reply.
@@ -1126,6 +1150,28 @@
                         secs +
                         ', last answer: ' +
                         lastStatus +
+                        '): closing the connection'
+                );
+            } else if (outcome === 'wrong_controller') {
+                // Not the unit an automatic reconnect was made for (`why`: the MAC it
+                // reported, or null). Only GET_CONTROLLER_INFO was sent to it.
+                result.mac = why || null;
+                result.expectedMac = gate.expectMac;
+                const found = why ? 'MAC ' + why : 'it reports no MAC';
+                err = new Error(
+                    'This is not the controller that was connected (' +
+                        found +
+                        ', expected ' +
+                        gate.expectMac +
+                        '), so the connection was closed.'
+                );
+                err.code = 'ARENA_WRONG_CONTROLLER';
+                this._emit(
+                    'log',
+                    '-- another controller answered (' +
+                        found +
+                        ', expected ' +
+                        gate.expectMac +
                         '): closing the connection'
                 );
             } else if (outcome === 'no_reply') {

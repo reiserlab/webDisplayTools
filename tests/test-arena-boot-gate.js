@@ -43,6 +43,9 @@
  *       Console's display handlers ask at the click and again before their write
  *   (w) the gate's writes fail: no answer at all is no connection
  *   (y) the open of the serial port has a limit
+ *   (e3) an automatic reconnect names its controller (expectMac): another unit, or one
+ *       that reports no MAC, is refused before the session is connected
+ *       (ARENA_WRONG_CONTROLLER, the port is closed, only 0xC2 was written to it)
  *
  * Exits 0 on PASS, 1 on any FAIL.
  */
@@ -61,6 +64,7 @@ const RC = require('../js/studio-remote-control.js'); // the remote-control requ
 const RunLog = require('../js/run-log.js');
 const RunLogAdapter = require('../js/studio-runlog-adapter.js');
 const StudioMeta = require('../js/studio-meta.js');
+const PM = require('../js/studio-postmortem.js'); // the REAL post-mortem, for its reconnect
 
 let totalChecks = 0;
 let failures = 0;
@@ -2054,6 +2058,176 @@ async function main() {
         check('wire on the new port', ctl2.opsHex(), 'c2 d1 d1 d1');
         check('the result is there for the post-mortem', session.bootGateResult.outcome, 'ready');
         await session.disconnect();
+    }
+
+    console.log('\n=== (e3) an automatic reconnect names its controller ===');
+    {
+        // The unit of bootController's INFO_BOOT_FLAG, and another one on the same bench.
+        const MAC_A = '01:02:03:04:05:06';
+        const otherInfo = [2, 0x80, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 2, 0x01, 0x10];
+        const INFO_OTHER = [otherInfo.length + 2, 0x00, 0xc2].concat(otherInfo);
+        const MAC_B = '0A:0B:0C:0D:0E:0F';
+        // The first controller is connected, resets and never comes back; `second` is the
+        // one a reconnect finds among the granted ports.
+        const swapped = async (secondInfo, gateOpts) => {
+            const ctl = bootController(INFO_BOOT_FLAG, () => VALID);
+            const s = setup(ctl, gateOpts);
+            await s.session.connect();
+            ctl.reader.fail(new Error('device reset'));
+            await sleep(5);
+            s.port.dead = true;
+            s.ctl2 = bootController(secondInfo, () => VALID);
+            s.port2 = new FakePort(s.ctl2);
+            s.granted.push(s.port2);
+            s.seen.boot.length = 0;
+            s.seen.states.length = 0;
+            s.seen.disconnects.length = 0;
+            // A subscriber that initializes the controller as soon as the session says
+            // "connected" (as the Studio's pages do).
+            s.initialized = 0;
+            s.session.on('state', () => {
+                if (!s.session.connected) return;
+                s.initialized++;
+                s.session.send(Wire.encodeSetAoVoltage(0)).catch(() => {});
+            });
+            return s;
+        };
+        for (const [label, info, expectMac, found] of [
+            ['another controller', INFO_OTHER, MAC_A, 'MAC ' + MAC_B],
+            ['a controller that reports no MAC', INFO_OLD, MAC_A, 'it reports no MAC']
+        ]) {
+            const s = await swapped(info);
+            const { session, seen, ctl2, port2 } = s;
+            const r = await settle(session.reconnect({ timeoutMs: 500, pollMs: 5, expectMac }));
+            await sleep(30);
+            check(
+                label + ': reconnect() REJECTS with ARENA_WRONG_CONTROLLER',
+                [r.ok, r.code],
+                [false, 'ARENA_WRONG_CONTROLLER']
+            );
+            checkBool(
+                label + ': the message names what was found and what was expected',
+                r.error ===
+                    'This is not the controller that was connected (' +
+                        found +
+                        ', expected ' +
+                        MAC_A +
+                        '), so the connection was closed.',
+                r.error
+            );
+            const done = doneOf(seen);
+            check(
+                label + ': the done event',
+                done && [done.outcome, done.code, done.expectedMac, done.connectedThen],
+                ['wrong_controller', 'ARENA_WRONG_CONTROLLER', MAC_A, false]
+            );
+            // (Two closes: reconnect() closes a candidate port before it opens it.)
+            check(
+                label + ': only GET_CONTROLLER_INFO was written to it, and its port is closed',
+                [ctl2.opsHex(), port2.opens, port2.closes, session._link.connected],
+                ['c2', 1, 2, false]
+            );
+            check(
+                label + ': never connected, nothing initialized, no result, no disconnect event',
+                [
+                    seen.states.some((st) => st[0]),
+                    s.initialized,
+                    session.connected,
+                    session.starting,
+                    session.bootGateResult,
+                    seen.disconnects
+                ],
+                [false, 0, false, false, null, []]
+            );
+            check(
+                label + ': one trace line says so',
+                seen.logs.filter((m) => /another controller answered/.test(m)).length,
+                1
+            );
+            // A connect that names no controller connects to what is there (the first
+            // port is unplugged by now: one granted port is left).
+            s.granted.splice(0, 1);
+            ctl2.reader = new FakeReader();
+            const again = await settle(session.reconnect({ timeoutMs: 500, pollMs: 5 }));
+            check(
+                label + ': a connect that names no MAC connects to it, as before',
+                [again.ok, session.connected, s.initialized > 0],
+                [true, true, true]
+            );
+            await session.disconnect();
+        }
+        {
+            // The same controller comes back: connected. The MAC may be written in lower case.
+            for (const expectMac of [MAC_B, MAC_B.toLowerCase()]) {
+                const s = await swapped(INFO_OTHER);
+                const r = await settle(
+                    s.session.reconnect({ timeoutMs: 500, pollMs: 5, expectMac })
+                );
+                check(
+                    'the expected controller (' + expectMac + '): connected',
+                    [r.ok, s.session.connected, s.session.bootGateResult.outcome, s.ctl2.opsHex()],
+                    [true, true, 'ready', 'c2 d1 a0']
+                );
+                await s.session.disconnect();
+            }
+        }
+        {
+            // connect() takes the same option (the port chooser, then the same gate).
+            const ctl = bootController(INFO_OTHER, () => VALID);
+            const { session, port } = setup(ctl);
+            const c = await settle(session.connect({ expectMac: MAC_A }));
+            check(
+                'connect() with another MAC: refused, the port closed, only 0xC2 written',
+                [c.code, session.connected, port.closes, ctl.opsHex()],
+                ['ARENA_WRONG_CONTROLLER', false, 1, 'c2']
+            );
+        }
+        {
+            // The real post-mortem's reset experiment against the real session: the
+            // controller is reset, another unit comes back on the granted ports.
+            const s = await swapped(INFO_OTHER);
+            const { session, ctl2, port2 } = s;
+            ctl2.reader = new FakeReader();
+            const said = [];
+            const pm = PM.createPostmortem({
+                session,
+                wire: Wire,
+                log: (m) => said.push(m),
+                opts: { resetSettleMs: 5, reconnectTimeoutMs: 500 }
+            });
+            const out = await pm.resetAndReconnect({ expectMac: MAC_A, skipReset: true });
+            await sleep(30);
+            check(
+                'post-mortem, another controller came back: not reconnected, identity not ok',
+                [out.reconnected, out.reconnectCode, out.identityOk],
+                [false, 'ARENA_WRONG_CONTROLLER', false]
+            );
+            checkBool(
+                'post-mortem: the mismatch is in the record and in the log',
+                /MAC 0A:0B:0C:0D:0E:0F, expected 01:02:03:04:05:06/.test(out.identityError) &&
+                    said.some((m) => /This is not the controller that was connected/.test(m)),
+                out.identityError
+            );
+            check(
+                'post-mortem: nothing but GET_CONTROLLER_INFO was written to that controller',
+                [ctl2.opsHex(), port2.opens, port2.closes, s.initialized, session.connected],
+                ['c2', 1, 2, 0, false]
+            );
+        }
+        {
+            // Without the gate the session does not ask (the post-mortem's own check after
+            // the reconnect is what is left there).
+            const s = await swapped(INFO_OTHER, false);
+            const r = await settle(
+                s.session.reconnect({ timeoutMs: 500, pollMs: 5, expectMac: MAC_A })
+            );
+            check(
+                'gate off: expectMac is not looked at',
+                [r.ok, s.session.connected],
+                [true, true]
+            );
+            await s.session.disconnect();
+        }
     }
 
     console.log('\n=== (j) one gate per connection ===');
@@ -4070,6 +4244,82 @@ async function main() {
                 /function syncEnabled\(\) \{[\s\S]{0,900}?if \(!on\) \{\n\s*sdListedThisConnection = false;\n\s*clearAutoStop\(\);\n[^\n]*\n\s*if \(consoleState\.stepperLoaded \|\| \$\('cFtApply'\)\.checked\) stepperUnload\('not loaded · 0x70'\);/.test(
                     studioSrc
                 )
+            );
+        }
+
+        // The post-mortem's last banner (the REAL Studio.handleControllerFault, with a
+        // post-mortem that returns a chosen result). A reconnect that was refused because
+        // the controller never reported ready has its one message already (#bootAlert, from
+        // the gate): no banner beside it. Another controller: one banner that says so.
+        {
+            const fault = cut(
+                'Studio.handleControllerFault = async function (summary) {',
+                '\n};\n'
+            );
+            const lastBanners = async (res) => {
+                const banners = [];
+                const Studio = {
+                    session: { connected: false },
+                    soak: null,
+                    telemetry: null,
+                    controllerId: '01:02:03:04:05:06',
+                    showBanner: (m) => banners.push(m),
+                    rawLog() {},
+                    drainTelemetry: async () => null
+                };
+                const window = {
+                    StudioPostmortem: { createPostmortem: () => ({ run: async () => res }) }
+                };
+                new Function('Studio', 'window', 'Wire', fault)(Studio, window, Wire);
+                const got = await Studio.handleControllerFault({ fault: 'test' });
+                return [got === res, banners.slice(1)]; // [0]: "post-mortem probes running"
+            };
+            const refused = (outcome, reconnectCode) => ({
+                outcome,
+                reset: { reconnected: false, reconnectCode }
+            });
+            const wrong =
+                'Post-mortem: another controller answered after the reset, so Studio did not ' +
+                'connect to it — see the run log.';
+            check(
+                'post-mortem banner: none when the reconnect was refused as never ready',
+                [
+                    await lastBanners(refused('reset-failed', 'ARENA_NOT_READY')),
+                    await lastBanners(refused('self-reset-failed', 'ARENA_NOT_READY'))
+                ],
+                [
+                    [true, []],
+                    [true, []]
+                ]
+            );
+            check(
+                'post-mortem banner: one that names the other controller',
+                [
+                    await lastBanners(refused('reset-failed', 'ARENA_WRONG_CONTROLLER')),
+                    await lastBanners(refused('self-reset-failed', 'ARENA_WRONG_CONTROLLER'))
+                ],
+                [
+                    [true, [wrong]],
+                    [true, [wrong]]
+                ]
+            );
+            check(
+                'post-mortem banner: every other outcome as before',
+                [
+                    await lastBanners(refused('reset-failed', 'ARENA_NO_REPLY')),
+                    await lastBanners({ outcome: 'reset-failed', reset: { reconnected: true } }),
+                    await lastBanners({ outcome: 'transient' }),
+                    (await lastBanners({ outcome: 'recovered', reset: {} }))[1].length
+                ],
+                [
+                    [true, ['Post-mortem: reset-failed — see the run log.']],
+                    [true, ['Post-mortem: reset-failed — see the run log.']],
+                    [
+                        true,
+                        ['Controller answered normally again — transient stall, run still aborted.']
+                    ],
+                    1
+                ]
             );
         }
 

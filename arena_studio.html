@@ -14429,7 +14429,11 @@ Studio.handleControllerFault = async function (summary) {
             expectMac: Studio.controllerId || null,
             faultDetail: Object.assign({ reason: summary.fault }, summary.faultDetail || {})
         });
-        Studio.showBanner(
+        // A reconnect the session refused because the controller never reported ready has
+        // its ONE message already (#bootAlert, from the gate): no second banner beside it.
+        const reconnectCode = res.reset ? res.reset.reconnectCode : null;
+        if (reconnectCode !== 'ARENA_NOT_READY') Studio.showBanner(
+            reconnectCode === 'ARENA_WRONG_CONTROLLER' ? 'Post-mortem: another controller answered after the reset, so Studio did not connect to it — see the run log.' :
             res.outcome === 'transient' ? 'Controller answered normally again — transient stall, run still aborted.' :
             res.outcome === 'self-reset' ? 'Controller reset itself (watchdog) and came back — evidence captured (health, ring, crash report); soak continues.' :
             res.outcome === 'recovered' ? 'Controller recovered after SYSTEM_RESET' + (res.reset && res.reset.prevSlowOp ? ' (slowest op before: ' + res.reset.prevSlowOp + ')' : '') + '.' :

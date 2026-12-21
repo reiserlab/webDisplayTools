@@ -37,7 +37,11 @@
  * A request belongs to its connection: send() on a link that is closed, closing
  *   or lost is refused at once, and when a connection ends (close() or a lost
  *   port) the request in flight and every queued request are rejected. Nothing
- *   queued for one connection is written on the next.
+ *   queued for one connection is written on the next. A request that is rejected
+ *   before any byte of it was written (refused at once, still queued when the
+ *   connection ended, or its write failed) carries the code ARENA_NOT_SENT: the
+ *   controller never saw it. A request that was written and then lost its reply
+ *   (timeout, close, lost port) does not.
  *
  * One teardown, with a limit: close() and a lost connection run the same
  *   teardown, which closes the port. Its port I/O gets `closeTimeoutMs` (2 s);
@@ -124,6 +128,17 @@ const ArenaLink = (function () {
         if (!info) return 'any USB serial device';
         const h = (n) => (n == null ? '?' : '0x' + n.toString(16).padStart(4, '0'));
         return 'VID ' + h(info.usbVendorId) + ' PID ' + h(info.usbProductId);
+    }
+
+    // The rejection of a request that never reached the wire (see the header).
+    function notSent(message, cause) {
+        const e = new Error(message);
+        e.code = 'ARENA_NOT_SENT';
+        if (cause) {
+            if (cause.name) e.name = cause.name;
+            e.cause = cause;
+        }
+        return e;
     }
 
     // Truncate long payloads (e.g. future stream frames) so the log stays readable.
@@ -540,7 +555,7 @@ const ArenaLink = (function () {
         // then would wait for the NEXT connection.
         _enqueue(run, opts, what) {
             if (!this._usable()) {
-                return Promise.reject(new Error('ArenaLink.' + what + ': not connected'));
+                return Promise.reject(notSent('ArenaLink.' + what + ': not connected'));
             }
             const gen = this._gen;
             const lane = opts && opts.background ? this._lanes.bg : this._lanes.fg;
@@ -565,7 +580,7 @@ const ArenaLink = (function () {
             this._busy = null;
             for (const lane of [this._lanes.fg, this._lanes.bg]) {
                 while (lane.length) {
-                    lane.shift().reject(new Error('ArenaLink: not connected (' + why + ')'));
+                    lane.shift().reject(notSent('ArenaLink: not connected (' + why + ')'));
                 }
             }
         }
@@ -631,7 +646,7 @@ const ArenaLink = (function () {
 
         async _sendOneBulkRead(bytes, opts, gen) {
             if (!this._usable() || gen !== this._gen) {
-                throw new Error('ArenaLink.sendBulkRead: not connected');
+                throw notSent('ArenaLink.sendBulkRead: not connected');
             }
             const timeoutMs = (opts && opts.timeoutMs) || 30000;
             const idleMs = (opts && opts.idleTimeoutMs) || DEFAULT_BULK_IDLE_MS;
@@ -688,7 +703,7 @@ const ArenaLink = (function () {
                     this._inflight = null;
                 }
                 dataReject(err);
-                throw err;
+                throw notSent((err && err.message) || String(err), err); // the write failed
             }
 
             // Wait for _consumeIncoming to resolve the header and set up _bulkRead.
@@ -758,7 +773,7 @@ const ArenaLink = (function () {
 
         async _sendOne(bytes, opts, gen) {
             if (!this._usable() || gen !== this._gen) {
-                throw new Error('ArenaLink.send: not connected');
+                throw notSent('ArenaLink.send: not connected');
             }
             const timeoutMs = (opts && opts.timeoutMs) || DEFAULT_TIMEOUT_MS;
             const payload = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
@@ -817,7 +832,7 @@ const ArenaLink = (function () {
                     clearTimeout(entry.timer);
                     this._inflight = null;
                 }
-                throw err;
+                throw notSent((err && err.message) || String(err), err); // the write failed
             }
             return respPromise;
         }
