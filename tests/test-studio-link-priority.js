@@ -69,15 +69,25 @@ check(
 );
 check(
     '0x84 goes in the background lane',
-    /encodeGetPatternFile\(p\.index\), \{[^}]*background: true/.test(src)
+    /readPatternFile\(p\.index, \{[^}]*background: true/.test(src)
 );
 check('no 60 s thumbnail fetch', !/timeoutMs: 60000/.test(src));
+check(
+    'the thumbnail read is block by block where the firmware can',
+    /const blocks = \(Studio\.features \|\| \[\]\)\.includes\('pattern_block_read'\);/.test(src) &&
+        /readPatternFile\(p\.index, \{\s*blocks,/.test(src)
+);
+check(
+    'the old stream keeps its 10 s limit (it holds the link until it ends)',
+    /timeoutMs: blocks \? 30000 : 10000/.test(src)
+);
 const thumb = fnBody('async function renderPatThumb(name)');
 check('renderPatThumb found', thumb.length > 0);
 check('only the newest pick draws', (thumb.match(/seq !== patThumbSeq/g) || []).length >= 2);
 check(
     'no other live 0x84 fetch in the picker/preview code',
-    (studio.match(/sendBulkRead\(Wire\.encodeGetPatternFile\(/g) || []).length === 2,
+    (studio.match(/readPatternFile\(/g) || []).length === 2 &&
+        (studio.match(/sendBulkRead\(Wire\.encodeGetPatternFile\(/g) || []).length === 0,
     'expected exactly patByteSource + the SD table Download button'
 );
 

@@ -132,6 +132,10 @@
 
     // Boot gate numbers (enableBootGate takes overrides; tests use short times).
     // The bits the gate reads are the wire module's (readBootReply): none is numbered here.
+    // The largest pattern file readPatternFile() reads in blocks: the size comes from the
+    // controller's reply and is not trusted with an allocation beyond this.
+    const PATTERN_FILE_MAX_BYTES = 256 * 1024 * 1024;
+
     const BOOT_GATE_DEFAULTS = {
         pollMs: 300, // pause between readiness polls
         slowReplyMs: 500, // a request of the gate unanswered for this long counts as "not ready"
@@ -1345,6 +1349,118 @@
             this._assertOutputAllowed('bulk-read');
             if (this._opening) return Promise.reject(this._startingError('bulk-read'));
             return this._link.sendBulkRead(bytes, opts);
+        }
+
+        /**
+         * Read a whole pattern file from the controller's SD card.
+         *
+         * With the firmware feature 'pattern_block_read' the file is read block by block
+         * (GET_PATTERN_BLOCK, at most 184 bytes per reply, one request at a time). Chrome's
+         * serial layer on macOS holds about 1 KB of input and drops what does not fit, so
+         * the GET_PATTERN_FILE stream loses bytes there, and a lost byte next to 0xFF reads
+         * as "Break received". No reply of a block read is larger than that queue, and with
+         * `background: true` every other request goes ahead between two blocks.
+         * Every reply names its index, its offset and the card's pattern-list generation: a
+         * reply for another index or offset, or a generation or file size that changes between two blocks
+         * (another request deleted, renamed or rewrote a file meanwhile), stops the read
+         * with an error. It is never patched together from two files.
+         * Without the feature (`blocks` false) this is the old stream (sendBulkRead).
+         * @param {number} index 1-based pattern index
+         * A block must hold exactly the bytes that were asked for and that the file has left;
+         * a file size over PATTERN_FILE_MAX_BYTES is refused before anything is allocated.
+         * @param {object} [opts] {blocks? (the controller has 'pattern_block_read'),
+         *   timeoutMs? (whole file; with `blocks`, checked before and after every block),
+         *   timeoutPerMiBMs? (with `blocks`: added to timeoutMs per MiB of the file, once its
+         *   size is known), onProgress? (with `blocks`: (bytesRead, fileSize) after every
+         *   block), background?}
+         * @returns {Promise<Uint8Array>}
+         */
+        async readPatternFile(index, opts) {
+            const o = opts || {};
+            const W = this._wire;
+            const conn = this._connections;
+            const lane = { background: !!o.background, silent: true, quiet: true };
+            // The caller says whether the controller has the feature (the page knows the
+            // feature list from its connect). It is not probed here: an old firmware shows
+            // an error pattern on the arena for a command it does not know.
+            if (!o.blocks) return this.sendBulkRead(W.encodeGetPatternFile(index), o);
+            const t0 = Date.now();
+            let size = null;
+            let generation = null;
+            let buf = null;
+            let got = 0;
+            const overtime = () => {
+                if (!o.timeoutMs) return;
+                const extra = size === null ? 0 : (size / 1048576) * (o.timeoutPerMiBMs || 0);
+                if (Date.now() - t0 > o.timeoutMs + extra) {
+                    throw new Error('pattern read timed out after ' + got + '/' + size + ' bytes');
+                }
+            };
+            while (size === null || got < size) {
+                if (this._connections !== conn)
+                    throw new Error('pattern read stopped: the connection changed');
+                overtime();
+                const b = W.decodePatternBlock(
+                    await this.send(W.encodeGetPatternBlock(index, got, W.PATTERN_BLOCK_MAX), lane)
+                );
+                // Again after the reply: the request may have waited in the queue.
+                if (this._connections !== conn)
+                    throw new Error('pattern read stopped: the connection changed');
+                if (!b) throw new Error('pattern read failed at byte ' + got + ': no block reply');
+                if (!b.ok)
+                    throw new Error(
+                        'pattern read failed at byte ' +
+                            got +
+                            ': ' +
+                            (b.message || 'status ' + b.status)
+                    );
+                if (b.index !== index || b.offset !== got) {
+                    throw new Error(
+                        'pattern read failed at byte ' +
+                            got +
+                            ': the reply is for pattern ' +
+                            b.index +
+                            ', byte ' +
+                            b.offset
+                    );
+                }
+                if (size === null) {
+                    if (b.fileSize > PATTERN_FILE_MAX_BYTES) {
+                        throw new Error(
+                            'pattern read refused: the controller reports a file of ' +
+                                b.fileSize +
+                                ' bytes'
+                        );
+                    }
+                    size = b.fileSize;
+                    generation = b.generation;
+                    buf = new Uint8Array(size);
+                } else if (b.fileSize !== size || b.generation !== generation) {
+                    throw new Error(
+                        'pattern read stopped: the files on the card changed while it was being read'
+                    );
+                }
+                overtime(); // with the size known: the request may have waited in the queue
+                // Exactly the bytes asked for, or what the file has left: fewer would never
+                // end, more is not this file.
+                const want = Math.min(W.PATTERN_BLOCK_MAX, size - got);
+                if (b.data.length !== want) {
+                    throw new Error(
+                        'pattern read stopped at ' +
+                            got +
+                            '/' +
+                            size +
+                            ' bytes: a block of ' +
+                            b.data.length +
+                            ' bytes, expected ' +
+                            want
+                    );
+                }
+                buf.set(b.data, got);
+                got += want;
+                if (o.onProgress) o.onProgress(got, size);
+            }
+            return buf;
         }
 
         /** Convenience accessor for the wire encoder set (callers may also use window.ArenaWireG6). */

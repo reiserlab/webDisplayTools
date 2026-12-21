@@ -1064,7 +1064,7 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span,panel_tail,dio34_pwm,boot_scan_flag'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span,panel_tail,dio34_pwm,boot_scan_flag,pattern_block_read'
     );
     // Feature bit 12 (boot_scan_flag): the second bitmap byte, 0x10.
     const fb = Wire.decodeControllerInfo(

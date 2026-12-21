@@ -9094,7 +9094,7 @@ function studioMarkerCurrent(stored, current) {
                 const r = await session.send(Wire.encodeGetPatternInfo(pat));
                 const info = Wire.decodePatternInfo(r);
                 count = info && Number.isFinite(info.frameCount) ? info.frameCount : null;
-                read = true;
+                read = count !== null && count > 0; // an error reply or one that cannot be read is no frame count
             } catch (e) { read = false; }
             if (!read || !go()) {
                 stepperUnload('not loaded · pat ' + pat + (read ? '' : ' · its frame count could not be read') + ' · 0x70');
@@ -9575,7 +9575,22 @@ function studioMarkerCurrent(stored, current) {
             e.target.disabled = true;
             const name = tr.dataset.name || 'pattern_' + idx + '.pat';
             clog('download ' + idx + ' (' + name + ')…', 'info');
-            try { const data = await session.sendBulkRead(Wire.encodeGetPatternFile(idx), { timeoutMs: 60000 }); downloadBlob(data, name); clog('downloaded ' + data.length + ' B → ' + name, 'info'); }
+            try {
+                // Block by block where the firmware can: 60 s plus 60 s per MiB (a file is
+                // thousands of small requests), with a line in the log at every quarter of
+                // a large one. Without the feature: the old stream, 60 s.
+                let quarter = 0;
+                const data = await session.readPatternFile(idx, {
+                    blocks: (Studio.features || []).includes('pattern_block_read'),
+                    timeoutMs: 60000,
+                    timeoutPerMiBMs: 60000,
+                    onProgress: (got, size) => {
+                        const q = Math.floor((4 * got) / Math.max(1, size));
+                        if (size > 1048576 && q > quarter && q < 4) { quarter = q; clog('download ' + idx + ': ' + 25 * q + ' %', 'info'); }
+                    }
+                });
+                downloadBlob(data, name); clog('downloaded ' + data.length + ' B → ' + name, 'info');
+            }
             catch (err) { clog('download failed: ' + err.message, 'err'); }
             finally { e.target.disabled = false; }
         }
@@ -12021,8 +12036,8 @@ async function fetchCourseVocab(file, key, srcId, apply) {
 //    built-in web manifest when never connected.
 //  · PREVIEW BYTES prefer the web side (built-in library, or bytes seen this
 //    session via Upload ▾ / an opened course-repo protocol), matched by
-//    filename; when connected, any other SD pattern falls back to a live 0x84
-//    fetch (patByteSource). The thumbnail stays best-effort either way.
+//    filename; when connected, any other SD pattern falls back to a live
+//    fetch from the card (patByteSource). The thumbnail stays best-effort either way.
 const PS = window.PatternSet;
 const PP = window.PatPreview;
 const BUILTIN_BASE = './patterns/g6_2x10/';
@@ -12034,7 +12049,7 @@ const webPreviewBySdName = window.StudioPreviewSources.create();
 let sharedPreviewGen = 0; // the newest shared-library listing wins; an older reply is dropped
 // In-memory sources first (logical-name tolerant via webBytesForName). The
 // fallback for a pattern already on the card from a prior session is a live
-// 0x84 fetch of the WHOLE file (the controller has no ranged read), gated by
+// fetch of the WHOLE file (in 0x8C blocks where the firmware can, else the 0x84 stream), gated by
 // PatPreview.liveFetchVerdict: size known from GET_PATTERN_INFO and ≤ 1 MiB, no
 // run active. It goes in the link's BACKGROUND lane, so a user command never
 // queues behind it (bench 2026-10-07: the connect-time auto-pick's fetch of
@@ -12053,7 +12068,11 @@ async function patByteSource(p, refusal) {
         if (refusal) Object.assign(refusal, v, { fileSize: card && card.fileSize });
         return null;
     }
-    const u8 = await s.sendBulkRead(Wire.encodeGetPatternFile(p.index), { timeoutMs: 10000, background: true });
+    // Block by block where the firmware can (no stream to lose bytes from): 30 s for the
+    // whole file, and every other request goes ahead between two blocks. Without the
+    // feature the old stream, which holds the link until it ends: 10 s, as before.
+    const blocks = (Studio.features || []).includes('pattern_block_read');
+    const u8 = await s.readPatternFile(p.index, { blocks, timeoutMs: blocks ? 30000 : 10000, background: true });
     return u8.buffer;
 }
 let patPreviewCache = {};

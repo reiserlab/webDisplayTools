@@ -63,6 +63,10 @@ const ArenaWireG6 = (function () {
         GET_PATTERN_FILENAME: 0x82, // [03 82 idx_lo idx_hi] 1-based; returns 1-byte-len + filename
         GET_PATTERN_INFO: 0x88, // [03 88 idx_lo idx_hi] 1-based; framed reply: header metadata + frame-0 duty cycle (cheap preview)
         SET_PATTERN_FILENAME: 0x83, // [0x83, idx_lo, idx_hi, len, chars…] rename; returns new uint16 LE index
+        // [08 8C idx_lo idx_hi off(4) len] 1-based; framed reply: file size u32 LE, offset u32 LE
+        // (echo), pattern-list generation u16 LE, index u16 LE (echo), then up to len (max 184)
+        // bytes from offset. One small reply per request (feature 'pattern_block_read').
+        GET_PATTERN_BLOCK: 0x8c,
         GET_PATTERN_FILE: 0x84, // [03 84 idx_lo idx_hi] 1-based; response: uint64 LE size, then raw bytes
         SET_PATTERN_FILE: 0x85, // [0x85, idx_lo, idx_hi, len64 LE, data…] upload file (bulk stream)
         DELETE_PATTERN_FILE: 0x86, // [03 86 idx_lo idx_hi] delete 1-based pattern; idx=0 deletes pattern.temp
@@ -186,7 +190,11 @@ const ArenaWireG6 = (function () {
         // The 0xD0/0xD1 flags byte reports the boot panel scan that has not run yet
         // (PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING). Bits 10 and 11 belong to firmware
         // features this module does not use yet.
-        [12, 'boot_scan_flag']
+        [12, 'boot_scan_flag'],
+        // GET_PATTERN_BLOCK 0x8C: a pattern file is read in small framed blocks. Chrome's serial
+        // layer on macOS holds about 1 KB of input and drops the rest, so the 0x84 stream loses
+        // bytes there (and a lost byte next to 0xFF reads as "Break received").
+        [13, 'pattern_block_read']
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -651,6 +659,65 @@ const ArenaWireG6 = (function () {
         requireInt(index, 'index');
         if (index < 1) throw new RangeError('index must be >= 1 (1-based), got ' + index);
         return frame(OPCODES.GET_PATTERN_INFO, u16le(index, 'index')); // 03 88 lo hi
+    }
+
+    // get-pattern-block (0x8C) — up to `length` bytes of the 1-based pattern from `offset`.
+    // A normal framed request (link.send()). Read a whole file with
+    // ArenaSession.readPatternFile(), which asks block after block.
+    // The reply: file size u32, the request's offset u32, pattern-list generation u16 (it
+    // changes when a file on the card is added, deleted, renamed or rewritten), the request's
+    // index u16, then the bytes. Index and offset are echoed so that a reply that belongs to
+    // an earlier request is not taken for this one.
+    const PATTERN_BLOCK_HEADER = 12;
+    const PATTERN_BLOCK_MAX = 184; // firmware kBlockMaxBytes: 12 B header + 184 B = the largest reply payload
+    function encodeGetPatternBlock(index, offset, length) {
+        requireInt(index, 'index');
+        requireInt(offset, 'offset');
+        if (index < 1) throw new RangeError('index must be >= 1 (1-based), got ' + index);
+        if (offset < 0 || offset > 0xffffffff)
+            throw new RangeError('offset out of range: ' + offset);
+        const n = length == null ? PATTERN_BLOCK_MAX : length;
+        requireInt(n, 'length');
+        if (n < 0 || n > PATTERN_BLOCK_MAX)
+            throw new RangeError('length must be 0..' + PATTERN_BLOCK_MAX + ', got ' + n);
+        return frame(OPCODES.GET_PATTERN_BLOCK, [
+            ...u16le(index, 'index'),
+            offset & 0xff,
+            (offset >>> 8) & 0xff,
+            (offset >>> 16) & 0xff,
+            (offset >>> 24) & 0xff,
+            n
+        ]); // 08 8C idx(2) off(4) len
+    }
+    // → { ok, status, fileSize, data (Uint8Array), message } or null (no frame, wrong echo).
+    function decodePatternBlock(resp) {
+        const r = asResponse(resp);
+        if (!r || r.echoCmd !== OPCODES.GET_PATTERN_BLOCK) return null;
+        if (!r.ok) {
+            return {
+                ok: false,
+                status: r.status,
+                fileSize: null,
+                offset: null,
+                generation: null,
+                index: null,
+                data: new Uint8Array(0),
+                message: String.fromCharCode.apply(null, r.payload)
+            };
+        }
+        if (r.payload.length < PATTERN_BLOCK_HEADER) return null;
+        const p = r.payload;
+        const u32 = (i) => (p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | (p[i + 3] << 24)) >>> 0;
+        return {
+            ok: true,
+            status: 0,
+            fileSize: u32(0),
+            offset: u32(4),
+            generation: p[8] | (p[9] << 8),
+            index: p[10] | (p[11] << 8),
+            data: p.slice(PATTERN_BLOCK_HEADER),
+            message: ''
+        };
     }
 
     // get-pattern-file (0x84) — request raw content of the 1-based pattern.
@@ -2307,6 +2374,9 @@ const ArenaWireG6 = (function () {
         encodeGetPatternInfo,
         encodeSetPatternFilename,
         encodeGetPatternFile,
+        encodeGetPatternBlock,
+        decodePatternBlock,
+        PATTERN_BLOCK_MAX,
         encodeSetPatternFile,
         encodeDeletePatternFile,
         encodePurgeMemory,

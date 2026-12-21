@@ -351,6 +351,8 @@ function bootController(info, flagsAt, healthAt) {
         if (op === 0xd1) return frameOf(flagsAt(n), inventoryFrame);
         if (op === 0xca) return frameOf(healthAt ? healthAt(n) : HEALTH_SD, healthFrame);
         if (op === 0x84) return [10, 0, 0x84, 3, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xbb, 0xcc]; // header + 3 bytes
+        // GET_PATTERN_INFO: 5 frames, GS16, 2 x 10 panels, 4000 B, duty 255
+        if (op === 0x88) return [14, 0, 0x88, 5, 0, 16, 2, 10, 0, 0, 0xa0, 0x0f, 0, 0, 255];
         return [2, 0, op]; // any other command: ok, no payload
     });
 }
