@@ -47,6 +47,40 @@
      * off = don't touch).
      * @returns {?{mode:string, edge3:string, edge4:string, default3:number, default4:number}}
      */
+    /**
+     * The pair's confirmed direction beside what the session rig file asks for.
+     *   status = the GET_DIO34 reply (mode 'inputs' | 'outputs'), rigIo = parseRigIo()
+     * → { text, differs, title }. `differs` only when the rig file names a direction (ports
+     * 3/4 listed and not both off) and the controller reports the other one. The buttons act
+     * at once, so this is how a direction set by hand shows against the rig.
+     */
+    function rigDirection(status, rigIo) {
+        const now =
+            status && (status.mode === 'inputs' || status.mode === 'outputs') ? status.mode : null;
+        if (!now) return { text: '', differs: false, title: '' };
+        const plan = planFromRig(rigIo);
+        const name = (m) => (m === 'outputs' ? 'Outputs' : 'Inputs');
+        const text = 'now: ' + name(now);
+        if (!plan)
+            return {
+                text,
+                differs: false,
+                title: 'What the controller reports. The session rig file names no direction for Digital IO 3 and 4.'
+            };
+        const differs = plan.mode !== now;
+        return {
+            text: differs ? text + ' (rig: ' + name(plan.mode) + ')' : text,
+            differs,
+            title: differs
+                ? 'The controller reports ' +
+                  name(now) +
+                  ', the session rig file asks for ' +
+                  name(plan.mode) +
+                  '. Apply rig I/O (top of this tool) sets the pair back to the rig file.'
+                : 'What the controller reports. It matches the session rig file.'
+        };
+    }
+
     function planFromRig(rigIo) {
         const pair = rigIo && rigIo.dio34;
         if (!pair || !pair.declared || !pair.mode) return null;
@@ -288,16 +322,225 @@
         };
     }
 
+    // ── PWM on Digital IO 3/4 (outputs only) ────────────────────────────────────
+    const PWM = { DUTY_MAX: 1000, PERIOD_MIN_US: 100, PERIOD_MAX_US: 1000000 };
+
+    /** The ONE feature gate for 0x93 / 0x92: the 0xC2 feature `dio34_pwm`. */
+    function pwmSupported(features) {
+        return Array.isArray(features) && features.includes('dio34_pwm');
+    }
+
+    /** Percent (0..100, one decimal) → thousandths, or null when it is not a number in range. */
+    function pctToDuty(pct) {
+        const v = typeof pct === 'string' ? Number(pct.trim()) : pct;
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 100) return null;
+        return Math.round(v * 10);
+    }
+    const dutyToPct = (duty) => duty / 10;
+
+    /** Hz → whole microseconds, or null when the period is outside 100..1,000,000 us (10 kHz..1 Hz). */
+    function hzToPeriodUs(hz) {
+        const v = typeof hz === 'string' ? Number(hz.trim()) : hz;
+        if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return null;
+        const us = Math.round(1e6 / v);
+        return us < PWM.PERIOD_MIN_US || us > PWM.PERIOD_MAX_US ? null : us;
+    }
+    /** 1000 → "1 kHz", 20000 → "50 Hz", 1000000 → "1 Hz" */
+    function formatHz(periodUs) {
+        const hz = 1e6 / periodUs;
+        const r = (x) => String(Number(x.toPrecision(3)));
+        return hz >= 1000 ? r(hz / 1000) + ' kHz' : r(hz) + ' Hz';
+    }
+
+    /** What one port does: "LOW", "HIGH" or "PWM 25.0 % at 1 kHz". st = Wire.decodeDio34Pwm(). */
+    function pwmPortText(st, port) {
+        if (!st) return '';
+        const duty = port === 3 ? st.duty3 : st.duty4;
+        if (duty <= 0) return 'LOW';
+        if (duty >= PWM.DUTY_MAX) return 'HIGH';
+        return 'PWM ' + dutyToPct(duty).toFixed(1) + ' % at ' + formatHz(st.periodUs);
+    }
+    /** True while the port switches (a duty strictly between 0 and 100 %). */
+    function pwmActive(st, port) {
+        if (!st) return false;
+        const duty = port === 3 ? st.duty3 : st.duty4;
+        return duty > 0 && duty < PWM.DUTY_MAX;
+    }
+
+    /**
+     * A caution for a duty at a period, or ''. One step is 1 us, and the edges are written
+     * in a timer interrupt, so an on- or off-time of 1 to 2 us is not accurate.
+     */
+    function pwmCaution(duty, periodUs) {
+        if (!(duty > 0 && duty < PWM.DUTY_MAX) || !(periodUs > 0)) return '';
+        const onUs = (duty * periodUs) / PWM.DUTY_MAX;
+        const offUs = periodUs - onUs;
+        if (Math.min(onUs, offUs) < 3)
+            return (
+                'The ' +
+                (onUs < offUs ? 'on' : 'off') +
+                ' time is under 3 µs at this frequency, so this duty is not accurate.'
+            );
+        if (periodUs < PWM.DUTY_MAX)
+            return (
+                'At ' +
+                formatHz(periodUs) +
+                ' one step is ' +
+                Number((100 / periodUs).toPrecision(2)) +
+                ' % of the period.'
+            );
+        return '';
+    }
+
+    /**
+     * True while the Studio must keep a command going: the controller drops a duty set
+     * with 0x92 when it gets no command for `timeoutS`. A HIGH can come from 0x92 too, so
+     * every duty above 0 counts.
+     */
+    function pwmNeedsKeepAlive(st) {
+        return !!(st && st.timeoutS > 0 && (st.duty3 > 0 || st.duty4 > 0));
+    }
+
+    /** How often the keep-alive reads: a third of the controller's timeout, 0.5 to 5 s. */
+    function pwmKeepAliveMs(st) {
+        const s = st && st.timeoutS > 0 ? st.timeoutS : 15;
+        return Math.max(500, Math.min(5000, Math.floor((s * 1000) / 3)));
+    }
+
+    /** The line shown after the controller dropped a duty, or ''. */
+    function pwmTimeoutText(st) {
+        if (!st || !st.timedOut) return '';
+        return (
+            'The controller set the PWM outputs to 0 %: it got no command for ' +
+            (st.timeoutS > 0 ? st.timeoutS + ' s' : 'its timeout') +
+            '. Set the duty again to restart.'
+        );
+    }
+
+    /** What happens to an output when the Studio goes away (the line under the controls). */
+    function pwmHoldText(st) {
+        if (st && st.timeoutS > 0)
+            return (
+                'The controller sets a PWM duty to 0 % when it gets no command for ' +
+                st.timeoutS +
+                ' s (Studio closed, cable pulled). Disconnect sets a switching output to 0 % at once. ' +
+                'A level set with the LOW or HIGH button stays; 100 % set as a duty is dropped like any duty.'
+            );
+        return (
+            (st && st.timeoutS === 0 ? 'The controller timeout is off. ' : '') +
+            'A PWM output keeps running when the Studio closes or the cable is pulled. ' +
+            'Disconnect sets a switching output to 0 % first; before you close the page or ' +
+            'pull the cable, set it to 0 % yourself.'
+        );
+    }
+
+    /** The note shown when the last read of the PWM state failed, or ''. */
+    function pwmUnconfirmedText(failures) {
+        return failures > 0
+            ? 'The controller did not answer the last PWM read: the state shown is the last one read. Reading again.'
+            : '';
+    }
+
+    /**
+     * The keep-alive as a single-flight ticker. tick() is called often (every 500 ms); it
+     * reads when a duty is set and the interval has passed. A failed read keeps the last
+     * state (the page must not drop it: the keep-alive would stop and the controller would
+     * drop the duty) and is tried again after PWM_KEEPALIVE_RETRY_MS.
+     *
+     * io.needed(): boolean        a duty is set and the controller has a timeout
+     * io.intervalMs(): number     pwmKeepAliveMs of the current state
+     * io.blocked(): boolean       something else owns the link (post-mortem, replay)
+     * io.read(): Promise<boolean> one 0x93 read; true when the reply was accepted
+     * io.now(): number            ms
+     * tick() → 'busy' | 'idle' | 'blocked' | 'wait' | 'read' | 'failed'
+     */
+    const PWM_KEEPALIVE_RETRY_MS = 1000;
+    function createPwmKeepAlive(io) {
+        const now = io.now || (() => Date.now());
+        let busy = false;
+        let lastAt = -Infinity;
+        let failures = 0;
+        return {
+            get failures() {
+                return failures;
+            },
+            get busy() {
+                return busy;
+            },
+            reset() {
+                lastAt = -Infinity;
+                failures = 0;
+            },
+            async tick() {
+                // Only the tick that took the lock may release it.
+                if (busy) return 'busy';
+                if (!io.needed()) {
+                    failures = 0;
+                    return 'idle';
+                }
+                if (io.blocked && io.blocked()) return 'blocked';
+                const every = io.intervalMs();
+                const wait = failures ? Math.min(PWM_KEEPALIVE_RETRY_MS, every) : every;
+                if (now() - lastAt < wait) return 'wait';
+                busy = true;
+                lastAt = now();
+                let ok = false;
+                try {
+                    ok = !!(await io.read());
+                } catch (_) {
+                    ok = false;
+                } finally {
+                    busy = false;
+                }
+                failures = ok ? 0 : failures + 1;
+                return ok ? 'read' : 'failed';
+            }
+        };
+    }
+
+    /** The ports the Studio sets to 0 % when it lets go of the controller: those that switch. */
+    function pwmPortsToStop(st) {
+        return [3, 4].filter((port) => pwmActive(st, port));
+    }
+
+    /**
+     * The PWM state to keep when the PWM gate closes (a failed GET_DIO34, a rig without the
+     * ports): a state with a switching port stays, so Disconnect can still set it to 0 %;
+     * anything else is forgotten.
+     */
+    function pwmKeepOnGateLoss(st) {
+        return st && pwmPortsToStop(st).length ? st : null;
+    }
+
     const StudioDio34 = {
         EDGE_CHOICES,
         availability,
+        rigDirection,
         planFromRig,
         recordingState,
         createEdgeLog,
         fmtInterval,
         formatEdge,
         formatStats,
-        configEvent
+        configEvent,
+        PWM,
+        pwmSupported,
+        pctToDuty,
+        dutyToPct,
+        hzToPeriodUs,
+        formatHz,
+        pwmPortText,
+        pwmActive,
+        pwmCaution,
+        pwmPortsToStop,
+        pwmKeepOnGateLoss,
+        pwmNeedsKeepAlive,
+        pwmKeepAliveMs,
+        pwmTimeoutText,
+        pwmHoldText,
+        pwmUnconfirmedText,
+        createPwmKeepAlive,
+        PWM_KEEPALIVE_RETRY_MS
     };
 
     if (typeof module !== 'undefined' && module.exports) module.exports = StudioDio34;
