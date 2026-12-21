@@ -1,0 +1,1227 @@
+#!/usr/bin/env node
+/**
+ * G6 Studio (g6_studio.html): the page's own wire module (js/g6-studio-wire.js, checked
+ * against the byte layouts of controller-modes-range-contract-2026-12-21.md), its pure
+ * logic (js/g6-studio-core.js), the simulated controller (js/g6-studio-sim.js, every
+ * reply decoded with the real decoders) and the page's wiring.
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const Wire = require('../js/arena-wire-g6.js');
+const GW = require('../js/g6-studio-wire.js');
+const Core = require('../js/g6-studio-core.js');
+const Sim = require('../js/g6-studio-sim.js');
+const PatEncoder = require('../js/pat-encoder.js');
+const Runner = require('../js/arena-runner-g6.js');
+
+let total = 0;
+let failures = 0;
+function check(name, got, want) {
+    total++;
+    const ok = JSON.stringify(got) === JSON.stringify(want);
+    if (!ok) failures++;
+    console.log(
+        `  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : `: got ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`}`
+    );
+}
+const checkBool = (name, v) => check(name, !!v, true);
+const throws = (name, fn) => {
+    let threw = false;
+    try {
+        fn();
+    } catch (_) {
+        threw = true;
+    }
+    check(name, threw, true);
+};
+const bytes = (u8) => Array.from(u8);
+const frame = (cmd, status, payload) =>
+    Uint8Array.from([2 + payload.length, status, cmd, ...payload]);
+const le16 = (v) => [v & 0xff, (v >> 8) & 0xff];
+const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+
+// ───────────────────────── wire: requests ─────────────────────────
+console.log('\n=== wire: requests (contract bytes) ===');
+check('set mode Dim = [02 1D 01]', bytes(GW.encodeSetOperatingMode(1)), [0x02, 0x1d, 0x01]);
+check('get mode = [01 1E]', bytes(GW.encodeGetOperatingMode()), [0x01, 0x1e]);
+throws('mode 4 is refused', () => GW.encodeSetOperatingMode(4));
+throws('mode 0xFF (custom) cannot be selected', () => GW.encodeSetOperatingMode(0xff));
+check('all-on at range 3 = [02 FF 03]', bytes(GW.encodeAllOnRange(3)), [0x02, 0xff, 0x03]);
+throws('all-on range 7 is refused', () => GW.encodeAllOnRange(7));
+check('get metronome = [01 95]', bytes(GW.encodeGetMetronome()), [0x01, 0x95]);
+check('clear metronome = [02 94 01]', bytes(GW.encodeClearMetronome()), [0x02, 0x94, 0x01]);
+check(
+    'latest samples = [06 97 FF FF FF FF 1A]',
+    bytes(GW.encodeGetAnalogSamples()),
+    [0x06, 0x97, 0xff, 0xff, 0xff, 0xff, 26]
+);
+check(
+    'samples from 0x01020304, 5 of them',
+    bytes(GW.encodeGetAnalogSamples(0x01020304, 5)),
+    [0x06, 0x97, 0x04, 0x03, 0x02, 0x01, 5]
+);
+throws('more than 26 samples is refused', () => GW.encodeGetAnalogSamples(0, 27));
+check('get power input = [01 9B]', bytes(GW.encodeGetPowerInput()), [0x01, 0x9b]);
+check('identity sweep = [02 D0 02]', bytes(GW.encodeStartIdentitySweep()), [0x02, 0xd0, 0x02]);
+check('identity summary = [01 DE]', bytes(GW.encodeGetPanelIdentity()), [0x01, 0xde]);
+check('identity of panel 7 = [02 DE 07]', bytes(GW.encodeGetPanelIdentity(7)), [0x02, 0xde, 7]);
+check('windows of panel 3 = [02 DC 03]', bytes(GW.encodeGetPanelWindows(3)), [0x02, 0xdc, 3]);
+check(
+    'apply the v0.5 table to panels 1-10, this session only (action 0)',
+    bytes(GW.encodeApplyPanelWindows(1, 10, 1, [7700, 9900, 16100, 11300])),
+    [0x0d, 0xdd, 1, 10, 0, 1, 0x14, 0x1e, 0xac, 0x26, 0xe4, 0x3e, 0x24, 0x2c]
+);
+throws('a window above 45000 ns is refused', () =>
+    GW.encodeApplyPanelWindows(1, 1, 1, [45001, 0, 0, 0])
+);
+throws('a sum above 48000 ns is refused', () =>
+    GW.encodeApplyPanelWindows(1, 1, 1, [20000, 20000, 8000, 1])
+);
+checkBool('the page has no encoder that stores a table', !('encodeStorePanelWindows' in GW));
+
+console.log('\n=== wire: range ===');
+check('trial parameter for range 0 is 1', GW.trialRangeParam(0), 1);
+check('trial parameter for range 6 is 7', GW.trialRangeParam(6), 7);
+check('no range = the stored byte = 0', GW.trialRangeParam(null), 0);
+throws('range 7 has no trial parameter', () => GW.trialRangeParam(7));
+check('light at range 3 is 1/8', GW.rangeLight(3), 0.125);
+check('labels', [0, 1, 6].map(GW.rangeLabel), ['full', '1/2', '1/64']);
+check(
+    'isRange',
+    [GW.isRange(0), GW.isRange(6), GW.isRange(7), GW.isRange(1.5), GW.isRange('2')],
+    [true, true, false, false, false]
+);
+
+console.log('\n=== wire: feature gates ===');
+{
+    const info = { featureBits: (1 << 14) | (1 << 16) | (1 << 1) };
+    check(
+        'bits 1, 14, 16 set; 15 clear',
+        [
+            GW.hasFeature(info, 1),
+            GW.hasFeature(info, 14),
+            GW.hasFeature(info, 15),
+            GW.hasFeature(info, 16)
+        ],
+        [true, true, false, true]
+    );
+    check('no feature list = no feature', GW.hasFeature({ featureBits: null }, 14), false);
+    check('no reply = no feature', GW.hasFeature(null, 14), false);
+    const g = Core.gates(info, { dio34: true });
+    check(
+        'gates',
+        [g.range, g.modes, g.power, g.qwiic, g.dio34, g.identity],
+        [true, false, true, true, true, false]
+    );
+    checkBool('a closed gate has a reason', Core.gateReason(g, 'modes').length > 10);
+    check('an open gate has none', Core.gateReason(g, 'range'), '');
+}
+
+// ───────────────────────── wire: replies ─────────────────────────
+console.log('\n=== wire: replies ===');
+{
+    const rec = [1, 1, 1, 0, ...le16(100), 0, 0x01, ...le16(8000), ...le16(80), 10, 2, 6, 0];
+    const m = GW.decodeOperatingMode(frame(0x1e, 0, rec));
+    check(
+        'Dim record',
+        [
+            m.mode,
+            m.label,
+            m.custom,
+            m.refreshHz,
+            m.running,
+            m.metronomeHz,
+            m.ticksPerFrame,
+            m.pairsPerFrame,
+            m.allOnRange,
+            m.rangeMax
+        ],
+        [1, 'Dim', false, 100, true, 8000, 80, 10, 2, 6]
+    );
+    const c = GW.decodeOperatingMode(
+        frame(0x1e, 0, [1, 0xff, 2, 3, ...le16(500), 0, 0, ...le16(8000), ...le16(16), 10, 0, 6, 0])
+    );
+    check(
+        'custom record',
+        [c.custom, c.label, c.selectedLabel, c.panelDisplayName, c.refreshHz],
+        [true, 'custom', 'High brightness', 'gated', 500]
+    );
+    check(
+        'a refused reply decodes to null',
+        GW.decodeOperatingMode(frame(0x1d, 1, [0x73, 0x74])),
+        null
+    );
+    check(
+        'a short reply decodes to null',
+        GW.decodeOperatingMode(frame(0x1e, 0, rec.slice(0, 15))),
+        null
+    );
+    check(
+        'an unknown version decodes to null',
+        GW.decodeOperatingMode(frame(0x1e, 0, [2].concat(rec.slice(1)))),
+        null
+    );
+    check(
+        'refusal text',
+        GW.refusalText(
+            frame(
+                0x1d,
+                1,
+                Array.from('stop the display first').map((ch) => ch.charCodeAt(0))
+            )
+        ),
+        'stop the display first'
+    );
+}
+{
+    const rec = [
+        1,
+        0x03,
+        ...le16(8000),
+        ...le16(20),
+        10,
+        4,
+        ...le32(123456),
+        ...le32(4000),
+        ...le32(3),
+        ...le32(2),
+        ...le32(1),
+        ...le32(60000),
+        ...le32(50),
+        ...le32(4),
+        ...le32(10000),
+        ...le32(7),
+        ...le16(41),
+        ...le16(1860)
+    ];
+    check('metronome record is 52 bytes', rec.length, GW.METRONOME_BYTES);
+    const m = GW.decodeMetronome(frame(0x95, 0, rec));
+    check(
+        'metronome fields',
+        [
+            m.sending,
+            m.supplySampled,
+            m.analogPaused,
+            m.lostTicks,
+            m.ticks,
+            m.frames,
+            m.lateSlots,
+            m.skippedSlots,
+            m.skippedFrames,
+            m.samples,
+            m.samplesHeld,
+            m.tickIsrMaxUs,
+            m.frameSendUs
+        ],
+        [true, true, false, 4, 123456, 4000, 3, 2, 1, 10000, 7, 41, 1860]
+    );
+}
+{
+    const samples = [
+        ...le16(1234),
+        ...le16(0xfffe),
+        ...le16(950),
+        0x00,
+        ...le16(0x8000),
+        ...le16(5),
+        ...le16(0),
+        0x1f
+    ];
+    const d = GW.decodeAnalogSamples(
+        frame(0x97, 0, [1, 0x05, ...le32(5002), ...le32(5000), 2, ...samples])
+    );
+    check(
+        'samples header',
+        [d.next, d.first, d.count, d.ai1Calibrated, d.ai2Calibrated, d.supplyPresent],
+        [5002, 5000, 2, true, false, true]
+    );
+    check(
+        'sample 0',
+        [d.samples[0].ai1Mv, d.samples[0].ai2Mv, d.samples[0].supplyMa, d.samples[0].ai1Held],
+        [1234, -2, 950, false]
+    );
+    check(
+        'sample 1 (negative, every flag)',
+        [
+            d.samples[1].ai1Mv,
+            d.samples[1].ai1Held,
+            d.samples[1].ai2Held,
+            d.samples[1].supplyHeld,
+            d.samples[1].ai1AtEnd,
+            d.samples[1].ai2AtEnd
+        ],
+        [-32768, true, true, true, true, true]
+    );
+    check(
+        'a reply cut inside a sample decodes to null',
+        GW.decodeAnalogSamples(frame(0x97, 0, [1, 0, ...le32(1), ...le32(0), 1, 1, 2, 3])),
+        null
+    );
+}
+{
+    const rec = [
+        1,
+        0x1b,
+        4,
+        1,
+        3,
+        0x91,
+        ...le16(0),
+        ...le16(1840),
+        ...le16(5000),
+        ...le16(3000),
+        1,
+        1,
+        ...le16(9),
+        0,
+        0,
+        ...le16(0),
+        2,
+        0x61,
+        ...le32(0x0001912c)
+    ];
+    const p = GW.decodePowerInput(frame(0x9b, 0, rec));
+    check(
+        'power input',
+        [
+            p.powerGood,
+            p.contract,
+            p.vbusOk,
+            p.currentFresh,
+            p.supplyMa,
+            p.contractMv,
+            p.contractMa,
+            p.pdStateName,
+            p.powerGoodDrops,
+            p.sources.length
+        ],
+        [true, true, true, false, 1840, 5000, 3000, 'contract', 2, 1]
+    );
+    check('power text', Core.powerText(p), '1.84 A, about 9.2 W');
+}
+{
+    const page0 = [
+        1,
+        0x07,
+        1,
+        ...[7700, 9900, 16100, 11300].flatMap(le16),
+        1,
+        ...[7700, 9900, 16100, 11300].flatMap(le16)
+    ];
+    const page1 = [
+        2,
+        0x07,
+        1,
+        ...[3000, 3500, 5000, 0].flatMap(le16),
+        1,
+        ...[3000, 3500, 5000, 0].flatMap(le16)
+    ];
+    const page2 = [
+        3,
+        0x03,
+        0x70,
+        0x82,
+        0xf8,
+        0xa9,
+        0x36,
+        0x07,
+        0xfe,
+        0xee,
+        ...le16(5),
+        ...le32(0x12345678),
+        ...le16(9849),
+        ...le16(0x5790)
+    ];
+    check('pages are 20 bytes', [page0.length, page1.length, page2.length], [20, 20, 20]);
+    const id = GW.decodePanelIdentity(frame(0xde, 0, [0x0f, 4, ...page0, ...page1, ...page2]));
+    check(
+        'identity: standard table',
+        [
+            id.scan.activeMode,
+            id.scan.activeWindows,
+            id.scan.storedWindows,
+            id.scan.activeEqualsStored
+        ],
+        [1, [7700, 9900, 16100, 11300], [7700, 9900, 16100, 11300], true]
+    );
+    check(
+        'identity: Triggered table',
+        [id.trig.tableSet, id.trig.windows, id.trig.risingEdge, id.trig.storedRisingEdge],
+        [true, [3000, 3500, 5000, 0], true, true]
+    );
+    check(
+        'identity: chip id, label, checksum',
+        [id.id.chipId, id.id.type, id.id.serial, id.id.dateIso, id.id.checksumHex],
+        ['7082F8A93607FEEE', 5, 0x12345678, '2026-12-19', '5790']
+    );
+    const none = GW.decodePanelIdentity(frame(0xde, 0, [0x08, 4, ...new Array(60).fill(0)]));
+    check(
+        'a panel that was asked and gave nothing',
+        [none.asked, none.scan, none.trig, none.id],
+        [true, null, null, null]
+    );
+    const old = GW.decodePanelIdentity(
+        frame(0xde, 0, [0x1b, 4, ...page0, ...page0, ...new Array(20).fill(0)])
+    );
+    check(
+        'older panel firmware answers page 1 with page 0: not taken as a Triggered table',
+        [old.wrongFormat, old.trig],
+        [true, null]
+    );
+    const s = GW.decodeIdentitySummary(frame(0xde, 0, [1, 0x01, 20, 19, 4, 0, ...le32(1500)]));
+    check(
+        'identity summary',
+        [s.completed, s.running, s.panelCount, s.panelsRead, s.ageMs],
+        [true, false, 20, 19, 1500]
+    );
+}
+{
+    const r = GW.decodeSetPanelWindows(frame(0xdd, 0, [3, 6, 3, 0, 0, 1, 0]));
+    check(
+        'set-windows result',
+        [r.allOk, r.okCount, r.panels.map((p) => p.ok), r.panels[2].panel],
+        [false, 3, [true, true, false, true], 5]
+    );
+    check(
+        'windowsProblem',
+        [
+            GW.windowsProblem([1, 2, 3, 4]),
+            !!GW.windowsProblem([1, 2, 3]),
+            !!GW.windowsProblem([1.5, 0, 0, 0]),
+            !!GW.windowsProblem([-1, 0, 0, 0])
+        ],
+        [null, true, true, true]
+    );
+    const info = GW.decodePatternInfoFlags(
+        frame(0x88, 0, [...le16(8), 2, 2, 10, 0, 0, ...le32(1000), 128, 1])
+    );
+    check('pattern info: an old file', [info.storedByte, info.oldFile], [128, true]);
+    const info12 = GW.decodePatternInfoFlags(
+        frame(0x88, 0, [...le16(8), 2, 2, 10, 0, 0, ...le32(1000), 2])
+    );
+    check('pattern info without the flags byte', [info12.flags, info12.oldFile], [null, false]);
+}
+
+// ───────────────────────── core ─────────────────────────
+console.log('\n=== core: status line ===');
+{
+    const fw = {
+        rows: 2,
+        cols: 10,
+        sha: 'abc12345',
+        date: '2026-12-21',
+        branch: 'main',
+        dirty: false
+    };
+    check(
+        'board, no id, no power input',
+        Core.boardText(fw, { power: false }),
+        '10 columns x 2 rows, board not reported'
+    );
+    check(
+        'board inferred from the power input',
+        Core.boardText(fw, { power: true }),
+        '10-10 v2 (inferred), 10 columns x 2 rows'
+    );
+    check(
+        'board with an id',
+        Core.boardText(fw, { power: true }, '10-14'),
+        '10-14, 10 columns x 2 rows'
+    );
+    check('firmware text', Core.firmwareText(fw), 'abc12345 2026-12-21 main');
+    const inv = {
+        entries: [
+            { panel: 1, status: 3 },
+            { panel: 2, status: 1 },
+            { panel: 3, status: 6 }
+        ]
+    };
+    check('panel count', Core.panelCount(inv), { present: 2, total: 3, missing: [2] });
+    check('panel count text', Core.panelCountText(inv), '2 of 3 panels');
+    check('mode status', Core.modeStatus({ custom: false, label: 'Standard', refreshHz: 400 }), {
+        text: 'Standard (400 per second)',
+        level: 'ok'
+    });
+    check(
+        'custom is a warning',
+        Core.modeStatus({
+            custom: true,
+            panelDisplayName: 'gated',
+            refreshHz: 500,
+            selectedLabel: 'Dim'
+        }).level,
+        'warn'
+    );
+    const base = { frames: 100, lateSlots: 5, skippedSlots: 1, skippedFrames: 0 };
+    const now = { frames: 500, lateSlots: 7, skippedSlots: 1, skippedFrames: 0, frameSendUs: 1860 };
+    const m = Core.metronomeSince(base, now);
+    check(
+        'timing since the display started',
+        [m.frames, m.late, m.skippedSlots, m.clean],
+        [400, 2, 0, false]
+    );
+    check(
+        'a cleared counter starts again from 0',
+        Core.metronomeSince(base, {
+            frames: 3,
+            lateSlots: 0,
+            skippedSlots: 0,
+            skippedFrames: 0,
+            frameSendUs: 0
+        }).frames,
+        3
+    );
+    check(
+        'timing text',
+        Core.metronomeText(m, 400),
+        '2 late, 0 skipped · frame sent in 1.86 ms of 2.5 ms'
+    );
+    const lost = Core.metronomeSince(null, {
+        frames: 1,
+        lateSlots: 0,
+        skippedSlots: 0,
+        skippedFrames: 0,
+        frameSendUs: 1000,
+        lostTicks: 3
+    });
+    check(
+        'lost ticks are never clean',
+        [lost.clean, /3 lost ticks/.test(Core.metronomeText(lost, 400))],
+        [false, true]
+    );
+}
+
+console.log('\n=== core: rate check (row 23) ===');
+check('rate below refresh', Core.rateProblem(100, 400), null);
+check('rate equal to refresh', Core.rateProblem(400, 400), null);
+checkBool('rate above refresh warns', /skips frames/.test(Core.rateProblem(500, 400)));
+checkBool('a reverse rate counts by size', !!Core.rateProblem(-200, 100));
+check('no refresh known = no verdict', Core.rateProblem(500, null), null);
+
+console.log('\n=== core: test frames (row 10) ===');
+{
+    const geom = { rows: 2, cols: 10 };
+    for (const t of Core.TEST_FRAMES) {
+        const g = Core.testFrame(t.key, geom, { panel: 13, bank: 2 });
+        check(t.key + ': size', g.length, 40 * 200);
+        checkBool(
+            t.key + ': values 0 to 15',
+            g.every((v) => v <= 15)
+        );
+        checkBool(
+            t.key + ': something is lit',
+            g.some((v) => v > 0)
+        );
+    }
+    const one = Core.testFrame('one', geom, { panel: 13 });
+    // Panel 13 = row 1 (second from the bottom), column 2.
+    let outside = 0;
+    for (let r = 0; r < 40; r++)
+        for (let c = 0; c < 200; c++) {
+            const inPanel = r >= 20 && c >= 40 && c < 60;
+            if (!!one[r * 200 + c] !== inPanel) outside++;
+        }
+    check('one panel: exactly panel 13 is lit', outside, 0);
+    const banks = Core.testFrame('banks', geom, { bank: 3 });
+    check('banks: one pixel in four', banks.filter((v) => v).length, (40 * 200) / 4);
+    const gray = Core.testFrame('gray', geom);
+    check('gray: all 16 levels are used', new Set(gray).size, 16);
+    // The frame goes through the real encoder at range 5.
+    const buf = PatEncoder.encode({
+        generation: 'G6',
+        gs_val: 16,
+        numFrames: 1,
+        rowCount: 2,
+        colCount: 10,
+        pixelRows: 40,
+        pixelCols: 200,
+        frames: [Core.testFrame('numbers', geom)],
+        stretchValues: [5]
+    });
+    const payload = new Uint8Array(buf).subarray(
+        PatEncoder.G6_HEADER_SIZE,
+        PatEncoder.G6_HEADER_SIZE + Wire.streamFrameBytes(20, 16)
+    );
+    const lastBytes = [];
+    for (let i = 0; i < 20; i++) lastBytes.push(payload[4 + i * 203 + 202]);
+    check('every block of a streamed frame ends in the range', lastBytes, new Array(20).fill(5));
+}
+
+console.log('\n=== core: traces and the sample cursor (rows 4, 17) ===');
+{
+    const t = Core.createTrace(8);
+    for (let i = 1; i <= 4; i++) t.push(i);
+    check('a part-filled trace keeps its time axis (newest at the right)', t.columns(4), [
+        null,
+        null,
+        { min: 1, max: 2 },
+        { min: 3, max: 4 }
+    ]);
+    for (let i = 5; i <= 12; i++) t.push(i);
+    check('a full trace holds the last 8', [t.size, t.range()], [8, { min: 5, max: 12 }]);
+    t.push(NaN);
+    check('a gap is not a value', t.last(), null);
+    const cur = Core.createSampleCursor();
+    check('the first request asks for the latest', cur.first(), GW.SAMPLES_LATEST);
+    cur.accept({ first: 100, count: 26, next: 126, samples: [] });
+    check('then for the next sample', cur.first(), 126);
+    const r = cur.accept({ first: 200, count: 10, next: 210, samples: [] });
+    check(
+        'a reply that starts later = lost samples',
+        [r.lost, cur.lost, cur.first()],
+        [74, 74, 210]
+    );
+    cur.accept({ first: 210, count: 0, next: 210, samples: [] });
+    check('an empty reply keeps the place', cur.first(), 210);
+    cur.accept({ first: 0, count: 5, next: 5, samples: [] });
+    check('a restarted controller is not counted as loss', [cur.lost, cur.first()], [74, 5]);
+}
+
+console.log('\n=== core: panels (rows 19 to 21) ===');
+{
+    check('parse "1-5, 8"', Core.parsePanelList('1-5, 8', 20), { panels: [1, 2, 3, 4, 5, 8] });
+    check('empty = all', Core.parsePanelList('', 4), { panels: [1, 2, 3, 4] });
+    checkBool('out of range is an error', !!Core.parsePanelList('1-21', 20).error);
+    checkBool('text is an error', !!Core.parsePanelList('top row', 20).error);
+    check('ranges', Core.rangesText([1, 2, 3, 7, 8, 12]), '1-3, 7-8, 12');
+    const ident = (w, sum) => ({
+        scan: { activeMode: 1, activeWindows: w },
+        trig: { tableSet: false, windows: w.map((x) => Math.round(x / 3)), risingEdge: false },
+        id: { checksumHex: sum }
+    });
+    const v05 = [7700, 9900, 16100, 11300];
+    const v04 = [3200, 4500, 10200, 29900];
+    const uniform = [1, 2, 3].map((p) => ({
+        panel: p,
+        present: true,
+        fwCrc: 0xabc,
+        identity: ident(v05, '5790')
+    }));
+    const u = Core.comparePanels(uniform);
+    check(
+        'a uniform arena is all the same',
+        [u.allSame, u.checked, u.lines.every((l) => l.same)],
+        [true, 3, true]
+    );
+    const mixed = uniform.concat([
+        { panel: 4, present: true, fwCrc: 0xdef, identity: ident(v04, '1111') },
+        { panel: 5, present: false }
+    ]);
+    const m = Core.comparePanels(mixed);
+    check('a mixed arena is not', [m.allSame, m.checked], [false, 4]);
+    const std = m.lines.find((l) => l.key === 'standard');
+    check(
+        'the line names the panels that differ',
+        std.groups.map((g) => g.panels),
+        [[1, 2, 3], [4]]
+    );
+    checkBool('and says so in words', /Panels 1-3: .*; Panels 4: /.test(Core.compareText(std)));
+    check('the trigger edge agrees', m.lines.find((l) => l.key === 'edge').same, true);
+    const partial = Core.comparePanels([
+        { panel: 1, present: true, fwCrc: 1, identity: null },
+        { panel: 2, present: true, fwCrc: 1, identity: ident(v05, 'AAAA') }
+    ]);
+    check('a panel that was not read is never "all the same"', partial.allSame, false);
+    check('nothing present is never "all the same"', Core.comparePanels([]).allSame, false);
+    check(
+        'revert plan groups neighbors with the same table',
+        Core.revertPlan([
+            { panel: 3, mode: 1, windows: v05 },
+            { panel: 1, mode: 1, windows: v05 },
+            { panel: 2, mode: 1, windows: v05 },
+            { panel: 4, mode: 1, windows: v04 },
+            { panel: 6, mode: 1, windows: v04 }
+        ]).map((r) => [r.first, r.last, r.windows[0]]),
+        [
+            [1, 3, 7700],
+            [4, 4, 3200],
+            [6, 6, 3200]
+        ]
+    );
+}
+
+console.log('\n=== core: protocol plan (rows 22 and 23) ===');
+{
+    check(
+        'logical names',
+        ['003_grating.pat', 'X001_grating.pat', 'dir/sub/grating.pat', 'grating'].map(
+            Core.sdLogicalName
+        ),
+        ['grating', 'grating', 'grating', 'grating']
+    );
+    const lookup = Core.patternLookup(['001_all_on.pat', '002_grating.pat', '003_grating.pat']);
+    check(
+        'a name on the card twice is ambiguous',
+        Core.resolvePattern({ pattern: 'grating' }, lookup).index,
+        null
+    );
+    check('by name', Core.resolvePattern({ pattern: 'patterns/all_on.pat' }, lookup), {
+        index: 1,
+        by: 'name'
+    });
+    check(
+        'by index when the name is not there',
+        Core.resolvePattern({ pattern: 'missing', pattern_ID: 2 }, lookup),
+        { index: 2, by: 'id' }
+    );
+    check(
+        'an index past the card is not a pattern',
+        Core.resolvePattern({ pattern_ID: 9 }, lookup).index,
+        null
+    );
+
+    const tp = (o) =>
+        Object.assign(
+            {
+                type: 'controller',
+                command_name: 'trialParams',
+                mode: 2,
+                frame_rate: 10,
+                duration: 1,
+                _unknownKeys: {}
+            },
+            o
+        );
+    const exp = {
+        conditions: [
+            {
+                name: 'a',
+                commands: [
+                    tp({ pattern: 'all_on', _unknownKeys: { range: 3 } }),
+                    { type: 'wait', duration: 1 }
+                ]
+            },
+            { name: 'b', commands: [tp({ pattern: 'all_on', frame_rate: 500 })] },
+            { name: 'unused', commands: [tp({ pattern: 'not_there' })] }
+        ],
+        sequence: [
+            { kind: 'ref', condition_name: 'a' },
+            { kind: 'ref', condition_name: 'b' }
+        ]
+    };
+    const steps = Runner.flattenStructure(exp, {}).steps;
+    const one = Core.patternLookup(['001_all_on.pat']);
+    const plan = Core.protocolPlan(exp, {
+        steps,
+        lookup: one,
+        rangeFirmware: true,
+        refreshHz: 400
+    });
+    check('no blockers', plan.blockers, []);
+    check(
+        'a condition the sequence never reaches is not checked',
+        plan.patterns.map((p) => p.name),
+        ['all_on']
+    );
+    check(
+        'range 3 goes out as trial parameter 4',
+        plan.conditionsByName.get('a').commands[0].duty,
+        4
+    );
+    check('the protocol itself is not changed', exp.conditions[0].commands[0].duty, undefined);
+    check('no range = the stored byte', plan.conditionsByName.get('b').commands[0].duty, undefined);
+    check('rate above refresh is a warning, not a blocker', plan.warnings.length, 1);
+    check(
+        'the runner resolves the pattern from the plan',
+        plan.resolvePatternId(plan.conditionsByName.get('a').commands[0]),
+        1
+    );
+    check(
+        'and a copy of the command too',
+        plan.resolvePatternId(Object.assign({}, exp.conditions[1].commands[0])),
+        1
+    );
+    check('trials counted', plan.trials, 2);
+    // The real runner turns the planned command into the trial parameters the page expects.
+    const ir = Runner.translateCommand(plan.conditionsByName.get('a').commands[0], {
+        patternId: 1
+    });
+    check(
+        'the runner sends the range in the 12th trial parameter',
+        [ir.op, ir.params.duty],
+        ['trialParams', 4]
+    );
+
+    const dutyExp = {
+        conditions: [{ name: 'a', commands: [tp({ pattern: 'all_on', duty: 128 })] }],
+        sequence: [{ kind: 'ref', condition_name: 'a' }]
+    };
+    const dutySteps = Runner.flattenStructure(dutyExp, {}).steps;
+    checkBool(
+        'an old `duty` blocks the run on range firmware',
+        Core.protocolPlan(dutyExp, {
+            steps: dutySteps,
+            lookup: one,
+            rangeFirmware: true
+        }).blockers.some((b) => /duty/.test(b))
+    );
+    check(
+        'and passes on older firmware',
+        Core.protocolPlan(dutyExp, { steps: dutySteps, lookup: one, rangeFirmware: false })
+            .blockers,
+        []
+    );
+    checkBool(
+        '`range` blocks the run on firmware without it',
+        Core.protocolPlan(exp, { steps, lookup: one, rangeFirmware: false }).blockers.some((b) =>
+            /range/.test(b)
+        )
+    );
+    const bad = {
+        conditions: [
+            { name: 'a', commands: [tp({ pattern: 'all_on', _unknownKeys: { range: 9 } })] }
+        ],
+        sequence: [{ kind: 'ref', condition_name: 'a' }]
+    };
+    checkBool(
+        'range 9 blocks the run',
+        Core.protocolPlan(bad, {
+            steps: Runner.flattenStructure(bad, {}).steps,
+            lookup: one,
+            rangeFirmware: true
+        }).blockers.length === 1
+    );
+    checkBool(
+        'a missing pattern blocks the run',
+        Core.protocolPlan(exp, {
+            steps,
+            lookup: Core.patternLookup([]),
+            rangeFirmware: true
+        }).blockers.some((b) => /not on the card/.test(b))
+    );
+    checkBool(
+        'no trials blocks the run',
+        Core.protocolPlan({ conditions: [] }, { steps: [] }).blockers.length === 1
+    );
+    check('time format', [Core.formatSeconds(9), Core.formatSeconds(125)], ['9 s', '2 min 05 s']);
+}
+
+console.log('\n=== core: log (row 24) ===');
+{
+    const log = Core.createLog({ max: 3, now: () => new Date('2026-12-21T12:00:00Z') });
+    for (let i = 0; i < 5; i++) log.add(i % 2 ? 'warn' : 'info', 'line ' + i);
+    check('the log is capped', [log.lines.length, log.dropped], [3, 2]);
+    checkBool('the saved text says lines were dropped', /2 earlier lines/.test(log.text()));
+    checkBool('and marks warnings', /\[warn\] line 3/.test(log.text()));
+    check('hex', Core.hexBytes(Uint8Array.from([1, 0xff, 0x1e]), 12), '01 FF 1E');
+}
+
+// ───────────────────────── simulated controller ─────────────────────────
+console.log('\n=== simulator: every reply decodes with the real decoders ===');
+{
+    let clock = 1000000;
+    const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+    const ctl = Sim.createController({ now: () => clock, patterns: pats, absent: [8] });
+    const ask = (req) => ctl.handle(req);
+    const ok = (req) => Wire.decodeResponse(ask(req)).ok;
+
+    const info = Wire.decodeControllerInfo(ask(Wire.encodeGetControllerInfo()));
+    const g = Core.gates(info, Wire.decodeFirmwareVersion(ask(Wire.encodeGetFirmwareVersion())));
+    check(
+        'gates of the simulated controller',
+        [
+            g.range,
+            g.modes,
+            g.power,
+            g.qwiic,
+            g.identity,
+            g.windows,
+            g.health,
+            g.dio34,
+            g.pwm,
+            g.tail
+        ],
+        new Array(10).fill(true)
+    );
+    checkBool(
+        'the boot gate reads its features',
+        info.features.includes('boot_scan_flag') && info.features.includes('pattern_block_read')
+    );
+    const fw = Wire.decodeFirmwareVersion(ask(Wire.encodeGetFirmwareVersion()));
+    check('firmware version', [fw.rows, fw.cols, fw.sha, fw.dio34], [2, 10, '51a0c0de', true]);
+    const inv = Wire.decodePanelInventory(ask(Wire.encodeGetPanelInventory()));
+    check('inventory: 19 of 20', Core.panelCount(inv), { present: 19, total: 20, missing: [8] });
+    checkBool(
+        'inventory: the boot scan is over',
+        !(inv.flags & Wire.PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING)
+    );
+    const h = Wire.decodeHealth(ask(Wire.encodeGetHealth()));
+    checkBool(
+        'health has the load',
+        h && h.load && h.load.busyPermille > 0 && h.load.windowMs === 1000
+    );
+
+    // Mode and range.
+    let mode = GW.decodeOperatingMode(ask(GW.encodeGetOperatingMode()));
+    check(
+        'Standard after boot',
+        [mode.label, mode.refreshHz, mode.running, mode.rangeMax],
+        ['Standard', 400, false, 6]
+    );
+    mode = GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(1)));
+    check('Dim selected', [mode.label, mode.refreshHz, mode.ticksPerFrame], ['Dim', 100, 80]);
+    checkBool('all-on at range 2', ok(GW.encodeAllOnRange(2)));
+    mode = GW.decodeOperatingMode(ask(GW.encodeGetOperatingMode()));
+    check('all-on range read back, display running', [mode.allOnRange, mode.running], [2, true]);
+    const refused = ask(GW.encodeSetOperatingMode(0));
+    check(
+        'a mode change while the display runs is refused with the reason',
+        [Wire.decodeResponse(refused).ok, GW.refusalText(refused)],
+        [false, 'stop the display first']
+    );
+    check(
+        'all-on range 7 is refused',
+        Wire.decodeResponse(ask(Uint8Array.from([2, 0xff, 7]))).ok,
+        false
+    );
+    checkBool('all off', ok(Wire.encodeAllOff()));
+    checkBool(
+        'the mode can change after all off',
+        GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(3))).label === '2P imaging'
+    );
+    ask(Uint8Array.from([2, 0x1b, 3]));
+    check(
+        'a low-level display-mode change reads back as custom',
+        GW.decodeOperatingMode(ask(GW.encodeGetOperatingMode())).custom,
+        true
+    );
+    check(
+        'selecting a mode again ends custom',
+        GW.decodeOperatingMode(ask(GW.encodeSetOperatingMode(0))).custom,
+        false
+    );
+
+    // Stream.
+    const stream = (range) => {
+        const buf = PatEncoder.encode({
+            generation: 'G6',
+            gs_val: 16,
+            numFrames: 1,
+            rowCount: 2,
+            colCount: 10,
+            pixelRows: 40,
+            pixelCols: 200,
+            frames: [Core.testFrame('checker', { rows: 2, cols: 10 })],
+            stretchValues: [range]
+        });
+        const payload = new Uint8Array(buf).subarray(
+            PatEncoder.G6_HEADER_SIZE,
+            PatEncoder.G6_HEADER_SIZE + Wire.streamFrameBytes(20, 16)
+        );
+        return ask(Wire.encodeStreamFrame(payload, { panels: 20 }));
+    };
+    check('a streamed frame at range 6 is taken', Wire.decodeResponse(stream(6)).ok, true);
+    check(
+        'a streamed frame with an old duty byte is refused whole',
+        Wire.decodeResponse(stream(128)).ok,
+        false
+    );
+
+    // Outputs and Stop.
+    checkBool('Analog Out 2500 mV', ok(Wire.encodeSetAoVoltage(2500)));
+    check('Analog Out read back', Wire.decodeAoVoltage(ask(Wire.encodeGetAoVoltage())), 2500);
+    checkBool('Digital IO 1 as output', ok(Wire.encodeSetDioRole(1, 'out_programmable')));
+    checkBool('Digital IO 1 high', ok(Wire.encodeSetDigitalOut(1, 1)));
+    check('role and level read back', Wire.decodeDioRole(ask(Wire.encodeGetDioRole()))[0], {
+        port: 1,
+        role: 'out_programmable',
+        roleCode: 2,
+        level: 1
+    });
+    check(
+        'Digital IO 3 cannot be driven as an input',
+        Wire.decodeResponse(ask(Wire.encodeSetDigitalOut(3, 1))).ok,
+        false
+    );
+    checkBool('Digital IO 3/4 as outputs', ok(Wire.encodeSetDio34('outputs', 'off', 'off')));
+    checkBool('Digital IO 4 high', ok(Wire.encodeSetDigitalOut(4, 1)));
+    const d34 = Wire.decodeDio34(ask(Wire.encodeGetDio34()));
+    check(
+        'pair read back',
+        [d34.present, d34.mode, d34.level3, d34.level4],
+        [true, 'outputs', 0, 1]
+    );
+    const pwm = Wire.decodeDio34Pwm(ask(Wire.encodeSetDio34Pwm(3, 250, 2000)));
+    check(
+        'PWM read back',
+        [pwm.present, pwm.outputs, pwm.duty3, pwm.periodUs, pwm.timeoutS],
+        [true, true, 250, 2000, 10]
+    );
+    checkBool('Stop', ok(Wire.encodeStop()));
+    const after = [
+        Wire.decodeAoVoltage(ask(Wire.encodeGetAoVoltage())),
+        Wire.decodeDioRole(ask(Wire.encodeGetDioRole()))[0].level,
+        Wire.decodeDio34(ask(Wire.encodeGetDio34())).level4,
+        Wire.decodeDio34Pwm(ask(Wire.encodeGetDio34Pwm())).duty3,
+        GW.decodeOperatingMode(ask(GW.encodeGetOperatingMode())).running
+    ];
+    check('Stop turns every output off (contract section 3)', after, [0, 0, 0, 0, false]);
+    check(
+        'and leaves the roles',
+        [
+            Wire.decodeDioRole(ask(Wire.encodeGetDioRole()))[0].role,
+            Wire.decodeDio34(ask(Wire.encodeGetDio34())).mode
+        ],
+        ['out_programmable', 'outputs']
+    );
+    ask(Wire.encodeSetAoVoltage(1000));
+    ask(Wire.encodeAllOff());
+    check('all off leaves the outputs', Wire.decodeAoVoltage(ask(Wire.encodeGetAoVoltage())), 1000);
+
+    // Inputs.
+    const ai = Wire.decodeAnalogIn(ask(Wire.encodeGetAnalogIn()));
+    checkBool(
+        'Analog In 1 follows Analog Out (simulated cable)',
+        Math.abs(ai.ain1Mv - 1000) < 10 && ai.cal1
+    );
+    clock += 3000;
+    const cur = Core.createSampleCursor();
+    let d = GW.decodeAnalogSamples(ask(GW.encodeGetAnalogSamples(cur.first())));
+    check('latest samples: 26', d.count, 26);
+    cur.accept(d);
+    clock += 20;
+    d = GW.decodeAnalogSamples(ask(GW.encodeGetAnalogSamples(cur.first())));
+    check('20 ms later: 20 new samples, none lost', [d.count, cur.accept(d).lost], [20, 0]);
+    clock += 5000;
+    d = GW.decodeAnalogSamples(ask(GW.encodeGetAnalogSamples(cur.first())));
+    checkBool(
+        'after 5 s without a read the store has wrapped: loss is counted',
+        cur.accept(d).lost > 0
+    );
+    const pw = GW.decodePowerInput(ask(GW.encodeGetPowerInput()));
+    checkBool('power input', pw.powerGood && pw.contract && pw.supplyMa > 0);
+    const dark = pw.supplyMa;
+    ask(GW.encodeAllOnRange(0));
+    const bright = GW.decodePowerInput(ask(GW.encodeGetPowerInput())).supplyMa;
+    ask(GW.encodeAllOnRange(3));
+    const dim = GW.decodePowerInput(ask(GW.encodeGetPowerInput())).supplyMa;
+    checkBool(
+        'the supply current follows the light (all-on, then range 3)',
+        bright > dim && dim > dark
+    );
+    clock += 1000;
+    const met = GW.decodeMetronome(ask(GW.encodeGetMetronome()));
+    checkBool('metronome counts frames while the display runs', met.sending && met.frames >= 400);
+    check('clear the counters', GW.decodeMetronome(ask(GW.encodeClearMetronome())).frames, 0);
+    ask(Wire.encodeStop());
+
+    // Panels.
+    check(
+        'panel reads are refused while the display runs',
+        (ask(GW.encodeAllOnRange(0)), Wire.decodeResponse(ask(GW.encodeGetPanelWindows(1))).status),
+        10
+    );
+    ask(Wire.encodeStop());
+    checkBool(
+        'identity sweep starts',
+        Wire.decodePanelInventory(ask(GW.encodeStartIdentitySweep())) !== null
+    );
+    check(
+        'sweep running',
+        GW.decodeIdentitySummary(ask(GW.encodeGetPanelIdentity())).running,
+        true
+    );
+    clock += 400;
+    const sum = GW.decodeIdentitySummary(ask(GW.encodeGetPanelIdentity()));
+    check(
+        'sweep done, 19 panels read',
+        [sum.completed, sum.running, sum.panelsRead],
+        [true, false, 19]
+    );
+    const recs = [];
+    for (let p = 1; p <= 20; p++) {
+        const id = GW.decodePanelIdentity(ask(GW.encodeGetPanelIdentity(p)));
+        recs.push({
+            panel: p,
+            present: inv.entries[p - 1].status >= 2,
+            fwCrc: inv.entries[p - 1].crc32,
+            identity: id
+        });
+    }
+    checkBool(
+        'every present panel has a chip id',
+        recs
+            .filter((r) => r.present)
+            .every((r) => r.identity.id && r.identity.id.chipId.length === 16)
+    );
+    check('the absent panel has none', recs[7].identity.id, null);
+    const cmp = Core.comparePanels(recs);
+    check(
+        'the simulated arena is mixed, like the bench arena',
+        [cmp.allSame, cmp.lines.find((l) => l.key === 'standard').groups.length],
+        [false, 2]
+    );
+    const tail = Wire.decodePanelTailTable(ask(Wire.encodeGetPanelTail()));
+    checkBool('panel temperatures', tail.rows[0].tempC > 20 && tail.rows[7].tempC === null);
+    checkBool(
+        'reply summary',
+        Wire.decodePanelReplySummary(ask(Wire.encodeGetPanelReplyStats())).badPerPanel.length === 20
+    );
+
+    // Window-table test: read, apply for the session, read back, revert.
+    const before = [];
+    for (const p of [1, 2, 3]) {
+        const w = GW.decodePanelWindows(ask(GW.encodeGetPanelWindows(p)));
+        before.push({ panel: p, mode: w.activeMode, windows: w.activeWindows });
+    }
+    const set = GW.decodeSetPanelWindows(
+        ask(GW.encodeApplyPanelWindows(1, 3, 1, [1000, 2000, 3000, 4000]))
+    );
+    check('apply: three panels as requested', [set.allOk, set.okCount], [true, 3]);
+    const w2 = GW.decodePanelWindows(ask(GW.encodeGetPanelWindows(2)));
+    check(
+        'read back equals the entry, nothing stored',
+        [w2.activeWindows, w2.storedWindows],
+        [[1000, 2000, 3000, 4000], null]
+    );
+    for (const r of Core.revertPlan(before))
+        ask(GW.encodeApplyPanelWindows(r.first, r.last, r.mode, r.windows));
+    check(
+        'revert puts the table back',
+        GW.decodePanelWindows(ask(GW.encodeGetPanelWindows(2))).activeWindows,
+        before[1].windows
+    );
+    check(
+        'a store is not simulated and the page never sends one',
+        Wire.decodeResponse(ask(Uint8Array.from([0x0d, 0xdd, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0])))
+            .ok,
+        false
+    );
+
+    // Patterns.
+    check('file count', Wire.decodeFileCount(ask(Wire.encodeGetFileCount())), 3);
+    check(
+        'file name',
+        Wire.decodePatternFilename(ask(Wire.encodeGetPatternFilename(2))),
+        '002_bar_4px.pat'
+    );
+    const pi = ask(Wire.encodeGetPatternInfo(3));
+    check(
+        'pattern info: frames and the old-file mark',
+        [Wire.decodePatternInfo(pi).frameCount, GW.decodePatternInfoFlags(pi).oldFile],
+        [4, true]
+    );
+    check(
+        'a new file is not marked',
+        GW.decodePatternInfoFlags(ask(Wire.encodeGetPatternInfo(1))).oldFile,
+        false
+    );
+    const blk = Wire.decodePatternBlock(ask(Wire.encodeGetPatternBlock(1, 0, 184)));
+    check(
+        'block read: first block of file 1',
+        [blk.ok, blk.fileSize, blk.offset, blk.index, blk.data.length],
+        [true, pats[0].bytes.length, 0, 1, 184]
+    );
+    checkBool(
+        'play file 1 at range 0',
+        ok(
+            Wire.encodeTrialParams({
+                mode: 2,
+                patternId: 1,
+                frameRate: 20,
+                duty: GW.trialRangeParam(0)
+            })
+        )
+    );
+    check(
+        'the old file is refused without a range',
+        Wire.decodeResponse(ask(Wire.encodeTrialParams({ mode: 2, patternId: 3, frameRate: 20 })))
+            .ok,
+        false
+    );
+    checkBool(
+        'and plays with one',
+        ok(Wire.encodeTrialParams({ mode: 3, patternId: 3, duty: GW.trialRangeParam(2) }))
+    );
+    checkBool('step to frame 2', ok(Wire.encodeSetFramePosition(2)));
+    check('frame position', Wire.decodeFramePosition(ask(Wire.encodeGetFramePosition())), {
+        index: 2,
+        frameCount: 4
+    });
+    check(
+        'a command the model does not know is an error, as on the firmware',
+        Wire.decodeResponse(ask(Uint8Array.from([1, 0x77]))).ok,
+        false
+    );
+}
+
+// ───────────────────────── page wiring ─────────────────────────
+console.log('\n=== page ===');
+{
+    const htmlPath = path.join(__dirname, '..', 'g6_studio.html');
+    if (!fs.existsSync(htmlPath)) {
+        checkBool('g6_studio.html exists', false);
+    } else {
+        const html = fs.readFileSync(htmlPath, 'utf8');
+        const order = [
+            'arena-wire-g6.js',
+            'arena-link.js',
+            'arena-runner-g6.js',
+            'arena-session.js',
+            'g6-studio-wire.js',
+            'g6-studio-core.js'
+        ];
+        const at = order.map((f) => html.indexOf('js/' + f));
+        checkBool(
+            "the shared modules load as classic scripts in the session's order",
+            at.every((p, i) => p > 0 && (i === 0 || p > at[i - 1]))
+        );
+        checkBool(
+            'connection and Stop are in a classic script, before the module block',
+            html.indexOf('id="g6-classic"') > 0 &&
+                html.indexOf('id="g6-classic"') < html.indexOf('<script type="module"')
+        );
+        checkBool('the page uses the one shared session', /ArenaSession\.shared\(\)/.test(html));
+        checkBool('and its boot gate', /enableBootGate\(\)/.test(html));
+        checkBool(
+            'SD reads go through session.readPatternFile',
+            /session\.readPatternFile\(/.test(html)
+        );
+        checkBool(
+            'the page has no raw file reader of its own',
+            !/sendBulkRead|encodeGetPatternFile\b|encodeGetSdArchive/.test(html)
+        );
+        checkBool(
+            'no command stores a window table',
+            !/0xdd[^\n]*\b0x0[12]\b|encodeStore/i.test(html)
+        );
+        checkBool(
+            'the simulator is loaded only on request',
+            /sim=1/.test(html) && /G6StudioSim/.test(html)
+        );
+        checkBool(
+            'the footer is one line: name, version, time, GitHub',
+            /G6 Studio v0\.1 \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} ET/.test(html)
+        );
+        const index = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+        checkBool('the page is not linked from the index', !/g6_studio/.test(index));
+        for (const id of [
+            'btnConnect',
+            'btnStop',
+            'modeSel',
+            'rangeSel',
+            'btnAllOn',
+            'btnAllOff',
+            'btnShowFrame',
+            'patList',
+            'btnPlay',
+            'aoMv',
+            'btnReadPanels',
+            'btnWinApply',
+            'btnWinRevert',
+            'btnOpenProtocol',
+            'btnRun',
+            'btnSaveLog',
+            'log'
+        ])
+            checkBool('#' + id + ' exists', html.includes('id="' + id + '"'));
+        const missingTitle = (html.match(/<(button|select|input)\b[^>]*>/g) || []).filter(
+            (t) => !/\btitle=/.test(t) && !/type="file"/.test(t)
+        );
+        check('every button, select and input has a tooltip', missingTitle, []);
+    }
+}
+
+console.log(`\n=== Summary ===\n${total - failures} / ${total} checks passed`);
+process.exit(failures > 0 ? 1 : 0);

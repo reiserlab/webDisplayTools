@@ -1,0 +1,1826 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G6 Studio</title>
+<!--
+  G6 Studio (prototype). One page for a G6 arena: connect, pick the operating mode and
+  the brightness range, drive every output and see every input by hand, look at the
+  panels, run a protocol. Feature table: docs/development/g6-studio-feature-table.md.
+
+  Not linked from index.html and in no release candidate.
+
+  Script layers (same rule as arena_studio.html, nothing copied from it):
+    1. classic script modules: wire, link, runner, session and the shared helpers;
+    2. one classic inline script (#g6-classic): Connect, STOP and every control. It works
+       even when the module block below fails to load;
+    3. one module script block: the two parsers that are ES modules only (protocol
+       YAML, .pat files). Without it the page cannot open a protocol or preview a pattern,
+       and says so.
+-->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=JetBrains+Mono:wght@500;700&display=swap" rel="stylesheet">
+<style>
+/* Every color is a token. Values: the design handoff of 2026-11-11 (names as in the Studio). */
+:root {
+    --bg: #171B1E;
+    --surface: #20262B;
+    --surface2: #1B2024;
+    --border: #343B40;
+    --text: #E5E9ED;
+    --dim: #AAB5BC;
+    --accent: #85B99A;
+    --hover: #A4CEB3;
+    --warn: #FF9800;
+    --danger: #E5534B;
+    --danger-hover: #F0716A;
+    --trace2: #6FB3E0;
+    --preview-bg: #0B0D0F;
+    --on-accent: #10201A;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body { font: 13px/1.45 'IBM Plex Mono', ui-monospace, Menlo, monospace; }
+h1, h2, h3 { font-family: 'JetBrains Mono', ui-monospace, Menlo, monospace; margin: 0; }
+h1 { font-size: 16px; letter-spacing: 0.04em; white-space: nowrap; }
+h1 small { font: 500 11px 'IBM Plex Mono', monospace; color: var(--dim); margin-left: 6px; letter-spacing: 0; }
+h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--accent); margin-bottom: 10px; }
+h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--dim); margin: 14px 0 6px; }
+
+.top { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+    background: var(--surface); border-bottom: 1px solid var(--border); }
+.status { flex: 1; display: flex; flex-wrap: wrap; gap: 4px 6px; min-width: 0; }
+.chip { border: 1px solid var(--border); border-radius: 3px; padding: 2px 7px; color: var(--dim); background: var(--surface2); max-width: 100%; }
+@media (max-width: 900px) {
+    .top { flex-wrap: wrap; }
+    .status { order: 3; flex-basis: 100%; }
+}
+.chip b { font-weight: 500; color: var(--text); }
+.chip.ok { border-color: var(--accent); }
+.chip.ok b { color: var(--accent); }
+.chip.warn { border-color: var(--warn); }
+.chip.warn b { color: var(--warn); }
+#stTiming { cursor: pointer; }
+
+button, select, input { font: inherit; color: var(--text); background: var(--surface2); border: 1px solid var(--border); border-radius: 3px; padding: 4px 9px; }
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--hover); color: var(--hover); }
+button:disabled, select:disabled, input:disabled { opacity: 0.45; cursor: not-allowed; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: var(--hover); border-color: var(--hover); color: var(--on-accent); }
+button.stop { background: var(--danger); border-color: var(--danger); color: var(--text); font-weight: 600; padding: 6px 18px; letter-spacing: 0.08em; }
+button.stop:hover:not(:disabled) { background: var(--danger-hover); border-color: var(--danger-hover); color: var(--text); }
+input[type="number"] { width: 84px; }
+input[type="text"] { width: 120px; }
+input[type="range"] { padding: 0; flex: 1; min-width: 80px; accent-color: var(--accent); }
+select:focus, input:focus, button:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+
+.notice { margin: 10px 16px 0; padding: 8px 12px; border: 1px solid var(--warn); border-radius: 3px; color: var(--warn); background: var(--surface); }
+.notice.info { border-color: var(--accent); color: var(--accent); }
+.notice.err { border-color: var(--danger); color: var(--danger); }
+
+main { display: grid; grid-template-columns: repeat(auto-fit, minmax(440px, 1fr)); gap: 12px; padding: 12px 16px; align-items: start; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 12px 14px; min-width: 0; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 6px 0; }
+.row > label, .lbl { color: var(--dim); min-width: 104px; }
+.row > label.short { min-width: 0; }
+.note { color: var(--dim); }
+.note.warn { color: var(--warn); }
+.note.err { color: var(--danger); }
+.now { color: var(--dim); margin-left: auto; text-align: right; }
+.now b { color: var(--text); font-weight: 500; }
+.val { font: 500 15px 'JetBrains Mono', monospace; min-width: 96px; }
+.ch1 { color: var(--accent); }
+.ch2 { color: var(--trace2); }
+canvas { display: block; width: 100%; background: var(--preview-bg); border: 1px solid var(--border); border-radius: 3px; }
+canvas.chart { height: 90px; }
+#patCanvas { height: auto; image-rendering: pixelated; }
+select[size] { width: 100%; padding: 2px; }
+select[size] option { padding: 1px 6px; }
+
+.pgrid { display: grid; gap: 3px; margin: 8px 0; }
+.pcell { border: 1px solid var(--border); border-radius: 3px; background: var(--surface2); padding: 3px 2px; text-align: center; cursor: pointer; min-width: 0; color: var(--text); }
+.pcell small { display: block; color: var(--dim); font-size: 10px; }
+.pcell.absent { opacity: 0.4; }
+.pcell.differs { border-color: var(--warn); }
+.pcell.sel { border-color: var(--accent); background: var(--surface); }
+.lines { margin: 6px 0; padding: 0; list-style: none; }
+.lines li { padding: 1px 0 1px 16px; position: relative; color: var(--dim); }
+.lines li::before { position: absolute; left: 0; content: '·'; }
+.lines li.same::before { content: '='; color: var(--accent); }
+.lines li.diff { color: var(--warn); }
+.lines li.diff::before { content: '≠'; }
+.verdict { font-weight: 600; }
+.verdict.ok { color: var(--accent); }
+.verdict.warn { color: var(--warn); }
+
+.logcard { margin: 0 16px 12px; }
+.loghead { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.loghead h2 { margin: 0; flex: 1; }
+#log { height: 190px; overflow-y: auto; margin: 0; padding: 6px 8px; background: var(--preview-bg); border: 1px solid var(--border); border-radius: 3px; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+#log .t { color: var(--dim); }
+#log .cmd { color: var(--trace2); }
+#log .warn { color: var(--warn); }
+#log .error { color: var(--danger); }
+progress { width: 100%; height: 8px; accent-color: var(--accent); }
+footer { padding: 8px 16px 16px; color: var(--dim); font-size: 11px; }
+footer a { color: var(--dim); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<header class="top">
+    <h1>G6 STUDIO<small>prototype</small></h1>
+    <button id="btnConnect" class="primary" title="Connect to the controller over USB. While connected: disconnect.">Connect</button>
+    <div class="status" id="status">
+        <span class="chip" id="stConn" title="Connection to the controller">not connected</span>
+        <span class="chip" id="stBoard" title="Controller board and the display size its firmware was built for" hidden></span>
+        <span class="chip" id="stFw" title="Controller firmware: commit, build date, branch" hidden></span>
+        <span class="chip" id="stPanels" title="Panels that answered the controller's scan" hidden></span>
+        <span class="chip" id="stMode" title="Operating mode in force and its refresh rate, read from the controller" hidden></span>
+        <span class="chip" id="stPower" title="Supply current and power at the controller's power input" hidden></span>
+        <span class="chip" id="stLoad" title="Controller load: share of time the main loop is busy" hidden></span>
+        <span class="chip" id="stTiming" title="Frame timing since the display started: frames sent late or skipped, and the time to send one frame. Click to clear the counts." hidden></span>
+    </div>
+    <button id="btnStop" class="stop" title="Stop: the display goes dark and every output goes off (Analog Out 0 V, digital outputs low, PWM off)" disabled>STOP</button>
+</header>
+
+<div id="simBanner" class="notice info" hidden>Simulated controller: this page is not using a serial port. Every reply comes from js/g6-studio-sim.js.</div>
+<div id="notice" class="notice" hidden></div>
+
+<main>
+    <!-- ───────────── Display ───────────── -->
+    <section class="card" id="secDisplay">
+        <h2>Display</h2>
+        <div class="row">
+            <label for="modeSel">Mode</label>
+            <select id="modeSel" data-gate="modes" data-norun title="Operating mode: Standard, Dim, High brightness or 2P imaging. The display goes dark first; outputs stay as they are."></select>
+            <span class="note" id="modeNote"></span>
+        </div>
+        <div class="row">
+            <label for="rangeSel">Range</label>
+            <select id="rangeSel" data-gate="range" title="Brightness range: 0 = full, each step halves the light, 6 = 1/64. Used for all-on, the test frame and a played pattern."></select>
+            <span class="note" id="rangeNote"></span>
+        </div>
+        <div class="row">
+            <span class="lbl">Whole arena</span>
+            <button id="btnAllOn" data-conn data-norun title="All on: every LED lit, in the selected mode and range">All on</button>
+            <button id="btnAllOff" data-conn data-norun title="All off: the display goes dark. Outputs stay as they are.">All off</button>
+        </div>
+        <div class="row">
+            <label for="testSel">Test frame</label>
+            <select id="testSel" data-conn data-norun title="Test frame to show: panel numbers, checkerboard, gray steps, color banks or one panel"></select>
+            <label class="short" for="testPanel" id="testPanelLbl">panel</label>
+            <input id="testPanel" type="number" min="1" max="60" value="1" data-conn data-norun title="Panel number for the one-panel frame: 1 to the number of panels">
+            <label class="short" for="testBank" id="testBankLbl">bank</label>
+            <select id="testBank" data-conn data-norun title="Which of the four color banks is lit: one pixel in four"></select>
+            <button id="btnShowFrame" data-conn data-norun title="Show the test frame on the arena in the selected mode and range">Show</button>
+        </div>
+
+        <h3>Patterns on the card</h3>
+        <div class="row">
+            <button id="btnPatRefresh" data-conn data-norun title="Read the list of patterns on the controller's SD card again">Refresh list</button>
+            <span class="note" id="patCount"></span>
+        </div>
+        <select id="patList" size="6" data-conn title="Patterns on the controller's SD card. Select one to see its preview and to play it."></select>
+        <div class="row"><span class="note" id="patInfo">No pattern selected.</span></div>
+        <canvas id="patCanvas" width="200" height="40" title="Preview of the selected pattern, read from the card"></canvas>
+        <div class="row">
+            <label for="patFrame">Frame</label>
+            <input id="patFrame" type="range" min="0" max="0" value="0" data-conn title="Frame of the selected pattern shown in the preview: 0 to the last frame">
+            <span class="note" id="patFrameNote">0</span>
+            <button id="btnFramePrev" data-conn title="One frame back">&#9664;</button>
+            <button id="btnFrameNext" data-conn title="One frame forward">&#9654;</button>
+            <button id="btnShowOne" data-conn data-norun title="Show this one frame of the pattern on the arena and hold it. Move the slider to step.">Show frame</button>
+        </div>
+        <div class="row">
+            <label for="patRate">Rate</label>
+            <input id="patRate" type="number" min="-1000" max="1000" step="1" value="20" data-conn data-norun title="Pattern rate in frames per second: -1000 to 1000 (negative plays backward)">
+            <span class="note">frames/s</span>
+            <button id="btnPlay" data-conn data-norun title="Play the selected pattern at this rate in the selected mode and range, until Stop">Play</button>
+        </div>
+        <div class="row"><span class="note" id="patNote"></span></div>
+    </section>
+
+    <!-- ───────────── Inputs and outputs ───────────── -->
+    <section class="card" id="secIo">
+        <h2>Inputs and outputs</h2>
+        <div class="row">
+            <label for="aoMv">Analog Out</label>
+            <input id="aoMv" type="number" min="0" max="5000" step="10" value="0" data-conn data-norun title="Analog Out level: 0 to 5000 mV">
+            <span class="note">mV</span>
+            <button id="btnAoSet" data-conn data-norun title="Set Analog Out to this level">Set</button>
+            <button id="btnAoZero" data-conn data-norun title="Set Analog Out to 0 V">0 V</button>
+            <span class="now" id="aoNow" title="Analog Out level the controller reports"></span>
+        </div>
+        <div class="row">
+            <label for="d1Role">Digital IO 1</label>
+            <select id="d1Role" data-gate="ioExt" data-norun title="What Digital IO 1 (5V) does: off, input, output set by hand, or a pulse at each frame start"></select>
+            <button id="btnD1Low" data-gate="ioExt" data-norun title="Drive Digital IO 1 low (0 V). Needs the Output role.">Low</button>
+            <button id="btnD1High" data-gate="ioExt" data-norun title="Drive Digital IO 1 high (5 V). Needs the Output role.">High</button>
+            <span class="now" id="d1Now" title="Role and level of Digital IO 1 the controller reports"></span>
+        </div>
+        <div class="row">
+            <label for="d2Role">Digital IO 2</label>
+            <select id="d2Role" data-gate="ioExt" data-norun title="What Digital IO 2 (5V) does: off, input, output set by hand, or a pulse at each frame start"></select>
+            <button id="btnD2Low" data-gate="ioExt" data-norun title="Drive Digital IO 2 low (0 V). Needs the Output role.">Low</button>
+            <button id="btnD2High" data-gate="ioExt" data-norun title="Drive Digital IO 2 high (5 V). Needs the Output role.">High</button>
+            <span class="now" id="d2Now" title="Role and level of Digital IO 2 the controller reports"></span>
+        </div>
+        <div class="row">
+            <label for="d34Mode">Digital IO 3 / 4</label>
+            <select id="d34Mode" data-gate="dio34" data-norun title="Digital IO 3 and 4 share one direction: both inputs or both outputs"></select>
+            <span class="note">3</span>
+            <button id="btnD3Low" data-gate="dio34" data-norun title="Drive Digital IO 3 low (0 V). Needs the pair as outputs.">Low</button>
+            <button id="btnD3High" data-gate="dio34" data-norun title="Drive Digital IO 3 high (5 V). Needs the pair as outputs.">High</button>
+            <span class="note">4</span>
+            <button id="btnD4Low" data-gate="dio34" data-norun title="Drive Digital IO 4 low (0 V). Needs the pair as outputs.">Low</button>
+            <button id="btnD4High" data-gate="dio34" data-norun title="Drive Digital IO 4 high (5 V). Needs the pair as outputs.">High</button>
+            <span class="now" id="d34Now" title="Direction and levels of Digital IO 3 and 4 the controller reports"></span>
+        </div>
+        <div class="row">
+            <label for="pwmPort">PWM on 3 / 4</label>
+            <select id="pwmPort" data-gate="pwm" data-norun title="Which port switches: Digital IO 3 or Digital IO 4"></select>
+            <input id="pwmDuty" type="number" min="0" max="100" step="0.1" value="25" data-gate="pwm" data-norun title="Duty: 0 to 100 % (0 = low, 100 = high)">
+            <span class="note">%</span>
+            <input id="pwmHz" type="number" min="1" max="10000" step="1" value="1000" data-gate="pwm" data-norun title="PWM frequency: 1 to 10000 Hz. Both ports share it.">
+            <span class="note">Hz</span>
+            <button id="btnPwmSet" data-gate="pwm" data-norun title="Set this duty and frequency on the port. The page keeps it going while it is connected.">Set</button>
+            <button id="btnPwmOff" data-gate="pwm" data-norun title="Set the duty of both ports to 0 %">Off</button>
+            <span class="now" id="pwmNow" title="What Digital IO 3 and 4 do now, as the controller reports"></span>
+        </div>
+
+        <h3>Analog In</h3>
+        <div class="row">
+            <span class="lbl ch1">Analog In 1</span><span class="val ch1" id="ai1Val">—</span>
+            <span class="lbl ch2">Analog In 2</span><span class="val ch2" id="ai2Val">—</span>
+        </div>
+        <canvas id="aiChart" class="chart" width="600" height="90" title="Analog In 1 and 2 over the last seconds"></canvas>
+        <div class="row"><span class="note" id="aiNote">Not connected.</span></div>
+
+        <h3>Supply current</h3>
+        <div class="row">
+            <span class="lbl">Supply</span><span class="val" id="supVal">—</span>
+            <span class="note" id="supNote"></span>
+        </div>
+        <canvas id="supChart" class="chart" width="600" height="90" title="Supply current over the last seconds"></canvas>
+
+        <h3>Qwiic sensors</h3>
+        <div class="row">
+            <button id="btnQwScan" data-gate="qwiic" data-norun title="Look for sensors on the Qwiic connector and start reading them">Scan</button>
+            <label class="short" for="qwField">chart</label>
+            <select id="qwField" data-gate="qwiic" title="Which sensor value the chart shows"></select>
+            <span class="note" id="qwNote"></span>
+        </div>
+        <ul class="lines" id="qwList"></ul>
+        <canvas id="qwChart" class="chart" width="600" height="90" title="The selected Qwiic sensor value over the last minutes"></canvas>
+    </section>
+
+    <!-- ───────────── Panels ───────────── -->
+    <section class="card" id="secPanels">
+        <h2>Panels</h2>
+        <div class="row">
+            <button id="btnReadPanels" data-conn data-norun title="Stop the display, then read every panel: firmware, identity, window tables, temperature. Panels with older firmware show PE04 for a moment.">Read panels</button>
+            <span class="note" id="panelsNote">Not read.</span>
+        </div>
+        <div class="pgrid" id="panelGrid"></div>
+        <div class="row"><span class="note" id="panelDetail"></span></div>
+        <div class="row"><span class="verdict" id="panelVerdict"></span></div>
+        <ul class="lines" id="panelLines"></ul>
+
+        <h3>Window-table test (this session only)</h3>
+        <div class="row">
+            <label for="winPanels">Panels</label>
+            <input id="winPanels" type="text" value="" placeholder="all" data-gate="windows" data-norun title="Panels to change, for example 1-10 or 3, 7. Empty = all panels.">
+            <label class="short" for="winMode">scan</label>
+            <select id="winMode" data-gate="windows" data-norun title="Which scan the table is for: bank windows (four color banks) or the legacy scan"></select>
+        </div>
+        <div class="row">
+            <span class="lbl">On-times (ns)</span>
+            <input id="win0" type="number" min="0" max="45000" step="100" value="7700" data-gate="windows" data-norun title="On-time of bank 1 (violet): 0 to 45000 ns">
+            <input id="win1" type="number" min="0" max="45000" step="100" value="9900" data-gate="windows" data-norun title="On-time of bank 2 (blue): 0 to 45000 ns">
+            <input id="win2" type="number" min="0" max="45000" step="100" value="16100" data-gate="windows" data-norun title="On-time of bank 3 (green): 0 to 45000 ns">
+            <input id="win3" type="number" min="0" max="45000" step="100" value="11300" data-gate="windows" data-norun title="On-time of bank 4 (yellow-orange): 0 to 45000 ns">
+        </div>
+        <div class="row">
+            <button id="btnWinApply" data-gate="windows" data-norun title="Stop the display and apply this table to the panels until they restart. Nothing is stored on a panel.">Apply</button>
+            <button id="btnWinRevert" data-gate="windows" data-norun title="Put back the tables the panels had before the first Apply">Revert</button>
+            <span class="note" id="winNote"></span>
+        </div>
+    </section>
+
+    <!-- ───────────── Run ───────────── -->
+    <section class="card" id="secRun">
+        <h2>Run a protocol</h2>
+        <div class="row">
+            <button id="btnOpenProtocol" data-norun title="Open a protocol file (.yaml) from this computer">Open protocol…</button>
+            <input id="protoFile" type="file" accept=".yaml,.yml" hidden>
+            <span class="note" id="protoName">No protocol open.</span>
+        </div>
+        <ul class="lines" id="protoLines"></ul>
+        <div class="row">
+            <button id="btnRun" class="primary" data-conn data-norun title="Run the protocol in the selected mode. Not recorded. Stop ends it and turns everything off.">Run</button>
+            <span class="note" id="runNote"></span>
+        </div>
+        <progress id="runProgress" value="0" max="1" hidden></progress>
+    </section>
+</main>
+
+<section class="card logcard">
+    <div class="loghead">
+        <h2>Log</h2>
+        <button id="btnSaveLog" title="Save the log as a text file">Save log</button>
+        <button id="btnClearLog" title="Empty the log on this page">Clear</button>
+    </div>
+    <div id="log" title="Commands sent, what the controller answered, warnings and errors"></div>
+</section>
+
+<footer>G6 Studio v0.1 | 2026-12-21 14:54 ET · <a href="https://github.com/reiserlab/webDisplayTools" title="Source on GitHub">GitHub</a></footer>
+
+<!-- Layer 1: classic modules. Order: wire, link, runner, session (the session's own rule). -->
+<script src="js/arena-wire-g6.js"></script>
+<script src="js/arena-link.js"></script>
+<script src="js/arena-runner-g6.js"></script>
+<script src="js/arena-session.js"></script>
+<script src="js/pat-encoder.js"></script>
+<script src="js/studio-load.js"></script>
+<script src="js/studio-analog-in.js"></script>
+<script src="js/studio-dio34.js"></script>
+<script src="js/studio-io.js"></script>
+<script src="js/qwiic-drivers.js"></script>
+<script src="js/studio-qwiic.js"></script>
+<script src="js/g6-studio-wire.js"></script>
+<script src="js/g6-studio-core.js"></script>
+<script>
+// The simulated controller is loaded only when the address asks for it (?sim=1).
+if (new URLSearchParams(location.search).get('sim') === '1') {
+    document.write('<script src="js/g6-studio-sim.js"><\/script>');
+}
+</script>
+
+<!-- Layer 2: the page. Classic on purpose: Connect and STOP do not depend on the module block. -->
+<script id="g6-classic">
+(function () {
+'use strict';
+const $ = (id) => document.getElementById(id);
+const Wire = window.ArenaWireG6;
+const GW = window.G6StudioWire;
+const Core = window.G6StudioCore;
+const IO = window.StudioIo;
+const D34 = window.StudioDio34;
+const AI = window.StudioAnalogIn;
+const Load = window.StudioLoad;
+const Q = window.QwiicDrivers;
+const SQ = window.StudioQwiic;
+const PatEncoder = window.PatEncoder;
+const Runner = window.ArenaRunnerG6;
+
+const LEGACY_DUTY = 128; // last byte of a display block on firmware without the range
+const PREVIEW_MAX_BYTES = 1048576; // larger pattern files are not read for a preview
+const SAMPLE_POLL_MS = 25; // 40 reads a second: a continuous 1 kHz record (contract section 7)
+
+// ───────────── simulated controller (?sim=1) ─────────────
+const sim = !!window.G6StudioSim;
+if (sim) {
+    const ctl = window.G6StudioSim.createController({
+        patterns: window.G6StudioSim.defaultPatterns(PatEncoder, 2, 10),
+        absent: [8]
+    });
+    window.G6StudioSim.installFakeSerial(ctl);
+    window.G6SimController = ctl;
+    $('simBanner').hidden = false;
+}
+
+const session = window.ArenaSession.shared();
+session.enableBootGate();
+
+const st = {
+    gen: 0, // connection number: a reply of an older connection is dropped
+    wasConnected: false,
+    info: null, fw: null, g: null, inv: null,
+    mode: null, met: null, metBase: null, power: null, health: null,
+    dio: null, d34: null, pwm: null, ao: null,
+    range: 0,
+    showing: null, // 'allon' | 'frame' | 'pattern' | 'hold' | null
+    patterns: [], lookup: null, pat: null, patToken: 0,
+    panels: [], panelSel: null, winBefore: new Map(),
+    exp: null, protoName: '', plan: null, runStart: 0,
+    busy: '', // a multi-step operation that owns the controls
+    qw: [], qwBus: null, qwBusy: false
+};
+window.G6Studio = { session, st };
+
+// ───────────── log (row 24) ─────────────
+const log = Core.createLog({ max: 3000 });
+function say(level, text) {
+    const line = log.add(level, text);
+    const box = $('log');
+    const div = document.createElement('div');
+    const t = document.createElement('span');
+    t.className = 't';
+    t.textContent = line.t.slice(11, 23) + ' ';
+    const m = document.createElement('span');
+    m.className = level;
+    m.textContent = line.text;
+    div.append(t, m);
+    const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    box.appendChild(div);
+    while (box.childElementCount > 800) box.removeChild(box.firstChild);
+    if (atEnd) box.scrollTop = box.scrollHeight;
+}
+const errText = (e) => (e && e.message) || String(e);
+
+let noticeTimer = null;
+function notice(text, kind, ms) {
+    const n = $('notice');
+    clearTimeout(noticeTimer);
+    if (!text) { n.hidden = true; return; }
+    n.textContent = text;
+    n.className = 'notice' + (kind ? ' ' + kind : '');
+    n.hidden = false;
+    if (ms) noticeTimer = setTimeout(() => { n.hidden = true; }, ms);
+}
+
+// ───────────── sending ─────────────
+// A read the page makes on its own: not logged, behind every command of the user.
+const QUIET = { silent: true, quiet: true, background: true };
+const poll = (bytes, opts) => session.send(bytes, Object.assign({}, QUIET, opts));
+const ask = (bytes, opts) => session.send(bytes, Object.assign({ silent: true }, opts));
+// A command of the user: logged with its bytes, and a refusal is an error with the
+// controller's own words.
+async function command(what, bytes, opts) {
+    say('cmd', what + '   [' + Core.hexBytes(bytes, 14) + ']');
+    let resp;
+    try {
+        resp = await session.send(bytes, opts);
+        IO.checkReply(Wire, resp, what);
+    } catch (e) {
+        say('error', errText(e));
+        throw e;
+    }
+    return resp;
+}
+// A click handler: one at a time per button, errors end in the log and the notice.
+function on(id, ev, fn) {
+    const el = $(id);
+    el.addEventListener(ev, async (e) => {
+        if (el.dataset.working) return;
+        el.dataset.working = '1';
+        try {
+            await fn(e);
+        } catch (err) {
+            notice(errText(err), 'err', 8000);
+        } finally {
+            delete el.dataset.working;
+        }
+    });
+}
+const live = (gen) => gen === st.gen && session.connected;
+function refuseIfRunning(what) {
+    if (session.running) throw new Error(what + ': a protocol is running. Stop it first.');
+    if (st.busy) throw new Error(what + ': wait for "' + st.busy + '" to finish.');
+}
+
+// ───────────── gates: a control is enabled only when its command exists ─────────────
+function applyGates() {
+    const c = session.connected;
+    const running = session.running || !!st.busy;
+    document.querySelectorAll('[data-conn],[data-gate]').forEach((el) => {
+        if (!el.dataset.title) el.dataset.title = el.title;
+        let why = '';
+        if (!c) why = 'Not connected.';
+        else if (el.dataset.gate) why = Core.gateReason(st.g, el.dataset.gate);
+        if (!why && running && el.hasAttribute('data-norun')) {
+            why = session.running ? 'A protocol is running.' : 'Busy: ' + st.busy + '.';
+        }
+        el.disabled = !!why;
+        el.title = why ? el.dataset.title + '\nNot available: ' + why : el.dataset.title;
+    });
+    $('btnOpenProtocol').disabled = running;
+    $('btnStop').disabled = !c;
+    $('btnConnect').textContent = c ? 'Disconnect' : session.starting ? 'Cancel' : 'Connect';
+    const out = st.d34 && st.d34.present && st.d34.mode === 'outputs';
+    ['btnD3Low', 'btnD3High', 'btnD4Low', 'btnD4High'].forEach((id) => {
+        if (!$(id).disabled && !out) {
+            $(id).disabled = true;
+            $(id).title = $(id).dataset.title + '\nNot available: Digital IO 3 and 4 are inputs.';
+        }
+    });
+    [1, 2].forEach((p) => {
+        const role = st.dio && st.dio[p - 1] ? st.dio[p - 1].role : null;
+        ['Low', 'High'].forEach((lv) => {
+            const el = $('btnD' + p + lv);
+            if (!el.disabled && role !== 'out_programmable') {
+                el.disabled = true;
+                el.title = el.dataset.title + '\nNot available: the port is not in the Output role.';
+            }
+        });
+    });
+    if (st.g && !st.g.pwm) { /* reason already in the tooltip */ } else if (!out) {
+        ['btnPwmSet'].forEach((id) => {
+            if (!$(id).disabled) {
+                $(id).disabled = true;
+                $(id).title = $(id).dataset.title + '\nNot available: Digital IO 3 and 4 are inputs.';
+            }
+        });
+    }
+    const needModule = !window.G6Parsers;
+    if (needModule) {
+        $('btnOpenProtocol').disabled = true;
+        $('btnOpenProtocol').title = 'Not available: the protocol reader did not load. Reload the page.';
+    }
+}
+
+// ───────────── status line (rows 2 to 5, 25) ─────────────
+function chip(id, label, value, level) {
+    const el = $(id);
+    el.hidden = value === null || value === undefined;
+    if (el.hidden) return;
+    el.className = 'chip' + (level ? ' ' + level : '');
+    el.textContent = label ? label + ' ' : '';
+    const b = document.createElement('b');
+    b.textContent = value;
+    el.appendChild(b);
+}
+function refreshHz() {
+    return st.mode ? st.mode.refreshHz : null;
+}
+function renderStatus() {
+    const c = session.connected;
+    const bw = session.bootWait;
+    chip('stConn', '', c ? 'connected' : session.starting ? 'controller is starting' + (bw ? ' (' + Math.round(bw.elapsedMs / 1000) + ' s)' : '') : 'not connected', c ? 'ok' : session.starting ? 'warn' : '');
+    if (!c) {
+        ['stBoard', 'stFw', 'stPanels', 'stMode', 'stPower', 'stLoad', 'stTiming'].forEach((id) => { $(id).hidden = true; });
+        return;
+    }
+    chip('stBoard', 'board', st.g ? Core.boardText(st.fw, st.g, null) : null);
+    chip('stFw', 'firmware', st.fw ? Core.firmwareText(st.fw) : st.g ? 'version not reported' : null);
+    const pc = Core.panelCount(st.inv);
+    chip('stPanels', '', st.g ? Core.panelCountText(st.inv) : null, pc && pc.present < pc.total ? 'warn' : '');
+    if (pc && pc.missing.length) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\nNo answer from panel ' + Core.rangesText(pc.missing);
+    if (st.g && st.g.modes) {
+        const ms = Core.modeStatus(st.mode);
+        chip('stMode', 'mode', ms ? ms.text : 'not read', ms && ms.level === 'warn' ? 'warn' : 'ok');
+    } else chip('stMode', 'mode', st.g ? 'not on this firmware' : null);
+    chip('stPower', 'supply', st.g && st.g.power ? Core.powerText(st.power) : null, st.power && !st.power.powerGood ? 'warn' : '');
+    if (st.power) $('stPower').title = $('stPower').title.split('\n')[0] + '\n' + Core.powerDetail(st.power);
+    const ls = st.health ? Load.formatLive(Load.sampleFromHealth(st.health)) : null;
+    chip('stLoad', 'load', ls ? ls.main + ' · ' + ls.peak : st.g && st.g.health ? 'not read' : null, ls && ls.level === 'warn' ? 'warn' : '');
+    if (st.g && st.g.modes && st.met) {
+        const m = Core.metronomeSince(st.metBase, st.met);
+        chip('stTiming', 'frames', Core.metronomeText(m, refreshHz()), m.clean ? '' : 'warn');
+    } else chip('stTiming', '', null);
+}
+
+// ───────────── connect, disconnect, stop (rows 1, 6) ─────────────
+async function connectClick() {
+    if (session.connected || session.starting) {
+        await letGo();
+        await session.disconnect();
+        return;
+    }
+    notice('');
+    try {
+        await session.connect();
+    } catch (e) {
+        if (e && e.code === 'ARENA_CONNECT_CANCELLED') return;
+        if (e && e.name === 'NotFoundError') return; // the port chooser was closed
+        say('error', 'Connect: ' + errText(e));
+        notice('Connect failed: ' + errText(e), 'err');
+    }
+}
+// Before the page lets go of the link: no port keeps switching.
+async function letGo() {
+    stopPollers();
+    if (session.connected && st.pwm && st.pwm.present && st.g && st.g.pwm) {
+        for (const port of [3, 4]) {
+            const duty = port === 3 ? st.pwm.duty3 : st.pwm.duty4;
+            if (duty > 0 && duty < 1000) {
+                try { await command('PWM off on Digital IO ' + port, Wire.encodeSetDio34PwmDuty(port, 0)); } catch (_) { /* logged */ }
+            }
+        }
+    }
+}
+async function stopAll(why) {
+    say('cmd', 'STOP' + (why ? ' (' + why + ')' : '') + '   [01 30]');
+    try {
+        await session.stop();
+    } catch (e) {
+        say('error', 'STOP: ' + errText(e));
+        throw e;
+    }
+    st.showing = null;
+    $('patNote').textContent = '';
+    renderDisplayNotes();
+    await refreshOutputs(st.gen);
+}
+
+session.on('state', () => {
+    const c = session.connected;
+    if (c && !st.wasConnected) {
+        st.wasConnected = true;
+        st.gen++;
+        notice('');
+        initController(st.gen);
+    } else if (!c && st.wasConnected) {
+        st.wasConnected = false;
+        st.gen++;
+        teardown();
+    }
+    applyGates();
+    renderStatus();
+});
+session.on('bootwait', (b) => {
+    renderStatus();
+    if (b && b.phase === 'waiting') notice('The controller is starting up' + (b.status ? ': ' + b.status : '') + '. Nothing can be sent until it is ready.', 'info');
+    if (b && b.phase === 'done') notice('');
+});
+session.on('log', (m) => say('info', String(m)));
+session.on('error', (e) => say('error', errText(e)));
+session.on('disconnect', (d) => {
+    if (d && d.involuntary) {
+        say('error', 'The connection to the controller was lost.');
+        notice('The connection to the controller was lost. Connect again.', 'err');
+    } else say('info', 'Disconnected.');
+});
+
+function teardown() {
+    stopPollers();
+    st.info = st.fw = st.g = st.inv = st.mode = st.met = st.metBase = st.power = st.health = null;
+    st.dio = st.d34 = st.pwm = st.ao = null;
+    st.showing = null;
+    st.patterns = [];
+    st.lookup = null;
+    st.pat = null;
+    st.patToken++;
+    st.busy = '';
+    st.qw = [];
+    st.qwBus = null;
+    st.winBefore.clear();
+    renderPatternList();
+    renderIo();
+    renderQw();
+    $('aiNote').textContent = 'Not connected.';
+    $('runProgress').hidden = true;
+}
+
+async function initController(gen) {
+    try {
+        st.info = Wire.decodeControllerInfo(await ask(Wire.encodeGetControllerInfo()));
+        const caps = (st.info && st.info.capabilities) || [];
+        // The version command is sent only to firmware that has it (an unknown
+        // command draws an error on the arena).
+        st.fw = caps.indexOf('health') >= 0 ? Wire.decodeFirmwareVersion(await ask(Wire.encodeGetFirmwareVersion())) : null;
+        if (!live(gen)) return;
+        st.g = Core.gates(st.info, st.fw);
+        const missing = ['range', 'modes', 'power', 'identity', 'windows'].filter((k) => !st.g[k]);
+        say('info', 'Controller ' + ((st.info && st.info.mac) || '') + ': firmware ' + Core.firmwareText(st.fw) + (missing.length ? '. Not on this firmware: ' + missing.join(', ') + '.' : '.'));
+        if (st.g.inventory) st.inv = await readInventory();
+        if (st.g.modes) {
+            st.mode = GW.decodeOperatingMode(await ask(GW.encodeGetOperatingMode()));
+            st.met = GW.decodeMetronome(await ask(GW.encodeGetMetronome()));
+            if (st.mode) st.range = st.mode.allOnRange <= GW.RANGE_MAX ? st.mode.allOnRange : 0;
+        }
+        if (st.g.power) st.power = GW.decodePowerInput(await ask(GW.encodeGetPowerInput()));
+        if (st.g.dio34) st.d34 = Wire.decodeDio34(await ask(Wire.encodeGetDio34()));
+        if (st.g.pwm) st.pwm = Wire.decodeDio34Pwm(await ask(Wire.encodeGetDio34Pwm()));
+        await refreshOutputs(gen);
+    } catch (e) {
+        say('error', 'Reading the controller: ' + errText(e));
+    }
+    if (!live(gen)) return;
+    fillSelects();
+    applyGates();
+    renderStatus();
+    renderDisplayNotes();
+    renderIo();
+    startPollers(gen);
+    loadPatterns(gen).catch((e) => say('error', 'Reading the card: ' + errText(e)));
+}
+
+async function readInventory() {
+    let inv = Wire.decodePanelInventory(await ask(Wire.encodeGetPanelInventory()));
+    if (!inv) return null;
+    const entries = inv.entries.slice();
+    while (entries.length < inv.panelCount) {
+        const page = Wire.decodePanelInventory(await ask(Wire.encodeGetPanelInventory(entries.length)));
+        if (!page || !page.n) break;
+        entries.push(...page.entries);
+    }
+    return Object.assign({}, inv, { entries });
+}
+
+// Analog Out and the digital ports, as the controller reports them.
+async function refreshOutputs(gen) {
+    if (!live(gen) || !st.g) return;
+    try {
+        if (st.g.ioExt) {
+            st.ao = Wire.decodeAoVoltage(await poll(Wire.encodeGetAoVoltage()));
+            st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
+        }
+        if (st.g.dio34) st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
+        if (st.g.pwm) st.pwm = Wire.decodeDio34Pwm(await poll(Wire.encodeGetDio34Pwm()));
+    } catch (e) {
+        say('warn', 'Reading the outputs: ' + errText(e));
+    }
+    if (live(gen)) { renderIo(); applyGates(); }
+}
+
+// ───────────── pollers ─────────────
+const traces = {
+    ai1: Core.createTrace(8000),
+    ai2: Core.createTrace(8000),
+    sup: Core.createTrace(8000),
+    qw: Core.createTrace(600)
+};
+const cursor = Core.createSampleCursor();
+let latest = null; // newest sample
+let lostShown = 0;
+let statusPoller = null;
+let samplePoller = null;
+let drawTimer = null;
+let qwTimer = null;
+let pwmTimer = null;
+
+function startPollers(gen) {
+    stopPollers();
+    if (!st.g) return;
+    Object.values(traces).forEach((t) => t.clear && t.clear());
+    cursor.reset();
+    latest = null;
+    lostShown = 0;
+    const canPoll = () => (live(gen) ? { ok: true } : { ok: false, reason: 'not connected' });
+    statusPoller = Load.createPoller({
+        intervalMs: 1000,
+        canPoll,
+        read: async () => {
+            if (st.g.health) st.health = Wire.decodeHealth(await poll(Wire.encodeGetHealth()));
+            if (st.g.modes) {
+                st.mode = GW.decodeOperatingMode(await poll(GW.encodeGetOperatingMode()));
+                st.met = GW.decodeMetronome(await poll(GW.encodeGetMetronome()));
+            }
+            if (st.g.power) st.power = GW.decodePowerInput(await poll(GW.encodeGetPowerInput()));
+            if (st.g.ioExt) st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
+            if (st.g.dio34 && st.d34 && st.d34.present) st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
+            return st.health;
+        },
+        onHealth: () => {
+            if (!live(gen)) return;
+            renderStatus();
+            renderMode();
+            renderIoNow();
+        },
+        onState: (s, r) => { if (s === 'error') say('warn', 'Status read failed: ' + r); }
+    });
+    statusPoller.start();
+
+    const fast = st.g.modes; // 1 kHz samples (feature 15); else the single reading, 10 a second
+    if (fast || st.g.ioExt) {
+        samplePoller = AI.createPoller({
+            canPoll,
+            read: async () => {
+                if (fast) {
+                    const d = GW.decodeAnalogSamples(await poll(GW.encodeGetAnalogSamples(cursor.first(), GW.SAMPLES_MAX), { timeoutMs: 1000 }));
+                    if (!d) throw new Error('the samples reply could not be read');
+                    return d;
+                }
+                const a = Wire.decodeAnalogIn(await poll(Wire.encodeGetAnalogIn(), { timeoutMs: 1000 }));
+                if (!a) throw new Error('the Analog In reply could not be read');
+                return { single: a };
+            },
+            onSample: (d) => {
+                if (!live(gen)) return;
+                if (d.single) {
+                    traces.ai1.push(d.single.ain1Mv);
+                    traces.ai2.push(d.single.ain2Mv);
+                    latest = { ai1Mv: d.single.ain1Mv, ai2Mv: d.single.ain2Mv, supplyMa: null, cal1: d.single.cal1, cal2: d.single.cal2 };
+                    return;
+                }
+                const r = cursor.accept(d);
+                if (r.lost) {
+                    traces.ai1.push(NaN);
+                    traces.ai2.push(NaN);
+                    traces.sup.push(NaN);
+                }
+                for (const s of r.samples) {
+                    traces.ai1.push(s.ai1Mv);
+                    traces.ai2.push(s.ai2Mv);
+                    if (d.supplyPresent) traces.sup.push(s.supplyMa);
+                }
+                if (r.samples.length) {
+                    const s = r.samples[r.samples.length - 1];
+                    latest = { ai1Mv: s.ai1Mv, ai2Mv: s.ai2Mv, supplyMa: d.supplyPresent ? s.supplyMa : null, cal1: d.ai1Calibrated, cal2: d.ai2Calibrated,
+                        end1: r.samples.some((x) => x.ai1AtEnd), end2: r.samples.some((x) => x.ai2AtEnd) };
+                }
+            },
+            onState: (s, r) => { if (s === 'error') say('warn', 'Analog In read failed: ' + r); }
+        });
+        samplePoller.start(fast ? SAMPLE_POLL_MS : 100);
+    }
+    drawTimer = setInterval(() => { if (!document.hidden) drawInputs(fast); }, 100);
+    pwmTimer = setInterval(() => { pwmKeep.tick(); }, 500);
+}
+function stopPollers() {
+    if (statusPoller) statusPoller.stop();
+    if (samplePoller) samplePoller.stop();
+    clearInterval(drawTimer);
+    clearInterval(qwTimer);
+    clearInterval(pwmTimer);
+    statusPoller = samplePoller = null;
+    drawTimer = qwTimer = pwmTimer = null;
+}
+
+// The controller drops a PWM duty when it hears nothing for its timeout: read while one is set.
+const pwmKeep = D34.createPwmKeepAlive({
+    needed: () => session.connected && !!st.g && st.g.pwm && D34.pwmNeedsKeepAlive(st.pwm),
+    intervalMs: () => D34.pwmKeepAliveMs(st.pwm),
+    blocked: () => !session.connected,
+    read: async () => {
+        const p = Wire.decodeDio34Pwm(await poll(Wire.encodeGetDio34Pwm()));
+        if (!p) return false;
+        st.pwm = p;
+        renderIoNow();
+        return true;
+    }
+});
+
+// ───────────── strip charts (rows 4, 17, 18) ─────────────
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+function drawChart(canvas, series, o) {
+    const w = canvas.clientWidth | 0;
+    const h = canvas.clientHeight | 0;
+    if (!w || !h) return;
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, w, h);
+    let min = Infinity;
+    let max = -Infinity;
+    for (const s of series) {
+        const r = s.trace.range();
+        if (!r) continue;
+        if (r.min < min) min = r.min;
+        if (r.max > max) max = r.max;
+    }
+    ctx.font = '10px "IBM Plex Mono", monospace';
+    ctx.fillStyle = css('--dim');
+    if (min > max) {
+        ctx.fillText(o.empty || 'no data', 6, 14);
+        return;
+    }
+    if (o.floor !== undefined && min > o.floor) min = o.floor;
+    const span = Math.max(max - min, o.minSpan || 1);
+    const mid = (max + min) / 2;
+    const lo = o.floor !== undefined && min === o.floor ? min : mid - span * 0.55;
+    const hi = lo + (o.floor !== undefined && min === o.floor ? Math.max(span, max - min) * 1.1 : span * 1.1);
+    const y = (v) => h - 1 - ((v - lo) / (hi - lo)) * (h - 2);
+    ctx.strokeStyle = css('--border');
+    ctx.beginPath();
+    ctx.moveTo(0, Math.round(h / 2) + 0.5);
+    ctx.lineTo(w, Math.round(h / 2) + 0.5);
+    ctx.stroke();
+    for (const s of series) {
+        const cols = s.trace.columns(w);
+        ctx.strokeStyle = css(s.color);
+        ctx.beginPath();
+        for (let x = 0; x < w; x++) {
+            const c = cols[x];
+            if (!c) continue;
+            const y0 = y(c.max);
+            const y1 = y(c.min);
+            ctx.moveTo(x + 0.5, Math.min(y0, y1 - 1));
+            ctx.lineTo(x + 0.5, y1);
+        }
+        ctx.stroke();
+    }
+    ctx.fillStyle = css('--dim');
+    ctx.fillText(o.fmt(hi), 4, 11);
+    ctx.fillText(o.fmt(lo), 4, h - 4);
+    if (o.span) ctx.fillText(o.span, w - ctx.measureText(o.span).width - 4, h - 4);
+}
+const volts = (mv) => (mv / 1000).toFixed(3) + ' V';
+function drawInputs(fast) {
+    const secs = (t) => (fast ? t.size / 1000 : t.size / 10);
+    drawChart($('aiChart'), [{ trace: traces.ai1, color: '--accent' }, { trace: traces.ai2, color: '--trace2' }], {
+        minSpan: 200, fmt: volts, span: 'last ' + secs(traces.ai1).toFixed(1) + ' s', empty: 'no samples yet'
+    });
+    drawChart($('supChart'), [{ trace: traces.sup, color: '--accent' }], {
+        minSpan: 100, floor: 0, fmt: (v) => Math.round(v) + ' mA', span: 'last ' + secs(traces.sup).toFixed(1) + ' s',
+        empty: st.g && st.g.power ? 'no samples yet' : 'this board or firmware does not report its supply'
+    });
+    if (latest) {
+        $('ai1Val').textContent = volts(latest.ai1Mv);
+        $('ai2Val').textContent = volts(latest.ai2Mv);
+        $('supVal').textContent = latest.supplyMa === null ? (st.power ? (st.power.supplyMa / 1000).toFixed(2) + ' A' : '—') : (latest.supplyMa / 1000).toFixed(2) + ' A';
+        const cal = (latest.cal1 ? '' : 'Analog In 1 is not calibrated. ') + (latest.cal2 ? '' : 'Analog In 2 is not calibrated. ');
+        const lost = cursor.lost;
+        const ends = (latest.end1 ? 'Analog In 1 is at the end of its range. ' : '') + (latest.end2 ? 'Analog In 2 is at the end of its range. ' : '');
+        $('aiNote').textContent = (fast ? '1000 samples a second from the controller. ' : 'One reading every 100 ms (this firmware has no 1 kHz samples). ') + cal + ends + (lost ? lost + ' samples lost since connect.' : '');
+        $('aiNote').className = 'note' + (lost || ends ? ' warn' : '');
+        if (lost > lostShown) {
+            say('warn', 'Analog In: ' + (lost - lostShown) + ' samples were overwritten before the page read them.');
+            lostShown = lost;
+        }
+        $('supNote').textContent = st.power ? Core.powerDetail(st.power) + ' · not calibrated' : '';
+    }
+    drawChart($('qwChart'), [{ trace: traces.qw, color: '--accent' }], {
+        minSpan: 0.5, fmt: (v) => v.toFixed(2), span: 'last ' + Math.round(traces.qw.size / 2) + ' s',
+        empty: st.qw.length ? 'no readings yet' : 'no sensor found: press Scan'
+    });
+}
+
+// ───────────── display: mode, range, all on, test frame (rows 3, 7 to 10) ─────────────
+function fillSelects() {
+    const fill = (id, items, keep) => {
+        const el = $(id);
+        const was = el.value;
+        el.textContent = '';
+        for (const [v, t] of items) {
+            const o = document.createElement('option');
+            o.value = v;
+            o.textContent = t;
+            el.appendChild(o);
+        }
+        if (keep && was !== '') el.value = was;
+    };
+    fill('modeSel', GW.MODES.map((m) => [String(m.value), m.label + ' (' + m.refreshHz + ' per second)']).concat([['custom', 'custom']]));
+    $('modeSel').querySelector('option[value="custom"]').disabled = true;
+    const ranges = [];
+    for (let r = 0; r <= GW.RANGE_MAX; r++) ranges.push([String(r), r + ' · ' + GW.rangeLabel(r)]);
+    fill('rangeSel', ranges);
+    $('rangeSel').value = String(st.range);
+    fill('testSel', Core.TEST_FRAMES.map((t) => [t.key, t.label]), true);
+    fill('testBank', GW.WINDOW_BANKS.map((b, i) => [String(i), i + 1 + ' ' + b]), true);
+    const roles = [['off', 'Off'], ['in_trigger', 'Input'], ['out_programmable', 'Output'], ['out_debug_framescan', 'Frame start']];
+    fill('d1Role', roles);
+    fill('d2Role', roles);
+    fill('d34Mode', [['inputs', 'Inputs'], ['outputs', 'Outputs']]);
+    fill('pwmPort', [['3', 'Digital IO 3'], ['4', 'Digital IO 4']], true);
+    fill('winMode', [['1', 'bank windows'], ['0', 'legacy scan']], true);
+    const n = frameGeom().rows * frameGeom().cols;
+    $('testPanel').max = String(n);
+    renderTestInputs();
+    renderMode();
+}
+fillSelects();
+
+function frameGeom() {
+    return { rows: (st.fw && st.fw.rows) || 2, cols: (st.fw && st.fw.cols) || 10 };
+}
+function renderTestInputs() {
+    const k = $('testSel').value;
+    $('testPanel').hidden = $('testPanelLbl').hidden = k !== 'one';
+    $('testBank').hidden = $('testBankLbl').hidden = k !== 'banks';
+}
+function renderMode() {
+    const sel = $('modeSel');
+    if (document.activeElement !== sel && st.mode) sel.value = st.mode.custom ? 'custom' : String(st.mode.mode);
+    const note = $('modeNote');
+    if (!st.g) { note.textContent = ''; return; }
+    if (!st.g.modes) { note.textContent = Core.gateReason(st.g, 'modes'); note.className = 'note'; return; }
+    if (!st.mode || note.dataset.keep === '1') return; // a refusal stays readable for a few seconds
+    if (st.mode.custom) {
+        note.textContent = 'Custom settings (' + st.mode.panelDisplayName + ', ' + st.mode.refreshHz + ' per second). Select a mode to end them. A protocol does not run in custom.';
+        note.className = 'note warn';
+    } else {
+        note.textContent = '';
+        note.className = 'note';
+    }
+}
+function renderDisplayNotes() {
+    const rn = $('rangeNote');
+    if (!st.g) { rn.textContent = ''; return; }
+    rn.textContent = st.g.range ? 'light: ' + GW.rangeLabel(st.range) + (st.showing === 'pattern' ? ' · press Play again to use it' : '') : Core.gateReason(st.g, 'range');
+}
+function displayStarted(kind) {
+    st.showing = kind;
+    st.metBase = st.met; // frame timing is counted from here
+    renderDisplayNotes();
+}
+
+on('modeSel', 'change', async () => {
+    const v = Number($('modeSel').value);
+    const note = $('modeNote');
+    note.dataset.keep = '';
+    try {
+        refuseIfRunning('Mode');
+        // The controller changes the mode only while the display is stopped. All off
+        // darkens the display and leaves the outputs as they are.
+        if ((st.mode && st.mode.running) || st.showing) {
+            await command('All off (before the mode change)', Wire.encodeAllOff());
+            st.showing = null;
+            $('patNote').textContent = '';
+            renderDisplayNotes();
+        }
+        const resp = await command('Mode: ' + GW.modeLabel(v), GW.encodeSetOperatingMode(v));
+        st.mode = GW.decodeOperatingMode(resp) || st.mode;
+        say('info', 'Mode in force: ' + Core.modeStatus(st.mode).text + '.');
+    } catch (e) {
+        note.textContent = errText(e);
+        note.className = 'note err';
+        note.dataset.keep = '1';
+        setTimeout(() => { note.dataset.keep = ''; renderMode(); }, 6000);
+    } finally {
+        $('modeSel').blur();
+        renderMode();
+        renderStatus();
+    }
+});
+on('rangeSel', 'change', async () => {
+    st.range = Number($('rangeSel').value);
+    renderDisplayNotes();
+    if (session.running || st.busy) return;
+    if (st.showing === 'allon') await allOn();
+    else if (st.showing === 'frame') await showFrame();
+});
+async function allOn() {
+    refuseIfRunning('All on');
+    if (st.g.range) await command('All on at range ' + st.range, GW.encodeAllOnRange(st.range));
+    else await command('All on', Wire.encodeAllOn());
+    displayStarted('allon');
+}
+on('btnAllOn', 'click', allOn);
+on('btnAllOff', 'click', async () => {
+    refuseIfRunning('All off');
+    await command('All off', Wire.encodeAllOff());
+    st.showing = null;
+    renderDisplayNotes();
+});
+async function showFrame() {
+    refuseIfRunning('Test frame');
+    const geom = frameGeom();
+    const key = $('testSel').value;
+    const panels = geom.rows * geom.cols;
+    const panel = Number($('testPanel').value);
+    if (key === 'one' && !(Number.isInteger(panel) && panel >= 1 && panel <= panels)) {
+        throw new Error('Test frame: the panel number is 1 to ' + panels + '.');
+    }
+    const grid = Core.testFrame(key, geom, { panel, bank: Number($('testBank').value) });
+    const buf = PatEncoder.encode({
+        generation: 'G6', gs_val: 16, numFrames: 1, rowCount: geom.rows, colCount: geom.cols,
+        pixelRows: geom.rows * Core.PANEL_PX, pixelCols: geom.cols * Core.PANEL_PX,
+        frames: [grid], stretchValues: [st.g.range ? st.range : LEGACY_DUTY]
+    });
+    const payload = new Uint8Array(buf).subarray(PatEncoder.G6_HEADER_SIZE, PatEncoder.G6_HEADER_SIZE + Wire.streamFrameBytes(panels, 16));
+    const label = Core.TEST_FRAMES.find((t) => t.key === key).label;
+    await command('Test frame: ' + label + (st.g.range ? ' at range ' + st.range : ''), Wire.encodeStreamFrame(payload, { panels }), { expectedCmd: 0x32, timeoutMs: 1500 });
+    displayStarted('frame');
+}
+on('btnShowFrame', 'click', showFrame);
+$('testSel').addEventListener('change', renderTestInputs);
+
+// ───────────── patterns on the card (rows 11, 12, 23) ─────────────
+async function loadPatterns(gen) {
+    const n = Wire.decodeFileCount(await poll(Wire.encodeGetFileCount()));
+    if (n === null || n === undefined) throw new Error('the card did not report its file count');
+    const list = [];
+    for (let i = 1; i <= n; i++) {
+        if (!live(gen)) return;
+        const name = Wire.decodePatternFilename(await poll(Wire.encodeGetPatternFilename(i)));
+        list.push({ index: i, name: name || '(file ' + i + ')' });
+    }
+    if (!live(gen)) return;
+    st.patterns = list;
+    st.lookup = Core.patternLookup(list.map((p) => p.name));
+    renderPatternList();
+    say('info', 'Card: ' + n + ' pattern' + (n === 1 ? '' : 's') + '.');
+    checkProtocol();
+}
+function renderPatternList() {
+    const el = $('patList');
+    el.textContent = '';
+    for (const p of st.patterns) {
+        const o = document.createElement('option');
+        o.value = String(p.index);
+        o.textContent = String(p.index).padStart(3, ' ') + '  ' + p.name;
+        el.appendChild(o);
+    }
+    $('patCount').textContent = session.connected ? st.patterns.length + ' on the card' : '';
+    st.pat = null;
+    $('patInfo').textContent = 'No pattern selected.';
+    $('patNote').textContent = '';
+    drawPattern();
+}
+function selectedPattern() {
+    const i = Number($('patList').value);
+    return st.patterns.find((p) => p.index === i) || null;
+}
+on('btnPatRefresh', 'click', async () => {
+    refuseIfRunning('Refresh list');
+    await loadPatterns(st.gen);
+});
+$('patList').addEventListener('change', () => {
+    selectPattern().catch((e) => { $('patInfo').textContent = errText(e); });
+});
+async function selectPattern() {
+    const p = selectedPattern();
+    const token = ++st.patToken;
+    const gen = st.gen;
+    st.pat = null;
+    drawPattern();
+    if (!p) return;
+    $('patInfo').textContent = 'Reading ' + p.name + ' …';
+    const resp = await poll(Wire.encodeGetPatternInfo(p.index));
+    if (token !== st.patToken || !live(gen)) return;
+    const info = Wire.decodePatternInfo(resp);
+    const fl = GW.decodePatternInfoFlags(resp);
+    if (!info) { $('patInfo').textContent = 'The controller could not read ' + p.name + '.'; return; }
+    p.info = info;
+    p.oldFile = !!(fl && fl.oldFile);
+    const stored = p.oldFile ? 'an old file: it stores a duty (' + info.dutyCycle + '), not a range' : st.g.range ? 'stored range ' + info.dutyCycle : 'stored duty ' + info.dutyCycle;
+    const head = info.frameCount + ' frame' + (info.frameCount === 1 ? '' : 's') + ', ' + info.gsVal + ' levels, ' + info.rows + ' x ' + info.cols + ' panels, ' + stored + '.';
+    $('patInfo').textContent = head;
+    $('patFrame').max = String(Math.max(0, info.frameCount - 1));
+    $('patFrame').value = '0';
+    $('patFrameNote').textContent = '0';
+    if (!window.G6Parsers) { $('patInfo').textContent = head + ' No preview: the pattern reader did not load.'; return; }
+    if (info.fileSize > PREVIEW_MAX_BYTES) { $('patInfo').textContent = head + ' No preview: the file is larger than 1 MiB.'; return; }
+    if (session.running) { $('patInfo').textContent = head + ' No preview while a protocol runs.'; return; }
+    try {
+        // The session reads the file (in blocks where the host needs it). The simulated
+        // controller answers block reads only.
+        const opts = { background: true, timeoutMs: 60000, onProgress: (got, size) => {
+            if (token === st.patToken) $('patInfo').textContent = head + ' Reading the preview: ' + Math.round((100 * got) / size) + ' %';
+        } };
+        if (sim) opts.blocks = true;
+        const bytes = await session.readPatternFile(p.index, opts);
+        if (token !== st.patToken || !live(gen)) return;
+        const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        st.pat = window.G6Parsers.parsePat(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength));
+        $('patInfo').textContent = head;
+        drawPattern();
+    } catch (e) {
+        if (token === st.patToken) $('patInfo').textContent = head + ' No preview: ' + errText(e);
+    }
+}
+function drawPattern() {
+    const cv = $('patCanvas');
+    const ctx = cv.getContext('2d');
+    const pat = st.pat;
+    if (!pat || !pat.frames || !pat.frames.length) {
+        cv.width = 200;
+        cv.height = 40;
+        ctx.clearRect(0, 0, cv.width, cv.height);
+        return;
+    }
+    const f = Math.min(pat.frames.length - 1, Number($('patFrame').value) || 0);
+    const w = pat.pixelCols;
+    const h = pat.pixelRows;
+    if (cv.width !== w) cv.width = w;
+    if (cv.height !== h) cv.height = h;
+    const img = ctx.createImageData(w, h);
+    const frame = pat.frames[f];
+    const max = pat.maxValue || 15;
+    // One hue, as the panels are: the accent color scaled by the level.
+    const rgb = css('--accent').match(/[0-9a-f]{2}/gi).map((x) => parseInt(x, 16));
+    for (let r = 0; r < h; r++) {
+        for (let c = 0; c < w; c++) {
+            const v = frame[r * w + c] / max;
+            const o = ((h - 1 - r) * w + c) * 4; // row 0 is the bottom row of the arena
+            img.data[o] = rgb[0] * v;
+            img.data[o + 1] = rgb[1] * v;
+            img.data[o + 2] = rgb[2] * v;
+            img.data[o + 3] = 255;
+        }
+    }
+    ctx.putImageData(img, 0, 0);
+}
+function patternRange(p) {
+    // The page always names its range for a pattern it plays (param 12: range + 1).
+    return st.g.range ? GW.trialRangeParam(st.range) : 0;
+}
+function rateCheck(rate) {
+    const why = Core.rateProblem(rate, refreshHz());
+    $('patNote').textContent = why || '';
+    $('patNote').className = 'note' + (why ? ' warn' : '');
+    if (why) say('warn', why);
+}
+on('btnPlay', 'click', async () => {
+    refuseIfRunning('Play');
+    const p = selectedPattern();
+    if (!p) throw new Error('Play: select a pattern first.');
+    const rate = Number($('patRate').value);
+    if (!Number.isFinite(rate) || Math.abs(rate) > 1000) throw new Error('Play: the rate is -1000 to 1000 frames per second.');
+    rateCheck(rate);
+    await command('Play ' + p.name + ' at ' + rate + ' frames/s' + (st.g.range ? ', range ' + st.range : ''),
+        Wire.encodeTrialParams({ mode: 2, patternId: p.index, frameRate: rate, duty: patternRange(p) }));
+    displayStarted('pattern');
+});
+on('btnShowOne', 'click', async () => {
+    refuseIfRunning('Show frame');
+    const p = selectedPattern();
+    if (!p) throw new Error('Show frame: select a pattern first.');
+    const f = Number($('patFrame').value) || 0;
+    await command('Hold ' + p.name + (st.g.range ? ', range ' + st.range : ''),
+        Wire.encodeTrialParams({ mode: 3, patternId: p.index, frameRate: 0, duty: patternRange(p) }));
+    await command('Frame ' + f, Wire.encodeSetFramePosition(f));
+    st.held = p.index;
+    displayStarted('hold');
+});
+// The slider steps a held pattern: one request at a time, the newest position wins.
+let stepBusy = false;
+let stepWant = null;
+$('patFrame').addEventListener('input', () => {
+    const f = Number($('patFrame').value) || 0;
+    $('patFrameNote').textContent = String(f);
+    drawPattern();
+    const p = selectedPattern();
+    if (st.showing !== 'hold' || !p || st.held !== p.index || session.running || st.busy) return;
+    stepWant = f;
+    if (stepBusy) return;
+    stepBusy = true;
+    (async () => {
+        try {
+            while (stepWant !== null && session.connected) {
+                const want = stepWant;
+                stepWant = null;
+                IO.checkReply(Wire, await session.send(Wire.encodeSetFramePosition(want), { silent: true }), 'Frame ' + want);
+                const pos = Wire.decodeFramePosition(await poll(Wire.encodeGetFramePosition()));
+                if (pos) $('patFrameNote').textContent = want + ' · arena: frame ' + pos.index + ' of ' + pos.frameCount;
+            }
+        } catch (e) {
+            say('error', errText(e));
+        } finally {
+            stepBusy = false;
+        }
+    })();
+});
+
+[['btnFramePrev', -1], ['btnFrameNext', 1]].forEach(([id, d]) => {
+    $(id).addEventListener('click', () => {
+        const el = $('patFrame');
+        const n = Number(el.max) + 1;
+        el.value = String((((Number(el.value) || 0) + d) % n + n) % n);
+        el.dispatchEvent(new Event('input'));
+    });
+});
+
+// ───────────── inputs and outputs (rows 13 to 16) ─────────────
+function nowText(el, label, value) {
+    el.textContent = '';
+    if (value === null || value === undefined) return;
+    el.append(label + ' ');
+    const b = document.createElement('b');
+    b.textContent = value;
+    el.appendChild(b);
+}
+const ROLE_TEXT = { off: 'off', in_trigger: 'input', out_programmable: 'output', out_debug_framescan: 'frame start' };
+function renderIoNow() {
+    nowText($('aoNow'), 'now:', typeof st.ao === 'number' ? st.ao + ' mV' : null);
+    [1, 2].forEach((p) => {
+        const d = st.dio && st.dio[p - 1];
+        nowText($('d' + p + 'Now'), 'now:', d ? (ROLE_TEXT[d.role] || d.role) + ', ' + (d.level ? 'HIGH' : 'LOW') : null);
+        const sel = $('d' + p + 'Role');
+        if (d && document.activeElement !== sel) sel.value = d.role;
+    });
+    const d = st.d34;
+    if (d && d.present) {
+        nowText($('d34Now'), 'now:', d.mode + ' · 3 ' + (d.level3 ? 'HIGH' : 'LOW') + ' · 4 ' + (d.level4 ? 'HIGH' : 'LOW'));
+        if (document.activeElement !== $('d34Mode')) $('d34Mode').value = d.mode;
+    } else nowText($('d34Now'), '', st.g && st.g.dio34 ? 'this board has no Digital IO 3 and 4' : null);
+    const p = st.pwm;
+    if (p && p.present) {
+        nowText($('pwmNow'), 'now:', '3 ' + D34.pwmPortText(p, 3) + ' · 4 ' + D34.pwmPortText(p, 4) + (p.timedOut ? ' · the controller dropped a duty (no command for ' + p.timeoutS + ' s)' : ''));
+    } else nowText($('pwmNow'), '', null);
+}
+function renderIo() {
+    renderIoNow();
+    if (typeof st.ao === 'number' && document.activeElement !== $('aoMv')) $('aoMv').value = String(st.ao);
+}
+async function setAo(mv) {
+    refuseIfRunning('Analog Out');
+    if (!Number.isInteger(mv) || mv < 0 || mv > 5000) throw new Error('Analog Out: 0 to 5000 mV, a whole number.');
+    await command('Analog Out ' + mv + ' mV', Wire.encodeSetAoVoltage(mv));
+    if (st.g.ioExt) st.ao = Wire.decodeAoVoltage(await poll(Wire.encodeGetAoVoltage()));
+    else st.ao = mv;
+    renderIoNow();
+}
+on('btnAoSet', 'click', () => setAo(Number($('aoMv').value)));
+on('btnAoZero', 'click', async () => { $('aoMv').value = '0'; await setAo(0); });
+[1, 2].forEach((port) => {
+    on('d' + port + 'Role', 'change', async () => {
+        const sel = $('d' + port + 'Role');
+        try {
+            refuseIfRunning('Digital IO ' + port);
+            await command('Digital IO ' + port + ' role: ' + ROLE_TEXT[sel.value], Wire.encodeSetDioRole(port, sel.value));
+        } finally {
+            sel.blur();
+            await refreshOutputs(st.gen);
+        }
+    });
+    [['Low', 0], ['High', 1]].forEach(([name, level]) => {
+        on('btnD' + port + name, 'click', async () => {
+            refuseIfRunning('Digital IO ' + port);
+            await command('Digital IO ' + port + ' ' + name.toUpperCase(), Wire.encodeSetDigitalOut(port, level));
+            await refreshOutputs(st.gen);
+        });
+    });
+});
+on('d34Mode', 'change', async () => {
+    const sel = $('d34Mode');
+    try {
+        refuseIfRunning('Digital IO 3 / 4');
+        if (sel.value === 'outputs' && !window.confirm('Digital IO 3 and 4 become outputs.\n\nA signal source connected to either of them would be driven against. Disconnect any source first.\n\nMake them outputs?')) return;
+        await command('Digital IO 3 and 4: ' + sel.value, Wire.encodeSetDio34(sel.value, 'off', 'off'));
+    } finally {
+        sel.blur();
+        await refreshOutputs(st.gen);
+    }
+});
+[3, 4].forEach((port) => {
+    [['Low', 0], ['High', 1]].forEach(([name, level]) => {
+        on('btnD' + port + name, 'click', async () => {
+            refuseIfRunning('Digital IO ' + port);
+            await command('Digital IO ' + port + ' ' + name.toUpperCase(), Wire.encodeSetDigitalOut(port, level));
+            await refreshOutputs(st.gen);
+        });
+    });
+});
+on('btnPwmSet', 'click', async () => {
+    refuseIfRunning('PWM');
+    const port = Number($('pwmPort').value);
+    const duty = D34.pctToDuty($('pwmDuty').value);
+    const us = D34.hzToPeriodUs($('pwmHz').value);
+    if (duty === null) throw new Error('PWM: the duty is 0 to 100 %.');
+    if (us === null) throw new Error('PWM: the frequency is 1 to 10000 Hz.');
+    const resp = await command('PWM on Digital IO ' + port + ': ' + (duty / 10).toFixed(1) + ' % at ' + D34.formatHz(us), Wire.encodeSetDio34Pwm(port, duty, us));
+    st.pwm = Wire.decodeDio34Pwm(resp) || st.pwm;
+    pwmKeep.reset();
+    renderIoNow();
+});
+on('btnPwmOff', 'click', async () => {
+    for (const port of [3, 4]) {
+        const resp = await command('PWM off on Digital IO ' + port, Wire.encodeSetDio34PwmDuty(port, 0));
+        st.pwm = Wire.decodeDio34Pwm(resp) || st.pwm;
+    }
+    renderIoNow();
+});
+
+// ───────────── Qwiic sensors (row 18) ─────────────
+function qwBus() {
+    if (!st.qwBus) st.qwBus = Q.createBus((b, o) => session.send(b, o), { sendOpts: { silent: true } });
+    return st.qwBus;
+}
+on('btnQwScan', 'click', async () => {
+    refuseIfRunning('Qwiic scan');
+    clearInterval(qwTimer);
+    const gen = st.gen;
+    say('cmd', 'Qwiic: scan the bus');
+    const found = await SQ.discover(qwBus());
+    if (found.error) throw new Error('Qwiic scan: ' + errText(found.error));
+    st.qw = [];
+    for (const it of found.devices) {
+        const K = it.kind ? Q.KINDS[it.kind] : null;
+        const entry = { item: it, K, label: SQ.deviceLabel(it), reading: null, error: '', live: false };
+        if (K && it.driver && it.ident && it.ident.ok && K.role !== 'actuator') {
+            try {
+                await Q.withDevice(qwBus(), it.dev, () => K.setup(it.driver, {}, {}));
+                entry.live = true;
+            } catch (e) {
+                entry.error = 'setup failed: ' + errText(e);
+            }
+        } else if (K && K.role === 'actuator') entry.error = 'an output device: listed, not driven from this page';
+        else if (it.ident && !it.ident.ok) entry.error = 'did not identify: ' + (it.ident.detail || '');
+        st.qw.push(entry);
+        say('info', 'Qwiic: ' + entry.label + (entry.error ? ' (' + entry.error + ')' : ''));
+    }
+    if (!found.devices.length) say('info', 'Qwiic: nothing answered on the bus.');
+    traces.qw.clear();
+    renderQw(true);
+    if (live(gen) && st.qw.some((e) => e.live)) qwTimer = setInterval(() => qwRead(gen), 500);
+});
+async function qwRead(gen) {
+    if (st.qwBusy || !live(gen) || session.running || st.busy || document.hidden) return;
+    st.qwBusy = true;
+    try {
+        for (const e of st.qw) {
+            if (!e.live) continue;
+            try {
+                e.reading = await e.K.read(qwBus(), e.item.dev, e.item.driver);
+                e.error = '';
+            } catch (err) {
+                e.error = 'read failed: ' + errText(err);
+            }
+        }
+        const pick = $('qwField').value.split('|');
+        const e = st.qw[Number(pick[0])];
+        const v = e && e.reading ? e.reading[pick[1]] : undefined;
+        traces.qw.push(typeof v === 'number' && Number.isFinite(v) ? v : NaN);
+        renderQw(false);
+    } finally {
+        st.qwBusy = false;
+    }
+}
+function renderQw(rebuild) {
+    const ul = $('qwList');
+    ul.textContent = '';
+    st.qw.forEach((e) => {
+        const li = document.createElement('li');
+        let text = e.label;
+        if (e.live && e.K.display) {
+            text += ': ' + e.K.display.map((f) => f.label + ' ' + SQ.formatField(f, e.reading) + (f.unit && e.reading ? ' ' + f.unit : '')).join(' · ');
+        }
+        if (e.error) text += ' (' + e.error + ')';
+        li.textContent = text;
+        li.className = e.error ? 'diff' : e.live ? 'same' : '';
+        ul.appendChild(li);
+    });
+    if (rebuild) {
+        const sel = $('qwField');
+        sel.textContent = '';
+        st.qw.forEach((e, i) => {
+            if (!e.live) return;
+            (e.K.display || []).filter((f) => !f.fmt).forEach((f) => {
+                const o = document.createElement('option');
+                o.value = i + '|' + f.key;
+                o.textContent = e.K.label + ' · ' + f.label + (f.unit ? ' (' + f.unit + ')' : '');
+                sel.appendChild(o);
+            });
+        });
+    }
+    $('qwNote').textContent = !st.g ? '' : !st.g.qwiic ? Core.gateReason(st.g, 'qwiic') : st.qw.length ? st.qw.filter((e) => e.live).length + ' sensor(s) read twice a second' : 'Not scanned.';
+}
+$('qwField').addEventListener('change', () => traces.qw.clear());
+
+// ───────────── panels (rows 19 to 21) ─────────────
+async function busy(name, fn) {
+    refuseIfRunning(name);
+    st.busy = name;
+    applyGates();
+    try {
+        return await fn();
+    } finally {
+        st.busy = '';
+        applyGates();
+    }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+on('btnReadPanels', 'click', () => busy('Read panels', async () => {
+    const gen = st.gen;
+    const note = $('panelsNote');
+    note.textContent = 'Stopping the display …';
+    await stopAll('Read panels');
+    note.textContent = 'Reading the panel list …';
+    if (st.g.inventory) st.inv = await readInventory();
+    const geom = frameGeom();
+    const total = st.inv ? st.inv.entries.length : geom.rows * geom.cols;
+    const recs = [];
+    for (let p = 1; p <= total; p++) {
+        const e = st.inv ? st.inv.entries[p - 1] : null;
+        recs.push({ panel: p, present: e ? e.status >= 2 : true, statusName: e ? e.statusName : 'not scanned', fwCrc: e ? e.crc32 : undefined, identity: null, tempC: null, tempAgeS: null, flagNames: [], bad: null });
+    }
+    const present = recs.filter((r) => r.present);
+    if (st.g.identity) {
+        await command('Read the identity of every panel', GW.encodeStartIdentitySweep(), { timeoutMs: 5000 });
+        const t0 = Date.now();
+        for (;;) {
+            await sleep(200);
+            if (!live(gen)) return;
+            const s = GW.decodeIdentitySummary(await ask(GW.encodeGetPanelIdentity()));
+            if (s) note.textContent = 'Reading panel identity: ' + s.panelsRead + ' of ' + present.length + ' …';
+            if (s && s.completed && !s.running) break;
+            if (Date.now() - t0 > 30000) throw new Error('Read panels: the identity read did not finish in 30 s.');
+        }
+        for (const r of present) {
+            r.identity = GW.decodePanelIdentity(await ask(GW.encodeGetPanelIdentity(r.panel)));
+        }
+    } else if (st.g.windows) {
+        for (const r of present) {
+            note.textContent = 'Reading window tables: panel ' + r.panel + ' …';
+            const w = GW.decodePanelWindows(await ask(GW.encodeGetPanelWindows(r.panel), { timeoutMs: 2000 }));
+            r.identity = w ? { scan: w, trig: null, id: null } : null;
+        }
+    }
+    if (st.g.tail) {
+        const tail = Wire.decodePanelTailTable(await ask(Wire.encodeGetPanelTail()));
+        if (tail) tail.rows.forEach((row) => {
+            const r = recs[row.panel - 1];
+            if (r) { r.tempC = row.tempC; r.tempAgeS = row.tempAgeS; r.flagNames = row.flagNames || []; }
+        });
+    }
+    if (st.g.replyCheck) {
+        const sum = Wire.decodePanelReplySummary(await ask(Wire.encodeGetPanelReplyStats()));
+        if (sum && sum.badPerPanel) sum.badPerPanel.forEach((n, i) => { if (recs[i]) recs[i].bad = n; });
+    }
+    if (!live(gen)) return;
+    st.panels = recs;
+    st.panelSel = null;
+    renderPanels();
+    renderStatus();
+    const cmp = Core.comparePanels(recs);
+    say(cmp.allSame ? 'info' : 'warn', 'Panels: ' + present.length + ' of ' + total + ' present. ' + (cmp.allSame ? 'Everything that must agree is the same on every panel.' : 'Not the same on every panel:'));
+    if (!cmp.allSame) cmp.lines.filter((l) => !(l.same && l.complete)).forEach((l) => say('warn', '  ' + Core.compareText(l)));
+}));
+
+function renderPanels() {
+    const grid = $('panelGrid');
+    grid.textContent = '';
+    const recs = st.panels;
+    $('panelLines').textContent = '';
+    $('panelVerdict').textContent = '';
+    $('panelDetail').textContent = '';
+    if (!recs.length) { $('panelsNote').textContent = 'Not read.'; return; }
+    const geom = frameGeom();
+    const cols = geom.cols;
+    const rows = Math.ceil(recs.length / cols);
+    grid.style.gridTemplateColumns = 'repeat(' + cols + ', minmax(0, 1fr))';
+    const cmp = Core.comparePanels(recs);
+    // A panel "differs" when it is outside the largest group of any line.
+    const differs = new Set();
+    cmp.lines.forEach((l) => l.groups.slice(1).forEach((g) => g.panels.forEach((p) => differs.add(p))));
+    for (let r = rows - 1; r >= 0; r--) { // row 0 is the bottom row of the arena
+        for (let c = 0; c < cols; c++) {
+            const rec = recs[r * cols + c];
+            const cell = document.createElement('button');
+            cell.className = 'pcell';
+            if (!rec) { cell.disabled = true; cell.title = 'No panel position here'; grid.appendChild(cell); continue; }
+            if (!rec.present) cell.classList.add('absent');
+            if (differs.has(rec.panel)) cell.classList.add('differs');
+            if (st.panelSel === rec.panel) cell.classList.add('sel');
+            cell.append(String(rec.panel));
+            const sm = document.createElement('small');
+            sm.textContent = !rec.present ? 'none' : rec.tempC !== null ? rec.tempC.toFixed(1) + ' °C' : differs.has(rec.panel) ? '≠' : 'ok';
+            cell.appendChild(sm);
+            cell.title = 'Panel ' + rec.panel + ': ' + (rec.present ? 'present' : 'no answer (' + rec.statusName + ')') + '. Click for its details.';
+            cell.addEventListener('click', () => { st.panelSel = rec.panel; renderPanels(); });
+            grid.appendChild(cell);
+        }
+    }
+    const present = recs.filter((r) => r.present).length;
+    $('panelsNote').textContent = present + ' of ' + recs.length + ' panels present. Temperatures are the last ones the panels sent while a pattern ran.';
+    const v = $('panelVerdict');
+    v.textContent = cmp.allSame ? 'The same on every panel.' : 'Not the same on every panel.';
+    v.className = 'verdict ' + (cmp.allSame ? 'ok' : 'warn');
+    cmp.lines.forEach((l) => {
+        const li = document.createElement('li');
+        li.textContent = Core.compareText(l);
+        li.className = l.read === 0 ? '' : l.same && l.complete ? 'same' : 'diff';
+        $('panelLines').appendChild(li);
+    });
+    const sel = recs.find((r) => r.panel === st.panelSel);
+    if (sel) $('panelDetail').textContent = panelDetail(sel);
+}
+function panelDetail(r) {
+    if (!r.present) return 'Panel ' + r.panel + ': no answer (' + r.statusName + ').';
+    const parts = ['Panel ' + r.panel];
+    if (typeof r.fwCrc === 'number' && r.fwCrc) parts.push('firmware ' + r.fwCrc.toString(16).padStart(8, '0').toUpperCase());
+    const id = r.identity;
+    if (id && id.id) {
+        parts.push('chip ' + id.id.chipId);
+        parts.push(id.id.hasLabel ? 'type ' + id.id.type + ', serial ' + id.id.serial + (id.id.dateIso ? ', made ' + id.id.dateIso : '') : 'no label stored');
+        parts.push('checksum ' + id.id.checksumHex);
+    }
+    if (id && id.scan) {
+        parts.push('table in use ' + id.scan.activeWindows.join(', ') + ' ns' + (id.scan.storedWindows ? (id.scan.activeEqualsStored ? ' (as stored)' : ' (stored: ' + id.scan.storedWindows.join(', ') + ')') : ' (none stored)'));
+    }
+    if (id && id.trig) parts.push('Triggered table ' + id.trig.windows.join(', ') + ' ns, ' + (id.trig.risingEdge ? 'rising' : 'falling') + ' edge');
+    if (id && !id.scan && id.asked) parts.push('gave no identity (older panel firmware)');
+    if (r.tempC !== null) parts.push(r.tempC.toFixed(1) + ' °C' + (r.tempAgeS !== null ? ' (' + r.tempAgeS.toFixed(1) + ' s old)' : ''));
+    if (r.flagNames.length) parts.push('status: ' + r.flagNames.join(', '));
+    if (r.bad) parts.push(r.bad + ' bad replies');
+    return parts.join(' · ');
+}
+
+function winInputs() {
+    return [0, 1, 2, 3].map((i) => Number($('win' + i).value));
+}
+function winCheck() {
+    const w = winInputs();
+    const why = GW.windowsProblem(w);
+    const sum = w.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
+    $('winNote').textContent = why || 'Sum ' + sum + ' ns of ' + GW.WINDOW_SUM_MAX_NS + '.' + (st.winBefore.size ? ' Tables of ' + st.winBefore.size + ' panel(s) are kept for Revert.' : '');
+    $('winNote').className = 'note' + (why ? ' err' : '');
+    return why;
+}
+[0, 1, 2, 3].forEach((i) => $('win' + i).addEventListener('input', winCheck));
+async function applyWindows(ranges, mode, windows, what) {
+    let ok = 0;
+    let n = 0;
+    for (const r of ranges) {
+        const resp = await command(what + ' panel' + (r.first === r.last ? ' ' + r.first : 's ' + r.first + '-' + r.last) + ': ' + windows.join(', ') + ' ns',
+            GW.encodeApplyPanelWindows(r.first, r.last, mode, windows), { timeoutMs: 8000 });
+        const res = GW.decodeSetPanelWindows(resp);
+        if (!res) throw new Error(what + ': the reply could not be read.');
+        res.panels.forEach((p) => {
+            n++;
+            if (p.ok) ok++;
+            else say('warn', '  panel ' + p.panel + ': ' + (GW.SET_RESULT_TEXT[p.result] || 'result ' + p.result));
+        });
+    }
+    return { ok, n };
+}
+on('btnWinApply', 'click', () => busy('Window-table test', async () => {
+    const total = st.inv ? st.inv.entries.length : frameGeom().rows * frameGeom().cols;
+    const list = Core.parsePanelList($('winPanels').value, total);
+    if (list.error) throw new Error('Window-table test: ' + list.error);
+    const why = winCheck();
+    if (why) throw new Error('Window-table test: ' + why);
+    const windows = winInputs();
+    const mode = Number($('winMode').value);
+    await stopAll('Window-table test');
+    // Keep what each panel has now, once, so Revert can put it back.
+    for (const p of list.panels) {
+        if (st.winBefore.has(p)) continue;
+        const w = GW.decodePanelWindows(await ask(GW.encodeGetPanelWindows(p), { timeoutMs: 2000 }));
+        if (w) st.winBefore.set(p, { panel: p, mode: w.activeMode, windows: w.activeWindows });
+        else say('warn', '  panel ' + p + ': its table could not be read; Revert will not cover it.');
+    }
+    const r = await applyWindows(Core.toRanges(list.panels), mode, windows, 'Apply the table to');
+    say(r.ok === r.n ? 'info' : 'warn', 'Window-table test: ' + r.ok + ' of ' + r.n + ' panels have the table. Nothing is stored: a panel restart puts its own table back.');
+    winCheck();
+    $('winNote').textContent = r.ok + ' of ' + r.n + ' panels have the table until they restart. ' + st.winBefore.size + ' kept for Revert.';
+    $('winNote').className = 'note' + (r.ok === r.n ? '' : ' warn');
+}));
+on('btnWinRevert', 'click', () => busy('Revert window tables', async () => {
+    if (!st.winBefore.size) throw new Error('Revert: nothing was applied from this page on this connection.');
+    await stopAll('Revert window tables');
+    let ok = 0;
+    let n = 0;
+    for (const r of Core.revertPlan(Array.from(st.winBefore.values()))) {
+        const res = await applyWindows([{ first: r.first, last: r.last }], r.mode, r.windows, 'Put back the table of');
+        ok += res.ok;
+        n += res.n;
+    }
+    if (ok === n) st.winBefore.clear();
+    say(ok === n ? 'info' : 'warn', 'Revert: ' + ok + ' of ' + n + ' panels have their earlier table.');
+    $('winNote').textContent = ok + ' of ' + n + ' panels have their earlier table.';
+    $('winNote').className = 'note' + (ok === n ? '' : ' warn');
+}));
+
+// ───────────── run a protocol (rows 22, 23) ─────────────
+on('btnOpenProtocol', 'click', async () => { $('protoFile').value = ''; $('protoFile').click(); });
+$('protoFile').addEventListener('change', async () => {
+    const f = $('protoFile').files[0];
+    if (!f) return;
+    try {
+        openProtocol(await f.text(), f.name);
+    } catch (e) {
+        st.exp = null;
+        st.plan = null;
+        $('protoName').textContent = f.name + ': not opened.';
+        $('protoLines').textContent = '';
+        say('error', 'Open ' + f.name + ': ' + errText(e));
+        notice('The protocol could not be opened: ' + errText(e), 'err');
+    }
+});
+function openProtocol(text, name) {
+    if (!window.G6Parsers) throw new Error('the protocol reader did not load');
+    const exp = window.G6Parsers.parseProtocol(text);
+    st.exp = exp;
+    st.protoName = name;
+    $('protoName').textContent = name;
+    say('info', 'Opened ' + name + '.');
+    checkProtocol();
+}
+window.G6Studio.openProtocol = openProtocol;
+// Check the open protocol against the card and the controller, and show the result.
+function checkProtocol() {
+    const ul = $('protoLines');
+    ul.textContent = '';
+    st.plan = null;
+    if (!st.exp) return null;
+    const add = (text, cls) => {
+        const li = document.createElement('li');
+        li.textContent = text;
+        li.className = cls || '';
+        ul.appendChild(li);
+    };
+    const blockers = [];
+    const needs = window.G6Parsers.unsupportedRequires(st.exp);
+    if (needs && needs.length) blockers.push('The protocol needs ' + needs.join(', ') + ', which this page cannot run.');
+    let steps = [];
+    try {
+        steps = Runner.flattenStructure(st.exp, { shuffle: true }).steps;
+    } catch (e) {
+        blockers.push('The trial order could not be built: ' + errText(e));
+    }
+    const plan = Core.protocolPlan(st.exp, {
+        steps,
+        lookup: st.lookup || Core.patternLookup([]),
+        rangeFirmware: !!(st.g && st.g.range),
+        refreshHz: refreshHz()
+    });
+    plan.blockers = blockers.concat(session.connected ? plan.blockers : plan.blockers.filter((b) => !/not on the card/.test(b)));
+    if (st.mode && st.mode.custom) plan.blockers.push('The controller is in custom settings. Select a mode first.');
+    plan.stepList = steps;
+    add(plan.trials + ' trial' + (plan.trials === 1 ? '' : 's') + ', about ' + Core.formatSeconds(plan.seconds) + (session.connected ? ', ' + plan.patterns.length + ' pattern(s) found on the card' : '. Connect to check its patterns against the card'), 'same');
+    plan.blockers.forEach((b) => add(b, 'diff'));
+    plan.warnings.forEach((w) => add(w, 'diff'));
+    st.plan = plan;
+    return plan;
+}
+on('btnRun', 'click', async () => {
+    refuseIfRunning('Run');
+    if (!st.exp) throw new Error('Run: open a protocol first.');
+    const plan = checkProtocol();
+    if (plan.blockers.length) {
+        plan.blockers.forEach((b) => say('error', 'Run refused: ' + b));
+        throw new Error('Run refused: ' + plan.blockers[0]);
+    }
+    // Row 23: a rate above the refresh rate is a warning and an event in the log.
+    plan.warnings.forEach((w) => say('warn', w));
+    const modeText = st.mode ? Core.modeStatus(st.mode).text : 'the controller\'s settings';
+    say('info', 'Run ' + st.protoName + ' in ' + modeText + ': ' + plan.trials + ' trials, about ' + Core.formatSeconds(plan.seconds) + '. Not recorded.');
+    st.runStart = Date.now();
+    st.metBase = st.met;
+    const bar = $('runProgress');
+    bar.hidden = false;
+    bar.max = Math.max(1, plan.stepList.length);
+    bar.value = 0;
+    let summary = null;
+    try {
+        summary = await session.runSequence({
+            steps: plan.stepList,
+            conditionsByName: plan.conditionsByName,
+            resolvePatternId: plan.resolvePatternId,
+            onProgress: runProgress
+        });
+    } catch (e) {
+        say('error', 'Run: ' + errText(e));
+        throw e;
+    } finally {
+        bar.hidden = true;
+        st.showing = null;
+        applyGates();
+        await refreshOutputs(st.gen);
+    }
+    const secs = Core.formatSeconds((Date.now() - st.runStart) / 1000);
+    const errs = summary && summary.errors ? summary.errors.length || summary.errors : 0;
+    const text = summary && summary.aborted ? 'Run stopped after ' + secs + '.' : 'Run finished in ' + secs + (errs ? ' with ' + errs + ' error(s).' : '.');
+    $('runNote').textContent = text;
+    say(summary && !summary.aborted && !errs ? 'info' : 'warn', text);
+});
+function runProgress(s) {
+    const note = $('runNote');
+    if (s.phase === 'step-start') {
+        $('runProgress').value = s.index;
+        const name = (s.step && (s.step.conditionName || s.step.label)) || '';
+        const left = st.plan ? Math.max(0, st.plan.seconds - (Date.now() - st.runStart) / 1000) : null;
+        note.textContent = 'Step ' + (s.index + 1) + ' of ' + s.total + ': ' + name + (left === null ? '' : ' · about ' + Core.formatSeconds(left) + ' left');
+        say('info', 'Step ' + (s.index + 1) + ' of ' + s.total + ': ' + name);
+    } else if (s.phase === 'warn') say('warn', 'Run: ' + (s.reason || 'warning'));
+    else if (s.phase === 'error') say('error', 'Run: ' + errText(s.error || s.reason || 'error'));
+    else if (s.phase === 'skip') say('warn', 'Run: skipped ' + (s.op || s.reason || 'a step'));
+    else if (s.phase === 'log') say('info', 'Protocol: ' + s.message);
+}
+session.on('runstatus', applyGates);
+
+// ───────────── top bar and log buttons ─────────────
+on('stTiming', 'click', async () => {
+    if (!st.g || !st.g.modes) return;
+    const resp = await command('Clear the frame-timing counts', GW.encodeClearMetronome());
+    st.met = GW.decodeMetronome(resp) || st.met;
+    st.metBase = null;
+    renderStatus();
+});
+on('btnConnect', 'click', connectClick);
+on('btnStop', 'click', () => stopAll(''));
+on('btnSaveLog', 'click', async () => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([log.text() + '\n'], { type: 'text/plain' }));
+    a.download = 'g6-studio-log-' + stamp + '.txt';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+});
+on('btnClearLog', 'click', async () => { log.clear(); $('log').textContent = ''; });
+window.addEventListener('beforeunload', () => { stopPollers(); });
+
+if (!('serial' in navigator)) {
+    notice('This browser has no Web Serial. Use Chrome or Edge on a computer.', 'err');
+    $('btnConnect').disabled = true;
+}
+winCheck();
+renderPatternList();
+applyGates();
+renderStatus();
+say('info', 'G6 Studio prototype' + (sim ? ' with a simulated controller.' : '.') + ' Press Connect.');
+})();
+</script>
+
+<!-- Layer 3: the two parsers that exist as ES modules only. -->
+<script type="importmap">
+{ "imports": { "yaml": "./js/vendor/yaml/browser/dist/index.js" } }
+</script>
+<script type="module">
+import { parseV3Protocol, unsupportedRequires } from './js/protocol-yaml-v3.js';
+import PatParser from './js/pat-parser.js';
+window.G6Parsers = {
+    parseProtocol: (text) => parseV3Protocol(text),
+    unsupportedRequires: (exp) => unsupportedRequires(exp),
+    parsePat: (buffer) => PatParser.parsePatFile(buffer)
+};
+window.dispatchEvent(new Event('g6-parsers-ready'));
+</script>
+<script>
+// The module block ran: the controls that need it are enabled again.
+window.addEventListener('g6-parsers-ready', () => {
+    const b = document.getElementById('btnOpenProtocol');
+    b.disabled = false;
+    b.title = 'Open a protocol file (.yaml) from this computer';
+});
+</script>
+</body>
+</html>

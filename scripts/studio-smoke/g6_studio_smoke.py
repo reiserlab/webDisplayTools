@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""G6 Studio browser check: every part of g6_studio.html against the simulated controller.
+
+    pixi run python scripts/studio-smoke/g6_studio_smoke.py
+    pixi run python scripts/studio-smoke/g6_studio_smoke.py --out /some/dir   # keep screenshots there
+
+Serves the repo on a free localhost port, opens `g6_studio.html?sim=1` in a throwaway
+headless Chrome/Edge profile and works through the feature table
+(docs/development/g6-studio-feature-table.md): connect, status line, mode, range, all on,
+test frame, patterns, every output, the inputs, panels, the window-table test, a protocol
+run, Stop. What the page sent is checked in the simulated controller's own state
+(js/g6-studio-sim.js), so a control that only changes the page does not pass.
+
+No serial port is opened: `?sim=1` replaces navigator.serial with a fake port. Needs a
+local Chrome or Edge, so it is not part of `pixi run test`.
+"""
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from cdp import find_chrome, open_page  # noqa: E402
+
+REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+IGNORE_ERR = ('favicon.ico', 'fonts.googleapis.com', 'fonts.gstatic.com')
+
+PROTOCOL = """version: 3
+experiment_info:
+  name: "G6 Studio smoke"
+  date_created: "2026-12-21"
+  author: "g6_studio_smoke.py"
+rig: "./configs/rigs/cshl_g6_2x10.yaml"
+experiment:
+  - name: "block"
+    trials: ["grating", "bar_fast"]
+    repetitions: 1
+conditions:
+  - name: "grating"
+    commands:
+      - type: "controller"
+        command_name: "trialParams"
+        pattern: "grating_20px"
+        pattern_ID: 1
+        duration: 1
+        mode: 2
+        frame_index: 0
+        frame_rate: 20
+        gain: 0
+        range: 3
+      - type: "wait"
+        duration: 1
+  - name: "bar_fast"
+    commands:
+      - type: "controller"
+        command_name: "trialParams"
+        pattern: "bar_4px"
+        pattern_ID: 2
+        duration: 1
+        mode: 2
+        frame_index: 0
+        frame_rate: 500
+        gain: 0
+      - type: "wait"
+        duration: 1
+"""
+
+
+class Report:
+    def __init__(self):
+        self.failures = []
+        self.n = 0
+
+    def check(self, ok, msg, detail=''):
+        self.n += 1
+        print(('  ok    ' if ok else '  FAIL  ') + msg + ('' if ok or detail == '' else ' — ' + str(detail)[:400]))
+        if not ok:
+            self.failures.append(msg)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+async def wait_for(p, expr, timeout=15.0, step=0.1):
+    """Poll a JS expression until it is truthy. Returns its last value."""
+    t = 0.0
+    v = None
+    while t < timeout:
+        v = await p.js(expr)
+        if v:
+            return v
+        await asyncio.sleep(step)
+        t += step
+    return v
+
+
+async def set_value(p, sel, value, event='change'):
+    await p.js("(()=>{const e=document.querySelector(%s); e.value=%s; e.dispatchEvent(new Event(%s,{bubbles:true})); return true;})()"
+               % (json.dumps(sel), json.dumps(str(value)), json.dumps(event)))
+    await asyncio.sleep(0.25)
+
+
+async def click(p, sel):
+    """A real click; the element is scrolled into view first."""
+    await p.js("document.querySelector(%s).scrollIntoView({block:'center'}); true" % json.dumps(sel))
+    await asyncio.sleep(0.05)
+    await p.click(sel)
+
+
+SIM = 'window.G6SimController.state'
+TEXT = "document.querySelector(%s).textContent"
+LOG = "document.getElementById('log').textContent"
+
+
+async def run(args):
+    rep = Report()
+    out = args.out or tempfile.mkdtemp(prefix='g6-studio-smoke-')
+    os.makedirs(out, exist_ok=True)
+    chrome = find_chrome(args.chrome)
+    port = free_port()
+    base = f'http://127.0.0.1:{port}'
+    server = b = None
+    profile = tempfile.mkdtemp(prefix='g6-studio-smoke-chrome-')
+    try:
+        server = subprocess.Popen([sys.executable, '-m', 'http.server', str(port), '--bind', '127.0.0.1',
+                                   '--directory', REPO], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        b, p = await open_page(chrome, free_port(), profile)
+        errors = lambda: [e for e in p.errors if not any(s in e for s in IGNORE_ERR)]  # noqa: E731
+        text = lambda sel: p.js(TEXT % json.dumps(sel))  # noqa: E731
+
+        # ── the page without the simulator: loads, and waits for the user ──
+        print('\n== page, no simulator ==')
+        await p.size(1440, 1100)
+        await p.goto(f'{base}/g6_studio.html', settle=1.5)
+        rep.check(not errors(), 'no console errors on load', errors())
+        rep.check(await p.js('!!window.G6Studio && !window.G6SimController'), 'the simulator is not loaded without ?sim=1')
+        rep.check(await p.js('!!window.G6Parsers'), 'the module block loaded (protocol and pattern readers)')
+        rep.check(await p.js("document.getElementById('btnAllOn').disabled && document.getElementById('btnStop').disabled"),
+                  'controls are disabled while not connected')
+        rep.check(await p.js("document.getElementById('simBanner').hidden"), 'no simulator banner')
+
+        # ── with the simulator ──
+        print('\n== connect and status line (rows 1 to 5) ==')
+        p.errors.clear()
+        await p.goto(f'{base}/g6_studio.html?sim=1', settle=1.5)
+        await p.js('window.confirm = () => true; true')
+        rep.check(await p.js("!document.getElementById('simBanner').hidden && navigator.serial.simulated === true"),
+                  'the simulator banner is shown and navigator.serial is the fake')
+        await click(p, '#btnConnect')
+        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 3')
+        rep.check(ok, 'Connect: connected and the card list is read')
+        await asyncio.sleep(1.6)  # one status poll
+        status = await text('#status')
+        for want in ('connected', '10-10 v2 (inferred)', '51a0c0de', '19 of 20 panels', 'Standard (400 per second)', ' A, about ', 'busy'):
+            rep.check(want in status, f'status line shows "{want}"', status)
+        await p.shot(os.path.join(out, '01-connected.jpg'))
+
+        print('\n== mode and range (rows 7 to 10) ==')
+        await set_value(p, '#modeSel', 1)
+        await asyncio.sleep(0.3)
+        rep.check(await p.js(f'{SIM}.selected === 1 && {SIM}.refreshHz === 100'), 'mode Dim reached the controller')
+        await asyncio.sleep(1.2)
+        rep.check('Dim (100 per second)' in await text('#stMode'), 'the status line reads Dim back')
+        await set_value(p, '#rangeSel', 3)
+        await click(p, '#btnAllOn')
+        rep.check(await p.js(f'{SIM}.displayActive && {SIM}.allOnRange === 3'), 'All on at range 3')
+        await set_value(p, '#rangeSel', 5)
+        await asyncio.sleep(0.3)
+        rep.check(await p.js(f'{SIM}.allOnRange === 5'), 'a new range is applied to the all-on that is showing')
+        await set_value(p, '#modeSel', 2)
+        await asyncio.sleep(0.4)
+        rep.check(await p.js(f'{SIM}.selected === 2 && !{SIM}.displayActive'),
+                  'a mode change while the display runs: the page darkens the display first, then the mode changes')
+        await p.js('window.G6SimController.handle(Uint8Array.from([2, 0xff, 0])); true')  # another tool starts the display
+        await set_value(p, '#modeSel', 1)
+        await asyncio.sleep(0.4)
+        note = await text('#modeNote')
+        rep.check('stop the display first' in note and await p.js(f'{SIM}.selected === 2'),
+                  'a refusal by the controller is shown with its reason', note)
+        await asyncio.sleep(1.2)  # the next status read sees the running display
+        await set_value(p, '#modeSel', 1)
+        await asyncio.sleep(0.4)
+        rep.check(await p.js(f'{SIM}.selected === 1'), 'and the mode changes once the page knows the display runs')
+        await click(p, '#btnAllOn')
+        await click(p, '#btnAllOff')
+        rep.check(await p.js(f'!{SIM}.displayActive'), 'All off')
+        for key in ('numbers', 'checker', 'gray', 'banks', 'one'):
+            await set_value(p, '#testSel', key)
+            await click(p, '#btnShowFrame')
+            await asyncio.sleep(0.2)
+            rep.check(await p.js(f'{SIM}.displayActive && {SIM}.range === 5'), f'test frame "{key}" is taken at range 5')
+        await p.shot(os.path.join(out, '02-display.jpg'))
+
+        print('\n== patterns (rows 11, 12, 23) ==')
+        await set_value(p, '#patList', 2)
+        ok = await wait_for(p, 'window.G6Studio.st.pat && window.G6Studio.st.pat.frames.length === 16')
+        rep.check(ok, 'the preview of pattern 2 is read through the session (16 frames)', await text('#patInfo'))
+        rep.check(await p.js("document.getElementById('patCanvas').width === 200 && document.getElementById('patCanvas').height === 40"),
+                  'the preview canvas has the pattern size')
+        lit = await p.js("(()=>{const c=document.getElementById('patCanvas'); const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data; let n=0; for(let i=0;i<d.length;i+=4) if(d[i]+d[i+1]+d[i+2]>0) n++; return n;})()")
+        rep.check(lit and lit > 100, 'the preview draws lit pixels', lit)
+        await set_value(p, '#patRate', 500, 'input')
+        await click(p, '#btnPlay')
+        await asyncio.sleep(0.3)
+        rep.check(await p.js(f'{SIM}.pattern === 2 && {SIM}.displayActive && {SIM}.range === 5'), 'Play: pattern 2 at range 5')
+        note = await text('#patNote')
+        rep.check('100' in note and 'skips frames' in note, 'a rate above the refresh rate is warned about', note)
+        rep.check('skips frames' in await p.js(LOG), 'and the warning is in the log')
+        await set_value(p, '#patList', 3)
+        await wait_for(p, "document.getElementById('patInfo').textContent.includes('old file')", 5)
+        rep.check('old file' in await text('#patInfo'), 'an old file that stores a duty is named as one')
+        await click(p, '#btnShowOne')
+        await asyncio.sleep(0.3)
+        rep.check(await p.js(f'{SIM}.pattern === 3 && {SIM}.displayActive'), 'the old file plays because the page names a range')
+        await set_value(p, '#patFrame', 2, 'input')
+        await asyncio.sleep(0.4)
+        rep.check(await p.js(f'{SIM}.frameIndex === 2'), 'the frame slider steps a held pattern')
+        await click(p, '#btnFrameNext')
+        await asyncio.sleep(0.4)
+        rep.check(await p.js(f'{SIM}.frameIndex === 3') and 'arena: frame 3 of 4' in await text('#patFrameNote'),
+                  'one frame forward, and the position is read back from the controller', await text('#patFrameNote'))
+
+        print('\n== outputs and Stop (rows 6, 13 to 16) ==')
+        await set_value(p, '#aoMv', 2500, 'input')
+        await click(p, '#btnAoSet')
+        rep.check(await p.js(f'{SIM}.aoMv === 2500'), 'Analog Out 2500 mV')
+        rep.check('2500 mV' in await text('#aoNow'), 'and the read-back shows it')
+        await set_value(p, '#d1Role', 'out_programmable')
+        await asyncio.sleep(0.3)
+        await click(p, '#btnD1High')
+        rep.check(await p.js(f'{SIM}.dioRole[0] === 2 && {SIM}.dioLevel[0] === 1'), 'Digital IO 1: Output, HIGH')
+        await set_value(p, '#d2Role', 'out_debug_framescan')
+        await asyncio.sleep(0.3)
+        rep.check(await p.js(f'{SIM}.dioRole[1] === 3'), 'Digital IO 2: Frame start')
+        rep.check(await p.js("document.getElementById('btnD2High').disabled"), 'Low / High are off for a port that is not an Output')
+        rep.check(await p.js("document.getElementById('btnD4High').disabled"), 'Digital IO 3 / 4 cannot be driven as inputs')
+        await set_value(p, '#d34Mode', 'outputs')
+        await asyncio.sleep(0.4)
+        await click(p, '#btnD4High')
+        rep.check(await p.js(f'{SIM}.d34Mode === 1 && {SIM}.d34Level[1] === 1'), 'Digital IO 3 / 4: outputs, 4 HIGH')
+        await click(p, '#btnPwmSet')
+        await asyncio.sleep(0.3)
+        rep.check(await p.js(f'{SIM}.pwmDuty[0] === 250 && {SIM}.pwmPeriodUs === 1000'), 'PWM 25 % at 1 kHz on Digital IO 3')
+        rep.check('PWM 25.0 % at 1 kHz' in await text('#pwmNow'), 'and the read-back shows it', await text('#pwmNow'))
+        await asyncio.sleep(1.5)
+        ai1 = await text('#ai1Val')
+        rep.check(ai1.startswith('2.4') or ai1.startswith('2.5'), 'Analog In 1 shows the looped-back 2.5 V', ai1)
+        rep.check('1000 samples a second' in await text('#aiNote'), 'the 1 kHz record is in use', await text('#aiNote'))
+        rep.check(await p.js('window.G6Studio.st && true') and ' A' in await text('#supVal'), 'supply current is shown', await text('#supVal'))
+        await p.shot(os.path.join(out, '03-io.jpg'))
+        await click(p, '#btnStop')
+        await asyncio.sleep(0.6)
+        rep.check(await p.js(f'!{SIM}.displayActive && {SIM}.aoMv === 0 && {SIM}.dioLevel[0] === 0 && {SIM}.d34Level[1] === 0 && {SIM}.pwmDuty[0] === 0'),
+                  'STOP: display dark, Analog Out 0 V, digital outputs low, PWM off')
+        rep.check('0 mV' in await text('#aoNow'), 'the page shows the outputs as the controller reports them after Stop', await text('#aoNow'))
+
+        print('\n== panels (rows 19 to 21) ==')
+        await click(p, '#btnReadPanels')
+        ok = await wait_for(p, 'window.G6Studio.st.panels.length === 20 && !window.G6Studio.st.busy', 30)
+        rep.check(ok, 'Read panels finished', await text('#panelsNote'))
+        rep.check(await p.js("document.querySelectorAll('#panelGrid .pcell').length === 20"), 'the grid has one cell per panel')
+        rep.check(await p.js("document.querySelectorAll('#panelGrid .pcell.absent').length === 1"), 'the absent panel is marked')
+        rep.check('Not the same on every panel.' == await text('#panelVerdict'), 'the mixed arena is reported as not the same', await text('#panelVerdict'))
+        lines = await text('#panelLines')
+        rep.check('Panel firmware' in lines and 'Standard window table' in lines, 'the lines name what differs', lines)
+        await p.js("document.querySelectorAll('#panelGrid .pcell')[2].click(); true")  # the top row is drawn first: its third cell is panel 13
+        det = await text('#panelDetail')
+        rep.check('Panel 13' in det and 'chip ' in det and 'table in use 3200' in det, 'a click shows one panel\'s identity', det)
+        await set_value(p, '#winPanels', '1-3', 'input')
+        for i, v in enumerate((1000, 2000, 3000, 4000)):
+            await set_value(p, f'#win{i}', v, 'input')
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js('JSON.stringify(window.G6SimController.panels[1].windows) === "[1000,2000,3000,4000]" && window.G6SimController.panels[1].stored === null'),
+                  'Apply: panels 1 to 3 have the table, nothing is stored')
+        rep.check(await p.js('JSON.stringify(window.G6SimController.panels[3].windows) === "[7700,9900,16100,11300]"'), 'panel 4 is untouched')
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js('JSON.stringify(window.G6SimController.panels[1].windows) === "[7700,9900,16100,11300]"'), 'Revert puts the earlier table back')
+        await set_value(p, '#win0', 46000, 'input')
+        rep.check('45000' in await text('#winNote'), 'an on-time above the limit is refused on the page', await text('#winNote'))
+        await set_value(p, '#win0', 7700, 'input')
+        await p.shot(os.path.join(out, '04-panels.jpg'))
+
+        print('\n== protocol run (rows 22, 23) ==')
+        await set_value(p, '#modeSel', 0)
+        await asyncio.sleep(1.2)
+        await p.js('window.G6Studio.openProtocol(%s, "smoke.yaml"); true' % json.dumps(PROTOCOL))
+        lines = await text('#protoLines')
+        rep.check('2 trials' in lines, 'the protocol is opened and checked against the card', lines)
+        rep.check('skips frames' in lines, 'its 500 frames/s trial is warned about before the run', lines)
+        await click(p, '#btnRun')
+        ran = await wait_for(p, 'window.G6Studio.session.running', 3)
+        rep.check(ran, 'Run started')
+        rep.check(await p.js("document.getElementById('btnAllOn').disabled && document.getElementById('modeSel').disabled && !document.getElementById('btnStop').disabled"),
+                  'while it runs the display and mode controls are off and STOP is on')
+        seen = await wait_for(p, f'{SIM}.pattern === 1 && {SIM}.range === 3', 3)
+        rep.check(seen, 'trial 1 plays pattern 1 at the range the protocol names (3)')
+        await p.shot(os.path.join(out, '05-run.jpg'))
+        done = await wait_for(p, "!window.G6Studio.session.running && document.getElementById('runNote').textContent.startsWith('Run finished')", 20)
+        rep.check(done, 'the run finishes', await text('#runNote'))
+        rep.check(await p.js(f'!{SIM}.displayActive'), 'and the display is dark afterward')
+        log = await p.js(LOG)
+        rep.check('Step 1 of' in log and 'Step 2 of' in log, 'each step is in the log')
+        await set_value(p, '#modeSel', 1)
+        await asyncio.sleep(0.4)
+        await p.js('window.G6SimController.handle(Uint8Array.from([2, 0x1b, 3])); true')  # another tool changes a low-level setting
+        await asyncio.sleep(1.4)
+        rep.check('custom' in await text('#stMode'), 'custom settings are read back', await text('#stMode'))
+        await click(p, '#btnRun')
+        await asyncio.sleep(0.5)
+        rep.check(await p.js('!window.G6Studio.session.running') and 'custom' in await text('#notice'), 'a run is refused in custom', await text('#notice'))
+        await click(p, '#btnRun')
+        await asyncio.sleep(0.3)
+
+        await p.js('window.G6SimController.state.inject.late = 7; true')
+        await asyncio.sleep(1.3)
+        rep.check('7 late' in await text('#stTiming'), 'late frames show in the status line', await text('#stTiming'))
+        await click(p, '#stTiming')
+        await asyncio.sleep(0.4)
+        rep.check('0 late' in await text('#stTiming'), 'a click clears the counts', await text('#stTiming'))
+
+        print('\n== layout, tooltips, errors ==')
+        missing = await p.js("[...document.querySelectorAll('button,select,input:not([type=file]),canvas')].filter(e=>!e.title).map(e=>e.id||e.className)")
+        rep.check(not missing, 'every control has a tooltip, the ones made by the page too', missing)
+        for w in (760, 1024, 1440, 1920):
+            await p.size(w, 1100)
+            await asyncio.sleep(0.3)
+            over = await p.js('document.documentElement.scrollWidth - innerWidth')
+            rep.check(over <= 0, f'no horizontal overflow at {w} px', over)
+            off = await p.js("[...document.querySelectorAll('.top > *')].filter(e=>{const r=e.getBoundingClientRect(); return r.right>innerWidth+1||r.left<-1;}).map(e=>e.id)")
+            rep.check(not off, f'the top bar fits at {w} px', off)
+            await p.shot(os.path.join(out, f'06-width-{w}.jpg'))
+        await p.size(1440, 1100)
+        counts = await p.js("({buttons: document.querySelectorAll('button').length, selects: document.querySelectorAll('select').length, inputs: document.querySelectorAll('input:not([type=file])').length})")
+        print('  controls on the page: %(buttons)d buttons, %(selects)d selects, %(inputs)d inputs' % counts,
+              '(of the buttons, 20 are panel cells)')
+        rep.check(not errors(), 'no console errors in the whole pass', errors())
+
+        print('\n== disconnect ==')
+        await click(p, '#btnConnect')
+        await asyncio.sleep(0.8)
+        rep.check('not connected' in await text('#stConn') and await p.js("document.getElementById('btnAllOn').disabled"),
+                  'Disconnect: the status says so and the controls are off')
+        await click(p, '#btnConnect')
+        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 3')
+        rep.check(ok, 'Connect works again without a reload')
+        with open(os.path.join(out, 'log.txt'), 'w') as f:
+            f.write(await p.js(LOG.replace('textContent', 'innerText')))
+    finally:
+        if b:
+            b.close()
+        if server:
+            server.terminate()
+        shutil.rmtree(profile, ignore_errors=True)
+    print(f'\n=== Summary ===\n{rep.n - len(rep.failures)} / {rep.n} checks passed · screenshots in {out}')
+    return 1 if rep.failures else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--out', help='screenshot directory (default: a new temp dir)')
+    ap.add_argument('--chrome', help='Chrome/Edge executable (default: auto-detect or $CHROME)')
+    sys.exit(asyncio.run(run(ap.parse_args())))
+
+
+if __name__ == '__main__':
+    main()

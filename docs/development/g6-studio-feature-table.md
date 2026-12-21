@@ -1,7 +1,8 @@
-# G6 Studio: feature table (draft for review, 2026-12-21)
+# G6 Studio: feature table (2026-12-21)
 
-**Status: revision 3. Reviewed by Michael on 2026-12-21; his corrections are in (see "Review"). The page is
-built from this table.**
+**Status: revision 4. The page is built (`g6_studio.html`) and checked against a simulated controller; nothing
+has run on hardware. What was checked and what was not is in "Built and checked". Revision 3 was reviewed by
+Michael on 2026-12-21 (see "Review").**
 
 Revision 2 (same day) folds in the firmware session's wire contract
 (`controller-modes-range-contract-2026-12-21.md`): the command numbers and feature bits are filled in, row 25
@@ -33,28 +34,28 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 
 | # | Feature | How a user reaches it in G6 Studio | What proves it works | Controller commands | State today |
 |---|---|---|---|---|---|
-| 1 | Connect and disconnect | **Connect** in the top bar. A wait dialog shows while the controller starts up; its only control is Disconnect. | `A`: the status line fills in. A controller that is not ready gives one message and no connection. `N`: the session's boot-gate tests. | `0xC2`, `0xD1`, `0xCB` | ready |
+| 1 | Connect and disconnect | **Connect** in the top bar. A notice shows while the controller starts up; every control is off and the Connect button reads Cancel. | `A`: the status line fills in. A controller that is not ready gives one message and no connection. `N`: the session's boot-gate tests. | `0xC2`, `0xD1`, `0xCB` | ready |
 | 2 | Status line: board, controller firmware, panel count | Always visible in the top bar after Connect. Read only. | `A`: firmware commit and date equal the flashed build; panel count equals the panels fitted. `P`: remove one panel, reconnect, the count drops by one. | `0xCB`, `0xC2`, `0xD1` | ready; the board name waits for a board id from the firmware (review point 4) |
 | 3 | Status line: mode | Same line. Shows the mode name, or `custom` in amber, with the refresh rate in force. | `A`: equals the mode last selected; `custom` after another tool changes the panel display mode or the refresh rate. | `0x1E` | contract (bit 15) |
 | 4 | Supply power and current | Status line: supply current. Inputs and outputs: one row with mA, the USB-C contract (volts, amps) and power-good, and the current in the strip chart of row 17. | `P`: all-on at range 0 raises the current, all-off lowers it; the value agrees with a USB-C meter within its stated accuracy (the reading is not calibrated). | `0x9B`; `0x97` for the 1 kHz record | wire, gate bit 16; `0x97` is contract (bit 15) |
 | 5 | Controller load | Status line: busy share in percent, once per second, also during a run. | `A`: low when stopped, higher while a pattern plays. `N`: `tests/test-studio-load.js`. | `0xCA` | ready |
 | 6 | Stop | One red **Stop** in the top bar, always enabled while connected. Ends a run, a played pattern and a test frame, and turns every output off. | `P`: panels dark; Analog Out 0 V, Digital IO low, PWM off on a meter or scope. `A`: every output row reads back off. | `0x30` | ready for the display; outputs off is contract (bit 14) |
-| 7 | Mode picker | **Display → Mode**: Standard, Dim, High brightness, 2P imaging. The page stops the display before it changes the mode. | `A`: read-back equals the choice. `P`: frame-start output at 400 or 100 per second on a scope; Dim is visibly dimmer than Standard. | `0x1D`, `0x1E` | contract (bit 15) |
+| 7 | Mode picker | **Display → Mode**: Standard, Dim, High brightness, 2P imaging. The page darkens the display (All off; outputs stay) before it changes the mode. | `A`: read-back equals the choice. `P`: frame-start output at 400 or 100 per second on a scope; Dim is visibly dimmer than Standard. | `0x1D`, `0x1E` | contract (bit 15) |
 | 8 | Brightness range | **Display → Range**: 0 to 6 (0 = full, each step half). One control; all-on, the test frame and a played pattern all use it. The largest value comes from the controller. | `P`: each step halves the light (photodiode) and the supply current falls. `A`: the all-on range read back equals the control. `N`: the range encoding tests. | `[02 FF range]`; last byte of each `0x32` block; `0x08` param 11 (range + 1) | contract (bit 14) |
 | 9 | All on, all off | **Display → All on** and **All off**. All-on is sent in the selected mode at the current range. All off blanks the panels and leaves the outputs as they are (Stop is row 6). | `P`: every LED lit, then dark. `A`: supply current rises and falls. | `0xFF`, `0x00` | ready; mode and range as rows 7 and 8 |
-| 10 | Test frame | **Display → Test frame**: pick one of a few built-in frames (panel numbers, checkerboard, gray steps, one panel at a time), then **Show**. | `P`: the frame on the arena matches the preview on the page, with panel numbers in the right places. `N`: `tests/test-studio-stream-geometry.js`. | `0x32` | ready |
+| 10 | Test frame | **Display → Test frame**: pick one of a few built-in frames (panel numbers, checkerboard, gray steps, one color bank, one panel), then **Show**. | `P`: the frame on the arena matches the preview on the page, with panel numbers in the right places. `N`: `tests/test-studio-stream-geometry.js`. | `0x32` | ready |
 | 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile`) | ready; the old-file mark is contract (bit 14) |
-| 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Step** one frame back or forward. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72` | ready; range as row 8 |
-| 13 | Analog Out | **Inputs and outputs → Analog Out**: a voltage field and **Set**. The row shows the level the controller confirms. | `P`: meter on the BNC. `A`: read-back equals the value set; with a cable to Analog In 1, that row follows. | `0xA0`, `0xA1`, `0xA3` | ready |
+| 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Show frame** to hold one frame, then the slider or the two arrow buttons step it. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72` | ready; range as row 8 |
+| 13 | Analog Out | **Inputs and outputs → Analog Out**: a voltage field and **Set**. The row shows the level the controller confirms. | `P`: meter on the BNC. `A`: read-back equals the value set; with a cable to Analog In 1, that row follows. | `0xA0`, `0xA1` | ready |
 | 14 | Digital IO 1 and 2 | One row each: live level; a choice of Input, Output or Frame start; **Low** and **High** when it is an output. | `P`: scope or meter on the BNC; Frame start rises at the first send of a frame and falls after the last. `A`: the level read-back follows Low and High; an input row follows a driven signal. | `0xAA`, `0xAC`, `0xAD` | ready |
-| 15 | Digital IO 3 and 4 | One row each, one direction choice for the pair (a confirmation before they become outputs); live level; **Low** and **High** as outputs; edge count as inputs. | `P`: as row 14. `A`: level read-back; edges counted when a signal is applied. | `0xAE`, `0xAF`, `0xAA` | ready |
-| 16 | PWM on Digital IO 3 and 4 | In the same rows, as outputs: duty in percent for each port, one period for both. | `P`: scope shows the duty and the period. `A`: read-back equals the values set; the page shows when the controller dropped a duty. | `0x92`, `0x93` | ready |
+| 15 | Digital IO 3 and 4 | One row each, one direction choice for the pair (a confirmation before they become outputs); live level; **Low** and **High** as outputs. (An edge count for inputs is not built: edges reach the host only through telemetry.) | `P`: as row 14. `A`: level read-back; edges counted when a signal is applied. | `0xAE`, `0xAF`, `0xAA` | ready |
+| 16 | PWM on Digital IO 3 and 4 | One row, as outputs: a port choice, duty in percent, one frequency for both ports, **Set** and **Off**. | `P`: scope shows the duty and the period. `A`: read-back equals the values set; the page shows when the controller dropped a duty. | `0x92`, `0x93` | ready |
 | 17 | Analog In 1 and 2 | One row each: live voltage; one strip chart of the last seconds at 1 kHz for both inputs and the supply current; a mark when a channel is not calibrated or at the end of its range. | `P`: a known voltage on the BNC reads correctly. `A`: with a cable from Analog Out, the reading follows the level set; no samples lost in the record. | `0x97`; `0xA4` at 10 per second on firmware without bit 15 | `0xA4` ready; `0x97` contract (bit 15) |
-| 18 | Qwiic sensors | **Inputs and outputs**, below the connectors: **Scan** finds the sensors on the jack; one row per sensor with its live values and a strip chart, updated about once per second while the row is open. Read only. | `A`: the sensors fitted are found and give plausible values that change when the sensor is touched or tilted. `N`: `tests/test-qwiic-drivers.js`. | `0xB0`, `0xB1` | ready (bit 1; the 10-10 v2 and the 10-14 both have the jack) |
+| 18 | Qwiic sensors | **Inputs and outputs**, below the connectors: **Scan** finds the sensors on the jack; one line per sensor with its live values, read twice a second, and a strip chart of one chosen value. Read only; an output device on the jack is listed, not driven. | `A`: the sensors fitted are found and give plausible values that change when the sensor is touched or tilted. `N`: `tests/test-qwiic-drivers.js`. | `0xB0`, `0xB1` | ready (bit 1; the 10-10 v2 and the 10-14 both have the jack) |
 | 19 | Panels summary | **Panels**: one cell per panel, laid out like the arena: present, chip id and label, panel firmware, temperature, bad replies. **Read panels** refreshes it (the display stops first). | `A`: every fitted panel has a cell with a chip id; an empty position is marked. `P`: a warmed panel reads warmer. | `0xD0` action 2, `0xD1`, `0xDE`, `0xD8`, `0xD4` | wire for `0xDE` and `0xD0` action 2 (bit 11); rest ready |
-| 20 | Same on every panel | One line above the grid: firmware, standard window table, Triggered table, trigger edge and configuration checksum are the same on all panels, or which panels differ. | `A`: "all the same" on a uniform arena. `P`: on the mixed bench arena (v0.4 and v0.5) the line names the panels that differ. `N`: a test of the comparison. | `0xDE` | wire (bit 11) |
+| 20 | Same on every panel | Below the grid, a verdict and one line each: firmware, standard window table, Triggered table, trigger edge and configuration checksum are the same on all panels, or which panels differ. | `A`: "all the same" on a uniform arena. `P`: on the mixed bench arena (v0.4 and v0.5) the line names the panels that differ. `N`: a test of the comparison. | `0xDE` | wire (bit 11) |
 | 21 | Window-table test | **Panels → Window test**: choose panels, enter four on-times in ns, **Apply for this session**, look at a test frame, **Revert**. Nothing is stored on a panel. | `A`: the active table read back equals the entry; after Revert the active table equals the stored one. `P`: each bank's light follows its on-time. | `0xDC`, `0xDD` action 0 | wire (bit 10) |
-| 22 | Open a protocol and run it | **Run → Open** a protocol file, then **Run**. The page lists the patterns the protocol needs and refuses to run when one is not on the card, or while the mode reads `custom`. It shows the trial number and the time left. The run uses the selected mode; it is not recorded. | `P`: the trials appear in order on the arena. `A`: the log has one line per trial; after the last trial the display is stopped. | `0x08`, `0x70`, `0x30` and the output commands above, through `session.runSequence` | ready; mode and range as rows 7 and 8 |
+| 22 | Open a protocol and run it | **Run → Open** a protocol file, then **Run**. The page lists the patterns the protocol needs and refuses to run when one is not on the card, or while the mode reads `custom`. It shows the step number and the time left. The run uses the selected mode; it is not recorded. | `P`: the trials appear in order on the arena. `A`: the log has one line per trial; after the last trial the display is stopped. | `0x08`, `0x70`, `0x30` and the output commands above, through `session.runSequence` | ready; mode and range as rows 7 and 8 |
 | 23 | Pattern rate above the mode's refresh | Checked when a protocol is opened and when a pattern is played: a warning beside the item (the controller skips frames, it does not refuse). | `N`: a test of the check. `A`: the log has the event. | `0x1E` (refresh in force) | contract (bit 15) |
 | 24 | Log | Always visible at the bottom: every command with its result, the controller's own error text, warnings. **Save log** writes a local file. | `A`: a refused command shows the controller's reason. `P`: the saved file opens and holds the session. | none | ready |
 | 25 | Frame timing | Status line, while a display runs: late and skipped sends since the display started, and the time one frame took to send. A click clears the counts. | `A`: zero late and skipped sends in each mode with 20 panels; the frame send time fits the frame period. `P`: agrees with the frame-start output on a scope. | `0x95`, `0x94` | contract (bit 15) |
@@ -81,12 +82,51 @@ delivered, so the layout of this page is new. The colors sit in one token block 
 token names (`--bg`, `--surface`, `--border`, `--text`, `--dim`, `--accent`); none of her generated
 breakpoints or spacers are copied. The look does not hold up the function.
 
-## Size (estimate; counted again when the page is built)
+## Size (counted on the built page)
 
-| | Arena Studio Console | G6 Studio, this table |
+| | Arena Studio Console | G6 Studio |
 |---|---|---|
-| Controls (buttons, inputs, selects) | 189 | about 45 |
-| Controller commands the page can send | 119 | about 38 opcodes |
+| Controls (buttons, inputs, selects) | 189 | 52: 30 buttons, 11 selects, 11 inputs. Also a file chooser, one clickable status chip, and one cell per panel made after Read panels. |
+| Controller commands the page can send | 119 | 39 opcodes (40 on Windows and Linux, where the session reads a pattern file as a stream) |
+
+The 39: `0x00 0x08 0x1D 0x1E 0x30 0x32 0x70 0x72 0x80 0x82 0x88 0x8C 0x92 0x93 0x94 0x95 0x97 0x9B 0xA0 0xA1
+0xA4 0xAA 0xAC 0xAD 0xAE 0xAF 0xB0 0xB1 0xC2 0xCA 0xCB 0xD0 0xD1 0xD4 0xD8 0xDC 0xDD 0xDE 0xFF`. Of these,
+`0x30` goes out through `session.stop()`, `0x8C` through `session.readPatternFile()` and `0xB0` / `0xB1`
+through `js/qwiic-drivers.js`. A protocol run sends only commands of this list (`trialParams`, `allOn`,
+`allOff`, `stopDisplay`, `setPositionX`, `setAnalogOut`, `setDigitalOut`, `ledDrive`). `0xDD` is sent with
+action 0 only; `0xD0` with action 2 only.
+
+## Built and checked (2026-12-21)
+
+Files: `g6_studio.html`; `js/g6-studio-wire.js` (the encoders and decoders the contract adds),
+`js/g6-studio-core.js` (the page's logic, no DOM), `js/g6-studio-sim.js` (a simulated 2 x 10 controller,
+loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). No shared module was changed.
+
+| Check | Result |
+|---|---|
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 233 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 85 checks pass |
+| `pixi run test` | 86 of 86 files pass |
+
+Not checked:
+
+- **Anything on hardware.** No serial port was opened. Every `A` and `P` proof in the table is still open. The
+  simulator was written from the same contract as the page, so it cannot show a misreading of the contract.
+- **Sections 5 to 7 of the contract** (modes, counters, 1 kHz samples) have not run on a controller either.
+- **Qwiic live values with a real sensor.** The simulator has an empty bus; the scan, the "nothing answered"
+  path and the drivers' own tests are what ran.
+- **Pattern preview on Windows and Linux**, where the session reads the file as a stream (the simulator
+  answers block reads only).
+- **The frame number a held pattern shows** (`0x70`): the page sends the slider's 0-based value.
+- **The Browser pane** of the desktop app: its server could not start (a macOS folder-access prompt), so the
+  browser check ran in headless Chrome.
+
+To be settled with the firmware session:
+
+- `0xDE` page 1, trigger edge: the contract says byte [3] and byte [12]; the page reads offsets 2 and 11 of
+  the 20-byte page (the panel's reply has one status byte before the page). To confirm on a panel.
+- The board id (review point 4) is not in the contract yet. The page shows "10-10 v2 (inferred)" when the
+  power input is reported (bit 16), else "board not reported".
 
 ## Review (Michael, 2026-12-21)
 
@@ -111,6 +151,6 @@ breakpoints or spacers are copied. The look does not hold up the function.
    control decides and an old file that stores a duty still plays. A protocol run (row 22) uses the range in
    the protocol; a trial without one plays the byte stored in the pattern, and an old file is refused there.
 5. **Run in `custom` (row 22).** The plan refuses a recorded run in `custom`; the run here is not recorded. It is
-   refused all the same, with a button that selects the mode again.
+   refused all the same; selecting a mode in **Display → Mode** ends `custom`.
 6. **Colors.** `CLAUDE.md` gives the repo's dark theme (green accent `#00e676`); the handoff gives charcoal and
    mint (`#85B99A`). The page uses the handoff's values in the one token block, so a change is one edit.
