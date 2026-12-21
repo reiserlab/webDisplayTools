@@ -4,6 +4,32 @@ The Studio's footer used to carry the full changelog inline; it now shows one li
 history lives here. Newest first. (Per-session engineering detail stays in
 `arena-studio-handover.md` and the design docs — this file is the user-facing what-changed list.)
 
+## v0.103 (2026-12-21) · Analog In calibration, Panels info, PWM on Digital IO 3/4, rig applied on change (LAB-390) · The Lyrical rehearsal jobs no longer gate a candidate or a release · G6_2x10_v2 draft for the arena 10-10 v2 board · Studio link: start-up gate, recovery, and block reads on macOS
+
+<!-- #308 -->
+- **Analog In can be calibrated from the Console.** Use a bench supply or a cable from Analog Out, and save the result to the rig's folder in the repo. The calibration in use is recorded with every run.
+- **Panels info shows every panel at a glance.** The tool that replaces Panel temps shows temperature, health and any error code per panel, live while a pattern runs, and marks panels whose firmware differs.
+- **Panel firmware can be programmed from the Panels info grid.** In advanced mode, Program… lets you pick the panels on the grid; "All present" selects only the panels a scan found.
+- **Digital IO 3 and 4 can output PWM.** In output mode, set a duty cycle per port and a shared period from the Console.
+- **Changing the session rig while connected updates the controller at once.** No disconnect is needed. The change is refused during a run, a calibration or panel programming.
+- **The 10-14 controller gets its own rig by default.** With no rig picked by hand, a 10-14 board selects the 10-of-14 rig.
+- **Digital IO 3/4 show the direction the controller is in,** in amber when it differs from the rig file.
+
+<!-- #307 -->
+None (tooling).
+
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+<!-- #309 -->
+New draft rig file for the 2×10 arena on the 10-10 v2 controller board (Digital IO 3/4, Qwiic). Not confirmed on the board yet.
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+<!-- #312 -->
+- **Pattern previews and downloads no longer drop the link on a Mac.** Chrome on macOS loses bytes in long serial streams, so Studio now reads pattern files and the SD archive in small blocks there. This needs controller firmware with block reads (arena firmware `main` from 2026-12-21 on). Windows and Linux keep the faster stream.
+- **Studio waits for the controller to finish starting up.** After Connect, a dialog blocks the page while the controller scans its panels, so an early click on a pattern can no longer lock the link.
+- **A late reply or a read error no longer freezes the page.** The link closes cleanly and can be connected again, and automatic recovery checks that the same controller came back.
+- **Automatic recovery in a soak no longer continues while the old display still runs.** A controller that answers again but did not reset is reported as not recovered.
+
 ## v0.102 (2026-12-16) · Fetch firmware from reiserlab.org to avoid CORS-blocked redirect (#301) · Align comments, names and the telemetry request size with the firmware (LAB-360) · Digital IO 3/4 edge logging, controller load, active panel rows, analog-in wire layer (LAB-367) · Remote-control mode, run requests over ROS 2 or WebSocket
 
 <!-- #302 -->
