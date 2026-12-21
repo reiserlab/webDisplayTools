@@ -412,7 +412,7 @@ const st = {
     panels: [], panelSel: null, winBefore: new Map(),
     exp: null, protoName: '', plan: null, runStart: 0,
     busy: '', // a multi-step operation that owns the controls
-    qw: [], qwBus: null, qwBusy: false
+    qw: [], qwScanned: false, qwBus: null, qwBusy: false
 };
 window.G6Studio = { session, st };
 
@@ -661,6 +661,7 @@ function teardown() {
     st.patToken++;
     st.busy = '';
     st.qw = [];
+    st.qwScanned = false;
     st.qwBus = null;
     st.winBefore.clear();
     renderPatternList();
@@ -1394,6 +1395,7 @@ on('btnQwScan', 'click', async () => {
         st.qw.push(entry);
         say('info', 'Qwiic: ' + entry.label + (entry.error ? ' (' + entry.error + ')' : ''));
     }
+    st.qwScanned = true;
     if (!found.devices.length) say('info', 'Qwiic: nothing answered on the bus.');
     traces.qw.clear();
     renderQw(true);
@@ -1448,7 +1450,7 @@ function renderQw(rebuild) {
             });
         });
     }
-    $('qwNote').textContent = !st.g ? '' : !st.g.qwiic ? Core.gateReason(st.g, 'qwiic') : st.qw.length ? st.qw.filter((e) => e.live).length + ' sensor(s) read twice a second' : 'Not scanned.';
+    $('qwNote').textContent = !st.g ? '' : !st.g.qwiic ? Core.gateReason(st.g, 'qwiic') : st.qw.length ? st.qw.filter((e) => e.live).length + ' sensor(s) read twice a second' : st.qwScanned ? 'Nothing answered on the bus.' : 'Not scanned.';
 }
 $('qwField').addEventListener('change', () => traces.qw.clear());
 

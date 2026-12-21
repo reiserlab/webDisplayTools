@@ -20,12 +20,12 @@ import json
 import os
 import shutil
 import socket
-import subprocess
 import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdp import find_chrome, open_page  # noqa: E402
+from static_server import serve  # noqa: E402
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 IGNORE_ERR = ('favicon.ico', 'fonts.googleapis.com', 'fonts.gstatic.com')
@@ -132,8 +132,7 @@ async def run(args):
     server = b = None
     profile = tempfile.mkdtemp(prefix='g6-studio-smoke-chrome-')
     try:
-        server = subprocess.Popen([sys.executable, '-m', 'http.server', str(port), '--bind', '127.0.0.1',
-                                   '--directory', REPO], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        server = serve(REPO, port)
         b, p = await open_page(chrome, free_port(), profile)
         errors = lambda: [e for e in p.errors if not any(s in e for s in IGNORE_ERR)]  # noqa: E731
         text = lambda sel: p.js(TEXT % json.dumps(sel))  # noqa: E731
@@ -363,7 +362,7 @@ async def run(args):
         if b:
             b.close()
         if server:
-            server.terminate()
+            server.shutdown()
         shutil.rmtree(profile, ignore_errors=True)
     print(f'\n=== Summary ===\n{rep.n - len(rep.failures)} / {rep.n} checks passed · screenshots in {out}')
     return 1 if rep.failures else 0
