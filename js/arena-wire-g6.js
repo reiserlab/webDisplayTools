@@ -182,7 +182,11 @@ const ArenaWireG6 = (function () {
         // accepts points 3 V apart (methods 2 and 3).
         [7, 'ai_cal_short_span'],
         [8, 'panel_tail'], // GET_PANEL_TAIL 0xD8: every panel's latest temperature + status flags (decided 2026-12-14)
-        [9, 'dio34_pwm'] // GET_DIO34_PWM 0x93 / SET_DIO34_PWM 0x92: PWM on Digital IO 3/4 in output mode
+        [9, 'dio34_pwm'], // GET_DIO34_PWM 0x93 / SET_DIO34_PWM 0x92: PWM on Digital IO 3/4 in output mode
+        // The 0xD0/0xD1 flags byte reports the boot panel scan that has not run yet
+        // (PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING). Bits 10 and 11 belong to firmware
+        // features this module does not use yet.
+        [12, 'boot_scan_flag']
     ];
 
     // GET_PANEL_INVENTORY entry status byte (firmware PanelInventory::PanelStatus).
@@ -200,7 +204,11 @@ const ArenaWireG6 = (function () {
         FP_VALID: 0x02,
         FP_IN_PROGRESS: 0x04,
         REF_PRESENT: 0x08,
-        FP_PREFIX: 0x10
+        FP_PREFIX: 0x10,
+        // The boot blank + presence scan, or its one retry, has not run yet (feature
+        // 'boot_scan_flag'). The controller is ready for commands when this bit and
+        // FP_IN_PROGRESS are both clear (js/arena-session.js, boot gate).
+        BOOT_SCAN_PENDING: 0x20
     };
 
     // ───────────────────────── validation helpers ─────────────────────────
@@ -933,12 +941,16 @@ const ArenaWireG6 = (function () {
     }
 
     /**
-     * get-controller-info (0xC2) reply -> {version, capability, capabilities[]}.
-     * Payload is {version_byte, capability_bitmap}.
+     * get-controller-info (0xC2) reply -> {version, capability, capabilities[], mac,
+     * featureBits, features[], featuresTruncated}, or null for a reply that is none of the
+     * three shapes the firmware sends: {version, capability} (2 bytes), the same plus the
+     * MAC (8 bytes), the same plus the feature bitmap [N, features[N]] (9 bytes or more).
+     * A payload of 3 to 7 bytes is a reply that was cut, not old firmware: null.
      */
     function decodeControllerInfo(resp) {
         const r = asResponse(resp);
         if (!r || !r.ok || r.payload.length < 2) return null;
+        if (r.payload.length > 2 && r.payload.length < 8) return null;
         const version = r.payload[0];
         const capability = r.payload[1];
         const capabilities = CAPABILITY_BITS.filter(([bit]) => capability & (1 << bit)).map(
@@ -955,11 +967,14 @@ const ArenaWireG6 = (function () {
                 .join(':');
         }
         // Optional feature bitmap [N, features[N]] after the MAC. Valid only when
-        // the payload holds all N bytes; a truncated bitmap reads as no features.
+        // the payload holds all N bytes; a truncated bitmap reads as no features, and
+        // `featuresTruncated` says so (a reply that was cut is not old firmware).
         let featureBits = null;
         let features = [];
+        let featuresTruncated = false;
         if (r.payload.length >= 9) {
             const n = r.payload[8];
+            featuresTruncated = n > 0 && r.payload.length < 9 + n;
             if (n > 0 && r.payload.length >= 9 + n) {
                 featureBits = 0;
                 for (let i = 0; i < Math.min(n, 4); i++) {
@@ -971,7 +986,7 @@ const ArenaWireG6 = (function () {
                 );
             }
         }
-        return { version, capability, capabilities, mac, featureBits, features };
+        return { version, capability, capabilities, mac, featureBits, features, featuresTruncated };
     }
 
     /**

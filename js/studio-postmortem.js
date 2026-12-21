@@ -35,6 +35,9 @@
         controllerBusyUs: 50000
     };
 
+    // The session refused to send (ArenaSession.send): the request never left the page.
+    const UNSENT_CODES = ['ARENA_STARTING_UP', 'ARENA_OUTPUT_INHIBITED'];
+
     const hex = (u8) =>
         u8 && u8.length
             ? Array.from(u8)
@@ -337,17 +340,35 @@
                     const d = W.decodeResponse(resp);
                     out.resetAck = !!(d && d.ok);
                     out.resetDt = Math.round(now() - t0);
+                    // The controller answered with an error status: it refused the reset
+                    // and is the controller it was. Whatever the probes below say, this
+                    // is not a controller that recovered after a reset (isRecovered).
+                    if (d && !d.ok) {
+                        out.resetRefused = true;
+                        out.resetStatus = d.status;
+                    }
                 } catch (e) {
                     out.resetAck = false;
                     out.resetDt = Math.round(now() - t0);
                     out.resetError = (e && e.message) || String(e);
+                    // The session refused the request (starting up, replay holds the
+                    // outputs): no reset was sent. Not recovered either.
+                    if (e && UNSENT_CODES.indexOf(e.code) >= 0) out.resetUnsent = true;
                 }
                 record(Object.assign({ name: 'system_reset' }, out));
                 say(
-                    'SYSTEM_RESET sent (' +
-                        (out.resetAck ? 'acked' : 'no ack') +
-                        ') — waiting for re-enumeration',
-                    'warn'
+                    out.resetRefused
+                        ? 'SYSTEM_RESET refused by the controller (status ' +
+                              out.resetStatus +
+                              ') — it was NOT reset'
+                        : out.resetUnsent
+                          ? 'SYSTEM_RESET not sent (' +
+                            out.resetError +
+                            ') — the controller was NOT reset'
+                          : 'SYSTEM_RESET sent (' +
+                            (out.resetAck ? 'acked' : 'no ack') +
+                            ') — waiting for re-enumeration',
+                    out.resetRefused || out.resetUnsent ? 'err' : 'warn'
                 );
                 await sleep(opts.resetSettleMs);
             }
@@ -360,8 +381,21 @@
                 out.reconnected = false;
                 out.reconnectDt = Math.round(now() - t1);
                 out.reconnectError = (e && e.message) || String(e);
+                // The session's boot gate: ARENA_NO_REPLY (the controller never answered
+                // after the reset), ARENA_NOT_READY (it answered, but did not report ready
+                // within the gate's limit: the port is closed again),
+                // ARENA_CONNECT_CANCELLED (the operator disconnected).
+                if (e && e.code) out.reconnectCode = e.code;
                 record(Object.assign({ name: 'reconnect' }, out));
                 return out;
+            }
+            // reconnect() resolved: with the session's boot gate on, that is only when
+            // the controller has started up (up to 120 s; it rejects, above, when the
+            // controller never answered or never reported ready). So the probe times
+            // below are the controller's own. A gate that had to wait goes into the record.
+            const boot = session.bootGateResult || null;
+            if (boot && boot.waited) {
+                out.bootWait = { outcome: boot.outcome, ms: boot.elapsedMs };
             }
             // Identity check — VID/PID names a product, the MAC names the unit.
             const c = await confirm();
@@ -419,16 +453,22 @@
         }
 
         /**
-         * "Recovered" = reconnected to the SAME controller, every required probe answered ok,
-         * no timeouts / errors, and the controller is not slow BY ITS OWN ACCOUNT. Slow replies
-         * (summary.degraded) veto recovery only when the health probe says the controller loop
-         * is slow too, or when there is no health reading to tell host latency from a wedge.
+         * "Recovered" = the reset was carried out (the controller did not refuse it and the
+         * session did not refuse to send it), reconnected to the SAME controller (with the
+         * session's boot gate on, reconnect() resolves only for a controller that has
+         * started up; one that never reported ready is a failed reconnect),
+         * every required probe answered ok, no timeouts / errors, and the controller is not
+         * slow BY ITS OWN ACCOUNT. Slow replies (summary.degraded) veto recovery only when the
+         * health probe says the controller loop is slow too, or when there is no health
+         * reading to tell host latency from a wedge.
          */
         function isRecovered(reset) {
             const ps = reset && reset.postSummary;
             if (!ps) return false;
             const hostSideOnly = ps.degraded && ps.controllerSlow === false;
             return !!(
+                !reset.resetRefused &&
+                !reset.resetUnsent &&
                 reset.reconnected &&
                 reset.identityOk &&
                 (!ps.degraded || hostSideOnly) &&
@@ -550,7 +590,11 @@
                           (reset.prevBreadcrumb || '?') +
                           ')' +
                           slowNote(reset)
-                    : 'controller did NOT recover after SYSTEM_RESET — halting',
+                    : reset.resetRefused || reset.resetUnsent
+                      ? 'the controller was NOT reset (SYSTEM_RESET ' +
+                        (reset.resetRefused ? 'refused' : 'not sent') +
+                        ') — halting'
+                      : 'controller did NOT recover after SYSTEM_RESET — halting',
                 recovered ? 'warn' : 'err'
             );
             return {

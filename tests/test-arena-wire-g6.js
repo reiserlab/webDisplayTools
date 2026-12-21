@@ -1064,8 +1064,18 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span,panel_tail,dio34_pwm'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span,panel_tail,dio34_pwm,boot_scan_flag'
     );
+    // Feature bit 12 (boot_scan_flag): the second bitmap byte, 0x10.
+    const fb = Wire.decodeControllerInfo(
+        Uint8Array.from([0x0d, 0x00, 0xc2, 0x02, 0xa3, 1, 2, 3, 4, 5, 6, 0x02, 0x01, 0x10])
+    );
+    check(
+        'feature bit 12 → boot_scan_flag',
+        fb.features.join(','),
+        'panel_inventory,boot_scan_flag'
+    );
+    checkBool('feature bit 12 in featureBits', fb.featureBits === 0x1001);
 
     checkBytes('panel-inventory-scan presence', Wire.encodePanelInventoryScan(0), '02 d0 00');
     checkBytes('panel-inventory-scan fingerprints', Wire.encodePanelInventoryScan(1), '02 d0 01');
@@ -1119,6 +1129,17 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     checkBool('decodePanelInventory parses', !!pi);
     check('inventory panelCount', pi.panelCount, 3);
     check('inventory flags', pi.flagNames.join(','), 'PRESENCE_VALID,FP_VALID,FP_PREFIX');
+    {
+        // flags 0x24: the boot scan has not run yet and a fingerprint sweep is running.
+        const boot = Uint8Array.from(page);
+        boot[5] = 0x24; // [len, status, echo, version, panel_count, flags, …]
+        check(
+            'inventory flags: BOOT_SCAN_PENDING named',
+            Wire.decodePanelInventory(boot).flagNames.join(','),
+            'FP_IN_PROGRESS,BOOT_SCAN_PENDING'
+        );
+        check('BOOT_SCAN_PENDING is 0x20', Wire.PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING, 0x20);
+    }
     check('inventory fpLen', pi.fpLen, 65536);
     check('inventory ageMs', pi.ageMs, 1234);
     check('inventory scanId', pi.scanId, 7);
@@ -1710,6 +1731,60 @@ console.log('\n=== isDisplayCommand ===');
         'reads, analog out and a 0x32-byte ordinary request are not',
         no.map((b) => Wire.isDisplayCommand(b)).join(),
         no.map(() => false).join()
+    );
+}
+
+console.log('\n=== controller info: a feature bitmap that was cut ===');
+{
+    const reply = (payload) => Uint8Array.from([payload.length + 2, 0x00, 0xc2].concat(payload));
+    const mac = [1, 2, 3, 4, 5, 6];
+    const whole = Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [2, 0x01, 0x10])));
+    check(
+        'a whole bitmap: features, not truncated',
+        JSON.stringify([whole.featureBits, whole.featuresTruncated]),
+        JSON.stringify([0x1001, false])
+    );
+    const cut = Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [2, 0x01])));
+    check(
+        'a bitmap that says 2 bytes and has 1: no features, flagged as truncated',
+        JSON.stringify([cut.featureBits, cut.featuresTruncated]),
+        JSON.stringify([null, true])
+    );
+    const old = Wire.decodeControllerInfo(reply([2, 0x80]));
+    check(
+        'firmware before the bitmap: no features, not truncated',
+        JSON.stringify([old.featureBits, old.featuresTruncated]),
+        JSON.stringify([null, false])
+    );
+    const none = Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [0])));
+    check(
+        'an empty bitmap: no features, not truncated',
+        JSON.stringify([none.featureBits, none.featuresTruncated]),
+        JSON.stringify([null, false])
+    );
+    const same = (name, got, expected) =>
+        check(name, JSON.stringify(got), JSON.stringify(expected));
+    // The supported shapes of the payload: 2 bytes (before the MAC), 8 (with the MAC), 9 or
+    // more (with the bitmap). A payload that stops inside the MAC is no reply at all: a
+    // caller must not read it as "firmware without the feature bitmap".
+    same(
+        'payload of 2, 8 and 9 bytes decodes',
+        [2, 8, 9].map(
+            (n) => !!Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [0]).slice(0, n)))
+        ),
+        [true, true, true]
+    );
+    same(
+        'payload of 3 to 7 bytes (cut inside the MAC): null',
+        [3, 4, 5, 6, 7].map((n) =>
+            Wire.decodeControllerInfo(reply([2, 0x80].concat(mac).slice(0, n)))
+        ),
+        [null, null, null, null, null]
+    );
+    same(
+        'payload of 0 or 1 byte: null',
+        [0, 1].map((n) => Wire.decodeControllerInfo(reply([2, 0x80].slice(0, n)))),
+        [null, null]
     );
 }
 

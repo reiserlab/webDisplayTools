@@ -343,6 +343,10 @@
   .rlup-msg.ok{color:var(--accent)}
   .rlup-msg.err{color:var(--danger)}
   .rlup-box button{margin-top:14px}
+  /* controller boot wait: the upload dialog's look, stacked above it (below the remote-control stop dialog) */
+  .bootwait-overlay{z-index:1100}
+  .bootwait-overlay .rlup-box:focus{outline:none}
+  #bootAlert a{color:inherit;text-decoration:underline}
   .picker-item .sub{font-size:10.5px;color:var(--dim)}
   /* grouped-source picker: clear titled sections (bench-specific vs shared) instead of one flat gray list */
   .picker-group{padding:9px 10px 3px;font-family:var(--head);font-weight:700;font-size:10.5px;letter-spacing:.04em;text-transform:uppercase;color:var(--accent);border-top:1px solid var(--border);margin-top:5px}
@@ -2616,6 +2620,7 @@
 <input type="file" id="fileInput" accept=".yaml,.yml" style="display:none" />
 <div class="banner" id="banner"></div>
 <div class="banner run-alert" id="runAlert" role="alert"><span id="runAlertTxt"></span><button type="button" id="runAlertClose" title="Hide this alert (the run log keeps the event)">✕</button></div>
+<div class="banner run-alert" id="bootAlert" role="alert"><span id="bootAlertTxt"></span><button type="button" id="bootAlertClose" title="Hide this message">✕</button></div> <!-- the controller did not report ready, so Studio did not connect -->
 
 <!-- picker modal (Open from library… / Open from course repo…) -->
 <div class="picker-overlay" id="pickerOverlay" style="display:none">
@@ -2679,6 +2684,17 @@
     <div class="rlup-title" id="rlUploadTitle">Uploading run log…</div>
     <div class="rlup-msg" id="rlUploadMsg"></div>
     <button class="pill" id="rlUploadClose" style="display:none">Close</button>
+  </div>
+</div>
+
+<!-- controller boot wait: covers the page while the controller checks its panels after a
+     reset. The session is not connected until then (js/arena-session.js, boot gate). -->
+<div class="rlup-overlay bootwait-overlay" id="bootWaitOverlay" role="alertdialog" aria-modal="true" aria-labelledby="bootWaitTitle" aria-describedby="bootWaitMsg" style="display:none">
+  <div class="rlup-box" id="bootWaitBox" tabindex="-1">
+    <div class="rlup-spin"></div>
+    <div class="rlup-title" id="bootWaitTitle">Controller is starting up: checking panels…</div>
+    <div class="rlup-msg" id="bootWaitMsg" role="status" aria-live="polite"></div>
+    <button class="pill" id="bootWaitDisconnect" title="Stop waiting and close the connection to the controller. Nothing was sent to the controller. Connect again when the controller has started.">Disconnect</button>
   </div>
 </div>
 
@@ -3634,7 +3650,7 @@
 <!-- ============================================================ -->
 <!-- (1) CLASSIC SUBSTRATE — window globals, dodges ES-import gotcha -->
 <!-- ============================================================ -->
-<script src="js/arena-wire-g6.js?v=20261214-panels"></script> <!-- ?v=: the Digital IO 3/4 and Panel rows controls need their encoders (and the Qwiic panel 0xB0/0xB1) -->
+<script src="js/arena-wire-g6.js?v=20261220-boot-gate"></script> <!-- ?v=: the boot gate needs this module's boot_scan_flag feature, BOOT_SCAN_PENDING flag and featuresTruncated; same key as the boot gate modules -->
 <script src="js/controller-settings.js"></script>
 <script src="js/studio-analog-in.js"></script>
 <script src="js/studio-panel-inventory.js"></script>
@@ -3648,11 +3664,11 @@
 <script src="js/studio-panels-info.js"></script> <!-- Console "Panels info": cell health, live values, detail text, programming selection (pure helpers) -->
 <script src="js/studio-stream-geometry.js"></script>
 <script src="js/panel-color.js"></script> <!-- color-bank test figure (PanelColor.bankAt) -->
-<script src="js/arena-link.js"></script>
+<script src="js/arena-link.js?v=20261220-boot-gate"></script>
 <script src="js/arena-runner-g6.js?v=20261018-worker-timer"></script> <!-- ?v= forces a fresh load: a cached runner/client/session silently keeps the old behavior (closed-loop start, bridge-loss stop, throttled setTimeout waits → hidden-window 4 s steps) -->
 <script src="js/run-log.js?v=20261015-bridge-lost"></script>
 <script src="js/fictrac-bridge-client.js?v=20261109-remote"></script>
-<script src="js/arena-session.js?v=20261015-bridge-lost"></script>
+<script src="js/arena-session.js?v=20261220-boot-gate"></script>
 <script src="js/pat-encoder.js"></script>
 <script src="js/pattern-set.js?v=1006-partial-cols"></script>
 <script src="js/pat-preview.js"></script>
@@ -3673,7 +3689,7 @@ function studioMarkerCurrent(stored, current) {
 <script src="js/studio-url-state.js?v=20261109-remote"></script>
 <script src="js/studio-runlog-adapter.js?v=20261015-bridge-lost"></script>
 <script src="js/studio-preview-sources.js?v=20261015-s2"></script> <!-- pattern-preview byte sources, layered (builtin < shared < colocated < uploaded) -->
-<script src="js/studio-postmortem.js"></script>
+<script src="js/studio-postmortem.js?v=20261220-boot-gate"></script>
 <script src="js/arena-telemetry.js?v=20261211-dio34"></script> <!-- ?v=: dio_edge records + the drain-interval presets -->
 <script src="js/trial-quality.js"></script>
 <script src="js/kinematics.js"></script> <!-- shared scope/dashboard kinematic derivations -->
@@ -4348,11 +4364,15 @@ function studioMarkerCurrent(stored, current) {
     function refreshState() {
         const connected = !!(Studio.session && Studio.session.connected);
         const running = !!(Studio.session && Studio.session.running);
+        // The port is being opened, or it is open and the controller is still starting up
+        // (the session's boot gate): not connected yet, and no second Connect meanwhile.
+        const starting = !!(Studio.session && Studio.session.starting);
         document.body.classList.toggle('connected', connected);
         document.body.classList.toggle('running', running);
         if (!running) stopRunTimer(); // freeze the run clock when the run ends (any path)
-        $('connectBtn').textContent = connected ? 'Disconnect' : 'Connect';
-        $('statusTxt').textContent = connected ? 'connected' : 'disconnected';
+        $('connectBtn').textContent = connected ? 'Disconnect' : starting ? 'Connecting…' : 'Connect';
+        $('connectBtn').disabled = starting;
+        $('statusTxt').textContent = connected ? 'connected' : starting ? 'connecting…' : 'disconnected';
         updateDeviceLine();
         updateRunGate();
     }
@@ -4703,8 +4723,14 @@ function studioMarkerCurrent(stored, current) {
             try { await Studio.session.disconnect(); } catch (e) { /* ignore */ }
             return;
         }
+        if (Studio.session.starting) return; // a connect is in progress (its dialog has the way out)
         try {
-            await Studio.session.connect();
+            // With the boot gate on this resolves only when the controller has started up
+            // (seconds after a reset, up to about 2 minutes when panels do not answer the
+            // firmware check; the boot wait dialog covers the page meanwhile).
+            const opening = Studio.session.connect();
+            refreshState(); // "Connecting…" from the first moment
+            await opening;
             rawLine('› connected', 'info');
             // Health check + firmware (GET_CONTROLLER_INFO 0xC2). Best-effort.
             try {
@@ -4740,9 +4766,67 @@ function studioMarkerCurrent(stored, current) {
             if (Studio.onConnected) { try { await Studio.onConnected(); } catch (e) { /* logged inside */ } }
             refreshState();
         } catch (e) {
-            showBanner('Connect failed: ' + (e && e.message ? e.message : e));
+            refreshState();
+            if (!connectQuiet(e)) showBanner('Connect failed: ' + (e && e.message ? e.message : e));
         }
     }
+    // The user pressed Disconnect in the boot wait dialog: connect() rejects, and that
+    // is no error.
+    function connectCancelled(e) { return !!(e && e.code === 'ARENA_CONNECT_CANCELLED'); }
+    Studio.connectCancelled = connectCancelled;
+    // The controller answered but did not report ready within the gate's limit: the session
+    // closed the port and connect() rejects with ARENA_NOT_READY. That failure has its own
+    // message (#bootAlert, with the link to the Arena Console page), shown ONCE, by the
+    // boot wait dialog code at the gate's end, for every caller of connect(). So a caller
+    // shows no banner for it, and none for a cancel: connectQuiet().
+    function connectNotReady(e) { return !!(e && e.code === 'ARENA_NOT_READY'); }
+    function connectQuiet(e) { return connectCancelled(e) || connectNotReady(e); }
+    Studio.connectQuiet = connectQuiet;
+    // ---- run requests and the connect (the session's boot gate) --------------------------
+    // No run starts as the continuation of a connect. A run handler that awaited connect()
+    // (a moment, or up to 2 minutes of waiting for the controller) would start its run whatever
+    // happened meanwhile: a STOP, a Disconnect, a second request. So a run starts only
+    // from a request made while the page is ALREADY connected and ready:
+    //  - while the session is starting (a connect is in progress), a run request is
+    //    refused with a message (Studio.runRefused, synchronous: every run handler, the
+    //    soak, the condition test and a remote-control request ask it);
+    //  - a handler that is not connected connects (Studio.readyForRun) and NEVER goes on
+    //    to its run, whether or not the controller had to be waited for: "Connected.
+    //    Start the run again."
+    const RUN_MESSAGES = {
+        starting: 'The controller is still starting up: no run was started. Start the run again when it is connected.',
+        connected: 'Connected. Start the run again.'
+    };
+    // Why no run may start now (a RUN_MESSAGES text), or null. No banner: Studio.runRefused
+    // shows it; a remote-control request sends it back to its sender.
+    Studio.runRefusal = function () {
+        const ses = Studio.session;
+        return ses && ses.starting ? RUN_MESSAGES.starting : null;
+    };
+    Studio.RUN_MESSAGES = RUN_MESSAGES;
+    Studio.runRefused = function () { // → true, with a banner, while no run may start
+        const m = Studio.runRefusal();
+        if (!m) return false;
+        showBanner(m);
+        rawLine(m, 'err');
+        return true;
+    };
+    Studio.readyForRun = async function (failPrefix) { // → true when the handler may start its run now: connected and ready BEFORE the request
+        const ses = Studio.session;
+        if (!ses || Studio.runRefused()) return false;
+        if (ses.connected) return true;
+        try { await ses.connect(); }
+        catch (e) {
+            if (!connectQuiet(e)) showBanner(failPrefix + (e && e.message ? e.message : e));
+            return false;
+        }
+        if (!ses.connected) return false; // disconnected again meanwhile
+        // Connected by this request: the run is not started. The next request, made on a
+        // connected page, starts it.
+        showBanner(RUN_MESSAGES.connected);
+        rawLine(RUN_MESSAGES.connected, 'info');
+        return false;
+    };
 
     function showBanner(msg) {
         const b = $('banner');
@@ -6238,6 +6322,156 @@ function studioMarkerCurrent(stored, current) {
             }
             refreshState();
         });
+        // ---- controller boot wait (the session's boot gate) ---------------------
+        // For several seconds after a reset the controller answers nothing, then blanks and
+        // scans its panels, and does not answer while it does. Firmware that reports this
+        // (0xC2 feature boot_scan_flag, GET_PANEL_INVENTORY flag BOOT_SCAN_PENDING) keeps
+        // session.connect() pending until the controller is ready (js/arena-session.js
+        // enableBootGate; docs/development/arena-studio-rules-detail.md, "Controller boot
+        // gate"). Until then the session is not connected: it refuses every send and run,
+        // queues nothing, and the readiness poll is the only traffic. This dialog covers
+        // the page for that time and is MODAL: everything else on the page is `inert` while
+        // it shows (no click, no focus, no key), and its only control is Disconnect. It sends
+        // nothing and gates nothing, and the wait always ends: ready, a display that is
+        // running, answers without "ready" up to the limit of the phase (25 s with the
+        // panel scan still pending, 120 s for the firmware check of the panels, which
+        // takes about 3 s for each panel that does not answer it; connect() fails, the
+        // port is closed: the message below, #bootAlert, says so with the limit that was
+        // hit and points to the Arena Console page), no answer for 25 s in a row (29 s
+        // for a request under way; connect() fails: its caller shows the banner),
+        // Disconnect here (connect() is cancelled: no banner), or the port going away.
+        // The dialog counts the seconds and names the limit of the phase ("at most").
+        // Other firmware: connected with the first answer, as before; the dialog shows
+        // only while that answer is more than 500 ms away.
+        (function bootWaitDialog() {
+            const ses = Studio.session;
+            if (typeof ses.enableBootGate !== 'function') return; // a cached arena-session.js without the gate
+            const TEXT = {
+                scan_pending: 'Panel scan pending',
+                fingerprints: 'Reading panel firmware',
+                no_reply: 'Waiting for the controller to answer'
+            };
+            let open = false, since = 0, status = '', limitMs = 0, ticker = null, lastFocus = null;
+            // Modal: every child of <body> but the dialog goes `inert` while it shows. The
+            // ones THIS dialog made inert are remembered and given back when it closes (an
+            // element that was inert already, under the remote-control lock for example,
+            // is left as it was). Asked again at every tick, so an element that was added
+            // or released meanwhile is covered too. In remote-control mode that mode's
+            // banner and its STOP dialog stay live: they are the page lock's own controls
+            // (under that lock this dialog's button is inert, and the wait ends by itself).
+            let inerted = [];
+            function lockPage() {
+                const remoteOn = !!(Studio.remote && Studio.remote.on);
+                Array.from(document.body.children).forEach((el) => {
+                    if (el.id === 'bootWaitOverlay' || el.hasAttribute('inert')) return;
+                    if (['SCRIPT', 'STYLE', 'LINK', 'TEMPLATE'].indexOf(el.tagName) !== -1) return;
+                    if (remoteOn && (el.id === 'remoteBanner' || el.id === 'remoteStopModal')) return;
+                    el.setAttribute('inert', '');
+                    inerted.push(el);
+                });
+            }
+            function unlockPage() {
+                inerted.forEach((el) => el.removeAttribute('inert'));
+                inerted = [];
+            }
+            // The gate ended 'timeout': the controller answered but did not report ready by
+            // its limit (e.limitMs: 25 s with the panel scan pending, 120 s in all), the
+            // session closed the port and connect() rejects (ARENA_NOT_READY).
+            // The ONE message for that, whoever called connect() (the Connect button, a run
+            // handler, the post-mortem's reconnect: none of them shows a banner for that
+            // code, see connectQuiet). It stays until its ✕, or until the next connect.
+            // The link opens the standalone Console, which does not use the gate.
+            function bootAlert(e) {
+                const txt = $('bootAlertTxt');
+                txt.textContent = '';
+                if (e) {
+                    const secs = Math.round((e.limitMs || 25000) / 1000);
+                    const a = document.createElement('a');
+                    a.href = 'arena_console.html';
+                    a.target = '_blank';
+                    a.rel = 'noopener';
+                    a.textContent = 'Arena Console page';
+                    txt.append('The controller did not report ready within ' + secs + ' s, so Studio did not connect. ' +
+                        'Power-cycle the arena and connect again. To look at the controller as it is, open the ', a, '.');
+                    rawLine(txt.textContent, 'err');
+                }
+                $('bootAlert').classList.toggle('show', !!e);
+            }
+            function paint() {
+                const secs = Math.max(0, Math.round((Date.now() - since) / 1000));
+                // "at most": the limit for a controller that answers (the session's, for this
+                // phase). One that does not answer is given up after its own, shorter time.
+                const most = limitMs > 0 && status !== 'no_reply' ? ' (at most ' + Math.round(limitMs / 1000) + ' s)' : '';
+                $('bootWaitMsg').textContent = (TEXT[status] || 'Checking panels') + '… ' + secs + ' s' + most +
+                    '\nNot connected until the controller is ready.';
+            }
+            function hide() {
+                if (!open) return;
+                open = false;
+                clearInterval(ticker);
+                ticker = null;
+                $('bootWaitOverlay').style.display = 'none';
+                unlockPage();
+                if (lastFocus && lastFocus.isConnected && typeof lastFocus.focus === 'function') { try { lastFocus.focus(); } catch (_) { /* focus only */ } }
+                lastFocus = null;
+            }
+            function show(e) {
+                status = e.status || '';
+                limitMs = e.limitMs || 0;
+                if (!open) {
+                    open = true;
+                    since = Date.now() - (e.elapsedMs || 0); // seconds since the link came up
+                    lastFocus = document.activeElement;
+                    $('bootWaitOverlay').style.display = 'flex';
+                    lockPage();
+                    try { $('bootWaitBox').focus(); } catch (_) { /* focus only */ }
+                    // The seconds keep counting while a poll waits out a blocking scan. The same
+                    // timer closes the dialog if the gate ended without its event reaching here.
+                    ticker = setInterval(() => { if (ses.bootWait) { lockPage(); paint(); } else hide(); }, 250);
+                }
+                paint();
+            }
+            try {
+                ses.on('bootwait', (e) => {
+                    if (!e) return;
+                    if (e.phase === 'probe') { bootAlert(null); refreshState(); } // the port of a new connect is open: "Connecting…" for every caller of connect()
+                    else if (e.phase === 'waiting' && e.waited) show(e);
+                    else if (e.phase === 'done') {
+                        hide();
+                        // 'no_reply' and a cancel make connect() reject: its caller decides about a banner.
+                        // 'timeout' makes it reject too: the message is shown here, once.
+                        if (e.outcome === 'timeout') bootAlert(e);
+                    }
+                });
+            } catch (_) { return; } // no such event in a cached arena-session.js: leave the gate off
+            // A connection takes the message away (and the port of a new connect, above).
+            ses.on('state', () => { if (ses.connected) bootAlert(null); });
+            ses.on('disconnect', hide);
+            $('bootAlertClose').addEventListener('click', () => bootAlert(null));
+            $('bootWaitDisconnect').addEventListener('click', () => {
+                // Straight to the session: the Connect button's own disconnect sends commands
+                // first, and nothing may be sent now. The pending connect() is cancelled, and
+                // the run handler that made it, if one did, does not go on (Studio.readyForRun).
+                ses.disconnect().catch(() => {});
+            });
+            // While the dialog is up no key reaches the page behind it (Space, Ctrl+S, Esc, typing:
+            // the page's shortcuts listen on the window, which `inert` does not cover), and Tab
+            // goes to the one button and stays on it, wherever the focus was (a click on the
+            // dialog's backdrop leaves it on <body>). The browser's own keys (reload, zoom,
+            // full screen, DevTools) are left alone.
+            const onKey = (e) => {
+                if (!open) return;
+                // Remote-control mode has its own key lock, and its STOP dialog needs Esc
+                // (a fault recovery reconnects under that mode): leave the keys to it.
+                if (!$('remoteStopModal').hidden) return;
+                if (/^F\d{1,2}$/.test(e.key) || ((e.ctrlKey || e.metaKey) && !e.altKey && ['-', '_', '=', '+', '0', 'r', 'R'].indexOf(e.key) !== -1)) return;
+                e.stopImmediatePropagation();
+                if (e.key === 'Tab') { e.preventDefault(); if (e.type === 'keydown') $('bootWaitDisconnect').focus(); } // one control: Tab goes to it and stays on it
+                else if (!$('bootWaitOverlay').contains(e.target)) e.preventDefault();
+            };
+            ['keydown', 'keypress', 'keyup'].forEach((t) => window.addEventListener(t, onKey, true));
+            ses.enableBootGate();
+        })();
     } else {
         showBanner('Web Serial is unavailable in this browser — Run/Console need Chrome or Edge.');
     }
@@ -6286,6 +6520,37 @@ function studioMarkerCurrent(stored, current) {
     function hex(bytes) {
         return Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join(' ');
     }
+    // A Console action that changes the display and has an await before its write (a
+    // geometry query first) asks at the click AND again right before each such write:
+    //   const go = displayGuard(what); if (!go) return;   … await …   if (!go()) return;
+    // Refused, with a Console line, while the session is starting up, and (the second
+    // time) when the connection is not the one of the click any more
+    // (session.connectionCount) or a STOP or All off went out since the click, whoever
+    // sent it (session.stopCount). So an action begun while starting never goes out when
+    // the controller becomes ready during its await, one begun on one connection does not
+    // go out on another, and one that was stopped while it was being prepared stays stopped.
+    function displayGuard(what) {
+        if (displayRefused(what)) return null;
+        const conn = session ? session.connectionCount : 0;
+        const stops = session ? session.stopCount : 0;
+        return () => {
+            if (displayRefused(what)) return false;
+            if (session && (!session.connected || session.connectionCount !== conn)) {
+                clog('✕ ' + what + ' not sent: the connection changed while it was being prepared.', 'err');
+                return false;
+            }
+            if (session && session.stopCount !== stops) {
+                clog('✕ ' + what + ' not sent: a STOP or All off was sent while it was being prepared.', 'err');
+                return false;
+            }
+            return true;
+        };
+    }
+    function displayRefused(what) {
+        if (!session) return false;
+        if (session.starting) { clog('✕ ' + what + ' not sent: the controller is still starting up.', 'err'); return true; }
+        return false;
+    }
     async function send(bytes, label, opts) {
         if (!session || !session.connected) { clog('not connected', 'err'); return null; }
         clog('› ' + label + '  [' + hex(bytes).slice(0, 32) + ']', 'tx');
@@ -6306,6 +6571,18 @@ function studioMarkerCurrent(stored, current) {
             clog('‹ ' + label + ' failed: ' + e.message, 'err');
             return null;
         }
+    }
+
+    // The Mode 3 stepper is not loaded (any more): its state, its line, and the Console's
+    // FicTrac application off (a heading must not step a pattern that is not there).
+    function stepperUnload(text) {
+        consoleState.stepperLoaded = false;
+        consoleState.frameCount = null;
+        $('cStepState').textContent = text;
+        const apply = $('cFtApply');
+        if (apply.checked && session && session.bridge) session.bridge.setApply(false);
+        apply.checked = false;
+        apply.disabled = true;
     }
 
     function guardDestructive(fn) {
@@ -8752,7 +9029,9 @@ function studioMarkerCurrent(stored, current) {
         // dur > 0 also arms a backup host STOP 2 s after the controller should
         // have stopped itself. duty (fw #33) is optional: blank = byte omitted,
         // the pattern's stored duty_cycle flows through unchanged.
-        ctrial: () =>
+        ctrial: () => {
+            const go = displayGuard('trial params'); // at the click, before anything else
+            if (!go) return;
             guardDestructive(async () => {
                 clearAutoStop();
                 const dur = num('cDur');
@@ -8767,6 +9046,7 @@ function studioMarkerCurrent(stored, current) {
                     return;
                 }
                 if (!(await patGeometryOk(p.patternId, 'trial params'))) return;
+                if (!go()) return; // again: the query above was awaited
                 const label =
                     'TRIAL_PARAMS 0x08 mode ' + p.mode + ' pat ' + p.patternId +
                     ' rate ' + p.frameRate + ' init ' + p.initPos + ' gain ' + p.gain +
@@ -8779,20 +9059,48 @@ function studioMarkerCurrent(stored, current) {
                         send(Wire.encodeStop(), 'STOP_DISPLAY 0x30 (backup host stop — controller should have stopped at ' + dur + ' s)');
                     }, dur * 1000 + 2000);
                 }
-            }),
+            });
+        },
         cpatinfo: () => refreshPatInfo(false),
         // frame stepper (0x70)
         cframeload: async () => {
+            const go = displayGuard('Mode 3 load'); // at the click, before anything else
+            if (!go) return;
             clearAutoStop(); // a mode-3 load replaces any pending timed trial
             const pat = num('cPat');
             if (!(await patGeometryOk(pat, 'Mode 3 load'))) return;
-            await send(Wire.encodeTrialParams({ mode: 3, patternId: pat, frameRate: 0, gain: 0, initPos: 0 }), 'load Mode 3 · pat ' + pat);
-            // pull frame count so the stepper + FicTrac clamp know the range
+            if (!go()) return; // again: the query above was awaited
+            const loaded = await send(Wire.encodeTrialParams({ mode: 3, patternId: pat, frameRate: 0, gain: 0, initPos: 0 }), 'load Mode 3 · pat ' + pat);
+            // send() → null: not sent, or it failed. Nothing is known, so the stepper and
+            // the FicTrac apply stay as they were.
+            if (!loaded) return;
+            // Loaded only on an acknowledgement that decodes and says ok. An error status
+            // (send() has shown it, with the firmware's reason): the pattern is NOT loaded,
+            // and what was loaded before is not on the display any more either.
+            const ack = Wire.decodeResponse(loaded);
+            if (!ack || !ack.ok) {
+                consoleState.stepperLoaded = false;
+                consoleState.frameCount = null;
+                $('cStepState').textContent = 'not loaded · pat ' + pat + ' refused' + (ack ? ' (status ' + ack.status + ')' : '') + ' · 0x70';
+                $('cFtApply').disabled = true;
+                return;
+            }
+            // pull frame count so the stepper + FicTrac clamp know the range. "Loaded" needs
+            // that read to come back, on the connection of the click and with no STOP since:
+            // a read that fails (the link went away), a new connection or a STOP meanwhile
+            // leave the stepper NOT loaded.
+            let count = null, read = false;
             try {
                 const r = await session.send(Wire.encodeGetPatternInfo(pat));
                 const info = Wire.decodePatternInfo(r);
-                consoleState.frameCount = info && Number.isFinite(info.frameCount) ? info.frameCount : null;
-            } catch (e) { consoleState.frameCount = null; }
+                count = info && Number.isFinite(info.frameCount) ? info.frameCount : null;
+                read = true;
+            } catch (e) { read = false; }
+            if (!read || !go()) {
+                stepperUnload('not loaded · pat ' + pat + (read ? '' : ' · its frame count could not be read') + ' · 0x70');
+                return;
+            }
+            consoleState.frameCount = count;
             consoleState.stepperLoaded = true;
             $('cStepState').textContent = 'loaded pat ' + pat + (consoleState.frameCount ? ' · ' + consoleState.frameCount + ' fr' : '') + ' · 0x70';
             $('cFtApply').disabled = !(session && session.connected);
@@ -9882,6 +10190,8 @@ function studioMarkerCurrent(stored, current) {
         if (!on) {
             sdListedThisConnection = false;
             clearAutoStop();
+            // What was loaded in the stepper belongs to the connection that is gone.
+            if (consoleState.stepperLoaded || $('cFtApply').checked) stepperUnload('not loaded · 0x70');
             // Forget the controller's capabilities so the NEXT connect re-detects
             // io_ext (avoids stale caps gating the rig-I/O roles for a swapped rig).
             Studio.capabilities = null;
@@ -10484,13 +10794,23 @@ if (window.StudioReplay && window.Studio && window.Scope) {
             remoteOn: R.on,
             busy: busy(),
             runActive: machine.busy,
-            controllerConnected: !!(session && session.connected)
+            // "starting" counts as there for the decision: the refusal below names it.
+            controllerConnected: !!(session && (session.connected || session.starting))
         });
         if (d.reply) {
             send(d.reply);
             log('request ' + (msg && msg.id) + ' rejected — ' + d.reply.detail, 'warn');
         }
         if (d.warnings) d.warnings.forEach((w) => log(w, 'warn'));
+        // The controller is starting up: the request is refused HERE, in the same step,
+        // before its protocol is loaded or its metadata is put in the panel, and its
+        // sender is told why. It is never kept to start when the controller is ready.
+        const refusal = d.do === 'run' && Studio.runRefusal ? Studio.runRefusal() : null;
+        if (refusal) {
+            send(RC.buildStatus(d.request.id, 'rejected', { detail: refusal }));
+            log('request ' + d.request.id + ' rejected — ' + refusal, 'warn');
+            return;
+        }
         if (d.do === 'run') {
             log('run request ' + d.request.id + ': ' + d.request.name + ' (' + d.request.intent + ')' +
                 (d.request.client ? ' from ' + d.request.client : ''), 'info');
@@ -12046,8 +12366,17 @@ async function renderPatThumb(name) {
     } catch (e) {
         // Best-effort. The controller refuses 0x84 while a pattern is displaying
         // (status 10, CE_DISPLAY_ACTIVE); nothing is cached, so the next pick after STOP retries.
-        if (seq === patThumbSeq && /status=10\b/.test((e && e.message) || '')) {
+        if (seq !== patThumbSeq) return; // a newer pick owns the thumbnail
+        const why = (e && e.message) || String(e);
+        if (/status=10\b/.test(why)) {
             host.title = 'No preview while the display is running — stop it, then pick the pattern again to load its thumbnail';
+        } else {
+            // Any other failure (the card read timed out, lost bytes, the link was busy,
+            // the file did not parse) used to leave an empty thumbnail and no trace.
+            host.title = 'No preview — ' + why + '. Pick the pattern again to retry.';
+            (Studio.clog || Studio.rawLog || function () {})(
+                'no preview for ' + name + ': ' + why, 'warn'
+            );
         }
     }
 }
@@ -12166,6 +12495,9 @@ Studio.onSdListing = function (names) {
     // Until the card's frame counts and the first thumbnail are in, the listing takes no
     // clicks: a pick in that window queued more card reads behind the sweep
     // (issue 311). Released when both settle, and after PAT_SCAN_MAX_MS whatever happens.
+    // Always, also after the session's boot gate reported the controller ready: "panels
+    // ready" says nothing about the SD card (a slow card, a long listing), and with a
+    // controller that answers at once the lock is gone in a moment anyway.
     const scan = ++patScanGen;
     if (fileCount && Studio.session && Studio.session.connected) {
         patScanLock(true);
@@ -13224,18 +13556,18 @@ Studio.beginRun = async function (isExperiment) {
         )
             return;
     }
-    if (!Studio.session.connected) {
-        try { await Studio.session.connect(); } catch (e) { Studio.showBanner('Connect failed: ' + e.message); return; }
-    }
+    if (!(await Studio.readyForRun('Connect failed: '))) return; // refused, or it had to connect first
     return Studio.runOnce(isExperiment);
 };
 
 // The repeatable half of beginRun — no dialogs, no port request; the caller
 // has done the one-time preflight (rig confirm + connect). Returns the runner
 // summary ({completed, aborted, fault, stopAcked, …}) or null if it could not
-// start. The soak driver loops on this.
+// start. The soak driver loops on this, and a remote-control start calls it directly:
+// while the session is starting it refuses with a message.
 Studio.runOnce = async function (isExperiment) {
     const doc = Studio.currentDoc;
+    if (Studio.runRefused()) return null;
     if (!doc || !Studio.session || !Studio.session.connected) return null;
     const exp = doc.experiment;
     if (refuseUnsupportedRequires(exp)) return null;
@@ -13385,9 +13717,7 @@ Studio.startSoak = async function (cfg) {
     if (!Studio.advanced) { Studio.showBanner('Soak is an advanced-mode feature.'); return; }
     const doc = Studio.currentDoc;
     if (!doc || !Studio.session) { Studio.showBanner('Soak: open a protocol first.'); return; }
-    if (!Studio.session.connected) {
-        try { await Studio.session.connect(); } catch (e) { Studio.showBanner('Soak: connect failed — ' + e.message); return; }
-    }
+    if (!(await Studio.readyForRun('Soak: connect failed — '))) return; // refused, or it had to connect first
     const bridge = Studio.session.bridge;
     if (!bridge) { Studio.showBanner('Soak: the rig bridge client is not loaded.'); return; }
     // Fail closed on the log format: a night of behavior_v1 is 4× the disk and
@@ -13705,9 +14035,7 @@ Studio.drainTelemetry = async function (tag) {
 Studio.runCondition = async function (name) {
     const doc = Studio.currentDoc;
     if (!doc || !Studio.session) return;
-    if (!Studio.session.connected) {
-        try { await Studio.session.connect(); } catch (e) { Studio.showBanner('Connect failed: ' + e.message); return; }
-    }
+    if (!(await Studio.readyForRun('Connect failed: '))) return; // refused, or it had to connect first
     const cond = (doc.experiment.conditions || []).find((c) => c.name === name);
     if (!cond) return;
     if (refuseUnsupportedRequires(doc.experiment)) return;
