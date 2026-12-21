@@ -470,6 +470,24 @@
                 out.prevBreadcrumb = h.decoded.prevBreadcrumbOp;
                 out.resetCause = h.decoded.resetCause;
             }
+            // The health replies of THIS reconnect. The gate asks whether a display runs
+            // only while a fingerprint sweep is under way: with the scan and the sweep
+            // done it answers 'ready' (and 'not_needed' without the boot feature) and
+            // never asks. So both readings are looked at here: a controller that has
+            // reset runs no display, and nothing above starts one. Either reading vetoes
+            // recovery (isRecovered), and which one said so goes into the record. (The
+            // firmware's flag is "not all off": an error glyph counts as a display too.)
+            const activeIn = [];
+            if (out.health && out.health.decoded && out.health.decoded.displayActive)
+                activeIn.push('post-reset-first');
+            if (h && h.decoded.displayActive) activeIn.push('post-reset');
+            if (activeIn.length) {
+                out.displayActiveHealth = activeIn;
+                if (!out.displayActive) {
+                    out.displayActive = true;
+                    say('⚠ a display is still running: the controller did not reset', 'err');
+                }
+            }
             record(Object.assign({ name: 'reconnect' }, out));
             return out;
         }
