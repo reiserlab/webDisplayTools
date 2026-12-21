@@ -1,10 +1,11 @@
 # G6 Studio: feature table (draft for review, 2026-12-21)
 
-**Status: draft, revision 2. Waits for Michael's review before the tools are built.**
+**Status: revision 3. Reviewed by Michael on 2026-12-21; his corrections are in (see "Review"). The page is
+built from this table.**
 
 Revision 2 (same day) folds in the firmware session's wire contract
 (`controller-modes-range-contract-2026-12-21.md`): the command numbers and feature bits are filled in, row 25
-is new, and the open points are updated. Rows 1 to 24 keep their numbers.
+is new, and the open points are updated. Rows 1 to 24 keep their numbers. Revision 3 has Michael's review.
 
 G6 Studio (`g6_studio.html`) is a new page with thin page code on the shared `js/` modules. This table is
 the specification of the page and the seed of the later feature map. It was built from two lists: the
@@ -33,7 +34,7 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | # | Feature | How a user reaches it in G6 Studio | What proves it works | Controller commands | State today |
 |---|---|---|---|---|---|
 | 1 | Connect and disconnect | **Connect** in the top bar. A wait dialog shows while the controller starts up; its only control is Disconnect. | `A`: the status line fills in. A controller that is not ready gives one message and no connection. `N`: the session's boot-gate tests. | `0xC2`, `0xD1`, `0xCB` | ready |
-| 2 | Status line: board, controller firmware, panel count | Always visible in the top bar after Connect. Read only. | `A`: firmware commit and date equal the flashed build; panel count equals the panels fitted. `P`: remove one panel, reconnect, the count drops by one. | `0xCB`, `0xC2`, `0xD1` | ready; the board name waits for a board id (open point 7) |
+| 2 | Status line: board, controller firmware, panel count | Always visible in the top bar after Connect. Read only. | `A`: firmware commit and date equal the flashed build; panel count equals the panels fitted. `P`: remove one panel, reconnect, the count drops by one. | `0xCB`, `0xC2`, `0xD1` | ready; the board name waits for a board id from the firmware (review point 4) |
 | 3 | Status line: mode | Same line. Shows the mode name, or `custom` in amber, with the refresh rate in force. | `A`: equals the mode last selected; `custom` after another tool changes the panel display mode or the refresh rate. | `0x1E` | contract (bit 15) |
 | 4 | Supply power and current | Status line: supply current. Inputs and outputs: one row with mA, the USB-C contract (volts, amps) and power-good, and the current in the strip chart of row 17. | `P`: all-on at range 0 raises the current, all-off lowers it; the value agrees with a USB-C meter within its stated accuracy (the reading is not calibrated). | `0x9B`; `0x97` for the 1 kHz record | wire, gate bit 16; `0x97` is contract (bit 15) |
 | 5 | Controller load | Status line: busy share in percent, once per second, also during a run. | `A`: low when stopped, higher while a pattern plays. `N`: `tests/test-studio-load.js`. | `0xCA` | ready |
@@ -49,7 +50,7 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 15 | Digital IO 3 and 4 | One row each, one direction choice for the pair (a confirmation before they become outputs); live level; **Low** and **High** as outputs; edge count as inputs. | `P`: as row 14. `A`: level read-back; edges counted when a signal is applied. | `0xAE`, `0xAF`, `0xAA` | ready |
 | 16 | PWM on Digital IO 3 and 4 | In the same rows, as outputs: duty in percent for each port, one period for both. | `P`: scope shows the duty and the period. `A`: read-back equals the values set; the page shows when the controller dropped a duty. | `0x92`, `0x93` | ready |
 | 17 | Analog In 1 and 2 | One row each: live voltage; one strip chart of the last seconds at 1 kHz for both inputs and the supply current; a mark when a channel is not calibrated or at the end of its range. | `P`: a known voltage on the BNC reads correctly. `A`: with a cable from Analog Out, the reading follows the level set; no samples lost in the record. | `0x97`; `0xA4` at 10 per second on firmware without bit 15 | `0xA4` ready; `0x97` contract (bit 15) |
-| 18 | Qwiic sensors | **Inputs and outputs**, below the connectors: one row per sensor found, with live values. Read only. Shown only on a board with the jack. | `A`: the sensors fitted are found and give plausible values. `N`: `tests/test-qwiic-drivers.js`. | `0xB0`, `0xB1` | ready; proposed for later (open point 6) |
+| 18 | Qwiic sensors | **Inputs and outputs**, below the connectors: **Scan** finds the sensors on the jack; one row per sensor with its live values and a strip chart, updated about once per second while the row is open. Read only. | `A`: the sensors fitted are found and give plausible values that change when the sensor is touched or tilted. `N`: `tests/test-qwiic-drivers.js`. | `0xB0`, `0xB1` | ready (bit 1; the 10-10 v2 and the 10-14 both have the jack) |
 | 19 | Panels summary | **Panels**: one cell per panel, laid out like the arena: present, chip id and label, panel firmware, temperature, bad replies. **Read panels** refreshes it (the display stops first). | `A`: every fitted panel has a cell with a chip id; an empty position is marked. `P`: a warmed panel reads warmer. | `0xD0` action 2, `0xD1`, `0xDE`, `0xD8`, `0xD4` | wire for `0xDE` and `0xD0` action 2 (bit 11); rest ready |
 | 20 | Same on every panel | One line above the grid: firmware, standard window table, Triggered table, trigger edge and configuration checksum are the same on all panels, or which panels differ. | `A`: "all the same" on a uniform arena. `P`: on the mixed bench arena (v0.4 and v0.5) the line names the panels that differ. `N`: a test of the comparison. | `0xDE` | wire (bit 11) |
 | 21 | Window-table test | **Panels → Window test**: choose panels, enter four on-times in ns, **Apply for this session**, look at a test frame, **Revert**. Nothing is stored on a panel. | `A`: the active table read back equals the entry; after Revert the active table equals the stored one. `P`: each bank's light follows its on-time. | `0xDC`, `0xDD` action 0 | wire (bit 10) |
@@ -87,26 +88,29 @@ breakpoints or spacers are copied. The look does not hold up the function.
 | Controls (buttons, inputs, selects) | 189 | about 45 |
 | Controller commands the page can send | 119 | about 38 opcodes |
 
-## Open points, with the default used if nobody objects
+## Review (Michael, 2026-12-21)
+
+1. **Digital IO direction (rows 14 and 15):** the port choice control is needed. Kept: one choice per port
+   (1 and 2) and one for the pair (3 and 4).
+2. **Live streams (rows 17 and 18):** Analog In and the Qwiic sensors both show a live stream. Analog In: the
+   1 kHz record. Qwiic: live values with a strip chart.
+3. **Qwiic (row 18):** the 10-10 v2 has the jack (firmware `qwiic_present`, feature bit 1). The row is built
+   now. Revision 2 was wrong on this.
+4. **Board name (row 2):** the firmware can and should report a board id. Passed to the firmware session; the
+   page reads it once the contract says where it is, and shows "board not reported" until then.
+
+## Open points, with the default used
 
 1. **Window-table test (row 21).** Read as: apply a table for this session only to chosen panels, look, revert.
-   Storing stays off the page. Default: as written.
+   Storing stays off the page.
 2. **Patterns (rows 11 and 12)** are not in the six scope items of the brief, but a pattern from the card is
-   the main display output. Default: list, preview and play are on the page; load and delete wait for stage 2.
-3. **Digital IO direction (rows 14 and 15).** The plan takes role selectors off the page, but a port cannot be
-   both seen as an input and driven as an output without a choice. Default: one small choice per port (1 and 2)
-   and one for the pair (3 and 4).
-4. **What Stop does to Analog Out.** The contract sets 0 V, to be confirmed by Michael. On a rig whose LED
+   the main display output. List, preview and play are on the page; load and delete wait for stage 2.
+3. **What Stop does to Analog Out.** The contract sets 0 V, to be confirmed by Michael. On a rig whose LED
    driver is dark at 5 V, 0 V is full light. The page shows the level read back after Stop, whatever it is.
-5. **Supply power gate.** Settled by the contract: feature bit 16.
-6. **Qwiic (row 18).** The 10-10 v2 has no jack. Default: the row is built when the 10-14 is the target.
-7. **Board name (row 2).** The controller reports rows, columns and a build branch, no board id. Passed to the
-   firmware session. Default: show "10 columns x 2 rows" and the branch; with feature bit 16 set, name the
-   board "10-10 v2".
-8. **Range of a played pattern (rows 8 and 12).** Default: the page always names its range in the trial, so the
-   one control decides and an old file that stores a duty still plays. A protocol run (row 22) uses the range
-   in the protocol; a trial without one plays the byte stored in the pattern, and an old file is refused there.
-9. **Run in `custom` (row 22).** The plan refuses a recorded run in `custom`; the run here is not recorded.
-   Default: refused all the same, with a button that selects the mode again.
-10. **Colors.** `CLAUDE.md` gives the repo's dark theme (green accent `#00e676`); the handoff gives charcoal and
-    mint (`#85B99A`). Default: the handoff's values, in the one token block, so a change is one edit.
+4. **Range of a played pattern (rows 8 and 12).** The page always names its range in the trial, so the one
+   control decides and an old file that stores a duty still plays. A protocol run (row 22) uses the range in
+   the protocol; a trial without one plays the byte stored in the pattern, and an old file is refused there.
+5. **Run in `custom` (row 22).** The plan refuses a recorded run in `custom`; the run here is not recorded. It is
+   refused all the same, with a button that selects the mode again.
+6. **Colors.** `CLAUDE.md` gives the repo's dark theme (green accent `#00e676`); the handoff gives charcoal and
+   mint (`#85B99A`). The page uses the handoff's values in the one token block, so a change is one edit.
