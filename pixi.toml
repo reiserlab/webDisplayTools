@@ -40,6 +40,12 @@ next-preview = "python scripts/tiers/stamp.py preview"
 ros-preview = "python scripts/tiers/stamp.py preview --ros HEAD"
 # pixi run bench-check -- LOG [--hold COND=FRAME …] [--channel next] [--build SHA]   check a bench-validation run
 bench-check = "python scripts/bench-check.py"
+# Arena bring-up (LAB-391, rig/BRINGUP.md): test a G6 arena from the command line and write a report.
+#   pixi run bringup                           asks what to test (a simulated controller, or a serial port you pick)
+#   pixi run bringup -- --sim                  a simulated controller, no hardware
+#   pixi run bringup -- --port <serial port>   a real controller
+#   pixi run bringup -- --list                 the checks; the catalog is rig/bringup/checks.toml
+bringup = "python rig/bringup/bringup.py"
 test-tiers = "python tests/test-tiers-candidate.py"
 # Headless-Chrome smoke of arena_studio.html (layout, themes, contrast, console errors).
 # Needs a local Chrome/Edge, so it is NOT part of `test` / CI. Args pass through (--compare origin/main).
@@ -48,8 +54,9 @@ format = "prettier --write \"**/*.js\""
 format-check = "prettier --check \"**/*.js\""
 
 [dependencies]
-python = ">=3.10"
+python = ">=3.11"  # 3.11: tomllib (rig/bringup reads its catalog with it)
 websockets = ">=12"  # closed-loop bridge; on conda-forge → conda dep, not pypi
 nodejs = ">=22.12"   # JS test runner; require() of the ESM yaml build needs >=22.12
 prettier = ">=3.8"   # JS formatter (replaces the npm devDependency)
 gh = ">=2.101.0,<3"      # release tooling (scripts/tiers/candidate.py) — `gh auth login` once
+pyserial = ">=3.5"   # arena bring-up (rig/bringup): the controller's USB serial port

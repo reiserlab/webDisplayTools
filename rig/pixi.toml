@@ -305,3 +305,8 @@ foxglove-bridge = "ros2 run foxglove_bridge foxglove_bridge --ros-args -p port:=
 # Checks out the tier's build in a scratch worktree with its own environment, runs the graph, the Studio
 # emulator pre-check, the tier's Studio in Chrome, the reports, and prints a validation note.
 qc = "python qc/qc.py"
+# Arena bring-up (LAB-391, rig/BRINGUP.md): test a G6 arena and write a report with a pass/fail checklist.
+# The task lives in the repository's root pixi.toml, whose environment has Node.js (the simulated
+# controller) and pyserial (a real one); this entry passes on to it, as the root `sim` task does to here.
+#   pixi run bringup            asks what to test          pixi run bringup -- --sim | --port <port> | --list | --cabling
+bringup = "pixi run --manifest-path ../pixi.toml bringup"

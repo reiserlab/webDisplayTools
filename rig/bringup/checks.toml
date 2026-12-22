@@ -1,0 +1,1121 @@
+# checks.toml: the catalog of the G6 arena bring-up (LAB-391).
+#
+# One [[check]] per check. This file is the source of three things:
+#   - the check table for review (`pixi run bringup -- --list --markdown`),
+#   - the checklist at the top of the HTML report,
+#   - the text the report shows for each check (what it is, what proves it).
+#
+# Fields
+#   id         short name, never reused
+#   group      a key of [groups]
+#   function   the arena function that is checked
+#   script     what the script does
+#   user       what the user does or sees ("" = nothing)
+#   proof      what proves it
+#   equipment  what is needed beyond the arena and a USB cable
+#   who        "alone" (the script needs no person) or "person" (someone looks, connects or types)
+#   commands   controller commands used
+#   firmware   "today" = works on the firmware on the bench now (feature bits up to 13)
+#              "new"   = needs the modes and range firmware (feature bits 14, 15, 16)
+#              "part"  = a part works today; firmware_note says which
+#   needs_bits feature bits of the 0xC2 list the check needs (the script gates on them)
+#   fills_in   true = this check does something the web page (G6 Studio) no longer does
+#   writes     true = the check changes something that is stored (controller, panels, SD card)
+#   built      true = the script runs it now; false = planned
+#   what, means   (built checks) one or two sentences for the report: what the function is,
+#              and what the result means for the arena
+#   drives     (checks that use the test kit) the connectors the check makes outputs, step by
+#              step: [["Analog Out", "Digital IO 1"], ["Digital IO 3"]] = two steps. The catalog
+#              is refused when a step would make both ends of one cable outputs.
+#
+# The run plan is at the end of this file: [runs], [[kit]] (what is connected to what) and
+# [plan] (for every check: in which run it is, and how many seconds it may take).
+#
+# Wire contract: controller-modes-range-contract-2026-12-21.md. Limits marked (bench request)
+# come from debug/metronome-modes-bench-request-2026-12-21.md on the firmware branch.
+
+[groups]
+connect = "A. Connect and identity"
+panels = "B. Panels"
+display = "C. Display, range, modes, Stop"
+timing = "D. Timing"
+analog = "E. Analog In and Analog Out"
+digital = "F. Digital IO"
+power = "G. Supply power and controller load"
+sd = "H. SD card"
+qwiic = "I. Qwiic sensors"
+twop = "J. 2P rig"
+loop = "K. Closed loop and data paths"
+record = "L. Record and report"
+
+# ───────────────────────── A. Connect and identity ─────────────────────────
+
+[[check]]
+id = "connect"
+group = "connect"
+function = "Connect"
+script = "Opens the port the user names. Reads the controller info, and the firmware version when the firmware has that command. Waits until the controller has finished its start-up panel scan (up to 2 minutes)."
+user = "Plugs in the USB cable and gives the port."
+proof = "Both replies decode. The start-up scan is finished."
+equipment = "none"
+who = "alone"
+commands = "0xC2, 0xCB, 0xD1"
+firmware = "today"
+built = true
+what = "The controller answers commands over USB. Every other check needs this."
+means = "The script can talk to the controller. If this fails, check the cable and that no other program (a browser tab with a Studio page) holds the port."
+
+[[check]]
+id = "firmware"
+group = "connect"
+function = "Controller firmware"
+script = "Reads the build: commit, date, branch, and whether it was built from changed code. Later: compares it with the released builds."
+user = ""
+proof = "The build names its commit and was built from unchanged code."
+equipment = "none"
+who = "alone"
+commands = "0xCB"
+firmware = "today"
+built = true
+what = "Each controller build carries its commit and date. The report records them, so a later problem can be traced to a build."
+means = "A build made from changed code is a bench build. Install a released build before you run experiments."
+
+[[check]]
+id = "features"
+group = "connect"
+function = "Feature list"
+script = "Reads the feature list and names what this firmware has and does not have. Checks that follow use it: a command is never sent to firmware that does not know it."
+user = ""
+proof = "The list decodes. The range byte (bit 14) and the modes (bit 15) are present."
+equipment = "none"
+who = "alone"
+commands = "0xC2"
+firmware = "today"
+built = true
+what = "The controller lists what its firmware can do. Firmware without a command shows an error on the arena if the command is sent, so the script reads this list first."
+means = "Checks that need a missing feature are marked NOT RUN with the reason. Firmware without the range byte and the modes is older than this bring-up expects."
+
+[[check]]
+id = "board"
+group = "connect"
+function = "Board id"
+script = "Reads the board the firmware was built for and compares it with the board the user named."
+user = "Names the board (10-10 v2 or 10-14) when asked."
+proof = "The board id is one of the supported boards and equals the board named."
+equipment = "none"
+who = "alone"
+commands = "0x1E (byte 15)"
+firmware = "new"
+needs_bits = [15]
+built = true
+what = "The firmware reports the board it was built for. It comes from the build, not from a reading of the hardware."
+means = "A build for another board drives the wrong pins. If the id and your board differ, install the build for your board before anything else."
+
+[[check]]
+id = "mode-after-boot"
+group = "connect"
+function = "Operating mode record"
+script = "Reads the mode record: mode, panel display mode, refresh rate, metronome rate, panel pairs per frame, largest range."
+user = ""
+proof = "Record version 2. The mode's panel display mode and refresh rate equal the table (Standard: one-shot, 400 per second). The pairs per frame fit the positions the controller drives."
+equipment = "none"
+who = "alone"
+commands = "0x1E"
+firmware = "new"
+needs_bits = [15]
+built = true
+what = "The arena has two operating modes: Standard, and 2P imaging (the panels wait for the microscope's trigger). The controller reports which one is in force and how fast it refreshes."
+means = "A mode that reads custom means another tool changed a low-level setting. A pair count that does not fit the positions is a firmware fault to report, with this record."
+
+[[check]]
+id = "active-rows"
+group = "connect"
+function = "Arena shape: rows in use"
+script = "Reads the row count the controller drives and where it comes from. Compares it with the rows the user says are fitted and with the panels found. Offers to store the right count."
+user = "Says how many panel rows are fitted. Confirms before a count is stored."
+proof = "Rows in use = rows fitted = rows that have panels."
+equipment = "none"
+who = "person"
+commands = "0xD2, 0xD3"
+firmware = "today"
+fills_in = true
+writes = true
+built = false
+
+[[check]]
+id = "health"
+group = "connect"
+function = "Controller health"
+script = "Reads uptime, the cause of the last reset and the crash record."
+user = ""
+proof = "No crash record. The uptime grows through the whole run (no restart)."
+equipment = "none"
+who = "alone"
+commands = "0xCA, 0xCC"
+firmware = "today"
+built = false
+
+[[check]]
+id = "ethernet"
+group = "connect"
+function = "Ethernet"
+script = "Reads the controller's IP address. With a network cable fitted: connects over the network and repeats the Connect check."
+user = "Fits a network cable (optional)."
+proof = "An address is reported, and the controller answers on it."
+equipment = "network cable"
+who = "alone"
+commands = "0xC1"
+firmware = "today"
+built = false
+
+[[check]]
+id = "cabling"
+group = "connect"
+function = "Cabling of the test kit"
+script = "Before anything is connected: makes all four Digital IO ports inputs, sets Analog Out to 0 V, and reads that back (Stop does not change a port's direction, so an earlier program can have left an output on). Then shows the list of connections for the kit you have and waits. Then tries each one: sets a level on the driving end and looks for it on the other end. A driving port is made an input again before the other end drives."
+user = "Connects the kit when the script says so, not before. Moves the cable that the script names if one is wrong."
+proof = "Every connection of the kit carries its signal. A connection that does not is named, with what was expected."
+equipment = "the test kit: with an AD3, or without"
+who = "person"
+commands = "0xA0, 0x97, 0xAC, 0xAA, 0xAD, 0xAE, 0xAF"
+firmware = "today"
+drives = [["Analog Out"], ["Digital IO 1", "Digital IO 2"], ["Digital IO 3", "Digital IO 4"]]
+built = false
+
+# ───────────────────────── B. Panels ─────────────────────────
+
+[[check]]
+id = "panels-present"
+group = "panels"
+function = "Panels present"
+script = "Reads which panel positions answered the last scan."
+user = ""
+proof = "Every position of the arena has a panel. An empty position is named."
+equipment = "none"
+who = "alone"
+commands = "0xD1"
+firmware = "today"
+needs_bits = [0]
+built = true
+what = "The controller asks every panel position for a reply when it starts. A position that does not answer has no panel, a panel without power, or a bad connector."
+means = "A complete arena is assumed for now. For a missing panel: reseat it, then check the column connector."
+
+[[check]]
+id = "panel-identity"
+group = "panels"
+function = "Panel identity"
+script = "Asks every panel for its identity: chip id, label, window tables, trigger edge, configuration checksum. Puts them in the hardware record. This is the one built check that talks to the panels: the controller scans for panels again and sends each one a query."
+user = "Allows the query (`--panel-query`, or the question at the start). A panel with firmware older than the query shows the code PE04 on its LEDs."
+proof = "Every panel that is present answers all three pages in this sweep. No two panels give the same chip id. The panels found are the same as at start-up, and the controller did not restart."
+equipment = "none"
+who = "alone"
+commands = "0xD0 (action 2), 0xDE"
+firmware = "today"
+needs_bits = [0, 11]
+built = true
+what = "Each panel has a chip id that never changes, and it stores its own settings. The bring-up reads them from every panel and records them, so a swapped panel shows up in the next run."
+means = "A panel that does not answer either runs panel firmware older than this query (it needs a panel firmware update) or has a bad connection. A panel that was found at start-up and not in this scan (or the reverse) has a bad connection. The check runs only after Board id has passed."
+
+[[check]]
+id = "panels-same"
+group = "panels"
+function = "Same on every panel"
+script = "Compares firmware, standard window table, Triggered table, trigger edge and checksum across the panels. Lists the groups when they differ."
+user = ""
+proof = "One group: every panel has the same firmware and settings, and every value was read on every panel that is present."
+equipment = "none"
+who = "alone"
+commands = "0xD1, 0xDE"
+firmware = "today"
+needs_bits = [11]
+built = true
+what = "The panels of one arena should run the same firmware. Panels of one hardware version should hold the same tables. Different settings give different brightness or timing across the arena."
+means = "More than one group is marked CHECK, not FAIL: an arena with two panel versions has two sets of tables by design. Two firmware images are not wanted: update the panels. A value that was not read on a panel (for example a firmware fingerprint that failed) is also CHECK: it cannot count as the same."
+
+[[check]]
+id = "panel-image"
+group = "panels"
+function = "Panel firmware supports ranges"
+script = "Compares each panel's firmware fingerprint with the list of supported panel images. Names the panels that need an update."
+user = ""
+proof = "Every panel runs a supported image (one that reads the last byte of a display command as a range)."
+equipment = "none"
+who = "alone"
+commands = "0xD1, 0xC9"
+firmware = "today"
+fills_in = true
+built = false
+
+[[check]]
+id = "panel-replies"
+group = "panels"
+function = "Panel reply errors"
+script = "Reads the reply counters. Full run: clears them, shows a test frame for 10 s at a dim range, reads them again."
+user = ""
+proof = "Replies were checked and no panel has a bad reply."
+equipment = "none"
+who = "alone"
+commands = "0xD4, 0xD5"
+firmware = "today"
+firmware_note = "The counters since start-up are read now. The clear-and-display part is planned."
+needs_bits = [3]
+built = true
+what = "Each panel answers every frame it gets. The controller counts answers that are missing or wrong."
+means = "Bad replies on one panel point at that panel or its connector. Bad replies on a whole column point at the column's cable or at the SPI clock."
+
+[[check]]
+id = "panel-temperature"
+group = "panels"
+function = "Panel temperatures"
+script = "Reads the latest temperature of every panel, and how old each value is."
+user = ""
+proof = "Every panel present reports a temperature between 10 and 70 C that is less than 25.4 s old."
+equipment = "none"
+who = "alone"
+commands = "0xD8"
+firmware = "today"
+needs_bits = [8]
+built = true
+what = "Each panel measures its own temperature and sends it with its replies."
+means = "A panel far warmer than its neighbors draws more current than it should. A panel with no value has not displayed a frame yet, or runs older panel firmware. Values of 25.4 s or older are not judged: the panels report only while frames are sent."
+
+[[check]]
+id = "panel-label"
+group = "panels"
+function = "Panel label"
+script = "Reads the label of each panel (type, serial number, date). Writes a label only when asked."
+user = "Types the label when one is to be written."
+proof = "Every panel has a label, and no serial number appears twice."
+equipment = "none"
+who = "person"
+commands = "0xDE, 0xD9"
+firmware = "today"
+fills_in = true
+writes = true
+built = false
+
+[[check]]
+id = "window-table"
+group = "panels"
+function = "Color balance (standard window table)"
+script = "Reads each panel's table of on-times. Compares it with the nominal table of that panel version. Stores the nominal table only when asked."
+user = "Confirms before a table is stored."
+proof = "The table in use equals the stored one and the nominal one for the panel version."
+equipment = "none"
+who = "alone"
+commands = "0xDC, 0xDD (action 1)"
+firmware = "today"
+fills_in = true
+writes = true
+built = false
+
+[[check]]
+id = "led-scan"
+group = "panels"
+function = "Dead and weak LEDs"
+script = "Lights one LED at a time and reads the supply current for each."
+user = ""
+proof = "Every LED draws current within the limits of its color."
+equipment = "none (10-10 v2 only)"
+who = "alone"
+commands = "0xDA, 0xDB"
+firmware = "bench builds only"
+firmware_note = "The commands exist only in bench builds. Not in the first version (open point)."
+built = false
+
+# ───────────────────────── C. Display, range, modes, Stop ─────────────────────────
+
+[[check]]
+id = "panel-map"
+group = "display"
+function = "Panel order"
+script = "Shows a frame with each panel's number."
+user = "Looks at the arena: the numbers run in the documented order and stand upright."
+proof = "The user confirms."
+equipment = "eyes"
+who = "person"
+commands = "0x32"
+firmware = "today"
+built = false
+
+[[check]]
+id = "all-on-off"
+group = "display"
+function = "All on, all off"
+script = "Shows all-on at a range the supply allows, then all-off."
+user = "Sees every LED lit, then dark."
+proof = "The user confirms. On the 10-10 v2 the supply current rises and falls."
+equipment = "eyes"
+who = "person"
+commands = "0xFF, 0x00"
+firmware = "new"
+needs_bits = [14]
+built = false
+
+[[check]]
+id = "colors-gray"
+group = "display"
+function = "Color banks and gray levels"
+script = "Shows one color bank at a time, then 16 gray steps. Reads the light sensor at each."
+user = "Names the colors seen. Sees 16 steps."
+proof = "The user confirms the colors. Each bank and each step gives more light than the one before (reported, not judged, without an AD3)."
+equipment = "eyes; the test kit"
+who = "person"
+commands = "0x32"
+firmware = "today"
+drives = []
+built = false
+
+[[check]]
+id = "range"
+group = "display"
+function = "Brightness range 0 to 6"
+script = "Shows all-on at range 6, then 5, and so on up to the brightest range the supply allows. Reads the supply current and the light sensor at each step."
+user = "Sees the arena get brighter in steps."
+proof = "Each step doubles the current above the dark current. With an AD3: each step doubles the light within 10 % (ranges 5 and 6: reported). Without an AD3 the light is reported, not judged."
+equipment = "the test kit"
+who = "alone"
+commands = "0xFF (with range), 0x97, 0x9B"
+firmware = "new"
+needs_bits = [14, 15]
+drives = []
+built = false
+
+[[check]]
+id = "range-refused"
+group = "display"
+function = "Range limits"
+script = "Sends all-on with range 7 and a frame whose last byte is 7."
+user = ""
+proof = "Both are refused (status 1) and the display does not change."
+equipment = "none"
+who = "alone"
+commands = "0xFF, 0x32"
+firmware = "new"
+needs_bits = [14]
+built = false
+
+[[check]]
+id = "mode-standard"
+group = "display"
+function = "Standard mode"
+script = "Selects Standard. Checks the record. Shows all-on and counts frames."
+user = ""
+proof = "Record: one-shot, 400 per second, errors shown. 400 frames per second within 1 %."
+equipment = "none"
+who = "alone"
+commands = "0x1D, 0x1E, 0x95"
+firmware = "new"
+needs_bits = [15]
+built = false
+
+[[check]]
+id = "mode-2p"
+group = "display"
+function = "2P imaging mode"
+script = "Selects 2P imaging. Checks the record. Shows all-on with no trigger, then with an 8 kHz trigger on Digital IO 2: from the AD3, or without one from PWM on Digital IO 4."
+user = "Sees the arena dark without a trigger and lit with it."
+proof = "Record: triggered, 400 per second, dark on error. Light (the light sensor and the supply current) only while the trigger runs."
+equipment = "the test kit (or a 2P scanner)"
+who = "person"
+commands = "0x1D, 0x1E, 0xAC, 0xFF"
+firmware = "new"
+needs_bits = [14, 15]
+drives = [["Digital IO 4"]]
+built = false
+
+[[check]]
+id = "mode-locks"
+group = "display"
+function = "Mode rules"
+script = "Tries to change the mode while a display runs. Sets another refresh rate and reads the mode. Selects the mode again. Asks for mode 2."
+user = ""
+proof = "The change is refused while a display runs. The mode reads custom after the low-level change and its name after it is selected again. Mode 2 is refused."
+equipment = "none"
+who = "alone"
+commands = "0x1D, 0x1E, 0x16"
+firmware = "new"
+needs_bits = [15]
+built = false
+
+[[check]]
+id = "error-display"
+group = "display"
+function = "Errors on the arena"
+script = "Starts a trial with a pattern that does not exist, in Standard and in 2P imaging."
+user = "Sees the error sign in Standard and a dark arena in 2P imaging."
+proof = "The reply is a refusal with a reason in both modes. The user confirms what the arena shows."
+equipment = "eyes"
+who = "person"
+commands = "0x08, 0x1D"
+firmware = "new"
+needs_bits = [15]
+built = false
+
+[[check]]
+id = "stop"
+group = "display"
+function = "Stop"
+script = "In two steps, because a cable of the kit without an AD3 joins Digital IO 1 and 3. Step 1: Analog Out at 2.5 V, Digital IO 1 and 2 high, all-on; sends Stop. Step 2: PWM on Digital IO 3 and 4, all-on; sends Stop. Each time it reads everything back and measures it through the kit. Repeats step 1 with all-off in place of Stop."
+user = ""
+proof = "After Stop: display stopped, Analog Out 0 V, Digital IO low, PWM off. After all-off: the outputs are as they were. Measured on the inputs of the kit, not only read back."
+equipment = "the test kit"
+who = "alone"
+commands = "0x30, 0x00, 0xA0, 0xA1, 0xAA, 0xAD, 0x92, 0x93, 0xAF, 0x1E"
+firmware = "part"
+firmware_note = "Today: Stop ends the display only. Outputs off is new (bit 14)."
+needs_bits = [14]
+drives = [["Analog Out", "Digital IO 1", "Digital IO 2"], ["Digital IO 3", "Digital IO 4"]]
+built = false
+
+[[check]]
+id = "play-pattern"
+group = "display"
+function = "Play a pattern from the card"
+script = "Plays a demo pattern at 400 frames per second in each mode and reads the frame position."
+user = "Sees the pattern move in the direction named."
+proof = "The frame position advances. The user confirms the direction."
+equipment = "eyes"
+who = "person"
+commands = "0x08, 0x72"
+firmware = "part"
+firmware_note = "Today: without a range in the trial."
+built = false
+
+[[check]]
+id = "old-patterns"
+group = "display"
+function = "Old pattern files"
+script = "Reads the info of every pattern on the card and lists the files that store a duty in place of a range."
+user = ""
+proof = "No old file on the card."
+equipment = "none"
+who = "alone"
+commands = "0x80, 0x88"
+firmware = "new"
+needs_bits = [14]
+built = false
+
+# ───────────────────────── D. Timing ─────────────────────────
+
+[[check]]
+id = "metronome-rest"
+group = "timing"
+function = "Metronome, display stopped"
+script = "Reads the metronome counters twice, one second apart, with the display stopped, and works out the ticks and samples per second. Full run: clears the counters, waits 10 s, reads them again."
+user = ""
+proof = "The display is stopped. In the second between the two readings: ticks per second within 5 % of the metronome rate, 1000 samples per second within 5 %, no lost tick, no conversion missed, under 1 % of the samples held. A fault counted before that second (since start-up) is CHECK, with the counts. Longest tick interrupt under 40 us at 8 kHz, 30 us at 12 kHz (bench request)."
+equipment = "none"
+who = "alone"
+commands = "0x95, 0x94"
+firmware = "new"
+firmware_note = "The counters since start-up are read now. The clear-and-wait part is planned."
+needs_bits = [15]
+built = true
+what = "One clock in the controller (8000 or 12000 ticks per second) times everything: when frames go to the panels and when Analog In is sampled. It runs all the time, also with the display stopped."
+means = "A lost tick or a missed conversion means the controller could not keep its own schedule. That is a firmware problem to report, with this record. Counts from before the measured second can come from the panel scan at start-up or from the identity query; the full run clears the counters first."
+
+[[check]]
+id = "frame-timing"
+group = "timing"
+function = "Frame timing in each mode"
+script = "Shows all-on in each mode and reads the counters: 10 s per mode in the standard run, 60 s per mode in the extended run."
+user = ""
+proof = "Frames = 400 per second within 1 %. No late slot, no skipped slot, no skipped frame, no lost tick. Frame send time 2.3 to 2.4 ms with 20 panels (bench request)."
+equipment = "none"
+who = "alone"
+commands = "0x94, 0x95, 0x1D, 0xFF"
+firmware = "new"
+needs_bits = [14, 15]
+built = false
+
+[[check]]
+id = "analog-noise"
+group = "timing"
+function = "Analog In noise in each mode"
+script = "Holds the source of the input at 0 V (Analog Out, or the AD3). Records the 1 kHz samples with the display stopped and with all-on in each mode: 10 s each in the standard run, 60 s each in the extended run."
+user = ""
+proof = "Noise (SD) with a display at most 1.5 times the noise with the display stopped, or at most 2 mV. No sample lost in the record (bench request)."
+equipment = "the test kit"
+who = "alone"
+commands = "0x97, 0x1D, 0xFF"
+firmware = "new"
+needs_bits = [14, 15]
+drives = [["Analog Out"]]
+built = false
+
+[[check]]
+id = "frame-start"
+group = "timing"
+function = "Frame-start output"
+script = "Sets Digital IO 1 to the frame-start role and records it with the AD3 in each mode: 5 s per mode in the standard run, 10 s in the extended run."
+user = ""
+proof = "Period 2.500 ms. Jitter under 20 us over 10 s. High for 2.3 to 2.4 ms with 20 panels. Low with the display stopped (bench request)."
+equipment = "the test kit with an AD3"
+who = "person"
+commands = "0xAC, 0xFF"
+firmware = "new"
+needs_bits = [15]
+drives = [["Digital IO 1"]]
+built = false
+
+[[check]]
+id = "frame-sequence"
+group = "timing"
+function = "Open-loop frame sequence"
+script = "Plays a pattern for 250 ms at 400 frames per second and reads the frame records from telemetry."
+user = ""
+proof = "100 records, frames 0 to 99 in order, every interval 2.500 ms, none replaced (bench request 5b)."
+equipment = "none"
+who = "alone"
+commands = "0xA8, 0xA9, 0x08"
+firmware = "new"
+needs_bits = [15]
+built = false
+
+[[check]]
+id = "everything"
+group = "timing"
+function = "Everything at once"
+script = "Runs all of it together, after each part was measured alone on a quiet controller: a pattern from the card at 400 frames per second, a waveform on Analog Out, both Analog In logged at 1 kHz, the frame-start output on Digital IO 1, the edges of Digital IO 3 and 4 logged, and the telemetry. 2 minutes in the standard run, 5 minutes in the extended run. With an AD3: it measures the frame-start output and sends pulses into Digital IO 3 and 4. Without one: Digital IO 3 logs the edges of the frame-start output. PWM is not part of it: Digital IO 3 and 4 are inputs here, so no cable has an output at both ends."
+user = "Sees the pattern run."
+proof = "As each part alone: 400 frames per second within 1 %, no late slot, no skipped slot or frame, no lost tick, no missed conversion, no sample lost, Analog In follows Analog Out, controller load under the limit, no power-good drop. The report shows each value alone and with everything running, side by side."
+equipment = "the test kit"
+who = "alone"
+commands = "0x08, 0xA2, 0x97, 0xAC, 0xAE, 0x95, 0x9B, 0xCA"
+firmware = "new"
+needs_bits = [15]
+drives = [["Analog Out", "Digital IO 1"]]
+built = false
+
+[[check]]
+id = "long-run"
+group = "timing"
+function = "Long run"
+script = "Plays a pattern for 10 minutes in Standard while it reads the 1 kHz samples. Reads the counters before and after. Not part of the two runs: the check Everything at once stands in for it there."
+user = ""
+proof = "As Frame timing, and no sample lost."
+equipment = "none"
+who = "alone"
+commands = "0x08, 0x95, 0x97"
+firmware = "new"
+needs_bits = [15]
+built = false
+
+[[check]]
+id = "light-bursts"
+group = "timing"
+function = "Light timing"
+script = "Records the light of one panel with the light sensor on the AD3: in Standard, at Stop, and at a trial change."
+user = "Holds or fixes the light sensor on a panel."
+proof = "One light burst per 2.500 ms in Standard. Dark within one frame period after Stop (bench request 5)."
+equipment = "the test kit with an AD3"
+who = "person"
+commands = "0xFF, 0x30, 0x08"
+firmware = "new"
+needs_bits = [14, 15]
+drives = []
+built = false
+
+# ───────────────────────── E. Analog ─────────────────────────
+
+[[check]]
+id = "analog-out"
+group = "analog"
+function = "Analog Out"
+script = "Sets 0, 1, 2.5, 4 and 5 V and reads each back. Reads the Analog In that the kit connects it to. With an AD3: measures each level."
+user = ""
+proof = "Read-back equals the value set. The input reads the level within the limit. With an AD3: the measured level is within the limit."
+equipment = "the test kit"
+who = "alone"
+commands = "0xA0, 0xA1, 0x97"
+firmware = "today"
+drives = [["Analog Out"]]
+built = false
+
+[[check]]
+id = "analog-in"
+group = "analog"
+function = "Analog In 1 and 2"
+script = "Reads both inputs. Says whether each is calibrated. With an AD3: sets 0, 2.5 and 5 V on Analog In 1 and compares the readings."
+user = ""
+proof = "Both inputs read. With an AD3: each reading is within the limit of the voltage set."
+equipment = "the test kit"
+who = "alone"
+commands = "0x97, 0xA4"
+firmware = "today"
+firmware_note = "Today: 0xA4, about 10 readings per second. The 1 kHz record is new."
+drives = [["Analog Out"]]
+built = false
+
+[[check]]
+id = "analog-cal-check"
+group = "analog"
+function = "Analog In calibration check"
+script = "Reads the stored calibration of both inputs and compares it with the nominal values of the board."
+user = ""
+proof = "A calibration is stored for both inputs and is within the limit of the nominal one."
+equipment = "none"
+who = "alone"
+commands = "0xA7"
+firmware = "today"
+fills_in = true
+built = false
+
+[[check]]
+id = "analog-cal"
+group = "analog"
+function = "Analog In calibration"
+script = "Calibrates each input at two voltages measured by the AD3 (Analog In 1 from the AD3, Analog In 2 from Analog Out with the AD3 measuring it), stores the result, and checks a third voltage."
+user = "Confirms before anything is stored."
+proof = "The stored calibration reads back. The third voltage reads within the limit."
+equipment = "the test kit with an AD3 (on request without one: a battery and a meter reading typed in)"
+who = "person"
+commands = "0xA5, 0xA6, 0xA7"
+firmware = "today"
+fills_in = true
+writes = true
+drives = [["Analog Out"]]
+built = false
+
+[[check]]
+id = "analog-out-table"
+group = "analog"
+function = "Analog Out waveform"
+script = "Plays a ramp on Analog Out and reads it on the Analog In that the kit connects it to. Sends Stop in the middle."
+user = ""
+proof = "The input follows the ramp. The ramp ends at Stop."
+equipment = "the test kit"
+who = "person"
+commands = "0xA2, 0x97, 0x30"
+firmware = "today"
+fills_in = true
+drives = [["Analog Out"]]
+built = false
+
+[[check]]
+id = "analog-closed-loop"
+group = "analog"
+function = "Closed loop from Analog In"
+script = "Plays a pattern whose speed follows an Analog In, and sets three voltages on it (from Analog Out, or from the AD3)."
+user = "Sees the pattern change speed."
+proof = "The frame rate follows the voltage."
+equipment = "the test kit"
+who = "person"
+commands = "0x08 (mode 4), 0xA0, 0x72"
+firmware = "today"
+fills_in = true
+drives = [["Analog Out"]]
+built = false
+
+# ───────────────────────── F. Digital IO ─────────────────────────
+
+[[check]]
+id = "dio-12-out"
+group = "digital"
+function = "Digital IO 1 and 2 as outputs"
+script = "Sets each port high and low and reads it back. The other end of its cable reads the level: the AD3, or Digital IO 3 and 4 as inputs."
+user = ""
+proof = "Read-back follows, and the other end sees each level. With an AD3: 0 V and 5 V are measured."
+equipment = "the test kit"
+who = "person"
+commands = "0xAC, 0xAA, 0xAD"
+firmware = "today"
+drives = [["Digital IO 1", "Digital IO 2"]]
+built = false
+
+[[check]]
+id = "dio-12-in"
+group = "digital"
+function = "Digital IO 1 and 2 as inputs"
+script = "Makes each port an input and drives it from the other end of its cable: the AD3, or Digital IO 3 and 4 as outputs."
+user = ""
+proof = "The input follows the level that is driven."
+equipment = "the test kit"
+who = "person"
+commands = "0xAC, 0xAA, 0xAD"
+firmware = "today"
+drives = [["Digital IO 3", "Digital IO 4"]]
+built = false
+
+[[check]]
+id = "dio-34"
+group = "digital"
+function = "Digital IO 3 and 4"
+script = "As outputs: sets each high and low; the other end of the cable reads it. As inputs: 100 pulses come in from the other end (the AD3, or Digital IO 1 and 2) and the edges are counted."
+user = ""
+proof = "The levels follow. Exactly 100 rising edges are counted on each port."
+equipment = "the test kit"
+who = "person"
+commands = "0xAE, 0xAF, 0xAA, 0xA8, 0xA9"
+firmware = "today"
+drives = [["Digital IO 3", "Digital IO 4"], ["Digital IO 1", "Digital IO 2"]]
+built = false
+
+[[check]]
+id = "dio-34-pwm"
+group = "digital"
+function = "PWM on Digital IO 3 and 4"
+script = "Sets a duty and a period and reads them back. With an AD3: measures both. Without one: counts the edges on Digital IO 1 and 2 for one second."
+user = ""
+proof = "Read-back equals the values set. With an AD3: duty and period within 1 %. Without one: the edge count fits the period."
+equipment = "the test kit"
+who = "alone"
+commands = "0x92, 0x93"
+firmware = "today"
+needs_bits = [9]
+drives = [["Digital IO 3", "Digital IO 4"]]
+built = false
+
+# ───────────────────────── G. Power and load ─────────────────────────
+
+[[check]]
+id = "power-input"
+group = "power"
+function = "Supply power"
+script = "Reads the power input: the USB-C contract (volts, amps), power good, supply current."
+user = ""
+proof = "A contract is in place. Power is good and has not dropped since start-up."
+equipment = "none (10-10 v2)"
+who = "alone"
+commands = "0x9B"
+firmware = "new"
+needs_bits = [16]
+built = true
+what = "The 10-10 v2 takes its power from a USB-C supply and negotiates how much it may draw. It measures the current the arena takes."
+means = "The contract sets how bright the whole arena can be. A supply that offers too little limits the brightest range for all-on. A drop of power good means the supply shut off under load."
+
+[[check]]
+id = "load-steps"
+group = "power"
+function = "Dark current and load steps"
+script = "Records the supply current with the display stopped and at each range. Releases the load from the brightest range used."
+user = ""
+proof = "No restart and no power-good drop at the load release. The current at each range is in the record."
+equipment = "none (10-10 v2)"
+who = "alone"
+commands = "0x9B, 0x97, 0xFF, 0x30, 0xCA"
+firmware = "new"
+needs_bits = [14, 15, 16]
+built = false
+
+[[check]]
+id = "current-meter"
+group = "power"
+function = "Supply current against a meter"
+script = "Shows all-on and asks for the reading of a USB-C meter or a bench supply."
+user = "Types the meter's reading."
+proof = "The controller's value is within 5 % of the meter (bench request)."
+equipment = "USB-C meter or bench supply"
+who = "person"
+commands = "0x9B, 0xFF"
+firmware = "new"
+needs_bits = [14, 16]
+built = false
+
+[[check]]
+id = "controller-load"
+group = "power"
+function = "Controller load"
+script = "Reads how busy the controller is. Full run: also while a pattern plays in each mode."
+user = ""
+proof = "The busy share is reported and is below 90 %."
+equipment = "none"
+who = "alone"
+commands = "0xCA"
+firmware = "today"
+firmware_note = "The load with the display as found is read now. The load in each mode is planned."
+built = true
+what = "The controller measures the share of its time it spends working. A display takes more of it than a stopped arena."
+means = "A load near 100 % leaves no room: frames or samples can be late. Report it with this record."
+
+# ───────────────────────── H. SD card ─────────────────────────
+
+[[check]]
+id = "sd-card"
+group = "sd"
+function = "SD card and pattern list"
+script = "Reads the card (type, size) and the list of patterns with the size of each."
+user = ""
+proof = "A card is mounted. Every pattern fits the rows and columns of this arena."
+equipment = "none"
+who = "alone"
+commands = "0xCD, 0x80, 0x82, 0x88"
+firmware = "today"
+built = false
+
+[[check]]
+id = "sd-demo-patterns"
+group = "sd"
+function = "Demo patterns on the card"
+script = "Compares the card with the demo set for this board and offers to load what is missing. It never formats the card and deletes nothing."
+user = "Confirms before files are loaded."
+proof = "Every demo pattern is on the card."
+equipment = "none"
+who = "person"
+commands = "0x80, 0x82, 0x85"
+firmware = "today"
+fills_in = true
+writes = true
+built = false
+
+[[check]]
+id = "sd-readback"
+group = "sd"
+function = "Read a pattern back"
+script = "Reads one demo pattern from the card in blocks and compares it with the source file."
+user = ""
+proof = "The bytes are the same."
+equipment = "none"
+who = "alone"
+commands = "0x8C"
+firmware = "today"
+needs_bits = [13]
+built = false
+
+# ───────────────────────── I. Qwiic ─────────────────────────
+
+[[check]]
+id = "qwiic"
+group = "qwiic"
+function = "Qwiic sensors"
+script = "Scans the Qwiic jack and reads each sensor it knows."
+user = "Lists the parts fitted. Touches or tilts a sensor when asked."
+proof = "The parts found are the parts listed. Their values are plausible and change."
+equipment = "Qwiic parts"
+who = "person"
+commands = "0xB0, 0xB1"
+firmware = "today"
+needs_bits = [1]
+built = false
+
+# ───────────────────────── J. 2P rig ─────────────────────────
+
+[[check]]
+id = "line-clock"
+group = "twop"
+function = "Line clock of the scanner"
+script = "Takes the line rate and the fill fraction from the user, or measures the line clock with the AD3. Works out the dark gap between lines."
+user = "Gives the two numbers or connects the AD3 with a tee."
+proof = "A line period and a gap are in the record."
+equipment = "2P scanner; AD3 (optional)"
+who = "person"
+commands = "none"
+firmware = "today"
+fills_in = true
+built = false
+
+[[check]]
+id = "triggered-table"
+group = "twop"
+function = "Triggered table and trigger edge"
+script = "Reads the Triggered table and edge of every panel. Checks that the on-times plus 1 us fit the gap. Stores a table and an edge that fit, when asked, and reads them back."
+user = "Confirms before anything is stored."
+proof = "Every panel has the same stored table and edge, and the table fits the gap."
+equipment = "2P scanner"
+who = "person"
+commands = "0xDC, 0xDE, 0xDF (action 1)"
+firmware = "part"
+firmware_note = "Today: the table. The edge byte is new (bit 14)."
+fills_in = true
+writes = true
+built = false
+
+[[check]]
+id = "triggered-display"
+group = "twop"
+function = "Display with the scanner running"
+script = "Shows all-on in 2P imaging at ranges 0 to 4 with the scanner running."
+user = "Looks at the microscope image for stripes of stimulus light, or holds a photodiode on a panel (AD3)."
+proof = "Light only in the gap between lines. Ranges 5 and 6 are reported, not judged."
+equipment = "2P scanner; photodiode and AD3 (optional)"
+who = "person"
+commands = "0x1D, 0xFF"
+firmware = "new"
+needs_bits = [14, 15]
+built = false
+
+# ───────────────────────── K. Closed loop and data paths ─────────────────────────
+
+[[check]]
+id = "path-simple"
+group = "loop"
+function = "Simple data path (FicTrac and a log file, no ROS)"
+script = "Starts the bridge without ROS, counts FicTrac frames, runs a short closed-loop trial and checks the log file."
+user = "Turns the ball."
+proof = "Frames arrive. The pattern follows the ball. The log has the trial."
+equipment = "FicTrac"
+who = "person"
+commands = "0x08, 0x70"
+firmware = "today"
+firmware_note = "Waits for the plan: which bridge and which file format."
+built = false
+
+[[check]]
+id = "path-full"
+group = "loop"
+function = "Full data path (ROS graph)"
+script = "Starts the rig graph and runs the Studio emulator against it (steps 4 to 6 of `pixi run qc`)."
+user = ""
+proof = "Every node is up, frames arrive at the gateway, a recording is written."
+equipment = "FicTrac (or its simulator)"
+who = "alone"
+commands = "none"
+firmware = "today"
+built = false
+
+# ───────────────────────── L. Record and report ─────────────────────────
+
+[[check]]
+id = "hardware-record"
+group = "record"
+function = "Hardware record"
+script = "Writes `hardware.yaml` into the run folder: board, firmware, rows, panels with their chip ids and settings. With `--save-record` it also makes it the rig's own `hardware.yaml`, but only when no check failed, every panel's firmware fingerprint and identity were read, and the record there is of the same controller and not newer. Calibration is empty until that check is built."
+user = "Names the rig. Gives `--save-record` to make this run's record the rig's record."
+proof = "The file of this run is written. The rig's record is replaced only when asked, by a complete run with no failure."
+equipment = "none"
+who = "alone"
+commands = "none"
+firmware = "today"
+fills_in = true
+built = true
+what = "One file per rig says what the rig is made of. A person does not edit it. The web page will read it (planned)."
+means = "Keep the file with the rig's data. The planned check Changes since the last run will compare the arena with it. CHECK means you asked for the rig's record to be replaced and it was left as it was; the report says why. Every run keeps its own copy, so no record is lost."
+
+[[check]]
+id = "changes"
+group = "record"
+function = "Changes since the last run"
+script = "Compares this run with the rig's last hardware record."
+user = ""
+proof = "Each change is listed: a panel swapped, firmware changed, a calibration changed."
+equipment = "none"
+who = "alone"
+commands = "none"
+firmware = "today"
+built = false
+
+# ───────────────────────── The run plan (owner, 2026-12-21) ─────────────────────────
+#
+# The whole bring-up runs in 15 minutes. A longer run of 25 minutes needs an AD3. Each kit is
+# connected once: no cable is moved during a run. Performance is measured one part at a time
+# on a quiet controller first, and then with everything running at once (check `everything`).
+# The tests hold the sums of [plan] to these limits (tests/test-rig-bringup.py).
+
+[runs.quick]
+title = "Standard run"
+minutes = 15
+text = "Every arena, with or without an AD3."
+
+[runs.extended]
+title = "Extended run"
+minutes = 25
+text = "Needs an AD3. The same checks, measured for longer, and the calibration of Analog In."
+
+[runs.special]
+title = "On request"
+text = "Needs other equipment (a 2P scanner, FicTrac, Qwiic parts, a network cable, a current meter) or a long time. Not part of the two runs."
+
+# Time of the person in a run, in seconds: answering the questions, and connecting the kit.
+[person]
+questions = 60
+connect_kit_ad3 = 150
+connect_kit_plain = 90
+
+[[kit]]
+id = "ad3"
+title = "With an AD3 (recommended)"
+text = "One setup, seven connections. The AD3 drives the inputs and measures the outputs, so every level and time is measured, not only read back."
+needs = "An Analog Discovery 3 with its BNC adapter, 7 BNC cables, 1 BNC tee, a fast light sensor."
+connect = [
+  ["AD3 W1 (waveform out 1)", "Analog In 1", "the AD3 drives an analog input: known voltages, noise, closed loop"],
+  ["Analog Out", "BNC tee: Analog In 2 and AD3 scope 1", "Analog Out into an analog input, and the AD3 measures the true voltage"],
+  ["Light sensor", "AD3 scope 2", "light of one panel: when it is on, how bright each range is"],
+  ["Digital IO 1", "AD3 DIO 0", "a digital output is recorded: the frame-start output (period, jitter)"],
+  ["AD3 DIO 1", "Digital IO 2", "a digital input is driven: the trigger for 2P imaging (8 kHz)"],
+  ["Digital IO 3", "AD3 DIO 2", "PWM measured; pulses sent in and counted"],
+  ["Digital IO 4", "AD3 DIO 3", "PWM measured; pulses sent in and counted"],
+]
+
+[[kit]]
+id = "plain"
+title = "Without an AD3"
+text = "One setup, four connections. The arena tests itself: each output goes to an input. Levels are compared with the controller's own values, and times are not measured. Digital IO 3 and 4 change direction together, so in every step either Digital IO 1 and 2 are the outputs, or Digital IO 3 and 4 are."
+needs = "3 BNC cables, a fast light sensor with its cable."
+connect = [
+  ["Analog Out", "Analog In 1", "Analog Out into an analog input"],
+  ["Light sensor", "Analog In 2", "light of one panel: how bright each range is (not when)"],
+  ["Digital IO 1", "Digital IO 3", "each end is the output once and the input once"],
+  ["Digital IO 2", "Digital IO 4", "each end is the output once and the input once; PWM on Digital IO 4 (8 kHz) is the trigger for 2P imaging"],
+]
+
+# [plan]: id = [run, seconds in the standard run, seconds in the extended run, kit]
+#   run   "quick"    in the standard run and in the extended run
+#         "extended" only in the extended run (seconds in the standard run = 0)
+#         "special"  on request (both 0)
+#   kit   "none"  needs no cable        "any"  needs the kit, with or without an AD3
+#         "ad3"   needs the AD3 kit (left out of a standard run without an AD3)
+[plan]
+connect            = ["quick", 5, 5, "none"]
+firmware           = ["quick", 1, 1, "none"]
+features           = ["quick", 1, 1, "none"]
+board              = ["quick", 1, 1, "none"]
+mode-after-boot    = ["quick", 1, 1, "none"]
+active-rows        = ["quick", 2, 2, "none"]
+health             = ["quick", 2, 2, "none"]
+ethernet           = ["special", 0, 0, "none"]
+cabling            = ["quick", 20, 20, "any"]
+panels-present     = ["quick", 1, 1, "none"]
+panel-identity     = ["quick", 10, 10, "none"]
+panels-same        = ["quick", 1, 1, "none"]
+panel-image        = ["quick", 2, 2, "none"]
+panel-replies      = ["quick", 2, 2, "none"]
+panel-temperature  = ["quick", 2, 2, "none"]
+panel-label        = ["quick", 2, 2, "none"]
+window-table       = ["quick", 5, 5, "none"]
+led-scan           = ["special", 0, 0, "none"]
+panel-map          = ["quick", 30, 30, "none"]
+all-on-off         = ["quick", 15, 15, "none"]
+colors-gray        = ["quick", 40, 40, "any"]
+range              = ["quick", 30, 30, "any"]
+range-refused      = ["quick", 3, 3, "none"]
+mode-standard      = ["quick", 15, 15, "none"]
+mode-2p            = ["quick", 30, 30, "any"]
+mode-locks         = ["quick", 5, 5, "none"]
+error-display      = ["quick", 20, 20, "none"]
+stop               = ["quick", 15, 15, "any"]
+play-pattern       = ["quick", 20, 20, "none"]
+old-patterns       = ["quick", 5, 5, "none"]
+metronome-rest     = ["quick", 12, 12, "none"]
+frame-timing       = ["quick", 25, 125, "none"]
+analog-noise       = ["quick", 35, 185, "any"]
+frame-start        = ["quick", 15, 25, "ad3"]
+frame-sequence     = ["quick", 3, 3, "none"]
+everything         = ["quick", 120, 300, "any"]
+long-run           = ["special", 0, 0, "none"]
+light-bursts       = ["quick", 15, 30, "ad3"]
+analog-out         = ["quick", 10, 10, "any"]
+analog-in          = ["quick", 3, 3, "any"]
+analog-cal-check   = ["quick", 2, 2, "none"]
+analog-cal         = ["extended", 0, 90, "ad3"]
+analog-out-table   = ["quick", 15, 15, "any"]
+analog-closed-loop = ["quick", 20, 20, "any"]
+dio-12-out         = ["quick", 10, 10, "any"]
+dio-12-in          = ["quick", 10, 10, "any"]
+dio-34             = ["quick", 15, 15, "any"]
+dio-34-pwm         = ["quick", 10, 10, "any"]
+power-input        = ["quick", 1, 1, "none"]
+load-steps         = ["quick", 20, 20, "none"]
+current-meter      = ["special", 0, 0, "none"]
+controller-load    = ["quick", 2, 2, "none"]
+sd-card            = ["quick", 5, 5, "none"]
+sd-demo-patterns   = ["quick", 30, 30, "none"]
+sd-readback        = ["quick", 10, 10, "none"]
+qwiic              = ["special", 0, 0, "none"]
+line-clock         = ["special", 0, 0, "none"]
+triggered-table    = ["special", 0, 0, "none"]
+triggered-display  = ["special", 0, 0, "none"]
+path-simple        = ["special", 0, 0, "none"]
+path-full          = ["special", 0, 0, "none"]
+hardware-record    = ["quick", 1, 1, "none"]
+changes            = ["quick", 1, 1, "none"]

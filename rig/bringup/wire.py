@@ -1,0 +1,709 @@
+"""wire.py: the controller commands the bring-up uses, as Python.
+
+This is NOT a second description of the wire. The authority is the pair of JavaScript modules
+the web pages use (js/arena-wire-g6.js and js/g6-studio-wire.js) and the firmware contract
+(controller-modes-range-contract-2026-12-21.md). Every function here is a port of the function
+of the same name there (camelCase there, snake_case here), and tests/test-rig-bringup.py runs
+both on the same bytes and fails when a field differs. Change the JavaScript first.
+
+All multi-byte values are little-endian. A request is [len, opcode, args...]. A reply is
+[len, status, echo, payload...]. A decoder takes a reply (bytes) and returns a dict, or None
+for a reply that is refused, short, or of a version it does not know.
+
+Standard library only. No I/O.
+"""
+
+from __future__ import annotations
+
+import re
+
+import struct
+
+# ── opcodes (firmware src/commands.h) ────────────────────────────────────────────────────
+
+GET_OPERATING_MODE = 0x1E
+GET_METRONOME = 0x95
+GET_POWER_INPUT = 0x9B
+GET_CONTROLLER_INFO = 0xC2
+GET_HEALTH = 0xCA
+GET_FIRMWARE_VERSION = 0xCB
+PANEL_INVENTORY_SCAN = 0xD0
+GET_PANEL_INVENTORY = 0xD1
+GET_PANEL_REPLY_STATS = 0xD4
+GET_PANEL_TAIL = 0xD8
+GET_PANEL_IDENTITY = 0xDE
+
+# Bits of the 0xC2 feature list. A bit is never reused.
+FEATURE = {
+    "panel_inventory": 0,
+    "qwiic": 1,
+    "ai_sampler": 2,
+    "panel_reply_check": 3,
+    "mode4_input": 4,
+    "psram_range": 5,
+    "panel_diag": 6,
+    "ai_cal_short_span": 7,
+    "panel_tail": 8,
+    "dio34_pwm": 9,
+    "panel_windows": 10,
+    "panel_identity": 11,
+    "boot_scan_flag": 12,
+    "pattern_block_read": 13,
+    "range": 14,
+    "modes": 15,
+    "power_input": 16,
+}
+FEATURE_TEXT = {
+    0: "panel inventory",
+    1: "Qwiic jack",
+    2: "Analog In sampler",
+    3: "panel reply check",
+    4: "closed loop from Analog In",
+    5: "frames from PSRAM",
+    6: "panel diagnostics",
+    7: "Analog In calibration from Analog Out",
+    8: "panel temperatures",
+    9: "PWM on Digital IO 3 and 4",
+    10: "panel window tables",
+    11: "panel identity",
+    12: "start-up scan flag",
+    13: "pattern block read",
+    14: "brightness range",
+    15: "operating modes and metronome",
+    16: "power input",
+}
+CAP_HEALTH = 0x80  # capability bit 7 of 0xC2: never send 0xCA without it
+
+# The table of the contract, section 5. The mode VALUES belong to version 2 of the 0x1E record.
+OPERATING_MODE_VERSION = 2
+MODE_CUSTOM = 0xFF
+PANEL_DISPLAY_NAMES = ["one-shot", "persistent", "triggered", "gated"]
+MODES = [
+    {"value": 0, "key": "standard", "label": "Standard", "panel_display": 0, "refresh_hz": 400, "dark_on_error": False},
+    {"value": 1, "key": "2p_imaging", "label": "2P imaging", "panel_display": 2, "refresh_hz": 400, "dark_on_error": True},
+]
+BOARDS = {1: "10-10 v1.1.7", 2: "10-10 v2", 3: "10-14", 4: "12-18", 5: "G6_2x10 (10-10 board)"}
+# Boards this bring-up supports (plan decision 44), by the key a user types.
+SUPPORTED_BOARDS = {"10-10-v2": 2, "10-14": 3}
+
+PANEL_STATUS_NAMES = ["unknown", "absent", "present", "fw_match", "fw_differs", "fw_no_reference", "fw_failed"]
+PANEL_PRESENT = (2, 3, 4, 5, 6)  # statuses of a panel that answered the scan (js/studio-panel-inventory.js)
+PANEL_FINGERPRINTED = (3, 4, 5)  # only these carry a firmware fingerprint
+INVENTORY_FLAGS = {
+    "presence_valid": 0x01,
+    "fp_valid": 0x02,
+    "fp_in_progress": 0x04,
+    "ref_present": 0x08,
+    "fp_prefix": 0x10,
+    "boot_scan_pending": 0x20,
+}
+
+
+def panel_fingerprints(inv: dict | None) -> dict[int, int]:
+    """panel -> firmware fingerprint, only where the inventory really holds one: the
+    fingerprints are marked valid, they cover some flash, and the panel's status is one of
+    the fingerprinted ones. A failed fingerprint reads 0 and is not a value."""
+    if not inv or not inv["flags"] & INVENTORY_FLAGS["fp_valid"] or not inv["fp_len"]:
+        return {}
+    return {e["panel"]: e["crc32"] for e in inv["entries"] if e["status"] in PANEL_FINGERPRINTED}
+
+
+def fingerprints_whole_image(inv: dict | None) -> bool:
+    """True when the fingerprints cover the whole panel image. Without a reference image on
+    the SD card the controller fingerprints only the first 64 KiB (flag fp_prefix): two
+    different images can then give the same fingerprint."""
+    return bool(inv) and not inv["flags"] & INVENTORY_FLAGS["fp_prefix"]
+
+
+def reference_present(inv: dict | None) -> bool:
+    """True when the controller holds a reference panel image to compare against."""
+    return bool(inv) and bool(inv["flags"] & INVENTORY_FLAGS["ref_present"])
+
+
+def is_commit(text) -> bool:
+    """True for a Git commit id as the firmware reports it (7 to 40 hex digits). A build
+    made without Git reports the word `unknown`: that names no commit."""
+    return isinstance(text, str) and re.fullmatch(r"[0-9a-fA-F]{7,40}", text) is not None
+
+
+def is_mac(text) -> bool:
+    """True for a network address that can stand for one controller: six bytes, not all 00 or FF."""
+    if not isinstance(text, str) or re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", text) is None:
+        return False
+    return text.replace(":", "").upper() not in ("000000000000", "FFFFFFFFFFFF")
+
+
+PANEL_TAIL_FLAGS = [
+    (0x01, "restarted"),
+    (0x02, "error_showing"),
+    (0x04, "error_event"),
+    (0x08, "queue_drop"),
+    (0x10, "scan_fault"),
+    (0x20, "psram_missing"),
+]
+PD_STATE_NAMES = [
+    "USB-C default power",
+    "waiting for the source",
+    "requested",
+    "accepted",
+    "contract",
+    "no answer from the source",
+    "rejected by the source",
+    "bus error",
+]
+
+# ── helpers ──────────────────────────────────────────────────────────────────────────────
+
+
+def frame(opcode: int, args: bytes | list[int] = b"") -> bytes:
+    """[len, opcode, args...]"""
+    body = bytes(args)
+    if len(body) > 253:
+        raise ValueError("a request holds at most 253 argument bytes")
+    return bytes([1 + len(body), opcode]) + body
+
+
+def decode_response(buf: bytes | None) -> dict | None:
+    """A reply frame -> {length, status, echo_cmd, payload, ok}, or None when it is not whole."""
+    if not buf:
+        return None
+    length = buf[0]
+    if length < 2 or len(buf) < 1 + length:
+        return None
+    return {
+        "length": length,
+        "status": buf[1],
+        "echo_cmd": buf[2],
+        "payload": bytes(buf[3 : 1 + length]),
+        "ok": buf[1] == 0,
+    }
+
+
+def _as_response(resp) -> dict | None:
+    if resp is None:
+        return None
+    if isinstance(resp, dict):
+        return resp
+    return decode_response(bytes(resp))
+
+
+def _ok_payload(resp, min_bytes: int) -> bytes | None:
+    r = _as_response(resp)
+    if not r or not r["ok"] or len(r["payload"]) < min_bytes:
+        return None
+    return r["payload"]
+
+
+def _u16(p: bytes, at: int) -> int:
+    return p[at] | (p[at + 1] << 8)
+
+
+def _u32(p: bytes, at: int) -> int:
+    return struct.unpack_from("<I", p, at)[0]
+
+
+def _ascii(p: bytes) -> str:
+    return "".join(chr(c) for c in p if 0x20 <= c < 0x7F).strip()
+
+
+def refusal_text(resp) -> str:
+    """The reason the controller gives with a refused reply, or ''."""
+    r = _as_response(resp)
+    if not r or r["ok"]:
+        return ""
+    return "".join(chr(c) for c in r["payload"] if 0x20 <= c < 0x7F)
+
+
+def has_feature(info: dict | None, bit: int) -> bool:
+    if not info or not isinstance(info.get("feature_bits"), int):
+        return False
+    if not 0 <= bit <= 31:
+        return False
+    return (info["feature_bits"] >> bit) & 1 == 1
+
+
+# ── 0xC2 controller info, 0xCB firmware version ─────────────────────────────────────────
+
+
+def encode_get_controller_info() -> bytes:
+    return frame(GET_CONTROLLER_INFO)
+
+
+def decode_controller_info(resp) -> dict | None:
+    r = _as_response(resp)
+    if not r or not r["ok"] or len(r["payload"]) < 2:
+        return None
+    p = r["payload"]
+    if 2 < len(p) < 8:
+        return None  # a reply that was cut, not old firmware
+    mac = ":".join(f"{b:02X}" for b in p[2:8]) if len(p) >= 8 else None
+    feature_bits = None
+    truncated = False
+    if len(p) >= 9:
+        n = p[8]
+        truncated = n > 0 and len(p) < 9 + n
+        if n > 0 and len(p) >= 9 + n:
+            feature_bits = 0
+            for i in range(min(n, 4)):
+                feature_bits |= p[9 + i] << (8 * i)
+    return {
+        "version": p[0],
+        "capability": p[1],
+        "mac": mac,
+        "feature_bits": feature_bits,
+        "features_truncated": truncated,
+    }
+
+
+def encode_get_firmware_version() -> bytes:
+    return frame(GET_FIRMWARE_VERSION)
+
+
+def decode_firmware_version(resp) -> dict | None:
+    p = _ok_payload(resp, 46)
+    if p is None:
+        return None
+    flags = p[3]
+    return {
+        "ver": p[0],
+        "rows": p[1],
+        "cols": p[2],
+        "flags": flags,
+        "dirty": bool(flags & 0x01),
+        "debug": bool(flags & 0x02),
+        "telemetry": bool(flags & 0x04),
+        "dio34": bool(flags & 0x80),
+        "rows_setting": p[0] >= 2,
+        "sha": _ascii(p[4:12]),
+        "date": _ascii(p[12:22]),
+        "branch": _ascii(p[22:46]),
+    }
+
+
+# ── 0x1E operating mode (feature bit 15) ────────────────────────────────────────────────
+
+
+def mode_by_value(value: int) -> dict | None:
+    for m in MODES:
+        if m["value"] == value:
+            return m
+    return None
+
+
+def mode_label(value: int) -> str:
+    if value == MODE_CUSTOM:
+        return "custom"
+    m = mode_by_value(value)
+    return m["label"] if m else f"unknown ({value})"
+
+
+def board_name(board_id: int) -> str | None:
+    if not isinstance(board_id, int) or board_id <= 0:
+        return None
+    return BOARDS.get(board_id, f"board {board_id}")
+
+
+def encode_get_operating_mode() -> bytes:
+    return frame(GET_OPERATING_MODE)
+
+
+def decode_operating_mode(resp) -> dict | None:
+    p = _ok_payload(resp, 16)
+    if p is None or p[0] not in (1, OPERATING_MODE_VERSION):
+        return None
+    known = p[0] == OPERATING_MODE_VERSION
+
+    def name(v: int) -> str:
+        return mode_label(v) if known or v == MODE_CUSTOM else f"mode {v} of record version {p[0]}"
+
+    return {
+        "version": p[0],
+        "version_known": known,
+        "mode": p[1],
+        "custom": p[1] == MODE_CUSTOM,
+        "label": name(p[1]),
+        "selected": p[2],
+        "selected_label": name(p[2]),
+        "panel_display": p[3],
+        "panel_display_name": PANEL_DISPLAY_NAMES[p[3]] if p[3] < len(PANEL_DISPLAY_NAMES) else "unknown",
+        "refresh_hz": _u16(p, 4),
+        "tick_source": p[6],
+        "running": bool(p[7] & 0x01),
+        "dark_on_error": bool(p[7] & 0x02),
+        "metronome_hz": _u16(p, 8),
+        "ticks_per_frame": _u16(p, 10),
+        "pairs_per_frame": p[12],
+        "all_on_range": p[13],
+        "range_max": p[14],
+        "board_id": p[15],
+        "board_name": board_name(p[15]),
+    }
+
+
+def mode_problem(rec: dict | None) -> str:
+    """'' when the mode record is what the table says, else the reason (port of modeProblem)."""
+    if not rec:
+        return "the controller did not report its mode"
+    if not rec["version_known"]:
+        return f"the mode record of this firmware is version {rec['version']}; this script knows version {OPERATING_MODE_VERSION}"
+    if rec["custom"]:
+        return ""
+    m = mode_by_value(rec["mode"])
+    if not m:
+        return f"the controller reports mode {rec['mode']}, which this script does not know"
+    diff = []
+    if rec["panel_display"] != m["panel_display"]:
+        diff.append(f"panel display mode {rec['panel_display_name']} (expected {PANEL_DISPLAY_NAMES[m['panel_display']]})")
+    if rec["refresh_hz"] != m["refresh_hz"]:
+        diff.append(f"{rec['refresh_hz']} frames per second (expected {m['refresh_hz']})")
+    if rec["dark_on_error"] != m["dark_on_error"]:
+        diff.append(f"dark on error {'on' if rec['dark_on_error'] else 'off'} (expected {'on' if m['dark_on_error'] else 'off'})")
+    if not diff:
+        return ""
+    return f"the controller's {m['label']} is not this script's {m['label']}: " + ", ".join(diff)
+
+
+# ── 0x95 metronome counters (feature bit 15) ────────────────────────────────────────────
+
+
+def encode_get_metronome() -> bytes:
+    return frame(GET_METRONOME)
+
+
+def decode_metronome(resp) -> dict | None:
+    p = _ok_payload(resp, 52)
+    if p is None or p[0] != 1:
+        return None
+    return {
+        "version": p[0],
+        "sending": bool(p[1] & 0x01),
+        "supply_sampled": bool(p[1] & 0x02),
+        "analog_paused": bool(p[1] & 0x04),
+        "metronome_hz": _u16(p, 2),
+        "ticks_per_frame": _u16(p, 4),
+        "pairs_per_frame": p[6],
+        "lost_ticks": p[7],
+        "ticks": _u32(p, 8),
+        "frames": _u32(p, 12),
+        "late_slots": _u32(p, 16),
+        "skipped_slots": _u32(p, 20),
+        "skipped_frames": _u32(p, 24),
+        "conversions": _u32(p, 28),
+        "conversions_skipped": _u32(p, 32),
+        "conversions_missed": _u32(p, 36),
+        "samples": _u32(p, 40),
+        "samples_held": _u32(p, 44),
+        "tick_isr_max_us": _u16(p, 48),
+        "frame_send_us": _u16(p, 50),
+    }
+
+
+# ── 0x9B power input (feature bit 16) ───────────────────────────────────────────────────
+
+
+def encode_get_power_input() -> bytes:
+    return frame(GET_POWER_INPUT)
+
+
+def decode_power_input(resp) -> dict | None:
+    p = _ok_payload(resp, 24)
+    if p is None or p[0] != 1:
+        return None
+    flags = p[1]
+    pdo_count = min(p[15], (len(p) - 24) // 4)
+    return {
+        "version": p[0],
+        "flags": flags,
+        "chip": bool(flags & 0x01),
+        "power_good": bool(flags & 0x02),
+        "current_fresh": bool(flags & 0x04),
+        "vbus_ok": bool(flags & 0x08),
+        "contract": bool(flags & 0x10),
+        "pd_on": bool(flags & 0x20),
+        "pd_state": p[2],
+        "pd_state_name": PD_STATE_NAMES[p[2]] if p[2] < len(PD_STATE_NAMES) else "unknown",
+        "supply_ma": _u16(p, 8),
+        "contract_mv": _u16(p, 10),
+        "contract_ma": _u16(p, 12),
+        "hard_resets": p[19],
+        "power_good_drops": p[22],
+        "sources": [_u32(p, 24 + 4 * i) for i in range(pdo_count)],
+    }
+
+
+# ── 0xCA health: only what the bring-up reads ───────────────────────────────────────────
+
+
+def encode_get_health() -> bytes:
+    return frame(GET_HEALTH)
+
+
+def decode_health(resp) -> dict | None:
+    """flags, uptime and (record version 6) the load estimate. Port of a part of decodeHealth."""
+    p = _ok_payload(resp, 55)
+    if p is None:
+        return None
+    flags = p[1]
+    h = {
+        "ver": p[0],
+        "flags": flags,
+        "sd_mounted": bool(flags & 0x01),
+        "pattern_open": bool(flags & 0x02),
+        "display_active": bool(flags & 0x04),
+        "uptime_ms": _u32(p, 2),
+    }
+    if p[0] >= 6 and len(p) >= 140:
+        h["load"] = {
+            "busy_permille": _u16(p, 114),
+            "busy_permille_max": _u16(p, 116),
+            "isr_permille": _u16(p, 118),
+            "window_ms": _u16(p, 134),
+            "windows": _u16(p, 136),
+            "windows_dropped": _u16(p, 138),
+        }
+    return h
+
+
+# ── 0xD0 / 0xD1 panel inventory (feature bit 0) ─────────────────────────────────────────
+
+
+def encode_get_panel_inventory(first: int | None = None) -> bytes:
+    """`first` = 0-based index of the page's first panel (32 panels per page)."""
+    if first is None:
+        return frame(GET_PANEL_INVENTORY)
+    if not 0 <= first <= 255:
+        raise ValueError("first must be 0..255")
+    return frame(GET_PANEL_INVENTORY, [first])
+
+
+def encode_start_identity_sweep() -> bytes:
+    """[02 D0 02]: rescan presence, then read every panel's three pages. Display stopped."""
+    return frame(PANEL_INVENTORY_SCAN, [0x02])
+
+
+def decode_panel_inventory(resp) -> dict | None:
+    r = _as_response(resp)
+    if not r or not r["ok"]:
+        return None
+    p = r["payload"]
+    if len(p) < 18 or p[0] != 1:
+        return None
+    n = p[4]
+    if len(p) != 18 + 5 * n:
+        return None
+    flags = p[2]
+    first = p[3]
+    entries = []
+    for k in range(n):
+        o = 18 + 5 * k
+        status = p[o]
+        entries.append(
+            {
+                "panel": first + k + 1,
+                "status": status,
+                "status_name": PANEL_STATUS_NAMES[status] if status < len(PANEL_STATUS_NAMES) else f"status_{status}",
+                "crc32": _u32(p, o + 1),
+            }
+        )
+    return {
+        "version": p[0],
+        "panel_count": p[1],
+        "flags": flags,
+        "flag_names": [k for k, bit in INVENTORY_FLAGS.items() if flags & bit],
+        "first": first,
+        "n": n,
+        "ref_crc32": _u32(p, 5),
+        "fp_len": _u32(p, 9),
+        "age_ms": _u32(p, 13),
+        "scan_id": p[17],
+        "entries": entries,
+    }
+
+
+# ── 0xDE panel identity (feature bit 11) ────────────────────────────────────────────────
+
+
+def encode_get_panel_identity(panel: int | None = None) -> bytes:
+    """[01 DE] summary, [02 DE panel] one panel (1-based). No panel traffic."""
+    if panel is None:
+        return frame(GET_PANEL_IDENTITY)
+    if not 1 <= panel <= 255:
+        raise ValueError("panel must be 1..255")
+    return frame(GET_PANEL_IDENTITY, [panel])
+
+
+def decode_identity_summary(resp) -> dict | None:
+    p = _ok_payload(resp, 10)
+    if p is None or p[0] != 1:
+        return None
+    return {
+        "version": p[0],
+        "completed": bool(p[1] & 0x01),
+        "running": bool(p[1] & 0x02),
+        "panel_count": p[2],
+        "panels_read": p[3],
+        "sweep_id": p[4],
+        "panel_in_progress": p[5],
+        "age_ms": _u32(p, 6),
+    }
+
+
+def _windows_at(p: bytes, at: int) -> list[int]:
+    return [_u16(p, at), _u16(p, at + 2), _u16(p, at + 4), _u16(p, at + 6)]
+
+
+def decode_page_scan(page: bytes) -> dict | None:
+    """Page 0 of panel command 0x06 (format 1): scan mode and the standard table."""
+    if not page or len(page) < 20 or page[0] != 1:
+        return None
+    flags = page[1]
+    has_stored = bool(flags & 0x02) and page[11] != 0xFF
+    return {
+        "flags": flags,
+        "applied": bool(flags & 0x01),
+        "active_equals_stored": bool(flags & 0x04),
+        "active_is_build_default": bool(flags & 0x08),
+        "store_failed": bool(flags & 0x10),
+        "active_mode": page[2],
+        "active_windows": _windows_at(page, 3),
+        "stored_mode": page[11] if has_stored else None,
+        "stored_windows": _windows_at(page, 12) if has_stored else None,
+    }
+
+
+def decode_page_trig(page: bytes) -> dict | None:
+    """Page 1 (format 2): the Triggered table and the trigger edge (bit 0 = rising)."""
+    if not page or len(page) < 20 or page[0] != 2:
+        return None
+    flags = page[1]
+    has_stored = bool(flags & 0x02) and page[11] != 0xFF
+    return {
+        "flags": flags,
+        "applied": bool(flags & 0x01),
+        "table_set": not (flags & 0x08),
+        "active_equals_stored": bool(flags & 0x04),
+        "store_failed": bool(flags & 0x10),
+        "rising_edge": bool(page[2] & 0x01),
+        "windows": _windows_at(page, 3),
+        "stored_rising_edge": bool(page[11] & 0x01) if has_stored else None,
+        "stored_windows": _windows_at(page, 12) if has_stored else None,
+    }
+
+
+def decode_page_id(page: bytes) -> dict | None:
+    """Page 2 (format 3): chip id, panel label, configuration checksum."""
+    if not page or len(page) < 20 or page[0] != 3:
+        return None
+    flags = page[1]
+    has_label = bool(flags & 0x02)
+    days = _u16(page, 16)
+    date_iso = None
+    if has_label and days > 0:
+        import datetime as _dt
+
+        date_iso = (_dt.date(2000, 1, 1) + _dt.timedelta(days=days)).isoformat()
+    return {
+        "flags": flags,
+        "chip_id": page[2:10].hex().upper(),
+        "has_label": has_label,
+        "type": _u16(page, 10) if has_label else None,
+        "serial": _u32(page, 12) if has_label else None,
+        "date_iso": date_iso,
+        "checksum": _u16(page, 18),
+        "checksum_hex": f"{_u16(page, 18):04X}",
+    }
+
+
+def decode_panel_identity(resp) -> dict | None:
+    """[02 DE panel]: [state, sweep id, page 0, page 1, page 2 (20 bytes each)]."""
+    p = _ok_payload(resp, 62)
+    if p is None:
+        return None
+    state = p[0]
+    return {
+        "state": state,
+        "asked": bool(state & 0x08),
+        "wrong_format": bool(state & 0x10),
+        "panel_status": bool(state & 0x20),
+        "stale": bool(state & 0x40),
+        "sweep_id": p[1],
+        "scan": decode_page_scan(p[2:22]) if state & 0x01 else None,
+        "trig": decode_page_trig(p[22:42]) if state & 0x02 else None,
+        "id": decode_page_id(p[42:62]) if state & 0x04 else None,
+    }
+
+
+# ── 0xD4 panel reply check (feature bit 3), 0xD8 panel temperatures (feature bit 8) ──────
+
+
+def encode_get_panel_reply_stats() -> bytes:
+    return frame(GET_PANEL_REPLY_STATS)
+
+
+def decode_panel_reply_summary(resp) -> dict | None:
+    r = _as_response(resp)
+    if not r or not r["ok"] or len(r["payload"]) < 69:
+        return None
+    p = r["payload"]
+    if p[0] != 1 or len(p) != 69 + 2 * p[3]:
+        return None
+    return {
+        "ver": p[0],
+        "check_on": bool(p[1] & 1),
+        "panels": p[2],
+        "panels_max": p[3],
+        "checked": _u32(p, 4),
+        "match": _u32(p, 8),
+        "empty": _u32(p, 12),
+        "none": _u32(p, 16),
+        "mismatch": _u32(p, 20),
+        "psram_empty": _u32(p, 24),  # the same three kinds of bad reply, while a stored pattern plays
+        "psram_none": _u32(p, 28),
+        "psram_mismatch": _u32(p, 32),
+        "absent": _u32(p, 36),
+        "unchecked": _u32(p, 40),
+        "last_bad_panel": None if p[56] == 0xFF else p[56] + 1,
+        "last_bad_class": None if p[57] == 0xFF else p[57],
+        "bad_per_panel": [_u16(p, 69 + 2 * i) for i in range(p[3])],
+    }
+
+
+def encode_get_panel_tail() -> bytes:
+    return frame(GET_PANEL_TAIL)
+
+
+def decode_panel_tail_table(resp) -> dict | None:
+    r = _as_response(resp)
+    if not r or not r["ok"] or len(r["payload"]) < 4:
+        return None
+    p = r["payload"]
+    if p[0] != 1 or (len(p) - 4) % 4:
+        return None
+    panels_max = (len(p) - 4) // 4
+    if p[3] > panels_max:
+        return None
+    rows = []
+    for i in range(panels_max):
+        temp = _u16(p, 4 + 4 * i)
+        status = p[6 + 4 * i]
+        age = p[7 + 4 * i]
+        if (temp == 0xFFFF) != (age == 0xFF):
+            return None
+        rows.append(
+            {
+                "panel": i + 1,
+                "temp_c": None if temp == 0xFFFF else temp / 10,
+                "flags": None if status == 0xFF else status,
+                "flag_names": [] if status == 0xFF else [n for bit, n in PANEL_TAIL_FLAGS if status & bit],
+                "temp_age_s": None if age == 0xFF else age / 10,
+            }
+        )
+    return {
+        "ver": p[0],
+        "check_on": bool(p[1] & 1),
+        "logging": bool(p[1] & 2),
+        "temp_period": p[2],
+        "panels": p[3],
+        "panels_max": panels_max,
+        "rows": rows,
+    }
