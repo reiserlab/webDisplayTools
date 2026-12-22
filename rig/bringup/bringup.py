@@ -227,6 +227,13 @@ def why_not_promote(results: dict, state: dict, existing: str | None, run_utc: s
     failed = [r.id for r in results.values() if r.status == checks.FAIL]
     if failed:
         return "a check of this run failed"
+    rate = (state.get("mode") or {}).get("metronome_hz")
+    if rate is None:
+        return "this run did not read the controller's metronome rate (the operating mode record)"
+    if rate != checks.METRONOME_HZ:
+        # Such a run has no FAIL (the limits are for the supported rate), and is still not a
+        # reading of the supported firmware.
+        return f"the controller's metronome runs at {rate} ticks per second, not the {checks.METRONOME_HZ} of the supported firmware"
     if state.get("trace_lost"):
         return f"the log of this run's commands could not be written ({state['trace_lost']})"
     if not report.record_complete(state):
@@ -325,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--yes", action="store_true", help="ask no questions; use the flags and the defaults")
     ap.add_argument("--no-open", action="store_true", help="do not open the report in the browser when the run ends")
     ap.add_argument("--panel-query", action="store_true", help="allow the panel identity query (a panel with old firmware shows the code PE04)")
-    ap.add_argument("--save-record", action="store_true", help="make this run's hardware record the rig's record (only a complete run with no failure does)")
+    ap.add_argument("--save-record", action="store_true", help="make this run's hardware record the rig's record (only a complete run with no failure, on a controller whose metronome runs at 8000 ticks per second, does)")
     ap.add_argument("--list", action="store_true", help="list the checks and stop")
     ap.add_argument("--markdown", action="store_true", help="with --list: the check table as Markdown")
     ap.add_argument("--cabling", action="store_true", help="show what to connect to what (the two test kits) and how long each run takes, and stop")

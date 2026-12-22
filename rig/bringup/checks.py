@@ -43,7 +43,11 @@ TEMP_MIN_C, TEMP_MAX_C = 10.0, 70.0
 TEMP_AGE_UNKNOWN_S = 25.4  # the controller's age byte stops here: "25.4 s or more"
 LOAD_MAX_PERMILLE = 900  # pass below this
 HELD_MAX_SHARE = 0.01
-TICK_ISR_MAX_US = {8000: 40, 12000: 30}  # bench request, section 3
+# The metronome rate is one build constant, fixed at 8 kHz (owner, 2026-12-21; the 12 kHz build is
+# dropped). The contract says a host relies on the record's field, not on this number: the
+# arithmetic below uses the rate the controller reports, and another rate is CHECK, not FAIL.
+METRONOME_HZ = 8000
+TICK_ISR_MAX_US = 40  # longest tick interrupt at METRONOME_HZ (bench request, section 3)
 RATE_INTERVAL_S = 1.0  # the two metronome readings are this far apart
 RATE_TOLERANCE = 0.05  # ticks and samples per second: within 5 % of nominal
 SAMPLES_PER_S = 1000
@@ -482,14 +486,19 @@ def check_mode_after_boot(ctx: Context) -> Result:
             f"The mode record does not fit itself: {rec['refresh_hz']} frames per second of {rec['ticks_per_frame']} ticks are not {rec['metronome_hz']} ticks per second.",
             details,
         )
+    other_rate = ""
+    if rec["metronome_hz"] != METRONOME_HZ:
+        other_rate = (
+            f"The controller's metronome runs at {rec['metronome_hz']} ticks per second. The supported controller firmware runs it at {METRONOME_HZ}, "
+            "and this bring-up's limits are for that rate. Check which firmware the controller has."
+        )
     if rec["custom"]:
         return Result(
             "mode-after-boot",
             CHECK,
-            "The mode reads custom: a low-level setting was changed after the mode was selected. Select a mode again (Stop, then pick the mode).",
+            "The mode reads custom: a low-level setting was changed after the mode was selected. Select a mode again (Stop, then pick the mode)." + (" " + other_rate if other_rate else ""),
             details,
         )
-    notes = []
     inv = ctx.state.get("inventory")
     if inv:
         # The firmware counts the pairs of the positions it is set to drive, not of the panels
@@ -504,14 +513,13 @@ def check_mode_after_boot(ctx: Context) -> Result:
                 f"The controller sends {rec['pairs_per_frame']} panel pairs per frame, which does not fit the {positions} positions it drives ({low} to {high} pairs).",
                 details,
             )
-    if rec["metronome_hz"] not in TICK_ISR_MAX_US:
-        notes.append(f"A metronome rate of {rec['metronome_hz']} is not one of the two this bring-up knows (8000, 12000).")
+    if other_rate:
+        return Result("mode-after-boot", CHECK, other_rate, details)
     return Result(
         "mode-after-boot",
         PASS,
         f"{rec['label']}: {rec['panel_display_name']}, {rec['refresh_hz']} frames per second, metronome {rec['metronome_hz']} per second, {rec['pairs_per_frame']} panel pairs per frame.",
         details,
-        notes,
     )
 
 
@@ -1008,12 +1016,18 @@ def check_metronome_rest(ctx: Context) -> Result:
     d_frames = _delta32(rec["frames"], first["frames"])
     if d_frames:
         bad.append(f"{d_frames} frames were sent although the controller says no frames are being sent")
-    limit = TICK_ISR_MAX_US.get(rec["metronome_hz"])
+    limit = TICK_ISR_MAX_US if rec["metronome_hz"] == METRONOME_HZ else None
+    not_judged = ""  # said once with every verdict below: a second run cannot make this one a PASS
+    if limit is None:
+        not_judged = (
+            f"The longest tick interrupt ({rec['tick_isr_max_us']} us) is not judged: the limit ({TICK_ISR_MAX_US} us) is for {METRONOME_HZ} ticks per second, "
+            f"and this controller runs at {rec['metronome_hz']}."
+        )
     isr_new = limit is not None and rec["tick_isr_max_us"] >= limit and rec["tick_isr_max_us"] > first["tick_isr_max_us"]
     if isr_new:
         bad.append(f"a tick interrupt of {rec['tick_isr_max_us']} us (limit {limit} us)")
     if bad:
-        return Result("metronome-rest", FAIL, "The metronome did not keep its schedule while it was measured: " + ", ".join(bad) + ".", details, notes)
+        return Result("metronome-rest", FAIL, "The metronome did not keep its schedule while it was measured: " + ", ".join(bad) + ".", details, notes + ([not_judged] if not_judged else []))
     earlier = []
     if rec["lost_ticks"]:
         earlier.append(f"{rec['lost_ticks']} lost ticks")
@@ -1023,22 +1037,31 @@ def check_metronome_rest(ctx: Context) -> Result:
         earlier.append(f"{rec['skipped_slots']} skipped slots and {rec['skipped_frames']} skipped frames")
     if rec["late_slots"]:
         earlier.append(f"{rec['late_slots']} late slots")
-    if limit is None:
-        notes.append(f"No limit is known for the tick interrupt at {rec['metronome_hz']} ticks per second.")
-    elif rec["tick_isr_max_us"] >= limit:
+    if limit is not None and rec["tick_isr_max_us"] >= limit:
         earlier.append(f"a tick interrupt of {rec['tick_isr_max_us']} us (limit {limit} us)")
     if untimed:
         return Result(
             "metronome-rest",
             CHECK,
             f"The rate could not be timed well enough: {', '.join(untimed)}, but the controller's replies took {slow * 1000:.0f} ms of the {seconds:.2f} s measured. "
-            "The computer or the USB link was slow. Run again.",
+            "The computer or the USB link was slow. Run again." + (" " + not_judged if not_judged else ""),
             details,
             notes,
         )
     clean = f"{tick_rate:.0f} ticks and {sample_rate:.0f} samples per second, no lost tick and no missed conversion while it was measured."
     if earlier:
-        return Result("metronome-rest", CHECK, clean + " Before that, since start-up: " + ", ".join(earlier) + ".", details, notes)
+        clean += " Before that, since start-up: " + ", ".join(earlier) + "."
+    if limit is None:
+        # Not a PASS: one of the proofs (the interrupt limit) could not be judged at this rate.
+        return Result(
+            "metronome-rest",
+            CHECK,
+            clean + " " + not_judged,
+            details,
+            notes,
+        )
+    if earlier:
+        return Result("metronome-rest", CHECK, clean, details, notes)
     return Result("metronome-rest", PASS, clean + f" Longest tick interrupt {rec['tick_isr_max_us']} us.", details, notes)
 
 

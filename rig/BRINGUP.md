@@ -131,6 +131,8 @@ With `--save-record` the run's record also becomes the rig's record (`<rig>/hard
 That happens only when all of this is true:
 
 - No check failed.
+- The run read the controller's metronome rate, and it is 8000 ticks per second (the supported
+  firmware).
 - The run read the controller's id and build, and a firmware fingerprint and the identity of
   every panel.
 - The record in the rig's folder, if there is one, is of the same controller and is not of a

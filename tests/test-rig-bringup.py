@@ -949,6 +949,61 @@ def main() -> int:
     check("a metronome that reports 0 ticks per second fails", res["metronome-rest"].status == "fail" and "above 0" in res["metronome-rest"].summary, res["metronome-rest"].summary)
     res, _, _ = run_patched(cat, patches={0x95: put16(2, 12000)})
     check("a metronome rate that is not the mode record's fails", res["metronome-rest"].status == "fail" and "must agree" in res["metronome-rest"].summary, res["metronome-rest"].summary)
+
+    # The metronome is fixed at 8000 ticks per second. Another rate is CHECK, never a silent PASS.
+    def mode_12k(p: bytearray) -> None:  # 400 frames per second of 30 ticks: the record fits itself
+        put16(8, 12000)(p)
+        put16(10, 30)(p)
+
+    def says_12k(p: bytearray) -> None:  # reports 12000 and counts 4000 per second: far outside any tolerance
+        put16(2, 12000)(p)
+        put16(4, 30)(p)
+        p[8:12] = (int.from_bytes(p[8:12], "little") // 2).to_bytes(4, "little")
+
+    def counts_12k(p: bytearray) -> None:  # reports 12000 and counts 12000 per second
+        put16(2, 12000)(p)
+        put16(4, 30)(p)
+        p[8:12] = ((int.from_bytes(p[8:12], "little") * 3 // 2) & 0xFFFFFFFF).to_bytes(4, "little")
+
+    def both(*fns):
+        def patch(p: bytearray, link) -> None:
+            for fn in fns:
+                fn(p, link) if fn.__code__.co_argcount == 2 else fn(p)
+
+        return patch
+
+    res, _, _ = run_patched(cat, patches={0x1E: mode_12k, 0x95: says_12k})
+    check("a rate of 12000 on the mode record is CHECK and names both rates", res["mode-after-boot"].status == "check" and "12000" in res["mode-after-boot"].summary and "8000" in res["mode-after-boot"].summary, res["mode-after-boot"].summary)
+    check("ticks are judged against the rate the controller reports: 4000 counted at 12000 fails", res["metronome-rest"].status == "fail" and "(expected 12000)" in res["metronome-rest"].summary, res["metronome-rest"].summary)
+    check("a failed timing at 12000 still says the interrupt is not judged", any("not judged" in n for n in res["metronome-rest"].notes), str(res["metronome-rest"].notes))
+    res, _, ctx = run_patched(cat, patches={0x1E: mode_12k, 0x95: counts_12k})
+    check(
+        "a controller that keeps 12000 ticks per second is CHECK, not PASS: its interrupt is not judged",
+        res["metronome-rest"].status == "check" and "not judged" in res["metronome-rest"].summary and "expected" not in res["metronome-rest"].summary,
+        res["metronome-rest"].summary,
+    )
+    check("the not-judged sentence is in the summary once, not also in the notes", res["metronome-rest"].summary.count("not judged") == 1 and not any("not judged" in n for n in res["metronome-rest"].notes))
+    check("that run has no failed check", not [r.id for r in res.values() if r.status == "fail"], str([r.id for r in res.values() if r.status == "fail"]))
+    why = bringup.why_not_promote(res, ctx.state, None, "2026-12-21T00:00:00.000000Z")
+    check("a run at 12000 does not become the rig's record, also with no failed check", "12000 ticks per second" in why and "supported firmware" in why, why)
+    no_mode = {k: v for k, v in ctx.state.items() if k != "mode"}
+    check("a run that did not read the metronome rate does not become the rig's record", "did not read the controller's metronome rate" in bringup.why_not_promote(res, no_mode, None, "2026-12-21T00:00:00.000000Z"))
+    res, _, _ = run_patched(cat, patches={0x1E: mode_12k, 0x95: both(counts_12k, on_second(set_byte(48, 50)))})
+    check("at 12000 a long tick interrupt is CHECK and is shown", res["metronome-rest"].status == "check" and "(50 us) is not judged" in res["metronome-rest"].summary, res["metronome-rest"].summary)
+    res, _, _ = run_patched(cat, patches={0x1E: mode_12k, 0x95: both(counts_12k, set_byte(36, 1))})
+    check(
+        "at 12000 a fault from before the measurement and the not-judged interrupt are both named",
+        res["metronome-rest"].status == "check" and "1 missed conversions" in res["metronome-rest"].summary and "not judged" in res["metronome-rest"].summary,
+        res["metronome-rest"].summary,
+    )
+    res, _, _ = run_patched(cat, patches={0x1E: mode_12k, 0x95: both(counts_12k, on_second(set_byte(7, 1)))})
+    check("at 12000 a lost tick still fails", res["metronome-rest"].status == "fail" and "1 lost ticks" in res["metronome-rest"].summary, res["metronome-rest"].summary)
+    res, _, _ = run_patched(cat, patches={0x1E: both(mode_12k, set_byte(1, 0xFF))})
+    check(
+        "a custom mode at 12000 names both: custom and the rate",
+        res["mode-after-boot"].status == "check" and "custom" in res["mode-after-boot"].summary and "12000" in res["mode-after-boot"].summary,
+        res["mode-after-boot"].summary,
+    )
     res, _, _ = run_patched(cat, patches={0x95: on_second(add32(16, 3))})
     check("late slots during the measurement fail", res["metronome-rest"].status == "fail" and "3 late slots" in res["metronome-rest"].summary, res["metronome-rest"].summary)
     res, _, _ = run_patched(cat, patches={0x95: add32(16, 3)})
