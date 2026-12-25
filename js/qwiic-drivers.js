@@ -33,6 +33,8 @@
  *   - The Servo pHAT's logic is powered from its own USB-C, not the Qwiic 3.3 V:
  *     unpowered = absent from the scan.
  *   - TSL2591 full scale is 36863 at 100 ms integration, 65535 otherwise.
+ *   - MCP9601 may sit at 0x61..0x67 but never 0x60: that address is the arena's
+ *     AO DAC, and seeing it on the Qwiic bus is reported as a wiring fault.
  *
  * LOADING: classic <script src> (window-global `QwiicDrivers` + CommonJS), no ES
  * `export` — same rule as arena-session.js (CLAUDE.md).
@@ -175,6 +177,11 @@
         return v & 0x8000 ? v - 0x10000 : v;
     };
     const le16 = (v) => [v & 0xff, (v >> 8) & 0xff];
+    // big-endian signed 16-bit
+    const be16s = (b, i) => {
+        const v = (b[i] << 8) | b[i + 1];
+        return v & 0x8000 ? v - 0x10000 : v;
+    };
 
     // ── address book ────────────────────────────────────────────────────────
 
@@ -193,6 +200,11 @@
         0x19: 'LIS3DH accelerometer, SA0 high (no driver)',
         [MCP4725_ADDR]: 'MCP4725 DAC — the arena AO; must NOT be visible on the Qwiic bus'
     };
+    // MCP9601 answers 0x60..0x67 (ADDR pin). 0x60 stays the AO DAC's entry: a thermocouple
+    // amplifier strapped there cannot be told from the wiring fault, so it is not supported.
+    for (let a = 0x61; a <= 0x67; a++)
+        ADDRESS_BOOK[a] =
+            'MCP9601 thermocouple amplifier' + (a === 0x67 ? '' : ' (ADDR pin strapped)');
 
     function describe(addr) {
         if (isMux(addr))
@@ -344,6 +356,100 @@
     SHT4x.CMD_SERIAL = 0x89;
     SHT4x.CMD_SOFT_RESET = 0x94;
     SHT4x.MEASURE_WAIT_MS = { 0xfd: 10, 0xf6: 6, 0xe0: 3 };
+
+    // ── MCP9601 thermocouple amplifier (0x67; ADDR pin → 0x61..0x66) ─────────
+    // Written from the Microchip MCP9600/01 data sheet; NOT bench-verified yet.
+    // Also accepts an MCP9600 (device ID 0x40), which has no open / short detection:
+    // its status bit 4 means "input out of range" and bit 5 is unused.
+    // The MCP96L01 and MCP96RL01 have the same registers and ID, with looser accuracy.
+
+    class MCP9601 {
+        constructor(bus, addr) {
+            this.bus = bus;
+            this.addr = addr === undefined ? MCP9601.ADDR : addr;
+            this.faultDetect = true;
+            // The part stretches the clock and keeps its register pointer between
+            // transactions. true = write the pointer, then read in a separate transfer
+            // (for a host that mishandles the repeated start).
+            this.twoLeg = false;
+        }
+        async _rd(reg, len) {
+            if (!this.twoLeg) return this.bus.readReg(this.addr, reg, len);
+            await this.bus.xfer(this.addr, [reg], 0);
+            return this.bus.xfer(this.addr, [], len);
+        }
+        async identify() {
+            const b = await this._rd(MCP9601.REG_DEVICE_ID, 2);
+            this.faultDetect = b[0] === MCP9601.ID_MCP9601;
+            return {
+                id: b[0],
+                revision: b[1],
+                id_ok: b[0] === MCP9601.ID_MCP9601 || b[0] === MCP9601.ID_MCP9600,
+                fault_detect: this.faultDetect
+            };
+        }
+        async configure(o) {
+            const c = Object.assign({ type: 'K', filter: 0 }, o || {});
+            if (
+                typeof c.type !== 'string' ||
+                !Object.prototype.hasOwnProperty.call(MCP9601.TYPE_CODE, c.type)
+            )
+                throw new RangeError('MCP9601 type must be one of K J T N S E B R');
+            const filter = Number(c.filter);
+            if (!Number.isInteger(filter) || filter < 0 || filter > 7)
+                throw new RangeError('MCP9601 filter must be 0..7');
+            await this.bus.writeReg(this.addr, MCP9601.REG_SENSOR_CONFIG, [
+                (MCP9601.TYPE_CODE[c.type] << 4) | filter
+            ]);
+            // 18-bit conversions, 0.0625 °C cold junction, normal (continuous) mode
+            await this.bus.writeReg(this.addr, MCP9601.REG_DEVICE_CONFIG, [0x00]);
+            await this.bus.sleep(MCP9601.CONVERSION_MS);
+        }
+        /** Two register bytes (big-endian, signed) → °C at 0.0625 °C per count. */
+        static toCelsius(b, i) {
+            return be16s(b, i || 0) / 16;
+        }
+        /** Pure decode, shared by read() and the tests. */
+        decode(hot, cold, status) {
+            const open = !!(status & MCP9601.STATUS_OPEN);
+            // null = this part cannot tell (MCP9600), never "checked and fine"
+            const short = this.faultDetect ? !!(status & MCP9601.STATUS_SHORT) : null;
+            const hotC = MCP9601.toCelsius(hot);
+            return {
+                // No temperature while the input is open or shorted: the register holds
+                // a meaningless value then, and nothing may log or act on it.
+                temp_c: open || short ? null : hotC,
+                cold_c: MCP9601.toCelsius(cold),
+                hot_reg_c: hotC,
+                open,
+                short,
+                fault: open || short,
+                status
+            };
+        }
+        async read() {
+            const hot = await this._rd(MCP9601.REG_HOT, 2);
+            const cold = await this._rd(MCP9601.REG_COLD, 2);
+            const status = (await this._rd(MCP9601.REG_STATUS, 1))[0];
+            return this.decode(hot, cold, status);
+        }
+    }
+    Object.assign(MCP9601, {
+        ADDR: 0x67,
+        REG_HOT: 0x00,
+        REG_DELTA: 0x01,
+        REG_COLD: 0x02,
+        REG_STATUS: 0x04,
+        REG_SENSOR_CONFIG: 0x05,
+        REG_DEVICE_CONFIG: 0x06,
+        REG_DEVICE_ID: 0x20,
+        ID_MCP9600: 0x40,
+        ID_MCP9601: 0x41,
+        STATUS_OPEN: 0x10, // open circuit or input out of range (MCP9600: out of range only)
+        STATUS_SHORT: 0x20, // MCP9601 only
+        TYPE_CODE: { K: 0, J: 1, T: 2, N: 3, S: 4, E: 5, B: 6, R: 7 },
+        CONVERSION_MS: 350 // one 18-bit conversion is about 320 ms
+    });
 
     // ── LSM6DSOX (0x6A; SA0 high → 0x6B) ────────────────────────────────────
 
@@ -980,6 +1086,58 @@
             columns: ['temp_c', 'rh_pct'],
             values: (r) => ({ temp_c: n(r.temp_c), rh_pct: n(r.rh_pct) })
         },
+        mcp9601: {
+            kind: 'mcp9601',
+            category: 'Thermocouple',
+            label: 'MCP9601',
+            title: 'MCP9601 thermocouple amplifier',
+            role: 'env',
+            addresses: [0x67, 0x66, 0x65, 0x64, 0x63, 0x62, 0x61], // never 0x60: the AO DAC
+            Driver: MCP9601,
+            async identify(s) {
+                const r = await s.identify();
+                const part =
+                    r.id === MCP9601.ID_MCP9601
+                        ? 'MCP9601'
+                        : r.id === MCP9601.ID_MCP9600
+                          ? 'MCP9600 (no open / short detection)'
+                          : 'not an MCP960x';
+                return {
+                    ok: r.id_ok,
+                    detail: 'ID ' + hex2(r.id) + ' rev ' + hex2(r.revision) + ' — ' + part,
+                    info: { fault_detect: r.fault_detect }
+                };
+            },
+            async setup(s, cfg) {
+                const c = {
+                    type: (cfg && cfg.type) || 'K',
+                    filter: cfg && cfg.filter != null ? cfg.filter : 0
+                };
+                await s.configure(c);
+                return c;
+            },
+            read: simpleRead,
+            options: {
+                type: {
+                    label: 'Thermocouple type',
+                    values: ['K', 'J', 'T', 'N', 'S', 'E', 'B', 'R'],
+                    default: 'K'
+                },
+                filter: {
+                    label: 'Filter (0 = off)',
+                    values: [0, 1, 2, 3, 4, 5, 6, 7],
+                    default: 0
+                }
+            },
+            display: [
+                { key: 'temp_c', label: 'Thermocouple', unit: '°C', digits: 2 },
+                { key: 'cold_c', label: 'Board (cold junction)', unit: '°C', digits: 2 },
+                { key: 'open', label: 'Open / out of range', fmt: 'fault' },
+                { key: 'short', label: 'Short circuit', fmt: 'fault' }
+            ],
+            columns: ['temp_c', 'cold_c', 'fault'],
+            values: (r) => ({ temp_c: n(r.temp_c), cold_c: n(r.cold_c), fault: r.fault ? 1 : 0 })
+        },
         lsm6dsox: {
             kind: 'lsm6dsox',
             category: 'Accel / tilt / bump',
@@ -1220,6 +1378,7 @@
         crc8Sensirion,
         unpackSensirionWords,
         SHT4x,
+        MCP9601,
         LSM6DSOX,
         TSL2591,
         VEML7700,

@@ -548,6 +548,8 @@
                     '    mux: {address: ' + hex2(it.dev.mux) + ', channel: ' + it.dev.channel + '}'
                 );
             if (SUGGESTED_POLL[K.role]) lines.push('    poll: ' + SUGGESTED_POLL[K.role]);
+            // the thermocouple type decides the temperature: keep it explicit in the rig file
+            if (it.kind === 'mcp9601') lines.push('    config: {type: K, filter: 0}');
             if (it.kind === 'pca9685') {
                 lines.push('    config: {freq_hz: 50}');
                 lines.push('    channels: {servo0: {channel: 0, min_us: 1000, max_us: 2000}}');
@@ -565,6 +567,8 @@
                 return v ? 'ok' : 'FAIL';
             case 'flag':
                 return v ? 'SATURATED' : 'no';
+            case 'fault':
+                return v ? 'YES' : 'no';
             case 'onoff':
                 return v ? 'on' : 'off';
             case 'sleep':
