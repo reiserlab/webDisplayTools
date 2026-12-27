@@ -6,44 +6,37 @@
  */
 
 const STANDARD_CONFIGS = {
+  "G3_4x12": {
+    "label": "Unknown",
+    "description": ""
+  },
+  "G4_3x12": {
+    "label": "Unknown",
+    "description": ""
+  },
+  "G4_4x12": {
+    "label": "Unknown",
+    "description": ""
+  },
   "G6_1x12of18": {
-    "label": "G6 (1×18) - 240°",
-    "description": "G6 arena, 1 row, 12 of 18 columns installed (240 degree coverage)",
-    "arena": {
-      "generation": "G6",
-      "num_rows": 1,
-      "num_cols": 18,
-      "columns_installed": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11
-      ],
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": -60
-    }
+    "label": "Unknown",
+    "description": ""
   },
   "G6_2x10": {
-    "label": "G6 (2×10) - 360°",
-    "description": "Full G6 arena, 2 rows x 10 columns, 360 degree coverage",
-    "arena": {
-      "generation": "G6",
-      "num_rows": 2,
-      "num_cols": 10,
-      "columns_installed": null,
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": 0
-    }
+    "label": "Unknown",
+    "description": ""
+  },
+  "G6_3x10of14": {
+    "label": "Unknown",
+    "description": ""
+  },
+  "G6_3x12of18": {
+    "label": "Unknown",
+    "description": ""
+  },
+  "G6_3x16_full": {
+    "label": "Unknown",
+    "description": ""
   },
   "G6_2x8of10": {
     "label": "G6 (2×10) - 288°",
@@ -80,69 +73,6 @@ const STANDARD_CONFIGS = {
       "angle_offset_deg": 0
     }
   },
-  "G6_3x10of14": {
-    "label": "G6 (3×14) - 257°",
-    "description": "G6 arena, 3 rows, 10 of 14 columns installed (257 degree coverage)",
-    "arena": {
-      "generation": "G6",
-      "num_rows": 3,
-      "num_cols": 14,
-      "columns_installed": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9
-      ],
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": -51.4286
-    }
-  },
-  "G6_3x12of18": {
-    "label": "G6 (3×18) - 240°",
-    "description": "G6 arena, 3 rows, 12 of 18 columns installed (240 degree coverage)",
-    "arena": {
-      "generation": "G6",
-      "num_rows": 3,
-      "num_cols": 18,
-      "columns_installed": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11
-      ],
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": -60
-    }
-  },
-  "G6_3x16_full": {
-    "label": "G6 (3×16) - 360°",
-    "description": "G6 arena, 3 rows × 16 columns",
-    "arena": {
-      "generation": "G6",
-      "num_rows": 3,
-      "num_cols": 16,
-      "columns_installed": null,
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": 0
-    }
-  },
   "G6_4x10": {
     "label": "G6 (4×10) - 360°",
     "description": "Full G6 arena, 4 rows x 10 columns, 360 degree coverage",
@@ -167,19 +97,6 @@ const STANDARD_CONFIGS = {
       "orientation": "normal",
       "column_order": "cw",
       "angle_offset_deg": 15
-    }
-  },
-  "G4_3x12": {
-    "label": "G4 (3×12) - 360°",
-    "description": "G4 arena, 3 rows x 12 columns, 360 degree coverage",
-    "arena": {
-      "generation": "G4",
-      "num_rows": 3,
-      "num_cols": 12,
-      "columns_installed": null,
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": 0
     }
   },
   "G4_3x12of18": {
@@ -208,19 +125,6 @@ const STANDARD_CONFIGS = {
       "angle_offset_deg": -60
     }
   },
-  "G4_4x12": {
-    "label": "G4 (4×12) - 360°",
-    "description": "G4 arena, 4 rows x 12 columns, 360 degree coverage",
-    "arena": {
-      "generation": "G4",
-      "num_rows": 4,
-      "num_cols": 12,
-      "columns_installed": null,
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": 0
-    }
-  },
   "G3_3x24": {
     "label": "G3 (3×24) - 360°",
     "description": "Full G3 arena, 3 rows x 24 columns, 360 degree coverage",
@@ -228,19 +132,6 @@ const STANDARD_CONFIGS = {
       "generation": "G3",
       "num_rows": 3,
       "num_cols": 24,
-      "columns_installed": null,
-      "orientation": "normal",
-      "column_order": "cw",
-      "angle_offset_deg": 0
-    }
-  },
-  "G3_4x12": {
-    "label": "G3 (4×12) - 360°",
-    "description": "Legacy G3 arena, 4 rows x 12 columns, 360 degree coverage",
-    "arena": {
-      "generation": "G3",
-      "num_rows": 4,
-      "num_cols": 12,
       "columns_installed": null,
       "orientation": "normal",
       "column_order": "cw",
