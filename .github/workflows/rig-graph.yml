@@ -67,6 +67,7 @@ jobs:
             - name: gateway registration + stimulus + viz (no graph)
               run: |
                   pixi run test-gateway
+                  pixi run test-harness-procs
                   pixi run test-stimulus
                   pixi run test-viz
             # The harness's timing tolerances are tuned for rig PCs (a 100 Hz graph + 8 processes on a 2-vCPU
@@ -110,6 +111,7 @@ jobs:
               run: |
                   pixi run -e lyrical check-typed
                   pixi run -e lyrical test-gateway
+                  pixi run -e lyrical test-harness-procs
                   pixi run -e lyrical test-stimulus
                   pixi run -e lyrical test-viz
             - name: the arena harness on Lyrical

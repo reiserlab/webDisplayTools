@@ -93,21 +93,101 @@ def check(name: str, ok: bool, info: str = "") -> bool:
     return bool(ok)
 
 
+DEAD_LOG_LINES = 40
+DEAD_LOG_BYTES = 64 * 1024  # how much of a log's end is read for a report, whatever the file's size
+
+
+def _printable(text: str) -> str:
+    """`text` as sys.stderr can write it: a process log is arbitrary bytes, and this report must not
+    raise on a console code page (Windows CI) while it explains another failure."""
+    enc = getattr(sys.stderr, "encoding", None) or "utf-8"
+    return text.encode(enc, "backslashreplace").decode(enc, "replace")
+
+
+def report_dead(procs: list, when: str) -> str:
+    """Print the log tail of every launch that exited on its own and has not been reported yet.
+
+    Returns '' when there is none, else one line for a check's detail: the names and exit codes
+    first (summary.md cuts the detail short), then the last log line of each (usually the exception).
+    A dead adapter otherwise shows only as the checks that need its data — 24 of them on 2026-12-25
+    (Windows CI, both UDP adapters gone), with no cause in the output, because the logs stay in the
+    work dir of a runner that is thrown away.
+
+    What it does not see: a process that hangs, or one whose worker thread ended while the process
+    lives (the UDP adapters' receive loop on an OSError). Those still show as missing data only."""
+    who, why = [], []
+    for pr in procs:
+        for rc, tail in pr.take_deaths():
+            print(f"  DEAD  {pr.name} exited on its own with code {rc} ({when}); "
+                  + (f"the last {min(len(tail), DEAD_LOG_LINES)} lines of its log:" if tail else "it wrote nothing to its log"), file=sys.stderr)
+            for l in tail[-DEAD_LOG_LINES:]:
+                print(_printable(f"        | {l[:400]}"), file=sys.stderr)
+            who.append(f"{pr.name} (code {rc})")
+            why.append(_printable(f"{pr.name}: {tail[-1][:200] if tail else 'empty log'}"))
+    return (", ".join(who) + " — " + "; ".join(why)) if who else ""
+
 
 class Proc:
+    """One named process of the graph and its log file. start() may be called again (the FicTrac
+    adapter is killed and restarted mid-run): every launch is tracked on its own, so a launch that
+    exited on its own stays reportable after its restart, with its own part of the shared log."""
+
     def __init__(self, name: str, argv: list[str], logdir: Path) -> None:
         self.name = name
         self.argv = argv
         self.log = open(logdir / f"{name}.log", "w", encoding="utf-8")
         self.p: subprocess.Popen | None = None
+        self._lock = threading.Lock()  # the side actor restarts a process while the main thread reports
+        self._ended_by_harness = False  # kill9() / stop() ended this launch; an exit without it is a death
+        self._noted = False  # this launch's death is already in _deaths
+        self._log_from = 0  # where this launch's output starts in the log file
+        self._deaths: list[tuple[int, int, int]] = []  # (exit code, log start, log end), not yet reported
+
+    def _log_size(self) -> int:
+        try:
+            return os.path.getsize(self.log.name)
+        except OSError:
+            return 0
+
+    def _note_death(self) -> None:
+        """With the lock held: remember the current launch if it exited on its own."""
+        if self.p is None or self._noted or self._ended_by_harness:
+            return
+        rc = self.p.poll()
+        if rc is not None:
+            self._deaths.append((rc, self._log_from, self._log_size()))
+            self._noted = True
 
     def start(self) -> "Proc":
-        # Own process group (nodes/_common.popen_group), so stop() reaches `ros2 run`'s child too.
-        self.p = popen_group(self.argv, stdout=self.log, stderr=subprocess.STDOUT, text=True)
+        with self._lock:
+            self._note_death()  # before self.p is replaced: a restart must not erase an unexpected exit
+            self._log_from = self._log_size()
+            # Own process group (nodes/_common.popen_group), so stop() reaches `ros2 run`'s child too.
+            self.p = popen_group(self.argv, stdout=self.log, stderr=subprocess.STDOUT, text=True)
+            self._ended_by_harness = False
+            self._noted = False
         return self
 
     def alive(self) -> bool:
         return self.p is not None and self.p.poll() is None
+
+    def take_deaths(self) -> list[tuple[int, list[str]]]:
+        """(exit code, non-empty log lines of that launch) for every launch that exited on its own
+        since the last call. A log that cannot be read gives one line saying so, never an exception."""
+        with self._lock:
+            self._note_death()
+            deaths, self._deaths = self._deaths, []
+        out = []
+        for rc, a, b in deaths:
+            try:
+                with open(self.log.name, "rb") as fh:
+                    fh.seek(max(a, b - DEAD_LOG_BYTES))
+                    raw = fh.read(max(0, b - max(a, b - DEAD_LOG_BYTES)))
+                tail = [l.rstrip() for l in raw.decode("utf-8", "replace").splitlines() if l.strip()]
+            except OSError as exc:
+                tail = [f"(log unavailable: {exc!r})"]
+            out.append((rc, tail))
+        return out
 
     def _signal(self, sig: int) -> None:
         signal_group(self.p, sig)
@@ -117,14 +197,28 @@ class Proc:
         self.log.flush()
         return Path(self.log.name).read_text(encoding="utf-8", errors="replace")
 
-    def kill9(self) -> None:
-        if self.alive():
+    def kill9(self) -> bool:
+        """SIGKILL a running process. False when it had already exited: then the harness did not
+        end it, and take_deaths() reports that exit."""
+        with self._lock:
+            if not self.alive():
+                return False
+            self._ended_by_harness = True
             self._signal(SIGKILL)
-            self.p.wait(5)
+        self.p.wait(5)
+        # It can exit by itself between alive() and the signal. POSIX shows which it was (-SIGKILL
+        # is ours); Windows gives one exit code for both, so there the kill is taken as ours.
+        if os.name == "posix" and self.p.returncode != -SIGKILL:
+            with self._lock:
+                self._ended_by_harness = False
+            return False
+        return True
 
     def stop(self) -> None:
-        if not self.alive():
-            return
+        with self._lock:
+            if not self.alive():
+                return
+            self._ended_by_harness = True
         try:
             self._signal(signal.SIGINT)
             self.p.wait(5)
@@ -460,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         return pr
 
     kill_report: dict = {}
+    late_dead = ""
     try:
         # ── bring the graph up ───────────────────────────────────────────────────────
         if not a.no_router:
@@ -487,6 +582,10 @@ def main(argv: list[str] | None = None) -> int:
         start("kinefly-sim", [PY, "-m", "rig_nodes.sims.kinefly_sim", "--rate", "100", "--seed", "1"])
         start("model-fly", [PY, "-m", "rig_nodes.sims.fictrac_sim", "--model", "fly", "--kp", "2", "--seed", "1", "--rate", "50"])
         time.sleep(1.5)
+        # A process that dies here (a UDP port it cannot bind, an import that fails) is the cause of
+        # every data check below; say so first, with its log.
+        dead = report_dead(procs, "during start-up")
+        check("every graph process is running after start-up", not dead, dead)
 
         # ── side actors during the run: BIAS commands + the adapter kill ─────────────
         def bias_cmd(*args: str) -> dict:
@@ -525,7 +624,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             time.sleep(a.kill_at)
             kill_report["killed_at_ms"] = int((time.monotonic() - t_run0) * 1000)
-            fictrac.kill9()
+            kill_report["adapter_alive_at_kill"] = fictrac.kill9()  # False: it had died on its own before
             kill_report["adapter_rc"] = fictrac.p.returncode if fictrac.p else None
             time.sleep(a.kill_for)
             fictrac.start()
@@ -563,6 +662,8 @@ def main(argv: list[str] | None = None) -> int:
         (logdir / "emulator.log").write_text(em.stderr, encoding="utf-8")
         check("studio emulator: every protocol assertion held", em.returncode == 0, em.stderr[-600:])
         actor.join(timeout=30)
+        dead = report_dead(procs, "during the main run")
+        check("no further graph process exited on its own during the main run", not dead, dead)
 
         # ── judge the log ────────────────────────────────────────────────────────────
         check("exported log written (CONVERTED from the MCAP bag)", export.exists() and export.stat().st_size > 0)
@@ -630,7 +731,7 @@ def main(argv: list[str] | None = None) -> int:
 
         lost = [e for e in events if e.get("type") == "source_lost" and e.get("src") == "fictrac"]
         resumed = [e for e in events if e.get("type") == "source_resumed" and e.get("src") == "fictrac"]
-        check("adapter SIGKILL mid-run → source_lost logged", len(lost) >= 1, json.dumps(kill_report))
+        check("adapter SIGKILL mid-run → source_lost logged", len(lost) >= 1 and kill_report.get("adapter_alive_at_kill") is True, json.dumps(kill_report))
         check("adapter restart → source_resumed logged", len(resumed) >= 1)
         check("log file ends with logging_stopped (intact after the kill)",
               bool(events) and events[-1].get("type") == "session" and events[-1].get("event") == "logging_stopped")
@@ -917,11 +1018,22 @@ def main(argv: list[str] | None = None) -> int:
                           f"(rosbag2 defaults buffer a 768 KiB chunk + a message cache until close)", file=sys.stderr)
                 check(f"crash ({profile}): the line-buffered NDJSON lost at most its last line", nd.get("lines", 0) > 0, str(nd))
             (work / "crash-results.json").write_text(json.dumps(crash_results, indent=1), encoding="utf-8")
+            dead = report_dead(procs, "during the crash phase")
+            check("no graph process exited on its own during the crash phase", not dead, dead)
     finally:
+        try:
+            late_dead = report_dead(procs, "noticed at shutdown")
+        except Exception as exc:  # never hide the failure that brought us here
+            print(f"  info  report_dead failed: {exc!r}", file=sys.stderr)
         for pr in reversed(procs):
             pr.stop()
         for pr in procs:
             pr.log.close()
+
+    # A death after the last process check (the analysis steps, or all of it with --no-crash) must not
+    # end in a green run. A check only when it happened, so a clean run's count does not depend on it.
+    if late_dead:
+        check("no graph process exited on its own before shutdown", False, late_dead)
 
     n_ok = sum(1 for _, ok, _ in results if ok)
     print(f"\n{n_ok} / {len(results)} checks passed", file=sys.stderr)

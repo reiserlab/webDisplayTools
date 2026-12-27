@@ -267,6 +267,8 @@ test = "python tests/test_ros2_poc.py"
 soak = "python tests/soak_graph.py"
 # the gateway records + derives the 2P rig's topics (its SiPM / frame-stream nodes are private: scanimage-2026-bergamo 2p-rig-nodes/)
 test-gateway = "python tests/test_gateway_registration.py"
+# The harness's own process bookkeeping (dead-process report, restarts); real subprocesses, no graph.
+test-harness-procs = "python tests/test_harness_procs.py"
 studio-emulator = "python tests/studio_emulator.py"
 # ── remote-control mode (LAB-357; docs/development/studio-remote-control.md) ─────────
 # Start runs in an Arena Studio that is in remote-control mode, from a program or this command line:
