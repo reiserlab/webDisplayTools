@@ -3,11 +3,11 @@
 The bring-up is one script. It asks what you have, runs every check it can, and writes a report.
 You do not need a coding agent to run it.
 
-**State, 2026-12-21: first version.** It reads from the controller. It shows no frame, drives no
+**State, 2026-12-30: first version.** It reads from the controller. It shows no frame, drives no
 output and changes no setting, calibration or file. One check talks to the panels, and only when you allow it (see "The
-panel identity query"). 14 of 63 checks are built. It has run against a simulated controller
-only, not on an arena. The other checks are in the catalog as planned, with the two test kits
-and the time each check may take.
+panel identity query"). 17 of 63 checks are built. It has run on one bench arena (a 10-10 v2 with
+2 rows of panels) and against a simulated controller. The other checks are in the catalog as
+planned, with the two test kits and the time each check may take.
 
 ## What you get
 
@@ -74,7 +74,8 @@ arena is idle. Enter alone means no.
 3. Your name.
 4. The controller board: `10-10-v2` or `10-14`. There is no default. If you name no board, the
    script does not compare it and does not query the panels.
-5. How many rows of panels are fitted.
+5. How many rows of panels are fitted. Enter alone is fine: the script finds the rows with
+   panels (see "The shape of the arena").
 6. What you have at the rig: an AD3 (recommended), BNC cables, a light sensor, Qwiic sensors, a
    2P microscope, FicTrac, and so on.
 7. If it may send the panel identity query.
@@ -126,6 +127,33 @@ to connect the kit.
 
 The cabled checks are in the catalog as planned. This version of the script does not run them.
 
+## The shape of the arena
+
+The script does not need to be told how many rows of panels the arena has. The controller scans
+every position after a start. The script reads that scan and the number of rows the controller
+drives, and works out the shape once, in the check "Arena shape: rows in use". Every later check
+uses it.
+
+- Panels answer in every row the controller drives: PASS.
+- Panels answer in rows 1 to n, and the rows after n are empty: the run treats the arena as n
+  rows. The empty positions are not listed as missing panels, and their missing replies are not
+  counted as faults. "Arena shape" is the one CHECK. It says to set the controller to drive n
+  rows (active panel rows, in Arena Studio). A pattern made for n rows does not play while the
+  controller drives more, and the start is slower.
+- An empty row before a row with panels is a fault, not a shape: FAIL.
+
+A row without power looks the same as a row that is not fitted. The CHECK says so. If you name
+the rows (`--rows`), the script compares your number with what it found, and a difference
+fails.
+
+The scan covers the rows the controller drives, and no others. When the controller is set to
+drive fewer rows than its firmware can, the check says so in a note: panels in a row beyond
+the setting would not be seen.
+
+The report's "Panels found" tile and the hardware record count against the rows the run judged
+against. The record keeps the empty positions of the rows beyond them in their own list
+(`positions_beyond_fitted_rows`).
+
 ## The rig's hardware record
 
 Every run writes the record of what it read into its own run folder. Nothing else happens
@@ -135,8 +163,8 @@ With `--save-record` the run's record also becomes the rig's record (`<rig>/hard
 That happens only when all of this is true:
 
 - No check failed.
-- Panels present and Panel reply errors are not CHECK. Those two say which panels the arena has,
-  and a person decides first.
+- Arena shape, Panels present and Panel reply errors are not CHECK. Those three say which panels
+  the arena has and whether the row setting fits them, and a person decides first.
 - The link did not fail, and nothing showed that the arena was in use during the run.
 - The lost-tick counter was not full (255) before the metronome was measured.
 - The run read the controller's metronome rate, and it is 8000 ticks per second (the supported
@@ -202,8 +230,23 @@ lists every check with what it needs and the time it may take. The catalog is
 
 `rig/bringup/patterns/10-10/card/` holds nine small pattern files for the SD card: one per LED
 bank, all LEDs, the 16 levels, a moving ramp and a panel map. `rig/bringup/patterns/README.md`
-says what each shows and which LED color each bank is on each panel version. The script does
-not load them yet (the check "Test patterns on the card" is planned).
+says what each shows and which LED color each bank is on each panel version.
+
+The check "Test patterns on the card" lists the card and compares each of the nine files byte
+for byte. It is CHECK when a file is missing or has other content. This version loads and
+deletes nothing. Load a missing file with Arena Studio. For a file with other content, delete
+it from the card in Arena Studio first: Arena Studio does not replace a file, it stores a
+second copy under another name. Other files on the card are listed and left alone.
+
+The whole check must see one state of the card. When a file is added, deleted or rewritten
+while it runs, the check fails and the run stops: another program is using the controller.
+
+## Qwiic sensors
+
+The check "Qwiic sensors" scans the Qwiic jack and lists every address that answers, with the
+likely part. An address is not a proof of the part, and one part can answer at two addresses.
+The check does not read the sensors yet. Give `--have qwiic` when parts are fitted: then an
+empty bus fails. An empty bus with no part listed passes, but it does not prove the jack.
 
 ## What the script never does (this version)
 
@@ -234,11 +277,16 @@ first.
 | Panel identity is NOT RUN | Allow the panel query, name your board, and stop a running display. The report says which. |
 | `delete hardware.yaml.lock` | A run stopped while it wrote the rig's record. Check that no other run is going, then delete that file in the rig's folder. |
 | Many checks are NOT RUN: "The link to the controller failed earlier" | One reply was lost, wrong or could not be read, so the script stopped sending. Check the cable, close every other program on the port, run again. |
-| Panel reply errors is CHECK: "beyond the rows you named" | Positions that are meant to be empty give missing replies until the controller has scanned its panels after a start. The result rests on the rows you named: a row without power looks the same. |
-| Panel reply errors is FAIL and names positions where the scan found no panel | Either you named no rows (`--rows`), or the position is in a row you named, or the counters do not account for every bad reply. For a position in a named row: check the panel's power and connector. Otherwise restart the controller, run again with `--rows`, and report it if it stays. |
+| Arena shape is CHECK: "The controller is set to drive ... rows" | Panels answer in fewer rows than the controller drives. If the other rows have no panels, set the active panel rows in Arena Studio (Controller, Panel rows), then run again. That setting is stored in the controller. If those rows have panels, they have no power: check their power and cables. |
+| Arena shape fails: "and a later row has panels" | A row with no panel lies before a row with panels. Do not change the row setting: check the power and the cables of that row. |
+| Panel reply errors names positions "beyond the ... rows" and passes | Positions that are meant to be empty give missing replies until the controller has scanned its panels after a start. They are counted and not judged. See Arena shape. |
+| Panel reply errors is FAIL and names positions where the scan found no panel | The position is in a row with panels, or the counters do not account for every bad reply. For a position in a row with panels: check the panel's power and connector. Otherwise restart the controller, run again, and report it if it stays. |
+| Test patterns on the card is CHECK | A test pattern is missing on the SD card or has other content. Missing: load it with Arena Studio from `rig/bringup/patterns/10-10/card`. Other content: delete that file from the card in Arena Studio first, then load the test pattern. Run again. |
+| Test patterns on the card fails: "no SD card that it can read" | Put a card in the controller or seat it again, restart the controller, run again. |
+| Qwiic sensors fails: "No part answers" | You listed sensors and none answered. Check the cable, and that the part is a 3.3 V Qwiic part. |
 | Metronome at rest: "Lost ticks in that time are not known" | The lost-tick counter was full (255) before the measurement. Restart the controller, then run again. |
 | Metronome at rest: "The fault counters were cleared while they were measured" | Another program cleared the counters during the measurement. Close it, then run again. |
-| Panels present fails: "No panel answers in row ..." | Check the power and the cables of that row first. Only when the empty rows are the last ones (above the highest row that answers) and have no panels fitted: the controller drives more rows than are fitted. Then set the active panel rows in Arena Studio (Controller, Panel rows). That setting is stored in the controller. For an empty row below a row that answers, do not change the setting: find the fault. |
+| Panels present fails: "No panel answers in row ..." | Check the power and the cables of that row. See Arena shape for what the script found. |
 | Metronome is CHECK: "could not be timed" | A reply was slow. In the first 12 s after the controller starts, a reply can take more than a second when positions have no panel. Wait and run again. |
 | A panel shows PE04 after the run | Its panel firmware is older than the identity query. Update the panel firmware. |
 | Many checks are NOT RUN with "This firmware does not have" | The controller firmware is older than the bring-up expects. Install the current release. |
@@ -270,7 +318,15 @@ Rules:
 - There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
   simulated controller does not give gets that reply added there.
 - A new check is one entry in `checks.toml` and one function in `checks.py`.
-- `SerialLink` has not run on hardware. The tests run it against a stand-in for pyserial.
+- `SerialLink` first ran on a controller on 2026-12-30 (10-10 v2). The tests run it against a
+  stand-in for pyserial.
+- The shape of the arena is worked out once (`_shape` in `checks.py`) and kept in the run's
+  state. A check that judges panels asks `_fitted` for the rows, and never the tester's answer
+  or the controller's setting alone.
+- A check that reads a file sends thousands of block requests. It asks with `keep`, so the trace
+  holds the header of each good reply and the report shows the run as one line.
+- The simulated card holds the page's demo patterns and the bring-up's test patterns
+  (`sim_server.js`, option `testPatterns`).
 - The simulated controller counts panel pairs from the panels that answer; the firmware counts
   them from the positions it drives. A simulated run with two or more panels missing therefore
   fails "Operating mode record". The fix belongs in `js/g6-studio-sim.js`.

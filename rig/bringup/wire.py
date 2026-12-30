@@ -22,11 +22,17 @@ import struct
 # ── opcodes (firmware src/commands.h) ────────────────────────────────────────────────────
 
 GET_OPERATING_MODE = 0x1E
+GET_FILE_COUNT = 0x80
+GET_PATTERN_FILENAME = 0x82
+GET_PATTERN_INFO = 0x88
+GET_PATTERN_BLOCK = 0x8C
 GET_METRONOME = 0x95
 GET_POWER_INPUT = 0x9B
+GET_I2C_SCAN = 0xB0
 GET_CONTROLLER_INFO = 0xC2
 GET_HEALTH = 0xCA
 GET_FIRMWARE_VERSION = 0xCB
+GET_ACTIVE_ROWS = 0xD2
 PANEL_INVENTORY_SCAN = 0xD0
 GET_PANEL_INVENTORY = 0xD1
 GET_PANEL_REPLY_STATS = 0xD4
@@ -286,6 +292,31 @@ def decode_firmware_version(resp) -> dict | None:
         "sha": _ascii(p[4:12]),
         "date": _ascii(p[12:22]),
         "branch": _ascii(p[22:46]),
+    }
+
+
+# ── 0xD2 active panel rows (firmware that reports the setting: 0xCB version 2) ──────────
+
+ACTIVE_ROWS_SOURCE_NAMES = ["default", "stored", "damaged"]  # 0 nothing stored (all rows), 1 stored, 2 damaged record (all rows)
+
+
+def encode_get_active_rows() -> bytes:
+    return frame(GET_ACTIVE_ROWS)
+
+
+def decode_active_rows(resp) -> dict | None:
+    """[active rows, rows of this build, cols, source]. None for a refusal, a short payload or
+    values a controller cannot report."""
+    p = _ok_payload(resp, 4)
+    if p is None or not (1 <= p[0] <= p[1] and p[2] > 0):
+        return None
+    return {
+        "rows": p[0],
+        "build_rows": p[1],
+        "cols": p[2],
+        "source": p[3],
+        "source_name": ACTIVE_ROWS_SOURCE_NAMES[p[3]] if p[3] < len(ACTIVE_ROWS_SOURCE_NAMES) else f"source{p[3]}",
+        "stored": p[3] == 1,
     }
 
 
@@ -716,3 +747,114 @@ def decode_panel_tail_table(resp) -> dict | None:
         "panels_max": panels_max,
         "rows": rows,
     }
+
+
+
+# ── SD card: pattern list and block read (0x80, 0x82, 0x88, 0x8C) ───────────────────────
+
+RANGE_MAX = 6  # the largest brightness range (js/g6-studio-wire.js RANGE_MAX)
+PATTERN_BLOCK_HEADER = 12
+PATTERN_BLOCK_MAX = 184  # the largest block of one reply
+PATTERN_INFO_OLD_FILE = 0x01  # 0x88 flags: the stored byte is above 6, a duty and not a range
+
+
+def encode_get_file_count() -> bytes:
+    return frame(GET_FILE_COUNT)
+
+
+def decode_file_count(resp) -> int | None:
+    p = _ok_payload(resp, 2)
+    return None if p is None else _u16(p, 0)
+
+
+def _index_args(index: int) -> bytes:
+    if not 1 <= index <= 0xFFFF:
+        raise ValueError(f"a pattern index is 1 to 65535, got {index}")
+    return struct.pack("<H", index)
+
+
+def encode_get_pattern_filename(index: int) -> bytes:
+    return frame(GET_PATTERN_FILENAME, _index_args(index))
+
+
+def decode_pattern_filename(resp) -> str | None:
+    p = _ok_payload(resp, 1)
+    if p is None or len(p) < 1 + p[0]:
+        return None
+    return "".join(chr(c) for c in p[1 : 1 + p[0]])
+
+
+def encode_get_pattern_info(index: int) -> bytes:
+    return frame(GET_PATTERN_INFO, _index_args(index))
+
+
+def decode_pattern_info(resp) -> dict | None:
+    """12 bytes as the web pages read them, plus the flags byte of firmware with the range
+    byte (feature bit 14). `old_file`: the stored byte is a duty of an old file and not a range
+    (the flag when the firmware sends it, else a stored byte above the largest range, as
+    decodePatternInfoFlags of the page)."""
+    p = _ok_payload(resp, 12)
+    if p is None:
+        return None
+    flags = p[12] if len(p) >= 13 else None
+    return {
+        "frame_count": _u16(p, 0),
+        "gs_val": p[2],
+        "rows": p[3],
+        "cols": p[4],
+        "arena_id": p[5],
+        "observer_id": p[6],
+        "file_size": _u32(p, 7),
+        "stored_byte": p[11],
+        "flags": flags,
+        "old_file": p[11] > RANGE_MAX if flags is None else bool(flags & PATTERN_INFO_OLD_FILE),
+    }
+
+
+def encode_get_pattern_block(index: int, offset: int, length: int = PATTERN_BLOCK_MAX) -> bytes:
+    if not 0 <= offset <= 0xFFFFFFFF:
+        raise ValueError(f"offset out of range: {offset}")
+    if not 0 <= length <= PATTERN_BLOCK_MAX:
+        raise ValueError(f"a block holds 0 to {PATTERN_BLOCK_MAX} bytes, got {length}")
+    return frame(GET_PATTERN_BLOCK, _index_args(index) + struct.pack("<IB", offset, length))
+
+
+def decode_pattern_block(resp) -> dict | None:
+    """{file_size, offset, generation, index, data}. None for a refusal or a short payload."""
+    p = _ok_payload(resp, PATTERN_BLOCK_HEADER)
+    if p is None:
+        return None
+    return {
+        "file_size": _u32(p, 0),
+        "offset": _u32(p, 4),
+        "generation": _u16(p, 8),
+        "index": _u16(p, 10),
+        "data": bytes(p[PATTERN_BLOCK_HEADER:]),
+    }
+
+
+# ── Qwiic jack: bus scan (0xB0, feature bit 1) ──────────────────────────────────────────
+
+# 7-bit addresses of the parts the lab uses on the jack (firmware tests/qwiic_sensors.py and
+# tests/qwiic_peripherals.py). An address names a likely part, not a proof of it.
+QWIIC_PARTS = {
+    0x10: "VEML7700 light sensor",
+    0x29: "TSL2591 light sensor",
+    0x39: "AS7343 spectral light sensor",
+    0x40: "PCA9685 servo driver",
+    0x44: "SHT4x temperature and humidity sensor",
+    0x6A: "LSM6DSOX motion sensor",
+    0x70: "PCA9548 multiplexer (or the all-call address of a PCA9685)",
+}
+
+
+def encode_get_i2c_scan() -> bytes:
+    return frame(GET_I2C_SCAN)
+
+
+def decode_i2c_scan(resp) -> list[int] | None:
+    """The 7-bit addresses that answered. None for a refusal or a count that does not fit."""
+    p = _ok_payload(resp, 1)
+    if p is None or len(p) != 1 + p[0]:
+        return None
+    return list(p[1:])

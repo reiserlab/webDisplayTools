@@ -5,7 +5,8 @@ Two links with one method, request(frame) -> reply frame:
   SimLink     the simulated controller of G6 Studio (js/g6-studio-sim.js), run by Node behind
               sim_server.js. No hardware. This is what the tests and `--sim` use.
   SerialLink  a real controller on a serial port. It opens ONLY the port it is given: nothing
-              in this module looks for a port or opens one by itself. Not run on hardware yet.
+              in this module looks for a port or opens one by itself. First run on a
+              controller (the bench 10-10 v2) on 2026-12-30.
 
 Standard library only at module scope (pyserial is imported when a SerialLink is opened).
 """
@@ -168,15 +169,13 @@ def list_serial_ports(list_ports_module=None) -> list[dict]:
 
 
 class SerialLink(_Link):
-    """A controller on a serial port. NOT RUN ON HARDWARE YET (2026-12-21).
+    """A controller on a serial port.
 
     Opens the one port named by the caller. The bring-up passes the port the person gave
     with `--port` or picked from the list, and nothing else: it never picks a port itself.
 
     `serial_module` is for the tests (a stand-in for pyserial); leave it out otherwise.
     """
-
-    not_run_on_hardware = True
 
     def __init__(self, port: str, serial_module=None) -> None:
         if not port:

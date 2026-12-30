@@ -8,12 +8,19 @@ Every check that is built today only READS, with one exception that the tester m
 the panel identity check makes the controller scan for panels again and read three pages from
 every panel that answers (see check_panel_identity). No check shows a frame, drives an output,
 or changes a setting, a calibration or a file on the controller, the panels or the SD card.
+Two reads reach beyond the controller's own records: the card check reads pattern files from
+the SD card, and the Qwiic check asks every address of the Qwiic jack for an answer.
+
+The arena's shape is found, not asked for: _shape() takes the rows in which a panel answered
+from the controller's scan, and the panel checks judge against those rows. The tester may
+still name the rows (--rows); then the scan must agree.
 
 Standard library only.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -52,6 +59,8 @@ RATE_INTERVAL_S = 1.0  # the two metronome readings are this far apart
 RATE_TOLERANCE = 0.05  # ticks and samples per second: within 5 % of nominal
 SAMPLES_PER_S = 1000
 STATUS_DISPLAY_ACTIVE = 10  # controller status: the command needs the display stopped
+STATUS_SD_NOT_PRESENT = 4  # controller status: no SD card is mounted
+STATUS_SD_FILE = 5  # controller status: a file is not on the card or cannot be read
 
 # Waits. A controller is silent for about 6.2 s after a reset and up to 3.4 s in one
 # fingerprint step; a fingerprint sweep with every panel failing takes 102 s on 30 panels
@@ -224,11 +233,16 @@ class Context:
         self.progress = None  # callable(text), set by the caller
         self.trace_file = None  # an open text file: every exchange is appended as one JSON line
 
-    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S) -> dict:
+    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S, keep: int = 0, judge=None) -> dict:
         """Send one request. Returns the decoded reply. Raises LinkError when there is none.
 
         The request goes into the trace before it is sent, so one that gets no reply is still
         there. After a lost or wrong reply the link is brought back to a frame boundary.
+
+        `keep`: for a request that is one of very many (a block of a file), the trace keeps the
+        first `keep` bytes of a good reply and the count of the rest, so the report stays
+        readable. `judge(reply) -> text` says what is wrong with a reply ("" for a good one). A
+        reply that is refused, or that the judge finds wrong, is kept whole with that text.
         """
         if self.halted:
             # Replies carry no request number. After a lost, wrong or unreadable reply on a real
@@ -258,6 +272,14 @@ class Context:
                 self.link.resync()
                 raise LinkError(problem)
             self._watch(frame[1], r)
+            if keep:
+                wrong = judge(r) if judge else ("" if r["ok"] else "refused")
+                if wrong:
+                    entry["error"] = wrong  # kept whole, and shown by itself in the report
+                else:
+                    entry["many"] = True  # the report shows a run of these as one line
+                    if len(reply) > keep:
+                        entry["rx"] = reply[:keep].hex(" ") + f" ... and {len(reply) - keep} more bytes"
             return r
         finally:
             done = {"n": len(self.trace), "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
@@ -629,6 +651,139 @@ def _empty_rows_text(inv: dict, rows: int, cols: int, rows_named: int | None = N
     return text
 
 
+def _rows_text(rows: list[int]) -> str:
+    """'row 3', 'rows 3 and 4', 'rows 2, 3 and 4'."""
+    if len(rows) == 1:
+        return f"row {rows[0]}"
+    return "rows " + ", ".join(str(r) for r in rows[:-1]) + " and " + str(rows[-1])
+
+
+def _shape(ctx: Context) -> dict | None:
+    """The shape of the arena for the rest of the run, worked out once from the panel scan:
+
+      driven     rows the controller drives (its stored setting, or all rows of the build)
+      cols       columns
+      answering  rows (1-based) in which a panel answered
+      silent     rows in which the scan found no panel at any position
+      found      n when rows 1..n answer and every later row is silent, else None
+      named      rows the tester named (--rows), or None
+      fitted     the rows the run judges against: `named` when given, else `found`
+
+    None when the firmware does not report the rows it drives, the scan is not valid, or the
+    inventory does not fit the rows. A row without power looks the same as a row that is not
+    fitted, so `found` is a finding of the scan and the Arena shape check says what it rests on.
+
+    The shape is that of the scan at the start of the run and is not worked out again. When the
+    identity sweep finds other panels than that scan, Panel identity fails and
+    `inventory_changed` is set, and Panel reply errors then exempts no position.
+    """
+    if "shape" in ctx.state:
+        return ctx.state["shape"]
+    inv, fw = ctx.state.get("inventory"), ctx.state.get("fw")
+    shape = None
+    if inv and fw and fw["rows_setting"] and fw["rows"] and fw["cols"] and inv["flags"] & wire.INVENTORY_FLAGS["presence_valid"] and len(inv["entries"]) == fw["rows"] * fw["cols"]:
+        rows, cols = fw["rows"], fw["cols"]
+        by_panel = sorted(inv["entries"], key=lambda e: e["panel"])
+        row_of = [by_panel[r * cols : (r + 1) * cols] for r in range(rows)]
+        answering = [r + 1 for r in range(rows) if any(e["status"] in PRESENT for e in row_of[r])]
+        silent = [r + 1 for r in range(rows) if all(e["status"] == ABSENT for e in row_of[r])]
+        n = len(answering)
+        found = n if n and answering == list(range(1, n + 1)) and silent == list(range(n + 1, rows + 1)) else None
+        named = ctx.answers.get("rows")
+        shape = {"driven": rows, "cols": cols, "answering": answering, "silent": silent, "found": found, "named": named, "fitted": named or found}
+    ctx.state["shape"] = shape
+    return shape
+
+
+def _fitted(ctx: Context) -> tuple[int, int, str] | None:
+    """(rows, columns, words for those rows) the run judges against, when they are known and
+    lie within the rows the controller drives."""
+    shape = _shape(ctx)
+    if not shape or not shape["fitted"] or shape["fitted"] > shape["driven"]:
+        return None
+    n = shape["fitted"]
+    words = f"the {n} row{'s' if n != 1 else ''} you named" if shape["named"] else f"the {n} row{'s' if n != 1 else ''} with panels"
+    return n, shape["cols"], words
+
+
+def check_active_rows(ctx: Context) -> Result:
+    fw = ctx.state.get("fw")
+    if not fw or not fw["rows_setting"]:
+        return Result("active-rows", NOT_RUN, "This firmware does not say how many rows it drives.")
+    rec = ctx.read(wire.decode_active_rows, wire.encode_get_active_rows(), "active rows")
+    if rec is None:
+        return Result("active-rows", FAIL, "The controller did not give its row setting.")
+    ctx.state["active_rows"] = rec
+    source = {0: "nothing stored: every row of the build", 1: "stored in the controller", 2: "the stored record is damaged: every row of the build"}.get(rec["source"], rec["source_name"])
+    details = [
+        ("Rows the controller drives", f"{rec['rows']} ({source})"),
+        ("Rows of the firmware build", str(rec["build_rows"])),
+        ("Columns", str(rec["cols"])),
+    ]
+    if rec["source"] not in (0, 1, 2):
+        return Result("active-rows", FAIL, f"The row setting names where it comes from with a value this script does not know ({rec['source']}). The script and the firmware do not agree on this record.", details)
+    if (rec["rows"], rec["cols"]) != (fw["rows"], fw["cols"]):
+        return Result("active-rows", FAIL, f"The row setting reads {rec['rows']} rows of {rec['cols']}, and the build record {fw['rows']} rows of {fw['cols']}. The two must agree.", details)
+    inv = ctx.state.get("inventory")
+    if inv is None or not inv["flags"] & wire.INVENTORY_FLAGS["presence_valid"]:
+        return Result("active-rows", NOT_RUN, "The controller has not scanned its panels, so the rows with panels are not known.", details)
+    shape = _shape(ctx)
+    if shape is None:
+        return Result("active-rows", FAIL, f"The controller drives {rec['rows']} rows of {rec['cols']}, but its inventory has {inv['panel_count']} positions. The two must agree.", details)
+    driven, found, named = shape["driven"], shape["found"], shape["named"]
+    details.append(("Rows in which a panel answers", ", ".join(str(r) for r in shape["answering"]) or "none"))
+    details.append(("Rows named by the tester", str(named) if named else "not named"))
+    if not shape["answering"]:
+        return Result("active-rows", FAIL, "No panel answers in any row. Check the power of the panels.", details)
+    if named and named > rec["build_rows"]:
+        return Result(
+            "active-rows",
+            FAIL,
+            f"You named {named} rows, and this firmware build drives at most {rec['build_rows']}. Name the rows that are fitted. If the arena has {named} rows of panels, it needs the firmware build for that board.",
+            details,
+        )
+    if named and named > driven:
+        return Result(
+            "active-rows",
+            FAIL,
+            f"You named {named} rows, and the controller drives {driven} (the firmware build can drive {rec['build_rows']}). Set the controller to drive {named} rows (active panel rows, in Arena Studio), then run again.",
+            details,
+        )
+    if found is None:
+        if shape["silent"] and max(shape["answering"]) > min(shape["silent"]):
+            holes = [r for r in shape["silent"] if r < max(shape["answering"])]
+            return Result("active-rows", FAIL, f"No panel answers in {_rows_text(holes)}, and a later row has panels. Check the power and the cables of {'those rows' if len(holes) > 1 else 'that row'}.", details)
+        return Result("active-rows", FAIL, "The scan left positions undecided, so the rows with panels are not known. Run again; if it stays, check the panel power.", details)
+    if named and named != found:
+        if named > found:
+            rest = list(range(found + 1, named + 1))
+            text = f"You named {named} rows, and panels answer in {found}. No panel answers in {_rows_text(rest)}: check the power and the cables of {'those rows' if len(rest) > 1 else 'that row'}."
+        else:
+            text = f"You named {named} rows, and panels answer in {found}. Name the rows that are fitted, or leave --rows out: the script finds the rows with panels."
+        return Result("active-rows", FAIL, text, details)
+    notes = []
+    if rec["source"] == 2:
+        notes.append("The row count stored in the controller is damaged, so it drives every row of the build. Store the count again (active panel rows, in Arena Studio).")
+    if rec["build_rows"] > driven:
+        # The scan covers the rows the controller drives, and no others.
+        notes.append(
+            f"The firmware build can drive {rec['build_rows']} rows, and the controller is set to drive {driven}. A row beyond those is not scanned, so panels there would not be seen. "
+            f"If the arena has more than {driven} row{'s' if driven != 1 else ''} of panels, set the count (active panel rows, in Arena Studio), then run again."
+        )
+    if found == driven:
+        status = CHECK if rec["source"] == 2 else PASS
+        return Result("active-rows", status, f"The controller drives {driven} row{'s' if driven != 1 else ''} of {shape['cols']} panels, and panels answer in every row.", details, notes)
+    empty = list(range(found + 1, driven + 1))
+    text = (
+        f"Panels answer in {_rows_text(list(range(1, found + 1)))}. The controller is set to drive {driven} rows. "
+        f"This run treats the arena as {found} row{'s' if found != 1 else ''}: the {len(empty) * shape['cols']} empty positions are not counted as faults. "
+        f"Set the controller to drive {found} row{'s' if found != 1 else ''} (active panel rows, in Arena Studio): a pattern made for {found} row{'s' if found != 1 else ''} does not play while it drives {driven}, and the start is slower."
+    )
+    if not named:
+        text += f" If {_rows_text(empty)} {'are' if len(empty) > 1 else 'is'} fitted, {'they have' if len(empty) > 1 else 'it has'} no power: a row without power looks the same."
+    return Result("active-rows", CHECK, text, details, notes)
+
+
 def check_panels_present(ctx: Context) -> Result:
     inv = ctx.state.get("inventory")
     if inv is None:
@@ -658,23 +813,28 @@ def check_panels_present(ctx: Context) -> Result:
     # The rows the controller drives are known only from firmware that reports the setting.
     rows_named = ctx.answers.get("rows")
     rows_hint = _empty_rows_text(inv, fw["rows"], fw["cols"], rows_named) if fw and fw["rows_setting"] else ""
-    if rows_named and fw and fw["rows_setting"] and rows_named < fw["rows"] and len(inv["entries"]) == fw["rows"] * fw["cols"]:
+    fitted = _fitted(ctx)
+    if fitted:
+        # Judged against the rows that are fitted (named by the tester, else found by the scan).
+        # The rows the controller drives beyond them are the Arena shape check's finding.
+        n_rows, cols, words = fitted
         by_panel = sorted(inv["entries"], key=lambda e: e["panel"])
-        fitted, beyond = by_panel[: rows_named * fw["cols"]], by_panel[rows_named * fw["cols"] :]
-        # answered = a status this script knows as present; empty = the scan found no panel (status 1).
-        # Unknown (0) and a status this script does not know count as neither.
-        if all(e["status"] in PRESENT for e in fitted) and all(e["status"] == ABSENT for e in beyond):
-            # Not a fault of the arena: every panel that is fitted answers. The setting is for a person to look at.
-            return Result(
-                "panels-present",
-                CHECK,
-                f"All {len(fitted)} panels of the {rows_named} rows you named answered. The controller is set to drive {fw['rows']} rows, "
-                f"and no panel answers in the other {fw['rows'] - rows_named}. A pattern made for {rows_named} rows does not play while the controller drives {fw['rows']}. "
-                f"If those rows are not fitted, set the controller to drive {rows_named} rows (active panel rows, in Arena Studio). "
-                "A row without power looks the same, so check that first if the rows should be there.",
-                details,
-                table=table,
-            )
+        in_rows, beyond = by_panel[: n_rows * cols], by_panel[n_rows * cols :]
+        missing = [e["panel"] for e in in_rows if e["status"] not in PRESENT]
+        extra = [e["panel"] for e in beyond if e["status"] != ABSENT]  # a panel, or a position the scan left undecided
+        details.append(("Rows judged", f"{n_rows} ({'named by the tester' if rows_named else 'found by the scan'})"))
+        if not missing and not extra:
+            more = f" The controller drives {fw['rows']} rows: see Arena shape." if n_rows < fw["rows"] else ""
+            return Result("panels-present", PASS, f"All {len(in_rows)} panels of {words} answered.{more}", details, table=table)
+        parts = []
+        if missing:
+            head = f"You named {n_rows} rows ({len(in_rows)} panels), and {len(in_rows) - len(missing)} of them answered." if rows_named else f"{len(in_rows) - len(missing)} of the {len(in_rows)} panels of {words} answered."
+            parts.append(f"{head} No panel at position: {_panels(missing)}.")
+        if extra:
+            parts.append(f"Beyond {words}, the scan did not find these positions empty: {_panels(extra)}.")
+        if rows_named and rows_hint:
+            parts.append(rows_hint)
+        return Result("panels-present", FAIL, " ".join(parts), details, table=table)
     if rows_named and fw and rows_named * fw["cols"] != inv["panel_count"]:
         return Result(
             "panels-present",
@@ -766,6 +926,9 @@ def check_panel_identity(ctx: Context) -> Result:
     if after is None:
         return Result("panel-identity", FAIL, "The panel inventory does not decode after the identity sweep.")
     ctx.state["inventory"] = after
+    # Until this scan is shown to be valid and to hold the panels of the first one (below), the
+    # report must not show its panels under the result of the first scan.
+    ctx.state["inventory_changed"] = True
     # The scan holds the controller for up to 50 ms per missing panel. A controller that
     # restarted during it (its up-time went back) lost its state: say so.
     up_after = _uptime_ms(ctx)
@@ -779,6 +942,7 @@ def check_panel_identity(ctx: Context) -> Result:
     valid = wire.INVENTORY_FLAGS["presence_valid"]
     if not after["flags"] & valid:
         ctx.state["identity_complete"] = False
+        ctx.state["inventory_changed"] = True  # the report must not show this scan's panels under the first scan's result
         return Result("panel-identity", FAIL, "The controller does not mark its panel scan as valid after the identity sweep, so the panels found cannot be trusted.")
     if before is not None and not before["flags"] & valid:
         before = None  # there was no valid scan at start-up to compare with
@@ -1031,11 +1195,14 @@ def check_panel_replies(ctx: Context) -> Result:
         rows_named = ctx.answers.get("rows")
         scanned = bool(inv and inv["flags"] & wire.INVENTORY_FLAGS["presence_valid"])
         no_panel = {e["panel"] for e in inv["entries"] if e["status"] == ABSENT} if scanned else set()
-        # Positions that are meant to be empty: beyond the rows the tester says are fitted. That
-        # needs the rows the controller drives (firmware that reports the setting). The scan alone
-        # cannot tell an empty position from a panel without power or with a broken return line.
-        shape_known = bool(scanned and fw and fw["rows_setting"] and rows_named and len(inv["entries"]) == fw["rows"] * fw["cols"])
-        beyond = {p for p in no_panel if p > rows_named * fw["cols"]} if shape_known else set()
+        # Positions that are meant to be empty: beyond the rows that are fitted (named by the
+        # tester, else the rows in which the scan found panels: the Arena shape check says what
+        # that rests on). That needs the rows the controller drives (firmware that reports the
+        # setting). A position in a fitted row where the scan found no panel is not explained.
+        fitted = _fitted(ctx) if scanned else None
+        shape_known = bool(fitted)
+        beyond = {p for p in no_panel if p > fitted[0] * fitted[1]} if shape_known else set()
+        words = fitted[2] if fitted else ""
         on_beyond = [p for p in bad_panels if p in beyond]
         on_silent = [p for p in bad_panels if p in no_panel and p not in beyond]
         on_answering = [p for p in bad_panels if p not in no_panel]
@@ -1045,14 +1212,14 @@ def check_panel_replies(ctx: Context) -> Result:
                 where.append(f"Bad replies on panel: {_panels(on_answering)}.")
             if on_silent:
                 if shape_known:
-                    why = "These are in the rows you named, so a panel there has no power or a bad connector."
+                    why = f"These are in {words}, so a panel there has no power or a bad connector."
                 elif not rows_named:
                     why = "An empty position and a panel without power look the same: say how many rows are fitted (--rows)."
                 else:
                     why = "An empty position and a panel without power look the same, and this firmware does not say which rows it drives, so the script cannot tell which of these are meant to be empty."
                 where.append(f"Bad replies on positions where the scan found no panel: {_panels(on_silent)}. {why}")
             if on_beyond:
-                where.append(f"Also on positions beyond the rows you named: {_panels(on_beyond)}.")
+                where.append(f"Also on positions beyond {words}: {_panels(on_beyond)}.")
             return Result("panel-replies", FAIL, head + " " + " ".join(where), details)
         # One case is not a fault to repair: a position that is meant to be empty gives "missing"
         # replies until the controller has scanned its panels (the dark frames at start-up go out
@@ -1073,14 +1240,15 @@ def check_panel_replies(ctx: Context) -> Result:
         elif ctx.state.get("inventory_changed"):
             why_not = "The panels found changed during this run, so a position that is empty now may have held a panel."
         if why_not:
-            seen = f" The counts per panel name only positions beyond the rows you named ({_panels(on_beyond)})." if on_beyond else ""
+            seen = f" The counts per panel name only positions beyond {words} ({_panels(on_beyond)})." if on_beyond else ""
             return Result("panel-replies", FAIL, head + seen + " " + why_not, details)
+        # Not a finding of its own: the positions are empty because the controller drives more
+        # rows than are fitted, and the Arena shape check carries that (and what it rests on).
         return Result(
             "panel-replies",
-            CHECK,
-            f"{pixel_bad} missing replies {since}, all from positions beyond the {rows_named} rows you named, where the scan found no panel ({_panels(on_beyond)}). "
-            "A possible cause: the controller counts such replies until it has scanned its panels after a start. The counts per panel account for every one. "
-            "This rests on your statement that those rows are not fitted: a row without power looks the same.",
+            PASS,
+            f"No bad reply from a panel. {pixel_bad} missing replies {since} are all from positions beyond {words}, where the scan found no panel ({_panels(on_beyond)}). "
+            "The controller counts such replies until it has scanned its panels after a start. The counts per panel account for every one. See Arena shape.",
             details,
         )
     if rec["checked"] == 0:
@@ -1439,12 +1607,281 @@ def check_controller_load(ctx: Context) -> Result:
 # ── registry and runner ──────────────────────────────────────────────────────────────────
 
 # hardware-record is run by bringup.py after the others (it needs the output folder).
+# ── SD card: the test patterns ──────────────────────────────────────────────────────────
+
+PATTERN_SETS = HERE / "patterns"
+PATTERN_SET_OF_BOARD = {2: "10-10"}  # board id (0x1E) -> folder of rig/bringup/patterns
+CARD_FILES_MAX = 2000  # more files than this on a card: the list is not read
+CARD_READ_LIMIT_S = 120.0  # the whole card check; the bench card (374 kB in 9 files) takes under 1 s
+
+
+def _pattern_set(ctx: Context) -> tuple[str, dict, dict] | None:
+    """(folder name, manifest, {name: bytes}) of the test patterns for this board, or None
+    when no set is made for it. Raises ValueError when the script's own files are missing or
+    damaged."""
+    board_id = (ctx.state.get("mode") or {}).get("board_id")
+    if board_id is None:
+        board_id = wire.SUPPORTED_BOARDS.get(ctx.answers.get("board") or "")
+    name = PATTERN_SET_OF_BOARD.get(board_id)
+    if not name:
+        return None
+    folder = PATTERN_SETS / name
+    if not (folder / "set.json").is_file():
+        raise ValueError(f"rig/bringup/patterns/{name}/set.json is missing")
+    man = json.loads((folder / "set.json").read_text(encoding="utf-8"))
+    if not man.get("files"):
+        raise ValueError(f"rig/bringup/patterns/{name}/set.json names no file")
+    files = {}
+    for f in man["files"]:
+        data = (folder / "card" / f["name"]).read_bytes()
+        if len(data) != f["size"] or hashlib.sha1(data).hexdigest() != f["sha1"]:
+            raise ValueError(f"{f['name']} in rig/bringup/patterns/{name}/card is not the file its set.json names")
+        files[f["name"]] = data
+    return name, man, files
+
+
+class _CardStop(Exception):
+    """The card check ends here, with this result."""
+
+    def __init__(self, status: str, text: str) -> None:
+        super().__init__(text)
+        self.status = status
+        self.text = text
+
+
+CARD_CHANGED = "The files on the card changed while they were read. Another program is using the controller. Close it, then run again."
+
+
+def _card_time(card: dict, label: str) -> None:
+    if time.monotonic() > card["deadline"]:
+        raise _CardStop(FAIL, f"Reading the card took longer than {CARD_READ_LIMIT_S:.0f} s. The check stopped at {label}. Check the USB cable and the card, then run again.")
+
+
+def _card_block(ctx: Context, card: dict, index: int, offset: int, want: int, label: str, size: int | None = None) -> dict:
+    """One block request for file `index`: `want` bytes from `offset`. With 0 bytes the reply
+    is the header alone: the size of the file and the generation of the card's file list.
+    `size`: the size the file had when the card was listed, when the caller knows it.
+
+    `card` holds what all requests of the check share: the one generation every reply must
+    carry (the firmware changes it when a file is added, deleted, renamed or rewritten) and
+    the time limit. Port of the rules of readSdArchive in js/arena-session.js.
+
+    A reply that cannot be used ends the check (_CardStop). When it shows that the arena is
+    not idle or that the link cannot be trusted, the run is stopped too (ctx.fault): the
+    controller refuses a block while a display runs or a file transfer is going on.
+    """
+    _card_time(card, label)
+    got: dict = {}
+
+    def judge(r: dict) -> str:
+        blk = got["blk"] = wire.decode_pattern_block(r)
+        if blk is None:
+            return "refused" if not r["ok"] else "the reply does not decode"
+        if (blk["index"], blk["offset"], len(blk["data"])) != (index, offset, want):
+            return f"the reply is for file {blk['index']} at byte {blk['offset']} ({len(blk['data'])} bytes), not file {index} at byte {offset} ({want} bytes)"
+        if card["generation"] is not None and blk["generation"] != card["generation"]:
+            return f"the generation of the card's file list changed ({card['generation']}, then {blk['generation']})"
+        if size is not None and blk["file_size"] != size:
+            return f"the file has {blk['file_size']} bytes now and had {size} when the card was listed, with no change of the generation"
+        return ""
+
+    r = ctx.ask(wire.encode_get_pattern_block(index, offset, want), "pattern block", keep=3 + wire.PATTERN_BLOCK_HEADER, judge=judge)
+    blk = got["blk"]
+    if blk is None and not r["ok"]:
+        if r["status"] == STATUS_DISPLAY_ACTIVE:
+            ctx.fault("a display is running on this arena (the controller refused to read a file)")
+            raise _CardStop(NOT_RUN, "A display is running, and the card is read with the display stopped. Stop the display, then run again.")
+        if r["status"] == STATUS_SD_NOT_PRESENT:
+            raise _CardStop(FAIL, NO_CARD)
+        if r["status"] == STATUS_SD_FILE:
+            raise _CardStop(FAIL, f"The controller could not read {label} from the card ({_refused(r)}). The card or the file is damaged. This file was not compared.")
+        # A file transfer that is going on, or a file that was listed and is no longer there:
+        # the card is not in the state the check started from. The run ends here.
+        ctx.fault(f"the controller refused to read a file it had listed ({_refused(r)})")
+        raise _CardStop(FAIL, f"The controller refused to read {label} ({_refused(r)}). A file transfer is going on, or the card changed: something else may be using the controller. Close other programs, then run again.")
+    wrong = judge(r)
+    if blk is None or (blk["index"], blk["offset"], len(blk["data"])) != (index, offset, want):
+        ctx.fault(f"pattern block: {wrong}")
+        raise _CardStop(FAIL, f"{label} could not be read back: a block did not fit its request ({wrong}). Run again.")
+    if card["generation"] is None:
+        card["generation"] = blk["generation"]
+    elif blk["generation"] != card["generation"]:
+        ctx.fault("the files on the card changed while they were read: another program is using this controller")
+        raise _CardStop(FAIL, CARD_CHANGED)
+    if size is not None and blk["file_size"] != size:
+        ctx.fault(f"pattern block: {label}: {wrong}")
+        raise _CardStop(FAIL, CARD_CHANGED)
+    return blk
+
+
+def _card_count(ctx: Context, card: dict) -> int:
+    _card_time(card, "the pattern count")
+    count = ctx.read(wire.decode_file_count, wire.encode_get_file_count(), "pattern count")
+    if count is None:
+        raise _CardStop(FAIL, "The controller did not give the number of patterns on its SD card. Check that a card is in the controller.")
+    return count
+
+
+def _card_list(ctx: Context, card: dict) -> tuple[dict[str, int], dict[int, int]]:
+    """({name: number on the card}, {number: bytes}) of every pattern file. A reply that
+    carries the generation must carry the same one as every other, and what carries none is
+    read between two that do: each name after the header of its own file, and the count once
+    more at the end, followed by the header of the first file again. So a file that is added,
+    deleted, renamed or rewritten from the first request to the last one of the list ends the
+    check. (An empty card has no file to ask a generation of: its count is read twice.)"""
+    count = _card_count(ctx, card)
+    card["count"] = count
+    if count > CARD_FILES_MAX:
+        raise _CardStop(NOT_RUN, f"The card holds {count} pattern files. The script reads the list of a card with up to {CARD_FILES_MAX}.")
+    on_card: dict[str, int] = {}
+    sizes: dict[int, int] = {}
+    for i in range(1, count + 1):
+        label = f"pattern {i} of {count}"
+        blk = _card_block(ctx, card, i, 0, 0, label)
+        _card_time(card, label)
+        r = ctx.ask(wire.encode_get_pattern_filename(i), "pattern name")
+        name = wire.decode_pattern_filename(r)
+        if name is not None and len(r["payload"]) != 1 + r["payload"][0]:
+            name = None  # the reply is a length and that many characters, and nothing else
+        if name is None or not name or name in (".", "..") or "/" in name or "\\" in name or any(ord(c) < 0x20 or ord(c) > 0x7E for c in name):
+            # The file was listed a moment ago (its header was read), so a refusal or a name
+            # that cannot be one means the card changed or the reply is not sound.
+            ctx.fault(f"pattern name: no usable name for {label} ({_refused(r) if not r['ok'] else 'the reply holds no file name'})")
+            raise _CardStop(FAIL, f"The controller gave no usable name for {label}{' (' + _refused(r) + ')' if not r['ok'] else ''}. The card changed, or the reply is not sound. Run again.")
+        if name in on_card:
+            ctx.fault(f"pattern name: {label} has the name of pattern {on_card[name]} ({name}): the list of the card is not sound")
+            raise _CardStop(FAIL, f"Two files on the card have the name {name} (patterns {on_card[name]} and {i}). A card holds a name once: the list cannot be used.")
+        on_card[name] = i
+        sizes[i] = blk["file_size"]
+    if _card_count(ctx, card) != count:
+        ctx.fault("the number of files on the card changed while they were listed: another program is using this controller")
+        raise _CardStop(FAIL, CARD_CHANGED)
+    if count:
+        _card_block(ctx, card, 1, 0, 0, f"pattern 1 of {count}", size=sizes[1])  # closes the list: one more reply with the generation
+    return on_card, sizes
+
+
+def _read_card_file(ctx: Context, card: dict, index: int, size: int, label: str) -> bytes:
+    """The `size` bytes of file `index`, block by block."""
+    out = bytearray()
+    while len(out) < size:
+        want = min(wire.PATTERN_BLOCK_MAX, size - len(out))
+        blk = _card_block(ctx, card, index, len(out), want, label, size=size)
+        out += blk["data"]
+    return bytes(out)
+
+
+NO_CARD = "The controller has no SD card that it can read. Put a card in the controller (or seat it again), restart the controller, then run again."
+
+
+def check_sd_test_patterns(ctx: Context) -> Result:
+    cid = "sd-demo-patterns"
+    try:
+        found = _pattern_set(ctx)
+    except (OSError, ValueError, KeyError) as e:
+        return Result(cid, FAIL, f"The script's own test patterns cannot be used ({e}). This is a fault of the script's files, not of the arena.")
+    if found is None:
+        return Result(cid, NOT_RUN, "There are no test patterns for this board yet.")
+    set_name, man, files = found
+    details = [("Test pattern set", f"rig/bringup/patterns/{set_name} ({len(files)} files, range {man.get('range')})")]
+    health = _health(ctx)
+    if health is not None and not health["sd_mounted"]:
+        return Result(cid, FAIL, NO_CARD, details)
+    head = ["File", "Number on the card", "Bytes", "Result"]
+    rows: list[list[str]] = []
+    card = {"generation": None, "deadline": time.monotonic() + CARD_READ_LIMIT_S, "count": None}
+    t0 = time.monotonic()
+    missing, different, equal, read = [], [], {}, 0
+    ctx.state["test_patterns"] = {"set": set_name, "range": man.get("range"), "on_card": {}, "complete": False}
+    try:
+        on_card, sizes = _card_list(ctx, card)
+        details.append(("Pattern files on the card", str(card["count"])))
+        for f in man["files"]:
+            name = f["name"]
+            index = on_card.get(name)
+            if index is None:
+                missing.append(name)
+                rows.append([name, "", str(f["size"]), "not on the card"])
+                continue
+            if sizes[index] != f["size"]:
+                different.append(name)
+                rows.append([name, str(index), str(sizes[index]), f"another file of this name ({sizes[index]} bytes, the test pattern has {f['size']})"])
+                continue
+            data = _read_card_file(ctx, card, index, f["size"], name)
+            read += len(data)
+            if data == files[name]:
+                equal[name] = index
+                rows.append([name, str(index), str(len(data)), "equal, byte for byte"])
+            else:
+                first = next(i for i, (x, y) in enumerate(zip(data, files[name])) if x != y)
+                different.append(name)
+                rows.append([name, str(index), str(len(data)), f"other content from byte {first}"])
+        _card_time(card, "the end of the read")
+    except _CardStop as stop:
+        if card["count"] is not None and not any(k == "Pattern files on the card" for k, _ in details):
+            details.append(("Pattern files on the card", str(card["count"])))
+        return Result(cid, stop.status, stop.text, details, table={"head": head, "rows": rows} if rows else None)
+    details.append(("Read back", f"{read} bytes in {time.monotonic() - t0:.1f} s"))
+    others = sorted(n for n in on_card if n not in files)
+    if others:
+        details.append(("Other files on the card", f"{len(others)}: " + ", ".join(others[:12]) + (" ..." if len(others) > 12 else "")))
+    table = {"head": head, "rows": rows}
+    ctx.state["test_patterns"] = {"set": set_name, "range": man.get("range"), "on_card": equal, "complete": not missing and not different}
+    notes = []
+    fw = ctx.state.get("fw")
+    if fw and fw.get("rows") and man.get("rows") and fw["rows"] != man["rows"] and not ctx.has(wire.FEATURE["larger_pattern"]):
+        notes.append(f"The test patterns are made for {man['rows']} rows, and this controller drives {fw['rows']}. This firmware plays a pattern only when its rows are the rows the controller drives.")
+    if not missing and not different:
+        return Result(cid, PASS, f"All {len(files)} test patterns are on the card, byte for byte.", details, notes, table)
+    parts = []
+    if missing:
+        parts.append(f"{len(missing)} of the {len(files)} test patterns {'are' if len(missing) > 1 else 'is'} not on the card: {', '.join(missing)}. Load {'them' if len(missing) > 1 else 'it'} with Arena Studio, from rig/bringup/patterns/{set_name}/card.")
+    if different:
+        parts.append(
+            f"{len(different)} file{'s have' if len(different) > 1 else ' has'} the name of a test pattern and other content: {', '.join(different)}. "
+            f"Arena Studio does not replace a file: it stores a second copy under another name. Delete {'these files' if len(different) > 1 else 'this file'} from the card in Arena Studio first, "
+            f"then load the test pattern{'s' if len(different) > 1 else ''} from rig/bringup/patterns/{set_name}/card."
+        )
+    parts.append("This version loads and deletes nothing. The checks that show a pattern need the test patterns: run again when they are on the card.")
+    return Result(cid, CHECK, " ".join(parts), details, notes, table)
+
+
+# ── Qwiic jack ───────────────────────────────────────────────────────────────────────────
+
+
+def check_qwiic(ctx: Context) -> Result:
+    r = ctx.ask(wire.encode_get_i2c_scan(), "Qwiic bus scan")
+    addrs = wire.decode_i2c_scan(r)
+    # The firmware scans 0x08 to 0x77, each address once: anything else is not a scan.
+    if addrs is None or any(not 0x08 <= a <= 0x77 for a in addrs) or len(set(addrs)) != len(addrs):
+        if r["ok"]:
+            ctx.fault("Qwiic bus scan: the reply does not decode")
+            return Result("qwiic", FAIL, "The bus scan does not decode.")
+        why = {4: "The bus is busy or does not work (a short between the lines, or a part that holds a line low)."}.get(r["status"], "")
+        return Result("qwiic", FAIL, f"The controller could not scan the Qwiic jack (status {r['status']}{': ' + wire.refusal_text(r) if wire.refusal_text(r) else ''}). {why}".strip())
+    ctx.state["qwiic"] = addrs
+    table = {"head": ["Address", "Likely part"], "rows": [[f"0x{a:02X}", wire.QWIIC_PARTS.get(a, "not known to this script")] for a in addrs]}
+    listed = "qwiic" in (ctx.answers.get("have") or [])
+    details = [("Parts the tester listed", "sensors on the Qwiic jack" if listed else "none")]
+    if not addrs:
+        if listed:
+            return Result("qwiic", FAIL, "No part answers on the Qwiic jack, and you listed sensors there. Check the cable and that the part is a 3.3 V Qwiic part.", details)
+        # An empty scan does not prove the jack: that needs a part that answers.
+        return Result("qwiic", PASS, "The bus scan ran, and no part answers on the Qwiic jack. You listed none. The jack itself is tested only with a part on it.", details)
+    names = ", ".join(f"0x{a:02X} ({wire.QWIIC_PARTS[a]})" if a in wire.QWIIC_PARTS else f"0x{a:02X}" for a in addrs)
+    notes = ["This version scans the bus. It does not read the sensors yet.", "An address names a likely part, not a proof of it. One part can answer at two addresses."]
+    if not listed:
+        notes.append("You listed no Qwiic part. Give --have qwiic when parts are fitted, so that an empty bus fails.")
+    return Result("qwiic", PASS, f"{len(addrs)} address{'es answer' if len(addrs) > 1 else ' answers'} on the Qwiic jack: {names}.", details, notes, table)
+
+
 CHECKS = {
     "connect": check_connect,
     "firmware": check_firmware,
     "features": check_features,
     "board": check_board,
     "mode-after-boot": check_mode_after_boot,
+    "active-rows": check_active_rows,
     "panels-present": check_panels_present,
     "panel-identity": check_panel_identity,
     "panels-same": check_panels_same,
@@ -1453,6 +1890,8 @@ CHECKS = {
     "metronome-rest": check_metronome_rest,
     "power-input": check_power_input,
     "controller-load": check_controller_load,
+    "sd-demo-patterns": check_sd_test_patterns,
+    "qwiic": check_qwiic,
     "hardware-record": None,
 }
 

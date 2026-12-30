@@ -6,7 +6,7 @@
  * requests the Python test sends, and returns what they encode and decode, so the test can
  * compare the two field by field. A Python decoder that drifts from the JavaScript fails there.
  *
- * stdin:  {"simOptions": {...}, "steps": [{"hex": "01 c2", "decoder": "ArenaWireG6.decodeControllerInfo", "advanceMs": 0}]}
+ * stdin:  {"simOptions": {...}, "defaultPatterns": false, "steps": [{"hex": "01 c2", "decoder": "ArenaWireG6.decodeControllerInfo", "advanceMs": 0}]}
  * stdout: {"replies": [{"hex": "...", "decoded": {...}}], "encoders": {...}, "constants": {...}}
  *
  * Not a test by itself (the runner picks up tests/test-*.js only).
@@ -34,8 +34,12 @@ process.stdin.on('data', (c) => (input += c));
 process.stdin.on('end', () => {
     const job = JSON.parse(input);
     let clock = 1000000;
+    // "defaultPatterns": the card of the page's simulated arena, for the card commands.
+    const patterns = job.defaultPatterns
+        ? Sim.defaultPatterns(require(path.join(root, 'js', 'pat-encoder.js')), 2, 10)
+        : [];
     const ctl = Sim.createController(
-        Object.assign({ now: () => clock, patterns: [] }, job.simOptions)
+        Object.assign({ now: () => clock, patterns }, job.simOptions)
     );
     clock += 5000; // the controller has been up for 5 s
     const replies = [];
@@ -65,7 +69,14 @@ process.stdin.on('end', () => {
         power_input: toHex(G6StudioWire.encodeGetPowerInput()),
         identity_sweep: toHex(G6StudioWire.encodeStartIdentitySweep()),
         identity_summary: toHex(G6StudioWire.encodeGetPanelIdentity()),
-        identity_5: toHex(G6StudioWire.encodeGetPanelIdentity(5))
+        identity_5: toHex(G6StudioWire.encodeGetPanelIdentity(5)),
+        active_rows: toHex(ArenaWireG6.encodeGetActiveRows()),
+        file_count: toHex(ArenaWireG6.encodeGetFileCount()),
+        pattern_filename_3: toHex(ArenaWireG6.encodeGetPatternFilename(3)),
+        pattern_info_3: toHex(ArenaWireG6.encodeGetPatternInfo(3)),
+        pattern_block: toHex(ArenaWireG6.encodeGetPatternBlock(3, 70000, 100)),
+        pattern_block_whole: toHex(ArenaWireG6.encodeGetPatternBlock(3, 0)),
+        i2c_scan: toHex(ArenaWireG6.encodeGetI2cScan())
     };
     const constants = {
         modes: G6StudioWire.MODES,
@@ -73,8 +84,13 @@ process.stdin.on('end', () => {
         modeCustom: G6StudioWire.MODE_CUSTOM,
         boards: G6StudioWire.BOARDS,
         feature: G6StudioWire.FEATURE,
+        activeRowsSourceNames: ArenaWireG6.ACTIVE_ROWS_SOURCE_NAMES,
+        patternBlockMax: ArenaWireG6.PATTERN_BLOCK_MAX,
+        rangeMax: G6StudioWire.RANGE_MAX,
         panelDisplayNames: G6StudioWire.PANEL_DISPLAY_NAMES,
         pdStateNames: G6StudioWire.PD_STATE_NAMES
     };
-    process.stdout.write(JSON.stringify({ replies, encoders, constants }));
+    // the bytes of a block as a list, not as an object with one key per byte
+    const plain = (k, v) => (v instanceof Uint8Array ? Array.from(v) : v);
+    process.stdout.write(JSON.stringify({ replies, encoders, constants }, plain));
 });

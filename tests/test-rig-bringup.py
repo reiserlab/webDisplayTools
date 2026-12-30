@@ -54,7 +54,8 @@ def check(name: str, ok: bool, info: str = "") -> None:
 
 
 # Requests that only read. 0xD0 with action 2 asks the panels for their identity.
-READ_ONLY = {"c2", "cb", "d1", "1e", "de", "d4", "d8", "95", "9b", "ca"}
+# d2: the row setting. 80, 82, 8c: the list of the card and the bytes of a file. b0: the Qwiic bus scan.
+READ_ONLY = {"c2", "cb", "d1", "1e", "de", "d4", "d8", "95", "9b", "ca", "d2", "80", "82", "8c", "b0"}
 
 
 def snake(name: str) -> str:
@@ -382,6 +383,62 @@ def main() -> int:
         else:
             same(py, reply["decoded"], "reply", diffs)
         check(f"0x{frame[1]:02X} {decoder.split('.')[1]} decodes the same in Python", not diffs, "; ".join(diffs[:4]))
+    # The row setting, the card and the Qwiic jack. The card is the page's simulated card.
+    more = [
+        (wire.encode_get_active_rows(), "ArenaWireG6.decodeActiveRows"),
+        (wire.encode_get_file_count(), "ArenaWireG6.decodeFileCount"),
+        (wire.encode_get_pattern_filename(2), "ArenaWireG6.decodePatternFilename"),
+        (wire.encode_get_pattern_info(2), "ArenaWireG6.decodePatternInfo"),
+        (wire.encode_get_pattern_info(2), "G6StudioWire.decodePatternInfoFlags"),
+        (wire.encode_get_pattern_block(2, 16, 100), "ArenaWireG6.decodePatternBlock"),
+        (wire.encode_get_i2c_scan(), "ArenaWireG6.decodeI2cScan"),
+        (wire.encode_get_pattern_filename(99), "ArenaWireG6.decodePatternFilename"),
+        (wire.encode_get_pattern_info(99), "ArenaWireG6.decodePatternInfo"),
+    ]
+    proc = subprocess.run(
+        [node, str(ROOT / "tests" / "rig-bringup-wire-helper.js")],
+        input=json.dumps({"simOptions": {"rows": 2, "buildRows": 4}, "defaultPatterns": True, "steps": [{"hex": f.hex(" "), "decoder": d} for f, d in more]}),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    check("the wire helper answers the card commands", proc.returncode == 0, proc.stderr[-300:])
+    rep_ = [(bytes.fromhex(r["hex"]), r["decoded"]) for r in json.loads(proc.stdout)["replies"]] if proc.returncode == 0 else []
+    if rep_:
+        diffs = []
+        rows_py = wire.decode_active_rows(rep_[0][0])
+        same(rows_py, rep_[0][1], "active rows", diffs)
+        check("0xD2 decodeActiveRows decodes the same in Python, and a stored count of 2 of 4 reads as stored", not diffs and rows_py == {"rows": 2, "build_rows": 4, "cols": 10, "source": 1, "source_name": "stored", "stored": True}, f"{diffs} {rows_py}")
+        check("0x80 decodeFileCount decodes the same in Python", wire.decode_file_count(rep_[1][0]) == rep_[1][1] and rep_[1][1] > 0, str(rep_[1][1]))
+        check("0x82 decodePatternFilename decodes the same in Python", wire.decode_pattern_filename(rep_[2][0]) == rep_[2][1] and rep_[2][1], str(rep_[2][1]))
+        info_py = wire.decode_pattern_info(rep_[3][0])
+        diffs = []
+        same({k: v for k, v in info_py.items() if k not in ("stored_byte", "flags", "old_file")}, rep_[3][1], "pattern info", diffs)
+        same({k: info_py[k] for k in ("stored_byte", "flags", "old_file")}, rep_[4][1], "pattern info flags", diffs)
+        check("0x88 decodePatternInfo and decodePatternInfoFlags decode the same in Python", not diffs and info_py["file_size"] > 116 and info_py["stored_byte"] == rep_[3][1]["dutyCycle"], "; ".join(diffs))
+        blk_py = wire.decode_pattern_block(rep_[5][0])
+        blk_js = rep_[5][1]
+        check(
+            "0x8C decodePatternBlock decodes the same in Python: size, offset, generation, index and the bytes",
+            blk_py is not None
+            and (blk_py["file_size"], blk_py["offset"], blk_py["generation"], blk_py["index"], list(blk_py["data"])) == (blk_js["fileSize"], blk_js["offset"], blk_js["generation"], blk_js["index"], blk_js["data"])
+            and (blk_py["offset"], blk_py["index"], len(blk_py["data"])) == (16, 2, 100)
+            and blk_py["file_size"] == info_py["file_size"],
+            str(blk_js)[:200],
+        )
+        check("0xB0 decodeI2cScan decodes the same in Python", wire.decode_i2c_scan(rep_[6][0]) == rep_[6][1]["addresses"] == [], str(rep_[6][1]))
+        check("a refused card request decodes to nothing in both", wire.decode_pattern_filename(rep_[7][0]) is None and rep_[7][1] is None and wire.decode_pattern_info(rep_[8][0]) is None and rep_[8][1] is None)
+    old_file = [wire.decode_pattern_info(bytes([14, 0, 0x88]) + bytes(11) + bytes([b]))["old_file"] for b in (6, 7)]
+    check("a 12-byte pattern info (no flags byte): a stored byte above the largest range is an old file, as on the page", old_file == [False, True], str(old_file))
+    check("a bus scan whose count does not fit its bytes decodes to nothing", wire.decode_i2c_scan(bytes([4, 0, 0xB0, 2, 0x39])) is None and wire.decode_i2c_scan(bytes([5, 0, 0xB0, 2, 0x39, 0x44])) == [0x39, 0x44])
+    check("a row setting no controller reports decodes to nothing", wire.decode_active_rows(bytes([6, 0, 0xD2, 5, 4, 10, 1])) is None and wire.decode_active_rows(bytes([6, 0, 0xD2, 0, 4, 10, 1])) is None and wire.decode_active_rows(bytes([6, 0, 0xD2, 2, 4, 0, 1])) is None)
+    for bad_args, what in (((0, 0), "index 0"), ((1, -1), "a negative offset"), ((1, 0, 185), "185 bytes")):
+        try:
+            wire.encode_get_pattern_block(*bad_args)
+            ok = False
+        except ValueError:
+            ok = True
+        check(f"a block request with {what} is refused before it is sent", ok)
     enc = helper["encoders"]
     pairs = {
         "controller_info": wire.encode_get_controller_info(),
@@ -397,6 +454,13 @@ def main() -> int:
         "identity_sweep": wire.encode_start_identity_sweep(),
         "identity_summary": wire.encode_get_panel_identity(),
         "identity_5": wire.encode_get_panel_identity(5),
+        "active_rows": wire.encode_get_active_rows(),
+        "file_count": wire.encode_get_file_count(),
+        "pattern_filename_3": wire.encode_get_pattern_filename(3),
+        "pattern_info_3": wire.encode_get_pattern_info(3),
+        "pattern_block": wire.encode_get_pattern_block(3, 70000, 100),
+        "pattern_block_whole": wire.encode_get_pattern_block(3, 0),
+        "i2c_scan": wire.encode_get_i2c_scan(),
     }
     wrong = [k for k, v in pairs.items() if v.hex(" ") != enc[k]]
     check("every request is the same bytes as the JavaScript encoder", not wrong and set(pairs) == set(enc), str(wrong))
@@ -405,6 +469,11 @@ def main() -> int:
     same(wire.MODES, const["modes"], "MODES", diffs)
     check("the mode table equals the page's", not diffs and len(wire.MODES) == len(const["modes"]), "; ".join(diffs))
     check("mode record version and the custom value equal the page's", wire.OPERATING_MODE_VERSION == const["modeVersion"] and wire.MODE_CUSTOM == const["modeCustom"])
+    check(
+        "the row source names, the block size and the largest range equal the page's",
+        wire.ACTIVE_ROWS_SOURCE_NAMES == const["activeRowsSourceNames"] and wire.PATTERN_BLOCK_MAX == const["patternBlockMax"] and wire.RANGE_MAX == const["rangeMax"],
+        f"{const['activeRowsSourceNames']} {const['patternBlockMax']} {const['rangeMax']}",
+    )
     check("the board table equals the page's", {str(k): v for k, v in wire.BOARDS.items()} == const["boards"], str(const["boards"]))
     js_feature = {k.lower(): v for k, v in const["feature"].items()}
     off = {k: v for k, v in js_feature.items() if wire.FEATURE.get(k) != v}
@@ -433,9 +502,9 @@ def main() -> int:
             "connect": "pass", "firmware": "pass", "features": "pass", "board": "pass", "mode-after-boot": "pass",
             "panels-present": "pass", "panel-identity": "pass", "panels-same": "check", "panel-replies": "not_run",
             "panel-temperature": "pass", "metronome-rest": "pass", "power-input": "pass", "controller-load": "pass",
-            "hardware-record": "pass",
+            "hardware-record": "pass", "active-rows": "pass", "sd-demo-patterns": "pass", "qwiic": "pass",
         }  # fmt: skip
-        check("every built check has the expected result (the simulated arena has two panel versions)", st == want, str({k: v for k, v in st.items() if want.get(k) != v}))
+        check("every built check has the expected result (the simulated arena has two panel versions, and its card holds the test patterns)", st == want, str({k: v for k, v in st.items() if want.get(k) != v}))
         if run_dir:
             html_text = (run_dir / "report.html").read_text(encoding="utf-8")
             check("the report starts with the checklist", 0 < html_text.find('id="checklist"') < html_text.find('id="detail"'))
@@ -456,6 +525,14 @@ def main() -> int:
             sent = [t["tx"].split() for t in data["trace"]]
             bad = [" ".join(s) for s in sent if s[1] not in READ_ONLY and s != ["02", "d0", "02"]]
             check("the run sent only read requests", not bad and len(sent) > 20, str(bad))
+            blocks = [t for t in data["trace"] if t["what"] == "pattern block"]
+            check(
+                "the blocks of the card read are in the trace, each with its header and the count of its bytes, not the bytes",
+                len(blocks) > 1000 and all(t.get("many") and not t.get("error") and len(t["rx"]) < 100 for t in blocks) and sum("and 184 more bytes" in t["rx"] for t in blocks) > 1000,
+                f"{len(blocks)} {blocks[0]['rx'] if blocks else ''}",
+            )
+            check("the report shows a run of block requests as one line and stays small", "more requests of this kind" in html_text and len(html_text) < 250_000, str(len(html_text)))
+            check("the hardware record says how many rows the run judged against, and that the scan found them", "rows_fitted: 2" in (run_dir / "hardware.yaml").read_text(encoding="utf-8") and "rows_fitted_from: scan" in (run_dir / "hardware.yaml").read_text(encoding="utf-8"))
             yaml_text = (run_dir / "hardware.yaml").read_text(encoding="utf-8")
             check("the hardware record names the board and is marked simulated", 'board: "10-10 v2"' in yaml_text and "simulated: true" in yaml_text, yaml_text[:300])
             check("the hardware record lists 20 panels with a chip id", yaml_text.count("chip_id:") == 20 and "panels_missing: []" in yaml_text)
@@ -807,6 +884,8 @@ def main() -> int:
         11: {0xD0, 0xDE},
         15: {0x1D, 0x1E, 0x94, 0x95, 0x97},
         16: {0x9A, 0x9B},
+        1: {0xB0},
+        13: {0x80, 0x82, 0x8C},
     }
     for bit, ops in gated.items():
         res, link, ctx = run_patched(cat, sim_options={"uniform": True, "features": all_bits & ~(1 << bit)})
@@ -839,16 +918,33 @@ def main() -> int:
     four = {"uniform": True, "rows": 4}
     res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))})
     s_ = res["panels-present"].summary
-    check("rows 3 and 4 empty of 4: fails, names the rows, says to check power first, and names the setting", res["panels-present"].status == "fail" and "20 of 40" in s_ and "row 3 and 4" in s_ and "Check the power and the cables of those rows first" in s_ and "set to drive 2" in s_ and "Arena Studio" in s_, s_)
+    a_ = res["active-rows"].summary
+    check(
+        "rows 3 and 4 empty of 4: the run finds 2 rows. Panels present passes on those, and Arena shape is the one CHECK: it names the rows, the setting and the power caveat",
+        res["panels-present"].status == "pass"
+        and "All 20 panels of the 2 rows with panels answered" in s_
+        and "see Arena shape" in s_
+        and res["active-rows"].status == "check"
+        and all(x in a_ for x in ("Panels answer in rows 1 and 2", "set to drive 4 rows", "treats the arena as 2 rows", "the 20 empty positions are not counted as faults", "Set the controller to drive 2 rows", "Arena Studio", "If rows 3 and 4 are fitted, they have no power")),
+        f"{s_} / {a_}",
+    )
     res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))}, answers={**ANSWERS, "rows": 3})
     s_ = res["panels-present"].summary
     check("the tester names 3 rows and 2 answer: the mismatch fails, the rows are named, the setting is not", res["panels-present"].status == "fail" and "You named 3 rows" in s_ and "row 3 and 4" in s_ and "set to drive" not in s_, s_)
+    a_ = res["active-rows"].summary
+    check("the same in Arena shape: fail, row 3 is the one to look at", res["active-rows"].status == "fail" and "You named 3 rows, and panels answer in 2" in a_ and "No panel answers in row 3:" in a_, a_)
     res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41)) + [5]})
     s_ = res["panels-present"].summary
-    check("empty last rows and one more missing panel: the rows are still named", "row 3 and 4" in s_ and "set to drive 2" in s_, s_)
+    check(
+        "empty last rows and one more missing panel: the missing panel is the one fault, and the empty rows are not listed with it",
+        res["panels-present"].status == "fail" and "19 of the 20 panels of the 2 rows with panels answered" in s_ and "No panel at position: 5." in s_ and "21" not in s_ and res["active-rows"].status == "check",
+        s_,
+    )
     res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(11, 21))})
     s_ = res["panels-present"].summary
     check("an empty row in the middle is named, with no setting advice", res["panels-present"].status == "fail" and "row 2" in s_ and "set to drive" not in s_, s_)
+    a_ = res["active-rows"].summary
+    check("an empty row before a row with panels is a fault in Arena shape, not a shape", res["active-rows"].status == "fail" and "No panel answers in row 2, and a later row has panels" in a_, a_)
     res, _, _ = run_patched(cat, sim_options={"uniform": True, "absent": list(range(1, 11))})
     s_ = res["panels-present"].summary
     check("an empty first row of 2 is named, with no setting advice", "row 1" in s_ and "set to drive" not in s_, s_)
@@ -1276,25 +1372,35 @@ def main() -> int:
     NO_RECORD_YET = "2026-12-21T00:00:00.000000Z"
     res, _, ctx = run_bench()
     check(
-        "the bench set-up with nothing wrong: no failed check, Panels present is CHECK, and that CHECK keeps the run from becoming the rig's record",
-        failed(res) == [] and res["panels-present"].status == "check" and res["panel-replies"].status in ("pass", "not_run") and "panels-present" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET),
+        "the bench set-up with nothing wrong: no failed check, the panel checks pass, Arena shape is the one CHECK, and that CHECK keeps the run from becoming the rig's record",
+        failed(res) == []
+        and res["panels-present"].status == "pass"
+        and res["active-rows"].status == "check"
+        and "If rows 3 and 4 are fitted" not in res["active-rows"].summary  # the tester named 2 rows
+        and res["panel-replies"].status in ("pass", "not_run")
+        and "(active-rows)" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET),
         f"{failed(res)} {res['panel-replies'].summary} / {bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)}",
     )
     res, _, ctx = run_bench(bad_on(range(21, 41)))
     s_ = res["panel-replies"].summary
     check(
-        "missing replies only from positions beyond the rows the tester named, all accounted for, are CHECK and say what that rests on",
-        res["panel-replies"].status == "check" and "40 missing replies" in s_ and "beyond the 2 rows you named" in s_ and "rests on your statement" in s_ and failed(res) == [],
+        "missing replies only from positions beyond the rows the tester named, all accounted for, pass and point to Arena shape",
+        res["panel-replies"].status == "pass" and "No bad reply from a panel" in s_ and "40 missing replies" in s_ and "beyond the 2 rows you named" in s_ and "See Arena shape" in s_ and failed(res) == [],
         f"{failed(res)} {s_}",
     )
-    check("that run does not become the rig's record: the two panel checks need a person's look", "panels-present, panel-replies" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET), bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET))
+    why_ = bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)
+    check("that run does not become the rig's record: Arena shape needs a person's look, and it is the only check named", "(active-rows)" in why_ and "row setting" in why_, why_)
     res, _, _ = run_bench(bad_on(range(21, 41)), answers=dict(ANSWERS))
-    check("the same with no rows named fails: an empty position and a panel without power look the same", res["panel-replies"].status == "fail" and "say how many rows are fitted" in res["panel-replies"].summary, res["panel-replies"].summary)
+    check(
+        "the same with no rows named passes too: the scan found the 2 rows, and Arena shape carries the caveat that a row without power looks the same",
+        res["panel-replies"].status == "pass" and "beyond the 2 rows with panels" in res["panel-replies"].summary and res["active-rows"].status == "check" and "a row without power looks the same" in res["active-rows"].summary,
+        f"{res['panel-replies'].summary} / {res['active-rows'].summary}",
+    )
     res, _, _ = run_bench(bad_on([5] + list(range(21, 41))), sim={**bench, "absent": [5] + list(range(21, 41))})
     s_ = res["panel-replies"].summary
     check(
         "a position in a named row where the scan found no panel is not explained away: fail, and it is named",
-        res["panel-replies"].status == "fail" and "where the scan found no panel: 5." in s_ and "no power or a bad connector" in s_ and "Also on positions beyond the rows you named" in s_,
+        res["panel-replies"].status == "fail" and "where the scan found no panel: 5." in s_ and "These are in the 2 rows you named" in s_ and "no power or a bad connector" in s_ and "Also on positions beyond the 2 rows you named" in s_,
         s_,
     )
 
@@ -1311,7 +1417,7 @@ def main() -> int:
         res, _, _ = run_bench(totals(checked, match, none))
         check(f"counters that do not add up get no exemption: {checked} checked, {match} good, {none} missing fails", res["panel-replies"].status == "fail" and "do not add up" in res["panel-replies"].summary, res["panel-replies"].summary)
     res, _, _ = run_bench(totals(101, 99, 2))
-    check("the same counters when they add up are the CHECK", res["panel-replies"].status == "check" and "2 missing replies" in res["panel-replies"].summary, res["panel-replies"].summary)
+    check("the same counters when they add up pass", res["panel-replies"].status == "pass" and "2 missing replies" in res["panel-replies"].summary, res["panel-replies"].summary)
 
     def also(fn, more):
         def patch(p: bytearray) -> None:
@@ -1384,17 +1490,571 @@ def main() -> int:
         check(f"{what}: not 'all 20 answered', the check fails", res["panels-present"].status == "fail" and "All 20" not in s_, s_)
     res, _, _ = run_bench(bad_on([3] + list(range(21, 41))))
     s_ = res["panel-replies"].summary
-    check("a bad reply from a fitted panel fails and names that panel, apart from the empty positions", res["panel-replies"].status == "fail" and "Bad replies on panel: 3." in s_ and "Also on positions beyond the rows you named" in s_, s_)
+    check("a bad reply from a fitted panel fails and names that panel, apart from the empty positions", res["panel-replies"].status == "fail" and "Bad replies on panel: 3." in s_ and "Also on positions beyond the 2 rows you named" in s_, s_)
     res, _, _ = run_patched(cat, sim_options=bench, patches={0xD4: bad_on([], total=5)})
     check("bad replies that no panel is named for fail", res["panel-replies"].status == "fail" and "names no panel" in res["panel-replies"].summary, res["panel-replies"].summary)
     res, _, _ = run_patched(cat, patches={0xD4: bad_on([7])})
     check("on a full arena a bad reply still fails", res["panel-replies"].status == "fail" and "on panel: 7." in res["panel-replies"].summary, res["panel-replies"].summary)
     res, _, _ = run_patched(cat, sim_options=bench, answers={**ANSWERS, "rows": 2})
     s_ = res["panels-present"].summary
-    check("the tester names 2 rows, all 20 answer, the controller drives 4: CHECK, a setting and not a fault", res["panels-present"].status == "check" and "All 20 panels of the 2 rows you named answered" in s_ and "set to drive 4 rows" in s_, s_)
+    check(
+        "the tester names 2 rows, all 20 answer, the controller drives 4: Panels present passes, and the setting is the CHECK of Arena shape",
+        res["panels-present"].status == "pass" and "All 20 panels of the 2 rows you named answered" in s_ and "The controller drives 4 rows: see Arena shape" in s_ and res["active-rows"].status == "check" and "set to drive 4 rows" in res["active-rows"].summary,
+        f"{s_} / {res['active-rows'].summary}",
+    )
     res, _, _ = run_patched(cat, sim_options={**bench, "absent": [4] + list(range(21, 41))}, answers={**ANSWERS, "rows": 2})
     s_ = res["panels-present"].summary
     check("the same with a panel missing in a named row fails", res["panels-present"].status == "fail" and "You named 2 rows" in s_, s_)
+
+    # ── Arena shape: the rows with panels are found by the scan, not asked for ──
+    res, _, ctx = run_patched(cat)
+    check(
+        "a full arena: Arena shape passes, and the run judges against every row",
+        res["active-rows"].status == "pass" and "panels answer in every row" in res["active-rows"].summary and ctx.state["shape"]["fitted"] == 2 and ctx.state["shape"]["named"] is None and ctx.state["active_rows"]["source_name"] == "default",
+        res["active-rows"].summary,
+    )
+    res, _, ctx = run_patched(cat, patches={0xD2: set_byte(3, 2)})
+    check(
+        "a damaged stored row count on a full arena is a CHECK that says to store it again, and the run is no record",
+        res["active-rows"].status == "check" and any("damaged" in n and "Store the count again" in n for n in res["active-rows"].notes) and "(active-rows)" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET),
+        f"{res['active-rows'].summary} {res['active-rows'].notes}",
+    )
+    res, _, _ = run_patched(cat, patches={0xD2: set_byte(0, 1)})
+    check("a row setting that does not agree with the build record fails", res["active-rows"].status == "fail" and "The two must agree" in res["active-rows"].summary, res["active-rows"].summary)
+    res, _, _ = run_patched(cat, answers={**ANSWERS, "rows": 4})
+    check(
+        "the tester names more rows than the firmware build has: fail, and no setting is advised that the controller would refuse",
+        res["active-rows"].status == "fail" and "You named 4 rows, and this firmware build drives at most 2" in res["active-rows"].summary and "Set the controller" not in res["active-rows"].summary,
+        res["active-rows"].summary,
+    )
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 2, "buildRows": 4}, answers={**ANSWERS, "rows": 4})
+    check(
+        "the tester names 4 rows, the controller is set to 2 of a build of 4: fail, with the setting to change",
+        res["active-rows"].status == "fail" and "You named 4 rows, and the controller drives 2 (the firmware build can drive 4)" in res["active-rows"].summary and "Set the controller to drive 4 rows" in res["active-rows"].summary,
+        res["active-rows"].summary,
+    )
+    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "rows": 2, "buildRows": 4})
+    check(
+        "a controller set to 2 rows of a build of 4, all 20 answer: PASS, with a note that rows beyond the setting are not scanned",
+        res["active-rows"].status == "pass" and ctx.state["active_rows"]["stored"] and any("A row beyond those is not scanned" in n and "can drive 4 rows" in n for n in res["active-rows"].notes),
+        f"{res['active-rows'].summary} {res['active-rows'].notes}",
+    )
+    res, _, _ = run_patched(cat)
+    check("a controller that drives every row of its build gets no such note", res["active-rows"].status == "pass" and not res["active-rows"].notes, str(res["active-rows"].notes))
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 3, "buildRows": 4, "absent": list(range(21, 31))})
+    check(
+        "a build of 4 rows set to 3, with panels in 2: CHECK, and the note about the row that is not scanned is there too",
+        res["active-rows"].status == "check" and "Panels answer in rows 1 and 2" in res["active-rows"].summary and any("can drive 4 rows" in n and "set to drive 3" in n for n in res["active-rows"].notes),
+        f"{res['active-rows'].summary} {res['active-rows'].notes}",
+    )
+    res, _, _ = run_patched(cat, patches={0xD2: set_byte(3, 255)})
+    check("a row setting with a source this script does not know fails", res["active-rows"].status == "fail" and "a value this script does not know (255)" in res["active-rows"].summary, res["active-rows"].summary)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 4}, answers={**ANSWERS, "rows": 2})
+    check("the tester names fewer rows than answer: fail, and the script offers to find the rows", res["active-rows"].status == "fail" and "You named 2 rows, and panels answer in 4" in res["active-rows"].summary and "leave --rows out" in res["active-rows"].summary, res["active-rows"].summary)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "absent": list(range(1, 21))})
+    check("no panel in any row: Arena shape fails and names the panel power", res["active-rows"].status == "fail" and "No panel answers in any row" in res["active-rows"].summary, res["active-rows"].summary)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "absent": list(range(1, 11))})
+    check("an empty first row is a fault, not a shape", res["active-rows"].status == "fail" and "No panel answers in row 1, and a later row has panels" in res["active-rows"].summary, res["active-rows"].summary)
+    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "absent": list(range(11, 21))}, patches={0xD1: status_of(15, 0)})
+    check(
+        "a last row with no panel and one position the scan did not decide: the rows are not known, fail, and nothing is exempt",
+        res["active-rows"].status == "fail" and "left positions undecided" in res["active-rows"].summary and ctx.state["shape"]["fitted"] is None and res["panels-present"].status == "fail",
+        f"{res['active-rows'].summary} / {res['panels-present'].summary}",
+    )
+    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "rows": 4, "absent": list(range(31, 41))})
+    check(
+        "3 rows of 4 with panels: the run treats the arena as 3 rows",
+        res["active-rows"].status == "check" and "Panels answer in rows 1, 2 and 3" in res["active-rows"].summary and "the 10 empty positions" in res["active-rows"].summary and "If row 4 is fitted, it has no power" in res["active-rows"].summary and "All 30 panels of the 3 rows with panels answered" in res["panels-present"].summary,
+        f"{res['active-rows'].summary} / {res['panels-present'].summary}",
+    )
+    res, _, ctx = run_patched(cat, sim_options=bench, patches={0xD1: set_byte(2, 0)})
+    check(
+        "an inventory that is not a valid scan: the rows are not known, Arena shape is NOT RUN and nothing is exempt",
+        res["active-rows"].status == "not_run" and "has not scanned its panels" in res["active-rows"].summary and ctx.state.get("shape") is None and res["panels-present"].status != "pass",
+        f"{res['active-rows'].status}: {res['active-rows'].summary} / {res['panels-present'].status}: {res['panels-present'].summary}",
+    )
+
+    res, _, ctx = run_patched(cat, sim_options=bench, patches={0x1E: pairs_of_40})
+    meta_ = {"rig": "r", "by": "b", "when": "w", "simulated": True, "link": "sim", "run": "x"}
+    html_ = report.build_html(meta_, cat, res, ctx.trace, ctx.state)
+    rec_ = report.hardware_record(meta_, ctx.state)
+    check(
+        "2 rows of 4 with panels: the report's tile counts 20 of 20 and says that 40 positions are driven",
+        '<div class="v">20 of 20</div>' in html_ and "the controller drives 40 positions" in html_ and "20 of 40" not in html_,
+        re.findall(r'Panels found</div><div class="v">[^<]*</div><div class="s">[^<]*', html_)[:1].__str__(),
+    )
+    check(
+        "the hardware record of that run: no missing panel, 20 fitted positions of 40, and the 20 empty ones in their own list",
+        rec_["panels_missing"] == [] and rec_["positions"] == 40 and rec_["positions_fitted"] == 20 and rec_["positions_beyond_fitted_rows"] == list(range(21, 41)) and rec_["rows_fitted"] == 2 and rec_["rows_fitted_from"] == "scan",
+        str({k: rec_.get(k) for k in ("panels_missing", "positions", "positions_fitted", "rows_fitted")}),
+    )
+    res, _, ctx = run_patched(cat, sim_options={**bench, "absent": [5] + list(range(21, 41))}, patches={0x1E: pairs_of_40})
+    rec_ = report.hardware_record(meta_, ctx.state)
+    html_ = report.build_html(meta_, cat, res, ctx.trace, ctx.state)
+    check("the same with panel 5 missing: the record lists 5 as missing and the tile counts 19 of 20", rec_["panels_missing"] == [5] and '<div class="v">19 of 20</div>' in html_, str(rec_["panels_missing"]))
+    res, _, ctx = run_patched(cat)
+    rec_ = report.hardware_record(meta_, ctx.state)
+    check(
+        "a full arena: the record's fitted positions are all positions, the other list is empty, and the scan's rows are given with no named rows",
+        rec_["positions_fitted"] == rec_["positions"] == 20 and rec_["positions_beyond_fitted_rows"] == [] and rec_["panels_missing"] == [] and (rec_["rows_named"], rec_["rows_with_panels"], rec_["rows_fitted"]) == (None, 2, 2),
+        str(rec_.get("positions_fitted")),
+    )
+    res, _, ctx = run_patched(cat, answers={**ANSWERS, "rows": 4})
+    rec_ = report.hardware_record({**meta_, "rows": 4}, ctx.state)
+    check(
+        "the tester names 4 rows on a controller that drives 2: the record does not claim fitted rows or positions; it gives what was named and what the scan found",
+        (rec_["rows_fitted"], rec_["rows_fitted_from"], rec_["positions_fitted"], rec_["rows_named"], rec_["rows_with_panels"]) == (None, None, None, 4, 2) and rec_["panels_missing"] == [],
+        str({k: rec_.get(k) for k in ("rows_fitted", "rows_fitted_from", "positions_fitted", "rows_named", "rows_with_panels")}),
+    )
+    res, _, ctx = run_patched(cat, sim_options=bench, patches={0xD1: set_byte(2, 0), 0x1E: pairs_of_40})
+    rec_ = report.hardware_record(meta_, ctx.state)
+    check(
+        "a scan that is not valid: no fitted rows or positions in the record, and every empty position is listed as missing",
+        (rec_["rows_fitted"], rec_["positions_fitted"], rec_["rows_with_panels"]) == (None, None, None) and rec_["panels_missing"] == list(range(21, 41)) and rec_["positions_beyond_fitted_rows"] == [],
+        str({k: rec_.get(k) for k in ("rows_fitted", "positions_fitted", "panels_missing")}),
+    )
+
+    def invalid_after_sweep(p: bytearray, link_) -> None:
+        if bytes([2, 0xD0, 2]) in link_.sent:
+            p[2] = 0
+            k = 0
+            while 18 + 5 * k < len(p):
+                p[18 + 5 * k] = 1
+                k += 1
+
+    res, _, ctx = run_patched(cat, patches={0xD1: invalid_after_sweep, 0xCA: restarted})
+    html_ = report.build_html(meta_, cat, res, ctx.trace, ctx.state)
+    check(
+        "a restart during the identity sweep and a scan that is not valid: Panel identity fails for the restart, and the tile still does not show 'all answer'",
+        res["panel-identity"].status == "fail" and "restarted during the panel scan" in res["panel-identity"].summary and ctx.state.get("inventory_changed") is True and "changed during the run" in html_ and "all answer" not in html_.split("Panels found")[1][:300],
+        res["panel-identity"].summary,
+    )
+    res, _, ctx = run_patched(cat)
+    check("a good identity sweep leaves 'the panels changed' unset, so the tile shows the panels as before", ctx.state.get("inventory_changed") is False and res["panel-identity"].status == "pass", str(ctx.state.get("inventory_changed")))
+    res, _, ctx = run_patched(cat, patches={0xD1: invalid_after_sweep})
+    html_ = report.build_html(meta_, cat, res, ctx.trace, ctx.state)
+    check(
+        "a scan that is not valid after the identity sweep: Panel identity fails, and the tile does not show that scan's count as 'all answer'",
+        res["panel-identity"].status == "fail" and "0 of 20" in html_ and "changed during the run" in html_ and not re.search(r'Panels found</div><div class="v">0 of 20</div>.{0,200}all answer', html_, re.S),
+        res["panel-identity"].summary,
+    )
+
+    # ── Test patterns on the card ──
+    def card(res_):
+        return res_["sd-demo-patterns"]
+
+    def rows_of(res_) -> dict:
+        return {r[0]: r[3] for r in card(res_).table["rows"]}
+
+    res, link, ctx = run_patched(cat)
+    tp = ctx.state.get("test_patterns") or {}
+    check(
+        "the simulated card holds the test patterns: PASS, every file equal, and the run remembers where each one is",
+        card(res).status == "pass" and "All 9 test patterns are on the card, byte for byte" in card(res).summary and set(rows_of(res).values()) == {"equal, byte for byte"} and tp.get("complete") is True and tp.get("range") == 3 and sorted(tp["on_card"].values()) == list(range(5, 14)),
+        f"{card(res).summary} {tp}",
+    )
+    check("the other files on the card are listed and not judged", any(k == "Other files on the card" and v.startswith("4: ") for k, v in card(res).details), str(card(res).details))
+    blocks = [f for f in link.sent if f[1] == 0x8C]
+    want_bytes = sum(len(b) for b in checks._pattern_set(ctx)[2].values())
+    spans: dict[int, list] = {}
+    for f in blocks:
+        if f[8]:
+            spans.setdefault(int.from_bytes(f[2:4], "little"), []).append((int.from_bytes(f[4:8], "little"), f[8]))
+    sizes_ = {tp["on_card"][n]: len(b) for n, b in checks._pattern_set(ctx)[2].items()}
+    tiled = set(spans) == set(sizes_) and all(
+        [o for o, _ in spans[i]] == [sum(n for _, n in spans[i][:k]) for k in range(len(spans[i]))] and sum(n for _, n in spans[i]) == sizes_[i] for i in spans
+    )
+    check("every byte of every test pattern was asked for exactly once, in order, in blocks of at most 184", tiled and sum(f[8] for f in blocks) == want_bytes and max(f[8] for f in blocks) == 184, f"{sum(f[8] for f in blocks)} of {want_bytes}")
+    heads = [int.from_bytes(f[2:4], "little") for f in blocks if f[8] == 0]
+    check("the list is one header per file, and the first file's header once more after the second count", heads == list(range(1, 14)) + [1] and [f[1] for f in link.sent if f[1] in (0x80,)] == [0x80, 0x80], str(heads))
+    res, link, ctx = run_patched(cat, sim_options={"uniform": True, "testPatterns": False})
+    check(
+        "a card without the test patterns: CHECK, each file is named, the tester is told how to load them, and no file is read",
+        card(res).status == "check"
+        and "9 of the 9 test patterns are not on the card" in card(res).summary
+        and "bringup_09_panel_map.pat" in card(res).summary
+        and "rig/bringup/patterns/10-10/card" in card(res).summary
+        and "Load them with Arena Studio" in card(res).summary
+        and "Delete" not in card(res).summary
+        and ctx.state["test_patterns"]["complete"] is False
+        and not [f for f in link.sent if f[1] == 0x8C and f[8] > 0]  # the headers of the 4 other files, and no bytes
+        and len([f for f in link.sent if f[1] == 0x8C]) == 5,  # one per file, and the first one again to close the list
+        card(res).summary,
+    )
+    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "patterns": False, "testPatterns": False})
+    check("an empty card: CHECK, every test pattern is missing", card(res).status == "check" and "9 of the 9" in card(res).summary and ("Pattern files on the card", "0") in card(res).details, card(res).summary)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "patterns": False})
+    check("a card with only the test patterns passes, with no list of other files", card(res).status == "pass" and not any(k == "Other files on the card" for k, _ in card(res).details), card(res).summary)
+
+    def other_byte(index: int, offset: int):
+        def fn(p: bytearray) -> None:
+            if int.from_bytes(p[10:12], "little") == index and int.from_bytes(p[4:8], "little") == offset:
+                p[12 + 3] ^= 0x01
+
+        return fn
+
+    res, _, ctx = run_patched(cat, patches={0x8C: other_byte(5, 368)})
+    check(
+        "one changed bit in one file on the card: CHECK, that file is named with the byte, the others are equal",
+        card(res).status == "check"
+        and "1 file has the name of a test pattern and other content: bringup_01_bank0.pat." in card(res).summary
+        and rows_of(res)["bringup_01_bank0.pat"] == "other content from byte 371"
+        and "Delete this file from the card in Arena Studio first" in card(res).summary
+        and "stores a second copy under another name" in card(res).summary
+        and list(rows_of(res).values()).count("equal, byte for byte") == 8
+        and ctx.state["test_patterns"]["complete"] is False
+        and "bringup_01_bank0.pat" not in ctx.state["test_patterns"]["on_card"],
+        f"{card(res).summary} {rows_of(res)}",
+    )
+
+    def size_plus_one(p: bytearray) -> None:
+        p[0:4] = (int.from_bytes(p[0:4], "little") + 1).to_bytes(4, "little")
+
+    res, link, _ = run_patched(cat, patches={0x8C: size_plus_one})
+    check(
+        "a file with the name of a test pattern and another size is not read: CHECK, 'another file of this name', and the advice is to delete it first",
+        card(res).status == "check"
+        and "9 files have the name of a test pattern and other content" in card(res).summary
+        and all("another file of this name" in v for v in rows_of(res).values())
+        and "Delete these files from the card in Arena Studio first" in card(res).summary
+        and not [f for f in link.sent if f[1] == 0x8C and f[8] > 0],
+        card(res).summary,
+    )
+
+    def block_field(at: int, offset_from: int, value: int):
+        def fn(p: bytearray) -> None:
+            if int.from_bytes(p[4:8], "little") >= offset_from:
+                p[at] = value
+
+        return fn
+
+    res, link, ctx = run_patched(cat, patches={0x8C: block_field(8, 184, 9)})
+    def data_blocks(link_) -> list:
+        return [f for f in link_.sent if f[1] == 0x8C and f[8] > 0]
+
+    check(
+        "the card's generation changes while a file is read: FAIL, 'changed while they were read', the read stops, and the run is no longer whole",
+        card(res).status == "fail" and "The files on the card changed while they were read" in card(res).summary and len(data_blocks(link)) == 2 and "files on the card changed" in ctx.state.get("link_failed", ""),
+        f"{card(res).summary} / {ctx.state.get('link_failed')}",
+    )
+
+    def generation_of_file(index_from: int, value: int):
+        def fn(p: bytearray) -> None:
+            if int.from_bytes(p[10:12], "little") >= index_from:
+                p[8:10] = value.to_bytes(2, "little")
+
+        return fn
+
+    res, link, ctx = run_patched(cat, patches={0x8C: generation_of_file(7, 2)})
+    check(
+        "the generation differs between two files (not inside one): FAIL already while the card is listed, and no file is compared",
+        card(res).status == "fail" and "The files on the card changed while they were read" in card(res).summary and not data_blocks(link) and ctx.state["test_patterns"]["complete"] is False and "files on the card changed" in ctx.state.get("link_failed", ""),
+        card(res).summary,
+    )
+
+    def data_generation_of_file(index_from: int, value: int):
+        def fn(p: bytearray) -> None:
+            if len(p) > 12 and int.from_bytes(p[10:12], "little") >= index_from:
+                p[8:10] = value.to_bytes(2, "little")
+
+        return fn
+
+    res, link, ctx = run_patched(cat, patches={0x8C: data_generation_of_file(7, 2)})
+    done_files = {int.from_bytes(f[2:4], "little") for f in data_blocks(link)}
+    check(
+        "the generation changes between two files that are read (after files 5 and 6 were read whole): FAIL at the first block of file 7, never PASS",
+        card(res).status == "fail" and "The files on the card changed" in card(res).summary and done_files == {5, 6, 7} and len([f for f in data_blocks(link) if int.from_bytes(f[2:4], "little") == 7]) == 1 and ctx.state["test_patterns"]["complete"] is False,
+        f"{card(res).summary} {sorted(done_files)}",
+    )
+
+    def last_header_generation(p: bytearray, link_) -> None:
+        if len([f for f in link_.sent if f[1] == 0x80]) >= 2:  # after the second count: the header that closes the list
+            p[8:10] = (77).to_bytes(2, "little")
+
+    res, link, ctx = run_patched(cat, sim_options={"uniform": True, "testPatterns": False}, patches={0x8C: last_header_generation})
+    check(
+        "a card with no test pattern whose file list changes after the last name: FAIL, not CHECK with advice to load files",
+        card(res).status == "fail" and "The files on the card changed" in card(res).summary and "Load" not in card(res).summary,
+        card(res).summary,
+    )
+
+    def size_at(index: int, offset: int):
+        def fn(p: bytearray) -> None:
+            if int.from_bytes(p[10:12], "little") == index and int.from_bytes(p[4:8], "little") == offset:
+                p[0:4] = (int.from_bytes(p[0:4], "little") + 1).to_bytes(4, "little")
+
+        return fn
+
+    res, link, ctx = run_patched(cat, patches={0x8C: size_at(5, 920)})
+    odd = [t for t in ctx.trace if t["what"] == "pattern block" and t.get("error")]
+    html_ = report.build_html({"rig": "r", "by": "b", "when": "w", "simulated": True, "link": "sim", "run": "x"}, cat, res, ctx.trace, ctx.state)
+    check(
+        "a block inside a file that reports another file size: FAIL, and that reply is in the trace whole with its reason, shown by itself in the report",
+        card(res).status == "fail"
+        and len(odd) == 1
+        and "had 8144 when the card was listed" in odd[0]["error"]
+        and "more bytes" not in odd[0]["rx"]
+        and len(odd[0]["rx"].split()) == 3 + 12 + 184
+        and not odd[0].get("many")
+        and "had 8144 when the card was listed" in html_,
+        f"{card(res).summary} {str(odd)[:200]}",
+    )
+
+    def count_then(n_first: int, later: int):
+        def fn(p: bytearray, link_) -> None:
+            if len([f for f in link_.sent if f[1] == 0x80]) > n_first:
+                p[0:2] = later.to_bytes(2, "little")
+
+        return fn
+
+    res, link, ctx = run_patched(cat, patches={0x80: count_then(1, 14)})
+    check("the file count changes while the card is listed: FAIL, and no file is compared", card(res).status == "fail" and "The files on the card changed" in card(res).summary and not data_blocks(link), card(res).summary)
+
+    def one_name(p: bytearray) -> None:
+        p[:] = bytes([5]) + b"a.pat"
+
+    res, link, ctx = run_patched(cat, patches={0x82: one_name})
+    check(
+        "two files of one name on the card: FAIL, the list cannot be used, and the run is no longer whole",
+        card(res).status == "fail" and "Two files on the card have the name a.pat (patterns 1 and 2)" in card(res).summary and not data_blocks(link) and "pattern name" in ctx.state.get("link_failed", ""),
+        card(res).summary,
+    )
+
+    def name_with_tail(p: bytearray) -> None:
+        p[0] -= 1  # the length says one character less than the reply holds
+
+    res, link, ctx = run_patched(cat, patches={0x82: name_with_tail})
+    check(
+        "a name reply whose length does not fit its bytes: FAIL, no file is called missing, and the run is no longer whole",
+        card(res).status == "fail" and "no usable name for pattern 1 of 13" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
+        card(res).summary,
+    )
+
+    def no_name(p: bytearray) -> None:
+        p[:] = bytes([0])
+
+    res, link, ctx = run_patched(cat, patches={0x82: no_name})
+    check(
+        "an accepted name reply with no name: FAIL, the list cannot be used, and no file is called missing",
+        card(res).status == "fail" and "no usable name for pattern 1 of 13" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
+        card(res).summary,
+    )
+
+    def card_out(p: bytearray) -> None:
+        p[1] &= 0xFE
+
+    res, link, _ = run_patched(cat, patches={0xCA: card_out})
+    check(
+        "the health record says no card is mounted: FAIL 'no SD card', and the tester is not told to load files",
+        card(res).status == "fail" and "no SD card that it can read" in card(res).summary and "Load" not in card(res).summary and not [f for f in link.sent if f[1] in (0x80, 0x8C)],
+        card(res).summary,
+    )
+
+    def refused_block(status: int, text: bytes, offset: int = 184):
+        def fn(fr: bytes) -> bytes:
+            if int.from_bytes(fr[7:11], "little") != offset or len(fr) <= 15:
+                return fr
+            return bytes([2 + len(text), status, 0x8C]) + text
+
+        return fn
+
+    def real_run(raw=None, patches=None):
+        """A run on a link that says it is a real port: after a fault nothing more is sent."""
+        link_ = PatchLink(SimLink({"uniform": True}), patches=patches, raw=raw, simulated=False)
+        try:
+            ctx_ = checks.Context(link_, dict(ANSWERS))
+            res_ = checks.run_checks(ctx_, cat)
+        finally:
+            link_.close()
+        return res_, link_, ctx_
+
+    res, link, ctx = real_run(raw={0x8C: refused_block(10, b"Stop display first")})
+    check(
+        "a real port: the controller refuses a block because a display runs: the check is NOT RUN, the run stops, and no command is sent after it (no Qwiic scan)",
+        card(res).status == "not_run" and "A display is running" in card(res).summary and link.sent[-1][1] == 0x8C and res["qwiic"].status == "not_run" and "display is running" in ctx.state.get("link_failed", ""),
+        f"{card(res).summary} / last sent 0x{link.sent[-1][1]:02X} / {res['qwiic'].status}",
+    )
+    whole = [t for t in ctx.trace if t["what"] == "pattern block" and t.get("error")]
+    check(
+        "the refused block is in the trace whole, with what was wrong, and is not one of a run",
+        len(whole) == 1 and whole[0]["error"] == "refused" and "more bytes" not in whole[0]["rx"] and whole[0]["rx"].startswith("14 0a 8c") and not whole[0].get("many"),
+        str(whole)[:300],
+    )
+    html_ = report.build_html({"rig": "r", "by": "b", "when": "w", "simulated": False, "link": "port", "run": "x"}, cat, res, ctx.trace, ctx.state)
+    check("the report shows the refused block by itself, with its reason", "! refused" in html_ and "14 0a 8c 53 74 6f 70" in html_, "")
+    res, link, ctx = real_run(raw={0x8C: refused_block(1, b"SD transfer in progress")})
+    check(
+        "a real port: a block refused because a file transfer is going on: FAIL, the tester is told to close other programs, and no command is sent after it",
+        card(res).status == "fail" and "A file transfer is going on, or the card changed" in card(res).summary and "refused to read a file it had listed" in ctx.state.get("link_failed", "") and "SD transfer in progress" in card(res).summary and link.sent[-1][1] == 0x8C and res["qwiic"].status == "not_run",
+        card(res).summary,
+    )
+
+    def cut_block(fr: bytes) -> bytes:
+        if int.from_bytes(fr[7:11], "little") != 184 or len(fr) <= 15:
+            return fr
+        return bytes([7, 0, 0x8C]) + fr[3:8]  # accepted, and shorter than a block header
+
+    res, link, ctx = real_run(raw={0x8C: cut_block})
+    check(
+        "a real port: an accepted block reply that is cut short: FAIL, and no command is sent after it",
+        card(res).status == "fail" and "a block did not fit its request" in card(res).summary and link.sent[-1][1] == 0x8C and res["qwiic"].status == "not_run" and "does not decode" in ctx.state.get("link_failed", ""),
+        f"{card(res).summary} / {ctx.state.get('link_failed')}",
+    )
+    def refused_name(fr: bytes, n=[0]) -> bytes:
+        n[0] += 1
+        return fr if n[0] < 3 else bytes([20, 1, 0x82]) + b"Index out of range"
+
+    res, link, ctx = real_run(raw={0x82: refused_name})
+    check(
+        "a real port: the controller refuses the name of a file it has just listed: FAIL, and no command is sent after it (no Qwiic scan)",
+        card(res).status == "fail" and "no usable name for pattern 3 of 13 (status 1: Index out of range)" in card(res).summary and link.sent[-1][1] == 0x82 and res["qwiic"].status == "not_run",
+        f"{card(res).summary} / last sent 0x{link.sent[-1][1]:02X} / {res['qwiic'].status}",
+    )
+    res, link, ctx = real_run(raw={0x8C: refused_block(5, b"File error")})
+    check(
+        "a real port: the controller cannot read a file from the card (status 5): FAIL 'damaged', nothing is called different, and the run goes on to the Qwiic scan",
+        card(res).status == "fail" and "could not read bringup_01_bank0.pat from the card" in card(res).summary and "other content" not in card(res).summary and res["qwiic"].status == "pass" and not ctx.state.get("link_failed"),
+        f"{card(res).summary} / {res['qwiic'].status}",
+    )
+    res, link, ctx = real_run(raw={0x8C: refused_block(4, b"SD card not present")})
+    check(
+        "a real port: a block refused for 'no card' (status 4): FAIL 'no SD card', and the run goes on to the Qwiic scan",
+        card(res).status == "fail" and "no SD card that it can read" in card(res).summary and not ctx.state.get("link_failed") and res["qwiic"].status == "pass" and link.sent[-1][1] == 0xB0,
+        f"{card(res).summary} / {res['qwiic'].status}",
+    )
+    real_limit = checks.CARD_READ_LIMIT_S
+    try:
+        checks.CARD_READ_LIMIT_S = -1.0
+        res, link, _ = run_patched(cat)
+        check("a card read that takes longer than its limit ends: FAIL, with where it stopped", card(res).status == "fail" and "took longer than" in card(res).summary and len([f for f in link.sent if f[1] == 0x8C]) == 0, card(res).summary)
+        checks.CARD_READ_LIMIT_S = 0.5
+
+        names_seen = [0]
+
+        def slow_name(p: bytearray) -> None:
+            names_seen[0] += 1
+            if names_seen[0] == 2:
+                time.sleep(0.7)
+
+        res, link, _ = run_patched(cat, patches={0x82: slow_name})
+        check(
+            "the limit is watched during the listing too: a slow reply in the list ends the check at the next request",
+            card(res).status == "fail" and "took longer than" in card(res).summary and "pattern 3 of 13" in card(res).summary and len([f for f in link.sent if f[1] == 0x82]) == 2,
+            card(res).summary,
+        )
+    finally:
+        checks.CARD_READ_LIMIT_S = real_limit
+    res, link, ctx = run_patched(cat, patches={0x8C: block_field(10, 184, 7)})
+    check(
+        "a block that is for another file: FAIL, the link is no longer trusted, and the read stops",
+        card(res).status == "fail" and "a block did not fit its request" in card(res).summary and "pattern block" in ctx.state.get("link_failed", "") and len(data_blocks(link)) == 2,
+        f"{card(res).summary} / {ctx.state.get('link_failed')}",
+    )
+
+    def short_block(p: bytearray) -> None:
+        if int.from_bytes(p[4:8], "little") == 184:
+            del p[-1]
+
+    res, _, ctx = run_patched(cat, patches={0x8C: short_block})
+    check("a block one byte short of its request: FAIL, never taken for the file", card(res).status == "fail" and "a block did not fit its request" in card(res).summary, card(res).summary)
+    res, _, _ = run_patched(cat, dead={0x80})
+    check("no answer to the pattern count fails the card check", card(res).status == "fail", card(res).summary)
+    real_board_sets = dict(checks.PATTERN_SET_OF_BOARD)
+    try:
+        checks.PATTERN_SET_OF_BOARD[2] = "no-such-folder"
+        res, link, _ = run_patched(cat)
+        check("a board whose pattern set is named and whose folder is missing: FAIL as a fault of the script, not 'no patterns for this board'", card(res).status == "fail" and "set.json is missing" in card(res).summary and "fault of the script's files" in card(res).summary, card(res).summary)
+    finally:
+        checks.PATTERN_SET_OF_BOARD.clear()
+        checks.PATTERN_SET_OF_BOARD.update(real_board_sets)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "boardId": 3}, answers={**ANSWERS, "board": "10-14"})
+    check("a board with no test pattern set yet: NOT RUN, and it says so", card(res).status == "not_run" and "no test patterns for this board yet" in card(res).summary, card(res).summary)
+    real_sets = checks.PATTERN_SETS
+    broken = Path(tempfile.mkdtemp(prefix="bringup-set-"))
+    try:
+        shutil.copytree(real_sets / "10-10", broken / "10-10")
+        victim = broken / "10-10" / "card" / "bringup_05_all_banks.pat"
+        data = bytearray(victim.read_bytes())
+        data[200] ^= 0x10
+        victim.write_bytes(data)
+        checks.PATTERN_SETS = broken
+        res, link, _ = run_patched(cat)
+        check(
+            "a test pattern in the script's own folder that is not the file set.json names: FAIL as a fault of the script, and the card is not read",
+            card(res).status == "fail" and "bringup_05_all_banks.pat" in card(res).summary and "fault of the script's files, not of the arena" in card(res).summary and not [f for f in link.sent if f[1] in (0x80, 0x8C)],
+            card(res).summary,
+        )
+    finally:
+        checks.PATTERN_SETS = real_sets
+        shutil.rmtree(broken, ignore_errors=True)
+    empty_set = Path(tempfile.mkdtemp(prefix="bringup-set-"))
+    try:
+        (empty_set / "10-10").mkdir()
+        (empty_set / "10-10" / "set.json").write_text(json.dumps({"board": "10-10", "files": []}), encoding="utf-8")
+        checks.PATTERN_SETS = empty_set
+        res, _, _ = run_patched(cat)
+        check("a set.json that names no file: FAIL as a fault of the script, never 'all 0 test patterns are on the card'", card(res).status == "fail" and "names no file" in card(res).summary, card(res).summary)
+    finally:
+        checks.PATTERN_SETS = real_sets
+        shutil.rmtree(empty_set, ignore_errors=True)
+    bad_sim = SimLink({"testPatterns": "no-such-set"})
+    try:
+        bad_sim.request(wire.encode_get_controller_info())
+        refused = False
+    except LinkError:
+        refused = True
+    finally:
+        bad_sim.close()
+    check("the simulated controller refuses the name of a pattern set it does not have", refused)
+
+    # ── Qwiic jack ──
+    def bus(*addrs):
+        def fn(p: bytearray) -> None:
+            p[:] = bytes([len(addrs), *addrs])
+
+        return fn
+
+    res, _, ctx = run_patched(cat)
+    check(
+        "an empty Qwiic bus with no part listed passes, and does not claim that the jack works",
+        res["qwiic"].status == "pass" and "no part answers on the Qwiic jack" in res["qwiic"].summary and "You listed none" in res["qwiic"].summary and "jack works" not in res["qwiic"].summary and ctx.state["qwiic"] == [],
+        res["qwiic"].summary,
+    )
+    res, _, _ = run_patched(cat, answers={**ANSWERS, "have": ["qwiic"]})
+    check("an empty Qwiic bus when the tester listed sensors fails", res["qwiic"].status == "fail" and "you listed sensors there" in res["qwiic"].summary, res["qwiic"].summary)
+    res, _, ctx = run_patched(cat, patches={0xB0: bus(0x39, 0x55)})
+    check(
+        "two addresses on the bus: both are given, the known one is named as likely, and the tester is told to list the parts",
+        res["qwiic"].status == "pass"
+        and "2 addresses answer on the Qwiic jack: 0x39 (AS7343 spectral light sensor), 0x55." in res["qwiic"].summary
+        and any("not a proof" in n for n in res["qwiic"].notes)
+        and res["qwiic"].table["rows"] == [["0x39", "AS7343 spectral light sensor"], ["0x55", "not known to this script"]]
+        and any("--have qwiic" in n for n in res["qwiic"].notes)
+        and ctx.state["qwiic"] == [0x39, 0x55],
+        f"{res['qwiic'].summary} {res['qwiic'].notes}",
+    )
+    res, _, _ = run_patched(cat, patches={0xB0: bus(0x39)}, answers={**ANSWERS, "have": ["qwiic"]})
+    check("one part, listed by the tester: pass, with no note about listing", res["qwiic"].status == "pass" and "1 address answers" in res["qwiic"].summary and not any("--have qwiic" in n for n in res["qwiic"].notes), f"{res['qwiic'].summary} {res['qwiic'].notes}")
+
+    def cut_scan(p: bytearray) -> None:
+        p[:] = bytes([3, 0x39])
+
+    res, _, ctx = run_patched(cat, patches={0xB0: cut_scan})
+    check("a bus scan whose count does not fit: FAIL, and the link is no longer trusted", res["qwiic"].status == "fail" and "does not decode" in res["qwiic"].summary and "Qwiic bus scan" in ctx.state.get("link_failed", ""), res["qwiic"].summary)
+    res, _, ctx = run_patched(cat, patches={0xB0: bus(0x39, 0xFF)})
+    check("an address above 0x7F in the bus scan is not an address: FAIL, never a part", res["qwiic"].status == "fail" and "does not decode" in res["qwiic"].summary and "qwiic" not in ctx.state, res["qwiic"].summary)
+    for addrs_, what in (((0x03, 0x39), "an address the controller does not scan (0x03)"), ((0x39, 0x39), "the same address twice"), ((0x78,), "an address above 0x77")):
+        res, _, ctx = run_patched(cat, patches={0xB0: bus(*addrs_)})
+        check(f"a bus scan with {what} is not a scan: FAIL", res["qwiic"].status == "fail" and "does not decode" in res["qwiic"].summary and "Qwiic bus scan" in ctx.state.get("link_failed", ""), res["qwiic"].summary)
+    res, _, ctx = run_patched(cat, patches={0xB0: bus(0x08, 0x77)})
+    check("the first and the last address of the scan (0x08, 0x77) are taken", res["qwiic"].status == "pass" and ctx.state["qwiic"] == [0x08, 0x77], res["qwiic"].summary)
+    link = PatchLink(SimLink({"uniform": True}), raw={0xB0: lambda fr: bytes([2, 4, 0xB0])})
+    try:
+        ctx = checks.Context(link, dict(ANSWERS))
+        res = checks.run_checks(ctx, cat)
+    finally:
+        link.close()
+    check("a bus that does not work (status 4): FAIL, with the likely cause, and the run goes on", res["qwiic"].status == "fail" and "status 4" in res["qwiic"].summary and "The bus is busy or does not work" in res["qwiic"].summary and not ctx.state.get("link_failed"), res["qwiic"].summary)
 
     # A real port: after one lost reply the run sends nothing more.
     link = PatchLink(SimLink({"uniform": True}), late={0xD8}, simulated=False)
@@ -1964,7 +2624,6 @@ def main() -> int:
             rc == 0 and st["hardware-record"] == "pass" and (last_run() / "hardware.yaml").exists() and not rig_record.exists(),
             out[-400:],
         )
-        check("a real run says that the serial link has not run on hardware", "has not been run on a real controller" in out)
         rc, out = run_main(base + ["--save-record"])
         st = statuses(last_run())
         check(

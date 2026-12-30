@@ -168,7 +168,7 @@ def gather_answers(args) -> dict:
                 print(f"  '{board}' is not one of: {', '.join(wire.SUPPORTED_BOARDS)}.")
                 board = None
         if not rows:
-            answer = ask("How many rows of panels are fitted", "")
+            answer = ask("How many rows of panels are fitted (Enter: the script finds the rows with panels)", "")
             rows = int(answer) if answer.isdigit() and int(answer) >= 1 else None
         if not args.have:
             print("\nWhat do you have at the rig? Answer y or n.")
@@ -237,11 +237,12 @@ def why_not_promote(results: dict, state: dict, existing: str | None, run_utc: s
     failed = [r.id for r in results.values() if r.status == checks.FAIL]
     if failed:
         return "a check of this run failed"
-    # A CHECK is for a person to judge. For the two checks that say which panels the arena has,
-    # that judgment comes before the run may become the rig's record.
-    look = [r.id for r in results.values() if r.status == checks.CHECK and r.id in ("panels-present", "panel-replies")]
+    # A CHECK is for a person to judge. For the three checks that say which panels the arena has
+    # and whether the row setting fits them, that judgment comes before the run may become the
+    # rig's record.
+    look = [r.id for r in results.values() if r.status == checks.CHECK and r.id in ("active-rows", "panels-present", "panel-replies")]
     if look:
-        return "a check about the panels needs a person's look first (" + ", ".join(look) + "): the record is for an arena whose panels all answer and reply"
+        return "a check about the panels needs a person's look first (" + ", ".join(look) + "): the record is for an arena whose panels all answer and reply, with a row setting that fits them"
     if state.get("link_failed"):
         return f"the run was not whole: the link failed or the arena was found in use ({state['link_failed']})"
     if state.get("lost_ticks_unknown"):
@@ -437,8 +438,6 @@ def run(args, cat: dict, answers: dict, link) -> int:
 
     print(f"\nG6 arena bring-up: {meta['rig']} ({link.name})")
     print("This version shows no frame, drives no output and changes no setting, calibration or file on an arena that is idle.")
-    if not link.simulated:
-        print("NOTE: the serial link of this script has not been run on a real controller yet (2026-12-21).")
     print()
 
     def show(check: dict, res: checks.Result) -> None:

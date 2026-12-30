@@ -146,9 +146,13 @@ def _tiles(meta: dict, cat: dict, results: dict, state: dict) -> list[str]:
                 f'<div class="s">in the last scan</div><div>{st("crit", "changed during the run")}</div></div>'
             )
         else:
-            tiles.append(
-                _tile("Panels found", f"{len(present)} of {inv['panel_count']}", f"{images} firmware image{'' if images == 1 else 's'}", results, ("panels-present",), "all answer")
-            )
+            # Counted against the rows the run judged against (see "Arena shape"), as the
+            # Panels present check does. The positions the controller drives are said too.
+            fit = fitted_positions(state, inv)
+            of = fit if fit else inv["panel_count"]  # not known: against every position the controller drives
+            in_rows = [e for e in present if e["panel"] <= of]
+            sub = f"{images} firmware image{'' if images == 1 else 's'}" + (f"; the controller drives {inv['panel_count']} positions" if of != inv["panel_count"] else "")
+            tiles.append(_tile("Panels found", f"{len(in_rows)} of {of}", sub, results, ("panels-present",), "all answer"))
     if "panel-identity" in results:
         tiles.append(
             _tile("Panel identity", f"{len(identity)} read" if identity else "not read", "chip id, label, settings", results, ("panel-identity", "panels-same"), "all the same")
@@ -267,6 +271,27 @@ def _panels_cards(state: dict) -> str:
             w(f'<tr><td class="n">{n}</td><td class="n">{esc(cells[0])}</td>' + "".join(f"<td>{esc(c)}</td>" for c in cells[1:]) + "</tr>")
         w('</table><p class="note">– = not read in this run.</p></div>')
     return "\n".join(out)
+
+
+def judged_rows(state: dict) -> int | None:
+    """The rows the run judged its panels against (state["shape"], worked out by the Arena
+    shape check): the rows the tester named, else the rows in which the scan found panels.
+    None when the shape is not known, or when the tester named more rows than the controller
+    drives (then no check judged against them)."""
+    shape = state.get("shape") or {}
+    if not shape.get("fitted") or not shape.get("cols") or shape["fitted"] > shape["driven"]:
+        return None
+    return shape["fitted"]
+
+
+def fitted_positions(state: dict, inv: dict) -> int | None:
+    """The number of positions in the judged rows, or None when those rows are not known or
+    do not fit the inventory."""
+    rows = judged_rows(state)
+    if rows is None:
+        return None
+    n = rows * state["shape"]["cols"]
+    return n if n <= inv["panel_count"] else None
 
 
 def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | None = None) -> str:
@@ -411,11 +436,22 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
         )
     )
     w(f"<details><summary>Commands sent: {len(trace)} requests and replies (for troubleshooting)</summary><pre>")
-    for t in trace:
+    i = 0
+    while i < len(trace):
+        t = trace[i]
         back = t["rx"] or "(no reply)"
         if t.get("error"):
             back += f"\n            ! {t['error']}"
         w(esc(f"{t['t']:8.3f} s  {t['what']}\n            > {t['tx']}\n            < {back}"))
+        i += 1
+        # A run of requests of one kind that went well (the blocks of a file) is one line here.
+        # Each of them is in trace.jsonl and in bringup.json.
+        j = i
+        while t.get("many") and j < len(trace) and trace[j].get("many") and trace[j]["what"] == t["what"] and not trace[j].get("error"):
+            j += 1
+        if j - i >= 3:
+            w(esc(f"{trace[i]['t']:8.3f} s  {t['what']}: {j - i} more requests of this kind, the last at {trace[j - 1]['t']:.3f} s (each one is in trace.jsonl)"))
+            i = j
     w("</pre></details></div>")
     w("</main></body></html>")
     return "\n".join(out)
@@ -514,6 +550,14 @@ def hardware_record(meta: dict, state: dict) -> dict:
         "board_source": "firmware" if mode.get("board_name") else ("tester" if meta.get("board") else "unknown"),
         "rows": fw.get("rows"),  # the rows in use (the controller's setting)
         "columns": fw.get("cols"),
+        # the rows the run judged against: named by the tester, else the rows in which the scan
+        # found panels (a row without power looks the same as a row that is not fitted)
+        # null when the run could not judge against rows (the scan was not valid, the rows with
+        # panels were not the first ones, or the tester named more rows than are driven)
+        "rows_fitted": judged_rows(state),
+        "rows_fitted_from": ("tester" if (state.get("shape") or {}).get("named") else "scan") if judged_rows(state) else None,
+        "rows_named": (state.get("shape") or {}).get("named") or meta.get("rows"),  # by the tester; null when not named
+        "rows_with_panels": (state.get("shape") or {}).get("found"),  # by the scan at the start of the run; null when not decided
         "controller": {
             "id": info.get("mac"),
             "firmware_commit": fw.get("sha"),
@@ -530,7 +574,14 @@ def hardware_record(meta: dict, state: dict) -> dict:
         rec["panel_firmware_reference"] = f"{inv['ref_crc32']:08X}" if wire.reference_present(inv) else None
         rec["panel_firmware_bytes"] = inv["fp_len"]  # how much of each panel's flash the fingerprint covers
         rec["panel_firmware_compared"] = "whole image" if wire.fingerprints_whole_image(inv) else "first 64 KiB only"
-        rec["panels_missing"] = [e["panel"] for e in inv["entries"] if e["status"] not in PRESENT]
+        # Missing = no panel at a position of the rows the run judged against (rows_fitted).
+        # The positions of the rows beyond them are listed apart: they are driven and empty.
+        # When the judged rows are not known (positions_fitted is null), every position
+        # without a panel is listed as missing.
+        fit = fitted_positions(state, inv)
+        rec["positions_fitted"] = fit
+        rec["panels_missing"] = [e["panel"] for e in inv["entries"] if e["status"] not in PRESENT and (not fit or e["panel"] <= fit)]
+        rec["positions_beyond_fitted_rows"] = [e["panel"] for e in inv["entries"] if fit and e["panel"] > fit and e["status"] not in PRESENT]
         # The fingerprints are the controller's, taken when it started (not by this run).
         rec["panel_firmware_read"] = "by the controller at its start-up"
         crc = wire.panel_fingerprints(inv)
