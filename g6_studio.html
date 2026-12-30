@@ -354,12 +354,14 @@ footer a { color: var(--dim); }
 <script src="js/studio-io.js"></script>
 <script src="js/qwiic-drivers.js"></script>
 <script src="js/studio-qwiic.js"></script>
-<script src="js/g6-studio-wire.js"></script>
-<script src="js/g6-studio-core.js"></script>
+<!-- The page and its three own modules are one set: change the ?v= token of all three
+     whenever the page uses something new of them (a cached older module would stop the page). -->
+<script src="js/g6-studio-wire.js?v=20261230"></script>
+<script src="js/g6-studio-core.js?v=20261230"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js"><\/script>');
+    document.write('<script src="js/g6-studio-sim.js?v=20261230"><\/script>');
 }
 </script>
 
@@ -397,7 +399,11 @@ if (sim) {
         // ?sim=1&build=4: a build with 4 rows that is set to drive 2
         buildRows: Number(new URLSearchParams(location.search).get('build')) || undefined,
         // ?sim=1&bit17=0: firmware that refuses a pattern with more rows than it drives
-        features: new URLSearchParams(location.search).get('bit17') === '0' ? (window.G6StudioSim.DEFAULT_FEATURES & ~(1 << 17)) >>> 0 : undefined
+        features: new URLSearchParams(location.search).get('bit17') === '0' ? (window.G6StudioSim.DEFAULT_FEATURES & ~(1 << 17)) >>> 0 : undefined,
+        // ?sim=1&cal=64: a calibration record whose Analog In 2 points are from the other converter.
+        // cal=none: firmware without the calibration commands; cal=refused, cal=v3: a record the page cannot read
+        calFlags: Number(new URLSearchParams(location.search).get('cal')) || 0,
+        cal: new URLSearchParams(location.search).get('cal') || undefined
     });
     window.G6StudioSim.installFakeSerial(ctl);
     window.G6SimController = ctl;
@@ -407,6 +413,19 @@ if (sim) {
 const session = window.ArenaSession.shared();
 session.enableBootGate();
 
+// The supply current that is shown and plotted: a mean of the 1 ms samples.
+const supMean = Core.createSupplyMean();
+// The supply current to show: the mean of the samples while they flow, else the status record's value.
+function supplyNow() {
+    const m = supMean.value(performance.now());
+    if (m !== null) return { ma: m, fromSamples: true };
+    return st.power ? { ma: st.power.supplyMa, fromSamples: false } : null;
+}
+// What the calibration record says about Analog In 2 (Core.calNote).
+function calRecordState() {
+    if (GW.ai2CalRepeat(st.cal)) return 'repeat';
+    return st.g && st.g.aiCal && !st.cal ? 'unread' : '';
+}
 const st = {
     gen: 0, // connection number: a reply of an older connection is dropped
     wasConnected: false,
@@ -491,6 +510,19 @@ function on(id, ev, fn) {
     });
 }
 const live = (gen) => gen === st.gen && session.connected;
+// A display request that is prepared across an await (Run reads the patterns first) is
+// stale when the display was stopped, or the connection changed, meanwhile. Note the
+// counts at the click, and ask again right before the request goes out.
+function displayGuard(what) {
+    const stops = session.stopCount;
+    const conn = session.connectionCount;
+    return () => {
+        const why = session.stopCount !== stops ? 'the display was stopped meanwhile' : session.connectionCount !== conn || !session.connected ? 'the connection changed meanwhile' : '';
+        if (!why) return;
+        say('warn', what + ': not started, ' + why + '.');
+        throw new Error(what + ': not started, ' + why + '.');
+    };
+}
 function refuseIfRunning(what) {
     if (session.running) throw new Error(what + ': a protocol is running. Stop it first.');
     if (st.busy) throw new Error(what + ': wait for "' + st.busy + '" to finish.');
@@ -595,8 +627,10 @@ function renderStatus() {
         const ms = Core.modeStatus(st.mode);
         chip('stMode', 'mode', ms ? ms.text : 'not read', ms && ms.level === 'warn' ? 'warn' : 'ok');
     } else chip('stMode', 'mode', st.g ? 'not on this firmware' : null);
-    chip('stPower', 'supply', st.g && st.g.power ? Core.powerText(st.power) : null, st.power && !st.power.powerGood ? 'warn' : '');
-    if (st.power) $('stPower').title = $('stPower').title.split('\n')[0] + '\n' + Core.powerDetail(st.power);
+    // A single 1 ms value depends on the frame phase: the chip shows the mean of the samples.
+    const sup = supplyNow();
+    chip('stPower', 'supply', st.g && st.g.power ? Core.powerText(st.power, sup && sup.fromSamples ? sup.ma : undefined) : null, st.power && !st.power.powerGood ? 'warn' : '');
+    if (st.power) $('stPower').title = $('stPower').title.split('\n')[0] + '\n' + Core.powerDetail(st.power) + ' · ' + Core.supplyValueNote(!!(sup && sup.fromSamples));
     const ls = st.health ? Load.formatLive(Load.sampleFromHealth(st.health)) : null;
     chip('stLoad', 'load', ls ? ls.main + ' · ' + ls.peak : st.g && st.g.health ? 'not read' : null, ls && ls.level === 'warn' ? 'warn' : '');
     if (st.g && st.g.modes && st.met) {
@@ -681,7 +715,8 @@ session.on('disconnect', (d) => {
 function teardown() {
     stopPollers();
     stopStream();
-    st.info = st.fw = st.g = st.inv = st.rows = st.mode = st.met = st.metBase = st.power = st.health = null;
+    st.info = st.fw = st.g = st.inv = st.rows = st.mode = st.met = st.metBase = st.power = st.health = st.cal = null;
+    supMean.clear();
     st.dio = st.d34 = st.pwm = st.ao = null;
     st.showing = null;
     st.patterns = [];
@@ -735,6 +770,24 @@ async function initController(gen) {
     } catch (e) {
         say('error', 'Reading the controller: ' + errText(e));
     }
+    // The calibration record: only it says that the Analog In 2 points are from the other
+    // converter (the samples and 0xA4 show such an input as calibrated). Read last and on its
+    // own: a record that cannot be read leaves the page as it is without the mark.
+    if (live(gen) && st.g && st.g.aiCal) {
+        let cal = null;
+        let why = '';
+        try {
+            const resp = await ask(Wire.encodeGetAnalogCal());
+            cal = Wire.decodeAnalogCal(resp);
+            if (!cal) why = GW.refusalText(resp) || 'the record is not one this page can read';
+        } catch (e) {
+            why = errText(e);
+        }
+        if (!live(gen)) return; // the answer of a connection that has ended
+        st.cal = cal;
+        if (!cal) say('warn', 'The Analog In calibration record could not be read (' + why + '): whether the calibration of Analog In 2 must be repeated is not known.');
+        else if (GW.ai2CalRepeat(cal)) say('warn', 'Analog In 2: calibrated, repeat the calibration (its points were taken on the other converter).');
+    }
     if (!live(gen)) return;
     fillSelects();
     applyGates();
@@ -781,8 +834,10 @@ const traces = {
     qw: Core.createTrace(600)
 };
 const cursor = Core.createSampleCursor();
+$('supChart').title = 'Supply current over the last seconds: the mean of the 1 ms samples over ' + Core.SUPPLY_MEAN_MS + ' ms (a single sample depends on where in the frame it was taken)';
 let latest = null; // newest sample
 let lostShown = 0;
+let sampleErrAt = -1e9; // when a partly failed samples read was last logged
 let statusPoller = null;
 let samplePoller = null;
 let drawTimer = null;
@@ -794,6 +849,7 @@ function startPollers(gen) {
     if (!st.g) return;
     Object.values(traces).forEach((t) => t.clear && t.clear());
     cursor.reset();
+    supMean.clear();
     latest = null;
     lostShown = 0;
     const canPoll = () => (live(gen) ? { ok: true } : { ok: false, reason: 'not connected' });
@@ -844,29 +900,51 @@ function startPollers(gen) {
                 if (d.single) {
                     traces.ai1.push(d.single.ain1Mv);
                     traces.ai2.push(d.single.ain2Mv);
-                    latest = { ai1Mv: d.single.ain1Mv, ai2Mv: d.single.ain2Mv, supplyMa: null, cal1: d.single.cal1, cal2: d.single.cal2 };
+                    latest = { ai1Mv: d.single.ain1Mv, ai2Mv: d.single.ain2Mv, cal1: d.single.cal1, cal2: d.single.cal2 };
                     return;
                 }
                 // d = every sample since the last read (Core.drainSamples), d.last = the last reply
                 const info = d.last;
                 if (!info) return;
-                if (d.lost) {
-                    traces.ai1.push(NaN);
-                    traces.ai2.push(NaN);
-                    traces.sup.push(NaN);
-                }
-                for (const s of d.samples) {
+                // Samples are missing before these indexes: the traces get a gap there and
+                // the mean starts again (it is over samples that follow each other).
+                const gaps = new Set(d.gaps || (d.lost ? [0] : []));
+                if (!info.supplyPresent || d.restarted) supMean.clear();
+                // The newest sample here is `behind` ms old when the controller has more
+                // that this read did not reach: a backlog is history, not the present value.
+                const t = performance.now() - (d.behind || 0);
+                d.samples.forEach((s, i) => {
+                    if (gaps.has(i)) {
+                        traces.ai1.push(NaN);
+                        traces.ai2.push(NaN);
+                        traces.sup.push(NaN);
+                        supMean.clear();
+                    }
                     traces.ai1.push(s.ai1Mv);
                     traces.ai2.push(s.ai2Mv);
-                    if (info.supplyPresent) traces.sup.push(s.supplyMa);
-                }
+                    if (info.supplyPresent) {
+                        const m = supMean.add(s, t);
+                        traces.sup.push(m === null ? NaN : m);
+                    }
+                });
                 if (d.samples.length) {
                     const s = d.samples[d.samples.length - 1];
-                    latest = { ai1Mv: s.ai1Mv, ai2Mv: s.ai2Mv, supplyMa: info.supplyPresent ? s.supplyMa : null, cal1: info.ai1Calibrated, cal2: info.ai2Calibrated,
+                    latest = { ai1Mv: s.ai1Mv, ai2Mv: s.ai2Mv, cal1: info.ai1Calibrated, cal2: info.ai2Calibrated,
                         end1: d.samples.some((x) => x.ai1AtEnd), end2: d.samples.some((x) => x.ai2AtEnd) };
                 }
+                // A later read of this pass failed: its samples above are kept, and the failure is said.
+                if (d.error) {
+                    supMean.clear();
+                    const now = performance.now();
+                    if (now - sampleErrAt > 5000) say('warn', 'Analog In read failed part of the way: ' + d.error);
+                    sampleErrAt = now;
+                }
             },
-            onState: (s, r) => { if (s === 'error') say('warn', 'Analog In read failed: ' + r); }
+            onState: (s, r) => {
+                if (s !== 'error' || !live(gen)) return;
+                supMean.clear(); // no samples: the page goes back to the status record's value
+                say('warn', 'Analog In read failed: ' + r);
+            }
         });
         samplePoller.start(fast ? SAMPLE_POLL_MS : 100);
     }
@@ -964,18 +1042,21 @@ function drawInputs(fast) {
     if (latest) {
         $('ai1Val').textContent = volts(latest.ai1Mv);
         $('ai2Val').textContent = volts(latest.ai2Mv);
-        $('supVal').textContent = latest.supplyMa === null ? (st.power ? (st.power.supplyMa / 1000).toFixed(2) + ' A' : '—') : (latest.supplyMa / 1000).toFixed(2) + ' A';
-        const cal = (latest.cal1 ? '' : 'Analog In 1 is not calibrated. ') + (latest.cal2 ? '' : 'Analog In 2 is not calibrated. ');
+        const record = calRecordState();
+        const cal = Core.calNote(latest, record);
         const lost = cursor.lost;
         const ends = (latest.end1 ? 'Analog In 1 is at the end of its range. ' : '') + (latest.end2 ? 'Analog In 2 is at the end of its range. ' : '');
         $('aiNote').textContent = (fast ? '1000 samples a second from the controller. ' : 'One reading every 100 ms (this firmware has no 1 kHz samples). ') + cal + ends + (lost ? lost + ' samples lost since connect.' : '');
-        $('aiNote').className = 'note' + (lost || ends ? ' warn' : '');
+        $('aiNote').className = 'note' + (lost || ends || (record && latest.cal2) ? ' warn' : '');
         if (lost > lostShown) {
             say('warn', 'Analog In: ' + (lost - lostShown) + ' samples were overwritten before the page read them.');
             lostShown = lost;
         }
-        $('supNote').textContent = st.power ? Core.powerDetail(st.power) + ' · not calibrated' : '';
     }
+    // The supply row does not wait for an Analog In sample: the status record is enough.
+    const sup = supplyNow();
+    $('supVal').textContent = sup ? (sup.ma / 1000).toFixed(2) + ' A' : '—';
+    $('supNote').textContent = st.power ? Core.powerDetail(st.power) + ' · ' + Core.supplyValueNote(!!(sup && sup.fromSamples)) + ' · not calibrated' : '';
     drawChart($('qwChart'), [{ trace: traces.qw, color: '--accent' }], {
         minSpan: 0.5, fmt: (v) => v.toFixed(2), span: 'last ' + Math.round(traces.qw.size / 2) + ' s',
         empty: st.qw.length ? 'no readings yet' : 'no sensor found: press Scan'
@@ -1365,11 +1446,14 @@ function patternRange(p) {
     // The page always names its range for a pattern it plays (param 12: range + 1).
     return st.g.range ? GW.trialRangeParam(st.range) : 0;
 }
-function rateCheck(rate) {
+function rateCheck(rate, frameCount) {
     const why = Core.rateProblem(rate, refreshHz());
-    $('patNote').textContent = why || '';
+    // A rate that does not divide the refresh rate has intervals of two lengths: said, not warned.
+    const uneven = why ? '' : Core.rateNote(rate, refreshHz(), frameCount);
+    $('patNote').textContent = why || uneven;
     $('patNote').className = 'note' + (why ? ' warn' : '');
     if (why) say('warn', why);
+    else if (uneven) say('info', uneven);
 }
 on('btnPlay', 'click', async () => {
     refuseIfRunning('Play');
@@ -1378,10 +1462,12 @@ on('btnPlay', 'click', async () => {
     if (!p) throw new Error('Play: select a pattern first.');
     const rate = Number($('patRate').value);
     if (!Number.isFinite(rate) || Math.abs(rate) > 1000) throw new Error('Play: the rate is -1000 to 1000 frames per second.');
+    const stillWanted = displayGuard('Play');
     await endStream();
+    stillWanted();
     const fit = patternFit(p);
     if (fromBrowser(fit)) { await playStream(p, rate); return; }
-    rateCheck(rate);
+    rateCheck(rate, p.info ? p.info.frameCount : undefined);
     if (fit.fit === 'larger') say('warn', fit.text);
     await command('Play ' + p.name + ' at ' + rate + ' frames/s' + (st.g.range ? ', range ' + st.range : ''),
         Wire.encodeTrialParams({ mode: 2, patternId: p.index, frameRate: rate, duty: patternRange(p) }));
@@ -1932,7 +2018,12 @@ function checkProtocol() {
         steps,
         lookup: st.lookup || Core.patternLookup([]),
         rangeFirmware: !!(st.g && st.g.range),
-        refreshHz: refreshHz()
+        refreshHz: refreshHz(),
+        // Known once the page has read the pattern's header (it does after a protocol is opened).
+        frameCount: (index) => {
+            const p = st.patterns.find((x) => x.index === index);
+            return p && p.info ? p.info.frameCount : undefined;
+        }
     });
     plan.blockers = blockers.concat(session.connected ? plan.blockers : plan.blockers.filter((b) => !/not on the card/.test(b)));
     if (st.mode && st.mode.custom) plan.blockers.push('The controller is in custom settings. Select a mode first.');
@@ -1940,6 +2031,7 @@ function checkProtocol() {
     add(plan.trials + ' trial' + (plan.trials === 1 ? '' : 's') + ', about ' + Core.formatSeconds(plan.seconds) + (session.connected ? ', ' + plan.patterns.length + ' pattern(s) found on the card' : '. Connect to check its patterns against the card'), 'same');
     plan.blockers.forEach((b) => add(b, 'diff'));
     plan.warnings.forEach((w) => add(w, 'diff'));
+    plan.notes.forEach((n) => add(n, 'same'));
     st.plan = plan;
     return plan;
 }
@@ -1947,6 +2039,7 @@ on('btnRun', 'click', async () => {
     refuseIfRunning('Run');
     refuseIfModeBad('Run');
     if (!st.exp) throw new Error('Run: open a protocol first.');
+    const stillWanted = displayGuard('Run');
     await endStream();
     const plan = checkProtocol();
     if (plan.blockers.length) {
@@ -1955,7 +2048,9 @@ on('btnRun', 'click', async () => {
     }
     // Row 23: a rate above the refresh rate is a warning and an event in the log.
     plan.warnings.forEach((w) => say('warn', w));
+    plan.notes.forEach((n) => say('info', n));
     const sizes = await protocolSizeWarnings(plan);
+    stillWanted(); // Stop pressed while the patterns were read: no run
     sizes.forEach((w) => say('warn', w));
     if (sizes.length) notice(sizes[0], '', 15000);
     const modeText = st.mode ? Core.modeStatus(st.mode).text : 'the controller\'s settings';
@@ -1968,6 +2063,7 @@ on('btnRun', 'click', async () => {
     bar.value = 0;
     let summary = null;
     try {
+        stillWanted();
         summary = await session.runSequence({
             steps: plan.stepList,
             conditionsByName: plan.conditionsByName,

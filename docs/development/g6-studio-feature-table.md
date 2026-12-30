@@ -1,9 +1,15 @@
 # G6 Studio: feature table (2026-12-21)
 
-**Status: revision 8. The page is built (`g6_studio.html`) and checked against a simulated controller, and
+**Status: revision 9. The page is built (`g6_studio.html`) and checked against a simulated controller, and
 it ran once on the bench arena with the firmware that was on it (without the new modes and range). What was
 checked and what was not is in "Built and checked". Revision 3 was reviewed by Michael on 2026-12-21 (see
 "Review").**
+
+Revision 9 follows the firmware changes of 2026-12-30 (firmware branch `claude/fw-modes-range-54bd3d` at
+`ff16816`): the page **shows the supply current as a mean over 35 ms**, never one 1 ms value; it reads the
+Analog In calibration record and shows **"Analog In 2: calibrated, repeat the calibration"** when the record
+has that mark; and a pattern rate that does not divide the refresh rate gets **a note, not a warning**. The
+ten points and what the page does with each are in "Firmware changes of 2026-12-30".
 
 Revision 8 follows section 10 of the wire contract (feature bit 17, asked for by Michael on 2026-12-21:
 "controller should skip the uneccessary frames"): with the bit, **the controller plays a pattern with more
@@ -56,7 +62,7 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 1 | Connect and disconnect | **Connect** in the top bar. A notice shows while the controller starts up; every control is off and the Connect button reads Cancel. | `A`: the status line fills in. A controller that is not ready gives one message and no connection. `N`: the session's boot-gate tests. | `0xC2`, `0xD1`, `0xCB` | ready |
 | 2 | Status line: board, controller firmware, panel count | Always visible in the top bar after Connect. Read only. The board chip names the rows of the firmware build and, when fewer, the rows the controller drives ("4 rows, 2 driven"); the panel count is of the driven rows. When no panel answers in a whole row, the log and the panel chip's tooltip say so and name the row setting that would fit. | `A`: firmware commit and date equal the flashed build; panel count equals the panels fitted. `P`: remove one panel, reconnect, the count drops by one. | `0xCB`, `0xC2`, `0xD1`, `0xD2` (rows driven, when the version record says the firmware has the setting); board: byte 15 of the `0x1E` record | ready; the board id is contract (bit 15). It is the board the firmware was built for, not a reading of the hardware. `A`: the board named equals the board on the bench. |
 | 3 | Status line: mode | Same line. Shows the mode name, or `custom` in amber, with the refresh rate in force. | `A`: equals the mode last selected; `custom` after another tool changes the panel display mode or the refresh rate. | `0x1E` | contract (bit 15) |
-| 4 | Supply power and current | Status line: supply current. Inputs and outputs: one row with mA, the USB-C contract (volts, amps) and power-good, and the current in the strip chart of row 17. | `P`: all-on at range 0 raises the current, all-off lowers it; the value agrees with a USB-C meter within its stated accuracy (the reading is not calibrated). | `0x9B`; `0x97` for the 1 kHz record | wire, gate bit 16; `0x97` is contract (bit 15) |
+| 4 | Supply power and current | Status line: supply current. Inputs and outputs: one row with mA, the USB-C contract (volts, amps) and power-good, and the current in the strip chart of row 17. The value, the chart and the status line show the mean of the 1 ms samples over 35 ms (a single sample depends on where in the frame it was taken); the row says which value it is, and falls back to the status record's filtered reading when no samples arrive. | `P`: all-on at range 0 raises the current, all-off lowers it; the value agrees with a USB-C meter within its stated accuracy (the reading is not calibrated). | `0x9B`; `0x97` for the 1 kHz record | wire, gate bit 16; `0x97` is contract (bit 15) |
 | 5 | Controller load | Status line: busy share in percent, once per second, also during a run. | `A`: low when stopped, higher while a pattern plays. `N`: `tests/test-studio-load.js`. | `0xCA` | ready |
 | 6 | Stop | One red **Stop** in the top bar, always enabled while connected. Ends a run, a played pattern and a test frame, and turns every output off. | `P`: panels dark; Analog Out 0 V, Digital IO low, PWM off on a meter or scope. `A`: every output row reads back off. | `0x30` | ready for the display; outputs off is contract (bit 14) |
 | 7 | Mode picker | **Display → Mode**: Standard or 2P imaging (the panels wait for the microscope's trigger). The page darkens the display (All off; outputs stay) before it changes the mode. It checks the record the controller returns against its own table (panel display mode, refresh rate, dark on error) and starts no display when they differ, or when the record is not version 2. | `A`: read-back equals the choice. `P`: in 2P imaging the panels light only on the trigger (scope on the trigger line and a photodiode). | `0x1D`, `0x1E` (record version 2) | contract (bit 15) |
@@ -69,13 +75,13 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 14 | Digital IO 1 and 2 | One row each: live level; a choice of Input, Output or Frame start; **Low** and **High** when it is an output. | `P`: scope or meter on the BNC; Frame start rises at the first send of a frame and falls after the last. `A`: the level read-back follows Low and High; an input row follows a driven signal. | `0xAA`, `0xAC`, `0xAD` | ready |
 | 15 | Digital IO 3 and 4 | One row each, one direction choice for the pair (a confirmation before they become outputs); live level; **Low** and **High** as outputs. (An edge count for inputs is not built: edges reach the host only through telemetry.) | `P`: as row 14. `A`: level read-back; edges counted when a signal is applied. | `0xAE`, `0xAF`, `0xAA` | ready |
 | 16 | PWM on Digital IO 3 and 4 | One row, as outputs: a port choice, duty in percent, one frequency for both ports, **Set** and **Off**. | `P`: scope shows the duty and the period. `A`: read-back equals the values set; the page shows when the controller dropped a duty. | `0x92`, `0x93` | ready |
-| 17 | Analog In 1 and 2 | One row each: live voltage; one strip chart of the last seconds at 1 kHz for both inputs and the supply current; a mark when a channel is not calibrated or at the end of its range. | `P`: a known voltage on the BNC reads correctly. `A`: with a cable from Analog Out, the reading follows the level set; no samples lost in the record. | `0x97`, read 50 times a second and again at once while a reply is full (26 samples); `0xA4` at 10 per second on firmware without bit 15 | `0xA4` ready; `0x97` contract (bit 15) |
+| 17 | Analog In 1 and 2 | One row each: live voltage; one strip chart of the last seconds at 1 kHz for both inputs and the supply current; a mark when a channel is not calibrated or at the end of its range, and "Analog In 2: calibrated, repeat the calibration" when the calibration record says its points were taken on the other converter. | `P`: a known voltage on the BNC reads correctly. `A`: with a cable from Analog Out, the reading follows the level set; no samples lost in the record. | `0x97`, read 50 times a second and again at once while a reply is full (26 samples); `0xA4` at 10 per second on firmware without bit 15; `0xA7` once per connection (capability `ai_cal`) | `0xA4` ready; `0x97` contract (bit 15) |
 | 18 | Qwiic sensors | **Inputs and outputs**, below the connectors: **Scan** finds the sensors on the jack; one line per sensor with its live values, read twice a second, and a strip chart of one chosen value. Read only; an output device on the jack is listed, not driven. | `A`: the sensors fitted are found and give plausible values that change when the sensor is touched or tilted. `N`: `tests/test-qwiic-drivers.js`. | `0xB0`, `0xB1` | ready (bit 1; the 10-10 v2 and the 10-14 both have the jack) |
 | 19 | Panels summary | **Panels**: one cell per panel, laid out like the arena: present, chip id and label, panel firmware, temperature, bad replies. **Read panels** refreshes it (the display stops first). | `A`: every fitted panel has a cell with a chip id; an empty position is marked. `P`: a warmed panel reads warmer. | `0xD0` action 2, `0xD1`, `0xDE`, `0xD8`, `0xD4` | wire for `0xDE` and `0xD0` action 2 (bit 11); rest ready |
 | 20 | Same on every panel | Below the grid, a verdict and one line each: firmware, standard window table, Triggered table, trigger edge and configuration checksum are the same on all panels, or which panels differ. | `A`: "all the same" on a uniform arena. `P`: on the mixed bench arena (v0.4 and v0.5) the line names the panels that differ. `N`: a test of the comparison. | `0xDE` | wire (bit 11) |
 | 21 | Window-table test | **Panels → Window test**: choose panels, enter four on-times in ns, **Apply for this session**, look at a test frame, **Revert**. Nothing is stored on a panel. | `A`: the active table read back equals the entry; after Revert the active table equals the stored one. `P`: each bank's light follows its on-time. | `0xDC`, `0xDD` action 0 | wire (bit 10) |
 | 22 | Open a protocol and run it | **Run → Open** a protocol file, then **Run**. The page lists the patterns the protocol needs and refuses to run when one is not on the card, or while the mode reads `custom`. It shows the step number and the time left. The run uses the selected mode; it is not recorded. | `P`: the trials appear in order on the arena. `A`: the log has one line per trial; after the last trial the display is stopped. | `0x08`, `0x70`, `0x30` and the output commands above, through `session.runSequence` | ready; mode and range as rows 7 and 8 |
-| 23 | Pattern rate above the mode's refresh | Checked when a protocol is opened and when a pattern is played: a warning beside the item (the controller skips frames, it does not refuse). | `N`: a test of the check. `A`: the log has the event. | `0x1E` (refresh in force) | contract (bit 15) |
+| 23 | Pattern rate above the mode's refresh | Checked when a protocol is opened and when a pattern is played: a warning beside the item (the controller skips frames, it does not refuse). A rate at or below the refresh rate that does not divide it gets a note with the two frame intervals (133 per second at 400: 7.5 ms and 10 ms, by design). | `N`: a test of the check. `A`: the log has the event. | `0x1E` (refresh in force) | contract (bit 15) |
 | 24 | Log | Always visible at the bottom: every command with its result, the controller's own error text, warnings. **Save log** writes a local file. | `A`: a refused command shows the controller's reason. `P`: the saved file opens and holds the session. | none | ready |
 | 25 | Frame timing | Status line, while a display runs: late and skipped sends since the display started, and the time one frame took to send. A click clears the counts. | `A`: zero late and skipped sends in each mode with 20 panels; the frame send time fits the frame period. `P`: agrees with the frame-start output on a scope. | `0x95`, `0x94` | contract (bit 15) |
 
@@ -106,10 +112,11 @@ breakpoints or spacers are copied. The look does not hold up the function.
 | | Arena Studio Console | G6 Studio |
 |---|---|---|
 | Controls (buttons, inputs, selects) | 189 | 52: 30 buttons, 11 selects, 11 inputs. Also a file chooser, one clickable status chip, and one cell per panel made after Read panels. |
-| Controller commands the page can send | 119 | 39 opcodes (40 on Windows and Linux, where the session reads a pattern file as a stream) |
+| Controller commands the page can send | 119 | 41 opcodes (42 on Windows and Linux, where the session reads a pattern file as a stream) |
 
-The 39: `0x00 0x08 0x1D 0x1E 0x30 0x32 0x70 0x72 0x80 0x82 0x88 0x8C 0x92 0x93 0x94 0x95 0x97 0x9B 0xA0 0xA1
-0xA4 0xAA 0xAC 0xAD 0xAE 0xAF 0xB0 0xB1 0xC2 0xCA 0xCB 0xD0 0xD1 0xD4 0xD8 0xDC 0xDD 0xDE 0xFF`. Of these,
+The 41: `0x00 0x08 0x1D 0x1E 0x30 0x32 0x70 0x72 0x80 0x82 0x88 0x8C 0x92 0x93 0x94 0x95 0x97 0x9B 0xA0 0xA1
+0xA4 0xA7 0xAA 0xAC 0xAD 0xAE 0xAF 0xB0 0xB1 0xC2 0xCA 0xCB 0xD0 0xD1 0xD2 0xD4 0xD8 0xDC 0xDD 0xDE 0xFF`
+(`0xA7` is new in revision 9; `0xD2`, read since revision 7, was missing from this list). Of these,
 `0x30` goes out through `session.stop()`, `0x8C` through `session.readPatternFile()` and `0xB0` / `0xB1`
 through `js/qwiic-drivers.js`. A protocol run sends only commands of this list (`trialParams`, `allOn`,
 `allOff`, `stopDisplay`, `setPositionX`, `setAnalogOut`, `setDigitalOut`, `ledDrive`). `0xDD` is sent with
@@ -123,8 +130,8 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 
 | Check | Result |
 |---|---|
-| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 338 checks pass |
-| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors | 118 checks pass |
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 416 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors; no command the simulated controller does not know | 143 checks pass |
 | `pixi run test` | 86 of 86 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -210,6 +217,57 @@ Not checked:
 - **The simulated controller only copies the contract's rules** for the changes of section 9 (board id 2,
   refresh rate 0 refused). It does not model the frame in flight of a replaced display or the playback
   clock that starts at the first frame; the page has no code that depends on either.
+
+- **The firmware changes of 2026-12-30** have not run with this page on a controller: the calibration
+  mark, the supply current that depends on the frame phase and the uneven frame intervals are simulated from
+  the firmware session's description.
+
+## Firmware changes of 2026-12-30
+
+From the planning session's message of 2026-12-30 (firmware `ff16816`, on the bench board, not pushed).
+"Simulated" means: checked against `js/g6-studio-sim.js` only, never on a controller.
+
+| # | Firmware change | Page |
+|---|---|---|
+| 1 | FRAME records: `flags` bit 2 = the frame was read from the card ahead of time | No change. The page reads no telemetry records. |
+| 2 | `sd_reads` can be one higher than the frames shown; `sd_slow` can come with a short read time | No change. The page shows the controller's busy share and its peak from `0xCA`, not the read count. |
+| 3 | The frame-number output on Analog Out leads the frame by a fixed time | No change. The number is in no page file and no test (a unit check looks for it). |
+| 4 | `0xA7` flags bit 6: the Analog In 2 points were taken on the other converter | **Changed.** The page reads `0xA7` once per connection, behind the capability `ai_cal`, after the other connect-time reads. With the bit set and the input calibrated, the Analog In note reads "Analog In 2: calibrated, repeat the calibration" (amber) and the log says so at Connect. A record that is refused or is not version 2 gives "its calibration record could not be read" and a log line that the mark is not known; firmware without the capability gets no request. Simulated (`?sim=1&cal=64`, `cal=none`, `cal=refused`, `cal=v3`). |
+| 5 | A single 1 ms supply-current value depends on the frame phase | **Changed.** The value, the strip chart and the status line show the mean of the measured values among the last 35 samples of `0x97` (35 ms: whole cycles of the 7 ms conversion pattern and of the 5 ms in which 1 ms samples and a 2.5 ms refresh repeat; at another refresh rate it is still 7 ms or more, not whole cycles). The window is of time: a held sample takes its millisecond and counts as no measurement, so a long hold (a bench build's LED scan) ends the mean. No mean with fewer than 7 measured values, after lost samples or a controller restart (the mean starts again at the gap, also at a gap inside one read), or when the newest sample is more than 0.5 s old (no sample came, or the page is behind the controller by that much). Then, and on firmware without `0x97`, the page shows the current of the `0x9B` status record and names it: the controller's filtered reading, one every 100 ms. The window form of `0x9B` is not used: its sum is in ADC counts, the page has no constant for mA, and a read empties the window for other readers. Weight: one per millisecond, not one per conversion as the controller's window. The chart shows the mean, so a change shorter than 35 ms is flattened. Simulated: the simulated supply changes by 30 % of the LED current from one millisecond to the next while a display is on, and its status record is filtered as in the firmware. |
+| 6 | A frame rate that does not divide the refresh rate has long intervals by design | **Changed.** A note (not a warning) at Play and in the protocol check names the two intervals; one note per rate with its conditions; none for a pattern of one frame (at Play; in a protocol once the page has read the pattern's header) or for frames the browser sends. The note says "expected": late and skipped sends are counted apart. The frame-timing chip counts late and skipped sends of the refresh, not pattern intervals: no change there. The interval rule (the whole refresh periods below and above refresh / rate) is the page's reading of the one example given. |
+| 7 | In the first 12 s after a controller start one reply can take more than a second | No change. The page connects through the session's boot gate, which waits for the end of the panel scan (feature bit 12) with no short timeout; the page's own requests start after it. |
+| 8 | A trial's end time and per-trial range end with the trial | No change. Play sends a trial without a duration, the shared runner sends duration 0 and times the trial on the host, and the page had no workaround for the old behavior. The simulated controller has no timed trial. |
+| 9 | The 20 pattern files on the bench card are in the old format; number 21 is the only new one | No change. The page marks an old file in the list, always names a range when it plays a pattern (an old duty file plays only then), and warns when a file is for another display size. Not run against that card. |
+| 10 | An opcode the build lacks puts the error glyph on the panels and ends a display; `0xC2` ends a running LED scan on a bench build | No page change. Every command is behind its gate; the browser check now fails when the simulated controller receives an opcode it does not know (0 in every pass). **`0xC2` is sent at Connect** (once by the session's boot gate, once by the page) **and, on macOS, once more at the first pattern read of a connection** (`session.usesBlockReads()` in the shared `js/arena-session.js` asks for the feature list itself; the simulator forces block reads and does not show this). So connecting this page, or its first pattern preview on a Mac, ends an LED scan that runs on a bench build. Removing the two later requests needs a change in the shared session (reuse the feature list of the boot gate): not done here. |
+
+Found by the Codex review of this change and fixed in the page's own code:
+
+- **Stop while Run was still reading the patterns did not cancel the run** (in the page since the first
+  build): the trial went out after the STOP. Run and Play now note the session's stop and connection counts
+  at the click and ask again right before the display request; a stopped display means "not started".
+  Checked in the browser against the simulated controller with slow pattern reads.
+- `Core.drainSamples`: a later read that failed dropped the samples already taken in that pass; they are now
+  kept and the failure is reported with them. It also names where samples are missing inside one pass, a
+  controller restart (also when its first reply is empty), and how far behind the controller the read ended.
+- The page's three own modules are loaded with one cache token (`?v=`): the page and the modules are one
+  set, and a cached older module would stop the page before Connect and Stop are wired.
+
+Known and not changed:
+
+- The strip charts mark lost samples with one empty point, whatever time was lost, and label their span
+  from the number of points.
+- The supply value without samples is the status record's last reading; when the status reads fail it stays
+  on the page (the row says "current reading is old" only when the controller says so).
+- The simulated controller computes every sample from its present state: a sample read again after the
+  display changed has another value, and its status current follows a change at once in tests that step the
+  clock. It cannot check transitions or the age of a measurement; those are unit-tested on the page logic
+  with made-up replies.
+- The mean gives each millisecond one weight; the controller's own window gives each conversion one weight
+  (one millisecond in seven has two). Not compared with recorded samples or a meter.
+
+Outside this page (shared modules, not changed here): Arena Studio's trial-quality verdicts and telemetry
+readers (`js/trial-quality.js`, `js/arena-telemetry.js`, `scripts/telemetry-report.py`, `scripts/wedge-scan.py`) use `sd_load_us`,
+FRAME flags and `sd_reads`; points 1 and 2 may need a change there.
 
 Contract changes after the firmware review (section 9), and what the page does with each:
 

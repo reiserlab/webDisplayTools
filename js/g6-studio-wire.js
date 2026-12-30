@@ -427,6 +427,17 @@
         };
     }
 
+    // ───────────────────────── Analog In calibration record (0xA7) ─────────────────────────
+
+    // Flags (byte 3) bit 6: the Analog In 2 points were taken on the other converter. They
+    // stay in force, and the calibration of Analog In 2 should be repeated (firmware
+    // ca55d94). Only this record has the mark: 0xA4 and 0x97 show the input as calibrated.
+    const CAL_AI2_OTHER_CONVERTER = 0x40;
+    // `cal` is ArenaWireG6.decodeAnalogCal(); null = not read.
+    function ai2CalRepeat(cal) {
+        return !!(cal && typeof cal.flags === 'number' && cal.flags & CAL_AI2_OTHER_CONVERTER);
+    }
+
     // ───────────────────────── power input (bit 16) ─────────────────────────
 
     const PD_STATE_NAMES = [
@@ -705,6 +716,8 @@
         OPERATING_MODE_VERSION,
         RANGE_MAX_EXACT_2P,
         modeProblem,
+        CAL_AI2_OTHER_CONVERTER,
+        ai2CalRepeat,
         encodeGetMetronome,
         encodeClearMetronome,
         decodeMetronome,

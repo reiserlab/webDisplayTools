@@ -55,12 +55,19 @@
      * @param {number[]} [opts.absent]  panel numbers (1-based) with no panel
      * @param {boolean} [opts.uniform]  every panel has the same firmware and tables
      *                                  (default: a mixed arena, as on the bench)
+     * @param {number} [opts.calFlags=0]  flags byte of the calibration record (0xA7)
+     * @param {string} [opts.cal]       'none': firmware without the calibration commands (no
+     *                                  `ai_cal` capability, 0xA7 is an unknown command);
+     *                                  'refused': 0xA7 answers with an error; 'v3': a record
+     *                                  of a later version
      * @param {Array} [opts.patterns]   [{name, bytes, frames, gs, storedByte}]
      * @param {number} [opts.features]  override the feature bitmap (uint32)
      * @param {number} [opts.boardId=2] board id in the 0x1E record (2 = arena_10-10 v2)
      */
     // Feature bits 0 to 4 and 6 to 17.
     const DEFAULT_FEATURES = (0x3ffff & ~(1 << 5)) >>> 0;
+
+    const SUPPLY_RIPPLE = [1, -0.5, 0.5, -1, 0];
 
     function createController(opts) {
         const o = opts || {};
@@ -120,6 +127,8 @@
             framesBefore: 0,
             metBase: { late: 0, skippedSlots: 0, skippedFrames: 0, frames: 0 },
             inject: { late: 0, skippedSlots: 0, skippedFrames: 0 },
+            calFlags: o.calFlags || 0,
+            unknown: 0, // requests with an opcode this controller does not know
             log: []
         };
         const patterns = (o.patterns || []).slice();
@@ -160,10 +169,31 @@
         function pairsPerFrame() {
             return Math.ceil(panels.filter((p) => p.present).length / 2);
         }
+        // A 1 ms value depends on where in the frame it was taken: with a display on, the
+        // values repeat every 5 ms (1 ms samples against a refresh period of 2.5 ms) around
+        // their mean. SUPPLY_RIPPLE sums to 0, so a mean over whole 5 ms is the level.
+        function supplyLevelMa() {
+            const light = st.lit / (1 << st.range);
+            return 180 + (st.displayActive ? 60 : 0) + 4200 * light;
+        }
         function supplyMa(n) {
             const light = st.lit / (1 << st.range);
-            const base = 180 + (st.displayActive ? 60 : 0);
-            return Math.max(0, Math.round(base + 4200 * light + 6 * noise(n * 3 + 1)));
+            const ripple = st.displayActive ? 0.3 * 4200 * light * SUPPLY_RIPPLE[n % 5] : 0;
+            return Math.max(0, Math.round(supplyLevelMa() + ripple + 6 * noise(n * 3 + 1)));
+        }
+        // The status record's current (0x9B): one reading every 100 ms through a filter
+        // that takes a quarter of each new reading. The readings fall on changing frame
+        // phases, so this value moves less than a 1 ms sample and more than the mean.
+        let imon = null;
+        let imonTick = -1;
+        function statusSupplyMa() {
+            const tick = Math.floor(sampleCount() / 100);
+            if (imon === null || tick - imonTick > 40) {
+                imon = supplyMa(tick * 101);
+                imonTick = tick;
+            }
+            for (; imonTick < tick; imonTick++) imon += (supplyMa((imonTick + 1) * 101) - imon) / 4;
+            return Math.round(imon);
         }
         function sampleAt(n) {
             // Analog In 1 follows Analog Out (a loopback cable); Analog In 2 is a 1 Hz sine.
@@ -437,7 +467,7 @@
                     return reply(cmd, 0, out);
                 }
                 case 0x9b: {
-                    const ma = supplyMa(sampleCount());
+                    const ma = statusSupplyMa();
                     const out = [1, 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40, 4, 1, 3, 0x91];
                     out.push(...le16(Math.round((ma / 1000) * 0.492 * (4095 / 3.3) * 16) & 0xffff));
                     out.push(...le16(ma), ...le16(5000), ...le16(5000), 1, 1, ...le16(12));
@@ -453,6 +483,26 @@
                 case 0xa3:
                     st.aoMode = b[2] ? 1 : 0;
                     return reply(cmd, 0, []);
+                case 0xa7: {
+                    if (o.cal === 'none') {
+                        st.unknown++; // not a command of this firmware
+                        return reply(cmd, 3, 'Unknown command');
+                    }
+                    if (o.cal === 'refused') return reply(cmd, 1, 'no calibration record');
+                    // Calibration record, version 2, 34 bytes: both inputs calibrated.
+                    // st.calFlags bit 6 = the Analog In 2 points are from the other converter.
+                    const ch = [
+                        1,
+                        ...le16(100 * 16),
+                        ...le16(0),
+                        ...le16(3900 * 16),
+                        ...le16(5000),
+                        ...le16(0),
+                        ...le32(0)
+                    ];
+                    const version = o.cal === 'v3' ? 3 : 2;
+                    return reply(cmd, 0, [version, 12, 1, st.calFlags & 0xff, ...ch, ...ch]);
+                }
                 case 0xa4: {
                     const s = sampleAt(sampleCount());
                     return reply(cmd, 0, [...le16(s.ai1 & 0xffff), ...le16(s.ai2 & 0xffff), 0x07]);
@@ -542,7 +592,7 @@
                 case 0xc2: {
                     return reply(cmd, 0, [
                         1,
-                        0xe3,
+                        o.cal === 'none' ? 0xe3 & ~0x40 : 0xe3, // bit 6 = ai_cal
                         0x04,
                         0xe9,
                         0xe5,
@@ -733,7 +783,7 @@
                 }
                 default:
                     // The firmware draws an error glyph for a command it does not know.
-                    st.unknown = (st.unknown || 0) + 1;
+                    st.unknown++;
                     return reply(cmd, 3, 'Unknown command');
             }
         }
@@ -759,7 +809,7 @@
             return reply(0x32, 0, []);
         }
 
-        return { handle, state: st, panels, patterns, rows, cols, buildRows };
+        return { handle, state: st, panels, patterns, rows, cols, buildRows, supplyLevelMa };
     }
 
     /**

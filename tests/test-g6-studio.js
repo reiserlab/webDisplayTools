@@ -1199,9 +1199,12 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
     const pw = GW.decodePowerInput(ask(GW.encodeGetPowerInput()));
     checkBool('power input', pw.powerGood && pw.contract && pw.supplyMa > 0);
     const dark = pw.supplyMa;
+    // The status record's current is a filtered reading: it needs about 2 s to follow.
     ask(GW.encodeAllOnRange(0));
+    clock += 3000;
     const bright = GW.decodePowerInput(ask(GW.encodeGetPowerInput())).supplyMa;
     ask(GW.encodeAllOnRange(3));
+    clock += 3000;
     const dim = GW.decodePowerInput(ask(GW.encodeGetPowerInput())).supplyMa;
     checkBool(
         'the supply current follows the light (all-on, then range 3)',
@@ -1629,6 +1632,311 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
     );
 }
 
+// ─────────────── firmware of 2026-12-30: calibration mark, supply mean, uneven rates ───────────────
+console.log('\n=== firmware of 2026-12-30 ===');
+{
+    // The mark of the calibration record (0xA7 flags bit 6).
+    check('the mark is flags bit 6', GW.CAL_AI2_OTHER_CONVERTER, 0x40);
+    check('no record = no mark', GW.ai2CalRepeat(null), false);
+    check('flags 0x40 = repeat the calibration', GW.ai2CalRepeat({ flags: 0x40 }), true);
+    check('other flag bits are not the mark', GW.ai2CalRepeat({ flags: 0xbf }), false);
+    check(
+        'calibrated and marked',
+        Core.calNote({ cal1: true, cal2: true }, 'repeat'),
+        'Analog In 2: calibrated, repeat the calibration. '
+    );
+    check('calibrated, no mark: nothing to say', Core.calNote({ cal1: true, cal2: true }, ''), '');
+    checkBool(
+        'a record that could not be read is said, not passed over',
+        /could not be read/.test(Core.calNote({ cal1: true, cal2: true }, 'unread'))
+    );
+    check(
+        'not calibrated wins over the mark',
+        Core.calNote({ cal1: false, cal2: false }, 'repeat'),
+        'Analog In 1 is not calibrated. Analog In 2 is not calibrated. '
+    );
+    checkBool(
+        'the calibration record is read only with the ai_cal capability',
+        Core.gates({ capabilities: ['ai_cal'] }, null).aiCal &&
+            !Core.gates({ capabilities: ['health'] }, null).aiCal
+    );
+    for (const flags of [0, 0x40]) {
+        const ctl = Sim.createController({ calFlags: flags });
+        const info = Wire.decodeControllerInfo(ctl.handle(Wire.encodeGetControllerInfo()));
+        const cal = Wire.decodeAnalogCal(ctl.handle(Wire.encodeGetAnalogCal()));
+        checkBool(
+            'simulated record, flags ' + flags + ': version 2, both inputs calibrated',
+            Core.gates(info, null).aiCal && cal && cal.channels[0].valid && cal.channels[1].valid
+        );
+        check('… and the mark is ' + (flags ? 'set' : 'clear'), GW.ai2CalRepeat(cal), !!flags);
+        check('… with no unknown command', ctl.state.unknown, 0);
+    }
+
+    {
+        const none = Sim.createController({ cal: 'none' });
+        const info = Wire.decodeControllerInfo(none.handle(Wire.encodeGetControllerInfo()));
+        check(
+            'firmware without the calibration commands: no gate',
+            Core.gates(info, null).aiCal,
+            false
+        );
+        none.handle(Wire.encodeGetAnalogCal());
+        check('… and 0xA7 is an unknown command there', none.state.unknown, 1);
+        const refused = Sim.createController({ cal: 'refused' });
+        const resp = refused.handle(Wire.encodeGetAnalogCal());
+        check('a refused record does not decode', Wire.decodeAnalogCal(resp), null);
+        check('… and the controller says why', GW.refusalText(resp), 'no calibration record');
+        const v3 = Sim.createController({ cal: 'v3', calFlags: 0x40 });
+        check(
+            'a record of a later version is not read as version 2',
+            Wire.decodeAnalogCal(v3.handle(Wire.encodeGetAnalogCal())),
+            null
+        );
+    }
+
+    // The supply current: a mean, never one 1 ms value.
+    checkBool(
+        'the supply mean is over 7 ms or more, whole cycles of 5 ms and of 7 ms',
+        Core.SUPPLY_MEAN_MIN_MS >= 7 &&
+            Core.SUPPLY_MEAN_MS % 5 === 0 &&
+            Core.SUPPLY_MEAN_MS % 7 === 0
+    );
+    const sm = Core.createSupplyMean();
+    for (let i = 0; i < 6; i++) sm.add({ supplyMa: 1000 });
+    check('fewer than 7 values: no mean yet', sm.value(), null);
+    check('the 7th value gives one', sm.add({ supplyMa: 1000 }), 1000);
+    sm.add({ supplyMa: 9000, supplyHeld: true });
+    check('a held sample is not a new measurement', [sm.value(), sm.size], [1000, 7]);
+    sm.clear();
+    check('after clear there is no mean', sm.value(), null);
+    // The window is of time: held samples take their milliseconds, so a long hold ends
+    // the mean, and the values after it are not mixed with the ones before.
+    for (let i = 0; i < 35; i++) sm.add({ supplyMa: 4400 });
+    check('35 measured ms at 4.4 A', sm.value(), 4400);
+    for (let i = 0; i < 20; i++) sm.add({ supplyMa: 4400, supplyHeld: true });
+    check(
+        '20 held ms: the mean is of the 15 measured ms that are left',
+        [sm.value(), sm.size],
+        [4400, 15]
+    );
+    for (let i = 0; i < 1000; i++) sm.add({ supplyMa: 4400, supplyHeld: true });
+    check('a long hold: no mean, not the old value', [sm.value(), sm.size], [null, 0]);
+    for (let i = 0; i < 6; i++) sm.add({ supplyMa: 200 });
+    check('6 new values after the hold: not yet', sm.value(), null);
+    check('the 7th: the new level only', sm.add({ supplyMa: 200 }), 200);
+    for (let i = 0; i < 40; i++) sm.add({ supplyMa: 200 }, 1000 + i);
+    check('fresh at the time of the last sample', sm.value(1039), 200);
+    check('still shown just inside the limit', sm.value(1039 + Core.SUPPLY_STALE_MS), 200);
+    check(
+        'no sample for longer than the limit: no mean',
+        sm.value(1040 + Core.SUPPLY_STALE_MS),
+        null
+    );
+    check('one new sample and it is back', sm.add({ supplyMa: 200 }, 5000), 200);
+
+    // The simulated supply depends on the frame phase while a display is on.
+    let clock = 5000000;
+    const ctl = Sim.createController({ now: () => clock });
+    clock += 3000;
+    ctl.handle(GW.encodeAllOnRange(0));
+    clock += 200;
+    const level = ctl.supplyLevelMa();
+    const cur = Core.createSampleCursor();
+    const mean = Core.createSupplyMean();
+    const singles = [];
+    const means = [];
+    for (let k = 0; k < 10; k++) {
+        clock += 20;
+        const d = GW.decodeAnalogSamples(ctl.handle(GW.encodeGetAnalogSamples(cur.first())));
+        cur.accept(d);
+        for (const s of d.samples) {
+            singles.push(s.supplyMa);
+            const v = mean.add(s);
+            if (mean.size >= Core.SUPPLY_MEAN_MS) means.push(v);
+        }
+    }
+    const spread = (a) => Math.max(...a) - Math.min(...a);
+    checkBool(
+        'single 1 ms values differ by more than 1 A with all LEDs on',
+        spread(singles) > 1000
+    );
+    checkBool(
+        'the mean over ' + Core.SUPPLY_MEAN_MS + ' ms stays within 10 mA of the level',
+        means.length > 50 && means.every((v) => Math.abs(v - level) < 10)
+    );
+    const pw = GW.decodePowerInput(ctl.handle(GW.encodeGetPowerInput()));
+    checkBool(
+        'the status chip takes the mean, not the one value of the status record',
+        Core.powerText(pw, level).startsWith((level / 1000).toFixed(2) + ' A') &&
+            Core.powerText(pw).startsWith((pw.supplyMa / 1000).toFixed(2) + ' A')
+    );
+    checkBool('the note names the mean', /mean over \d+ ms/.test(Core.supplyValueNote(true)));
+    checkBool(
+        'and without samples it names the filtered reading of the status record',
+        /filtered reading \(one reading every 100 ms\)/.test(Core.supplyValueNote(false))
+    );
+    {
+        // The status record's current is a filtered reading: it moves less than one sample.
+        const statusValues = [];
+        for (let k = 0; k < 30; k++) {
+            clock += 100;
+            statusValues.push(GW.decodePowerInput(ctl.handle(GW.encodeGetPowerInput())).supplyMa);
+        }
+        checkBool(
+            'the simulated status current moves less than the single samples',
+            spread(statusValues) < spread(singles) / 2
+        );
+    }
+
+    // A rate that does not divide the refresh rate.
+    check('20 per second at 400: nothing to say', Core.rateNote(20, 400), '');
+    check('400 at 400: nothing to say', Core.rateNote(400, 400), '');
+    check(
+        '0 and no refresh rate: nothing to say',
+        [Core.rateNote(0, 400), Core.rateNote(60, 0)],
+        ['', '']
+    );
+    checkBool(
+        '133 at 400: intervals of 7.5 ms and 10 ms, by design',
+        /7\.5 ms and 10 ms, by design/.test(Core.rateNote(133, 400))
+    );
+    checkBool('a negative rate is the same', /7\.5 ms and 10 ms/.test(Core.rateNote(-133, 400)));
+    check('above the refresh rate the warning speaks, not the note', Core.rateNote(500, 400), '');
+    check('it is not a rate problem', Core.rateProblem(133, 400), null);
+    const tp = (o) =>
+        Object.assign(
+            {
+                type: 'controller',
+                command_name: 'trialParams',
+                mode: 2,
+                frame_index: 0,
+                duration: 1,
+                gain: 0
+            },
+            o
+        );
+    const exp = {
+        conditions: [
+            { name: 'even', commands: [tp({ pattern: 'all_on', frame_rate: 100 })] },
+            { name: 'uneven', commands: [tp({ pattern: 'all_on', frame_rate: 133 })] }
+        ],
+        sequence: [
+            { kind: 'ref', condition_name: 'even' },
+            { kind: 'ref', condition_name: 'uneven' }
+        ]
+    };
+    const plan = Core.protocolPlan(exp, {
+        steps: Runner.flattenStructure(exp, {}).steps,
+        lookup: Core.patternLookup(['001_all_on.pat']),
+        rangeFirmware: true,
+        refreshHz: 400
+    });
+    check(
+        'a protocol with 133 per second: no warning, no blocker',
+        [plan.warnings, plan.blockers],
+        [[], []]
+    );
+    check(
+        'and one note, for the uneven trial only',
+        plan.notes.map((n) => n.replace(/: Pattern rate.*/, '')),
+        ['Condition uneven']
+    );
+    checkBool('the note has the intervals', /7\.5 ms and 10 ms, by design/.test(plan.notes[0]));
+    {
+        const many = {
+            conditions: ['a', 'b', 'c'].map((name) => ({
+                name,
+                commands: [tp({ pattern: 'all_on', frame_rate: name === 'c' ? 300 : 133 })]
+            })),
+            sequence: ['a', 'b', 'c', 'a', 'b'].map((n) => ({ kind: 'ref', condition_name: n }))
+        };
+        const p2 = Core.protocolPlan(many, {
+            steps: Runner.flattenStructure(many, {}).steps,
+            lookup: Core.patternLookup(['001_all_on.pat']),
+            rangeFirmware: true,
+            refreshHz: 400
+        });
+        check(
+            'one note per rate, with its conditions, however many trials',
+            p2.notes.map((n) => n.replace(/: Pattern rate (\d+).*/, ' @$1')),
+            ['Conditions a, b @133', 'Condition c @300']
+        );
+    }
+    check('a pattern of one frame is not stepped: no note', Core.rateNote(133, 400, 1), '');
+    check(
+        'a protocol with a one-frame pattern at 133 per second: no note',
+        Core.protocolPlan(exp, {
+            steps: Runner.flattenStructure(exp, {}).steps,
+            lookup: Core.patternLookup(['001_all_on.pat']),
+            rangeFirmware: true,
+            refreshHz: 400,
+            frameCount: (index) => (index === 1 ? 1 : undefined)
+        }).notes,
+        []
+    );
+    checkBool(
+        'the note speaks of expected intervals',
+        /are expected at intervals of/.test(Core.rateNote(133, 400))
+    );
+    checkBool('two frames: the note', Core.rateNote(133, 400, 2) !== '');
+
+    // What the firmware session has not decided stays out of the page and its tests.
+    const files = [
+        'g6_studio.html',
+        'js/g6-studio-core.js',
+        'js/g6-studio-wire.js',
+        'js/g6-studio-sim.js'
+    ];
+    const lead = files.filter((f) =>
+        /1\.2 ?ms|1200 ?(us|µs)/.test(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'))
+    );
+    check('the lead of the frame-number output is not built into the page', lead, []);
+    const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+    checkBool(
+        'the page reads the calibration record behind its gate',
+        /if \(live\(gen\) && st\.g && st\.g\.aiCal\) \{[^}]*?await ask\(Wire\.encodeGetAnalogCal\(\)\)/.test(
+            html
+        ) && (html.match(/encodeGetAnalogCal\(\)/g) || []).length === 1
+    );
+    checkBool(
+        'the page shows the mean of the supply samples',
+        /supMean\.add\(s, t\)/.test(html) && !/traces\.sup\.push\(s\.supplyMa\)/.test(html)
+    );
+    check(
+        'the page has one place that asks for the controller info (the browser check counts the sends)',
+        (html.match(/encodeGetControllerInfo\(\)/g) || []).length,
+        1
+    );
+    checkBool(
+        'the value and the status line take the supply current from one place',
+        (html.match(/supplyNow\(\)/g) || []).length === 3 && !/supMean\.value\(\)/.test(html)
+    );
+    check(
+        'the page and its three modules are loaded as one set (one cache token)',
+        Array.from(
+            new Set(
+                (html.match(/js\/g6-studio-(?:wire|core|sim)\.js\?v=\d+/g) || []).map(
+                    (m) => m.split('?v=')[1]
+                )
+            )
+        ).length,
+        1
+    );
+    check(
+        'all three have a token',
+        (html.match(/js\/g6-studio-(?:wire|core|sim)\.js\?v=\d+/g) || []).length,
+        3
+    );
+    checkBool(
+        'Run asks again whether the display was stopped right before the run starts',
+        /stillWanted\(\);\s+summary = await session\.runSequence\(/.test(html)
+    );
+    checkBool(
+        'the page sends no timed trial of its own',
+        !/encodeTrialParams\(\{[^}]*duration/.test(html)
+    );
+}
+
 // ───────────────────────── page wiring ─────────────────────────
 console.log('\n=== page ===');
 {
@@ -1790,6 +2098,89 @@ console.log('\n=== page ===');
     checkBool('a first reply that cannot be read is an error', threw);
     r = await Core.drainSamples(cur, readOne, 2);
     check('the number of replies in one read is limited', r.replies, 2);
+
+    {
+        // A gap in the middle of one read: its place is kept, so a mean never mixes the
+        // values of the two sides (26 samples at 1 A, 74 lost, 9 at 3 A).
+        const mk = (first, count, ma, next) => ({
+            first,
+            count,
+            next,
+            samples: Array.from({ length: count }, () => ({ ai1Mv: 0, ai2Mv: 0, supplyMa: ma }))
+        });
+        const replies = [mk(0, 26, 1000, 26), mk(100, 9, 3000, 109)];
+        const c2 = Core.createSampleCursor();
+        c2.accept(mk(0, 0, 0, 0));
+        const g = await Core.drainSamples(c2, async () => replies.shift());
+        check(
+            'the drain names where the gap is',
+            [g.samples.length, g.lost, g.gaps],
+            [35, 74, [26]]
+        );
+        const mean = Core.createSupplyMean();
+        let shown = null;
+        g.samples.forEach((smp, i) => {
+            if (g.gaps.includes(i)) mean.clear();
+            shown = mean.add(smp);
+        });
+        check('the mean after the gap is of the new values only', shown, 3000);
+
+        // A later read that fails: the samples already taken are returned, not dropped.
+        const c3 = Core.createSampleCursor();
+        c3.accept(mk(0, 0, 0, 0));
+        let calls = 0;
+        const part = await Core.drainSamples(c3, async () => {
+            if (calls++ === 0) return mk(0, 26, 1000, 60);
+            throw new Error('timeout');
+        });
+        check(
+            'a failed second read keeps the first 26 samples',
+            [part.samples.length, part.replies],
+            [26, 1]
+        );
+        check('and the next read goes on after them', c3.first(), 26);
+        check('the failure is reported with them, not passed over', part.error, 'timeout');
+        check('with the age of the newest sample: 34 ms behind the controller', part.behind, 34);
+        check('a read that reaches the newest sample is 0 ms behind', g.behind, 0);
+        {
+            // The mean takes the time of the newest sample, so a backlog is not shown as now.
+            const old = Core.createSupplyMean();
+            const now = 100000;
+            for (let k = 0; k < 35; k++) old.add({ supplyMa: 1000 }, now - 1500);
+            check('samples that are 1.5 s old give no present value', old.value(now), null);
+            for (let k = 0; k < 35; k++) old.add({ supplyMa: 1000 }, now - 34);
+            check('samples that are 34 ms old do', old.value(now), 1000);
+        }
+
+        // A controller that restarted: its sample numbers start again, which is a gap too.
+        const c4 = Core.createSampleCursor();
+        c4.accept(mk(5000, 10, 1000, 5010));
+        const again = await Core.drainSamples(c4, async () => mk(0, 12, 2000, 12));
+        check(
+            'a restart of the controller is a gap',
+            [again.samples.length, again.gaps],
+            [12, [0]]
+        );
+        check('and it is named', again.restarted, true);
+        // The firmware's answer right after a restart is often empty (the number asked for
+        // is beyond its new count): the gap waits for the first samples.
+        const c5 = Core.createSampleCursor();
+        c5.accept(mk(5000, 10, 4400, 5010));
+        const empty = await Core.drainSamples(c5, async () => mk(5, 0, 0, 5));
+        check(
+            'an empty reply after a restart: named at once, no samples, no gap yet',
+            [empty.restarted, empty.samples.length, empty.gaps],
+            [true, 0, []]
+        );
+        const later = await Core.drainSamples(c5, async () => mk(5, 12, 180, 17));
+        check(
+            'the first samples after it carry the gap',
+            [later.samples.length, later.gaps],
+            [12, [0]]
+        );
+        const next = await Core.drainSamples(c5, async () => mk(17, 3, 180, 20));
+        check('and the ones after that follow on', [next.gaps, next.restarted], [[], false]);
+    }
 
     {
         const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');

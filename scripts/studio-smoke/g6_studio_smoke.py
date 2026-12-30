@@ -158,6 +158,7 @@ async def run(args):
         await click(p, '#btnConnect')
         ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
         rep.check(ok, 'Connect: connected and the card list is read')
+        c2_at_connect = await p.js(f'{SIM}.log.filter((c) => c === 0xc2).length')
         await asyncio.sleep(1.6)  # one status poll
         status = await text('#status')
         for want in ('connected', '10-10 v2, 10 columns x 2 rows', '51a0c0de', '19 of 20 panels', 'Standard (400 per second)', ' A, about ', 'busy'):
@@ -243,6 +244,13 @@ async def run(args):
         note = await text('#patNote')
         rep.check('400' in note and 'skips frames' in note, 'a rate above the refresh rate is warned about', note)
         rep.check('skips frames' in await p.js(LOG), 'and the warning is in the log')
+        await set_value(p, '#patRate', 133, 'input')
+        await click(p, '#btnPlay')
+        await asyncio.sleep(0.3)
+        note = await text('#patNote')
+        rep.check('7.5 ms and 10 ms, by design' in note and await p.js("!document.getElementById('patNote').classList.contains('warn')"),
+                  'a rate that does not divide the refresh rate gets a note, not a warning', note)
+        rep.check('7.5 ms and 10 ms, by design' in await p.js(LOG), 'and the note is in the log')
         await set_value(p, '#patList', 3)
         await wait_for(p, "document.getElementById('patInfo').textContent.includes('old file')", 5)
         rep.check('old file' in await text('#patInfo'), 'an old file that stores a duty is named as one')
@@ -303,6 +311,20 @@ async def run(args):
         rep.check(ai1.startswith('2.4') or ai1.startswith('2.5'), 'Analog In 1 shows the looped-back 2.5 V', ai1)
         rep.check('1000 samples a second' in await text('#aiNote'), 'the 1 kHz record is in use', await text('#aiNote'))
         rep.check(await p.js('window.G6Studio.st && true') and ' A' in await text('#supVal'), 'supply current is shown', await text('#supVal'))
+        rep.check('repeat the calibration' not in await text('#aiNote'), 'a calibration record without the mark adds nothing', await text('#aiNote'))
+        # The supply current is a mean: with all LEDs on, single 1 ms values of the
+        # simulated controller differ by tens of mA from one to the next.
+        await click(p, '#btnAllOn')
+        await asyncio.sleep(1.3)
+        level = await p.js('window.G6SimController.supplyLevelMa() / 1000')
+        seen = []
+        for _ in range(6):
+            seen.append(float((await text('#supVal')).split()[0]))
+            await asyncio.sleep(0.13)
+        rep.check(all(abs(v - level) < 0.011 for v in seen), 'the supply value is the mean over the frame, not one 1 ms value', (level, seen))
+        rep.check('mean over 35 ms' in await text('#supNote'), 'and the page says which mean', await text('#supNote'))
+        chip = await text('#stPower')
+        rep.check(abs(float(chip.replace('supply', '').split()[0]) - level) < 0.011, 'the status line shows the same mean', (level, chip))
         await p.shot(os.path.join(out, '03-io.jpg'))
         await click(p, '#btnStop')
         await asyncio.sleep(0.6)
@@ -399,6 +421,11 @@ async def run(args):
         print('  controls on the page: %(buttons)d buttons, %(selects)d selects, %(inputs)d inputs' % counts,
               '(of the buttons, 20 are panel cells)')
         rep.check(not errors(), 'no console errors in the whole pass', errors())
+        rep.check(await p.js(f'{SIM}.unknown === 0'), 'the page sent no command the controller does not know, in the whole pass',
+                  await p.js(f'{SIM}.unknown'))
+        c2_now = await p.js(f'{SIM}.log.filter((c) => c === 0xc2).length')
+        rep.check(c2_at_connect >= 1 and c2_now == c2_at_connect,
+                  f'in the simulator the controller info (0xC2) is asked at Connect only ({c2_at_connect} times), never after it', (c2_at_connect, c2_now))
 
         print('\n== disconnect ==')
         await click(p, '#btnConnect')
@@ -465,6 +492,69 @@ async def run(args):
         rep.check('004_tall_4x10.pat is 4 x 10 panels' in lines and 'refuses one of another size' in lines,
                   'a protocol with a larger pattern: the refusal to come is named before the run', lines)
         rep.check(not errors(), 'no console errors', errors())
+        rep.check(await p.js(f'{SIM}.unknown === 0'), 'and no command the controller does not know', await p.js(f'{SIM}.unknown'))
+
+        print('\n== a calibration record with the mark for Analog In 2 ==')
+        await p.goto(f'{base}/g6_studio.html?sim=1&cal=64', settle=1.5)
+        await click(p, '#btnConnect')
+        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.cal')
+        await wait_for(p, "document.getElementById('aiNote').textContent.includes('repeat')", 5)
+        note = await text('#aiNote')
+        rep.check(ok and 'Analog In 2: calibrated, repeat the calibration' in note and 'not calibrated' not in note
+                  and await p.js("document.getElementById('aiNote').classList.contains('warn')"),
+                  'Analog In 2 is shown as "calibrated, repeat the calibration"', note)
+        rep.check('Analog In 2: calibrated, repeat the calibration' in await p.js(LOG), 'and the log says so at connect')
+        rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
+
+        print('\n== firmware without the calibration commands, and a record that cannot be read ==')
+        await p.goto(f'{base}/g6_studio.html?sim=1&cal=none', settle=1.5)
+        await click(p, '#btnConnect')
+        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+        await asyncio.sleep(1.2)
+        rep.check(ok and await p.js(f'{SIM}.unknown === 0 && !{SIM}.log.includes(0xa7)'),
+                  'firmware without the ai_cal capability gets no request for the record', await p.js(f'{SIM}.unknown'))
+        note = await text('#aiNote')
+        rep.check('repeat' not in note and 'could not be read' not in note, 'and the page says nothing about a record', note)
+        for kind in ('refused', 'v3'):
+            await p.goto(f'{base}/g6_studio.html?sim=1&cal={kind}', settle=1.5)
+            await click(p, '#btnConnect')
+            await wait_for(p, "document.getElementById('aiNote').textContent.includes('could not be read')", 6)
+            note = await text('#aiNote')
+            rep.check('Analog In 2: calibrated; its calibration record could not be read' in note
+                      and await p.js("document.getElementById('aiNote').classList.contains('warn')"),
+                      f'a record that is {kind}: the page says it could not be read', note)
+            rep.check('whether the calibration of Analog In 2 must be repeated is not known' in await p.js(LOG),
+                      'and the log says what that leaves open')
+            rep.check(await p.js("window.G6Studio.session.connected && !document.getElementById('btnAllOn').disabled"),
+                      'the rest of the page works')
+
+        print('\n== Stop while Run is still reading the patterns ==')
+        await p.goto(f'{base}/g6_studio.html?sim=1', settle=1.5)
+        await click(p, '#btnConnect')
+        await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+        await p.js('window.G6Studio.openProtocol(%s, "run.yaml"); true' % json.dumps(PROTOCOL))
+        await asyncio.sleep(1.0)
+        # The pattern headers are read again at Run, and each read takes 0.9 s.
+        await p.js("""(() => { const s = window.G6Studio.session; const send = s.send.bind(s);
+            s.send = (b, o) => (b[1] === 0x88 ? new Promise((r) => setTimeout(r, 900)).then(() => send(b, o)) : send(b, o));
+            window.G6Studio.st.patterns.forEach((x) => { x.info = null; }); return true; })()""")
+        trials0 = await p.js(f'{SIM}.log.filter((c) => c === 0x08).length')
+        await click(p, '#btnRun')
+        await asyncio.sleep(0.3)
+        rep.check(await p.js('!window.G6Studio.session.running'), 'Run is still reading the patterns (not running yet)')
+        await click(p, '#btnStop')
+        await asyncio.sleep(2.5)
+        rep.check(await p.js(f'!window.G6Studio.session.running && !{SIM}.displayActive && {SIM}.log.filter((c) => c === 0x08).length === {trials0}'),
+                  'Stop pressed meanwhile: no trial is sent after the STOP and the display stays dark',
+                  await p.js(f'{SIM}.log.slice(-12)'))
+        rep.check('Run: not started, the display was stopped meanwhile' in await p.js(LOG), 'and the log says why the run did not start')
+        await click(p, '#btnRun')
+        ok = await wait_for(p, 'window.G6Studio.session.running', 6)
+        rep.check(ok, 'a new Run after that starts')
+        await click(p, '#btnStop')
+        await asyncio.sleep(0.8)
+        rep.check(await p.js(f'!window.G6Studio.session.running && !{SIM}.displayActive && {SIM}.unknown === 0') and not errors(),
+                  'and Stop ends it; no console errors', errors())
     finally:
         if b:
             b.close()

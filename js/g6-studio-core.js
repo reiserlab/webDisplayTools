@@ -42,6 +42,8 @@
             power: has(F.POWER_INPUT),
             largerPattern: has(F.LARGER_PATTERN),
             dio34: !!(fw && fw.dio34),
+            // GET_ANALOG_CAL 0xA7 (the calibration record): capability `ai_cal`.
+            aiCal: cap('ai_cal'),
             // GET_ACTIVE_ROWS 0xD2: the version record says whether the firmware has it.
             rows: !!(fw && fw.rowsSetting)
         };
@@ -270,11 +272,13 @@
     }
 
     // Row 4. The current is the eFuse monitor's nominal conversion: not calibrated.
-    function powerText(p) {
+    // `meanMa` = the mean of the 1 ms samples (createSupplyMean), when the page has one;
+    // without it the single value of the status record is shown.
+    function powerText(p, meanMa) {
         if (!p) return 'supply not read';
         if (!p.powerGood) return 'supply: power-good is low';
         const volts = p.contract && p.contractMv ? p.contractMv / 1000 : 5;
-        const amps = p.supplyMa / 1000;
+        const amps = (typeof meanMa === 'number' ? meanMa : p.supplyMa) / 1000;
         return amps.toFixed(2) + ' A, about ' + (volts * amps).toFixed(1) + ' W';
     }
 
@@ -392,6 +396,31 @@
     }
 
     // Row 23. null = no problem or nothing to compare with.
+    // A pattern rate that does not divide the refresh rate: the frames come at intervals
+    // of two lengths, by design (133 frames/s at 400: 7.5 ms, and 10 ms now and then).
+    // '' = nothing to say. Not a fault and not a warning. `frameCount`, when known: a
+    // pattern of one frame is not stepped.
+    function rateNote(frameRate, refreshHz, frameCount) {
+        const fr = Math.abs(Number(frameRate));
+        const rf = Number(refreshHz);
+        if (!(fr > 0) || !(rf > 0) || fr > rf) return '';
+        if (typeof frameCount === 'number' && frameCount < 2) return ''; // nothing to step
+        const k = Math.floor(rf / fr + 1e-9);
+        if (Math.abs(rf / fr - k) < 1e-9) return '';
+        const ms = (n) => String(Math.round((n * 10000) / rf) / 10);
+        return (
+            'Pattern rate ' +
+            fr +
+            ' per second does not divide the refresh rate ' +
+            rf +
+            ' per second: the frames are expected at intervals of ' +
+            ms(k) +
+            ' ms and ' +
+            ms(k + 1) +
+            ' ms, by design.'
+        );
+    }
+
     function rateProblem(frameRate, refreshHz) {
         const fr = Math.abs(Number(frameRate));
         const rf = Number(refreshHz);
@@ -508,12 +537,99 @@
 
     // ───────────────────────── live traces (rows 4, 17, 18) ─────────────────────────
 
+    // The supply current is shown as a mean, not as one 1 ms value: a single value depends
+    // on where in the frame it was taken, and the controller's conversions repeat every
+    // 7 ms. 35 ms is whole cycles of both at a refresh rate of 400 per second.
+    const SUPPLY_MEAN_MS = 35;
+    // At least this many measured milliseconds in the window before a mean is shown.
+    const SUPPLY_MEAN_MIN_MS = 7;
+    // No sample for this long: the mean is of the past and is not shown.
+    const SUPPLY_STALE_MS = 500;
+
+    /**
+     * The supply current the page shows: the mean of the measured values among the last
+     * SUPPLY_MEAN_MS samples of GET_ANALOG_SAMPLES. The window is of time, not of values:
+     * every sample takes one millisecond of it. A held sample repeats the value before it
+     * and is no measurement, so a long hold empties the window and the mean ends.
+     * add(sample, nowMs): one call per 1 ms sample, in order. value(nowMs): mA, or null
+     * with fewer than SUPPLY_MEAN_MIN_MS measurements in the window, or when the last
+     * sample came more than SUPPLY_STALE_MS before nowMs. clear() after a gap in the samples.
+     */
+    function createSupplyMean() {
+        const buf = new Float64Array(SUPPLY_MEAN_MS).fill(NaN);
+        let head = 0;
+        let valid = 0;
+        let sum = 0;
+        let lastMs = null;
+        const value = (nowMs) => {
+            if (valid < SUPPLY_MEAN_MIN_MS) return null;
+            if (typeof nowMs === 'number' && lastMs !== null && nowMs - lastMs > SUPPLY_STALE_MS)
+                return null;
+            return sum / valid;
+        };
+        return {
+            add(sample, nowMs) {
+                const old = buf[head];
+                if (!Number.isNaN(old)) {
+                    sum -= old;
+                    valid--;
+                }
+                const measured =
+                    sample && !sample.supplyHeld && typeof sample.supplyMa === 'number';
+                buf[head] = measured ? sample.supplyMa : NaN;
+                if (measured) {
+                    sum += sample.supplyMa;
+                    valid++;
+                }
+                head = (head + 1) % SUPPLY_MEAN_MS;
+                if (typeof nowMs === 'number') lastMs = nowMs;
+                return value(nowMs);
+            },
+            value,
+            clear() {
+                buf.fill(NaN);
+                head = 0;
+                valid = 0;
+                sum = 0;
+                lastMs = null;
+            },
+            get size() {
+                return valid;
+            }
+        };
+    }
+
+    // What is said next to the supply current: which value it is. Without samples the
+    // page has the status record's value: one reading every 100 ms through a filter.
+    function supplyValueNote(fromSamples) {
+        return fromSamples
+            ? 'mean over ' + SUPPLY_MEAN_MS + ' ms'
+            : "the controller's filtered reading (one reading every 100 ms)";
+    }
+
+    // What the page says about the calibration of the two Analog In inputs. `flags` =
+    // { cal1, cal2 } as the samples or 0xA4 report them. `record` = what the calibration
+    // record (0xA7) says about Analog In 2: 'repeat' (GW.ai2CalRepeat), 'unread' (the
+    // controller has the record and the page could not read it), else nothing.
+    // '' = both calibrated, nothing to repeat.
+    function calNote(flags, record) {
+        if (!flags) return '';
+        let out = '';
+        if (!flags.cal1) out += 'Analog In 1 is not calibrated. ';
+        if (!flags.cal2) out += 'Analog In 2 is not calibrated. ';
+        else if (record === 'repeat') out += 'Analog In 2: calibrated, repeat the calibration. ';
+        else if (record === 'unread')
+            out += 'Analog In 2: calibrated; its calibration record could not be read. ';
+        return out;
+    }
+
     /**
      * A fixed-size ring of numbers for a strip chart. NaN marks a gap.
      * → { push(v), size, capacity, columns(width) }
      * columns(width) gives one {min, max} per pixel column (null = no data there),
      * newest sample in the last column.
      */
+
     function createTrace(capacity) {
         const cap = Math.max(1, capacity | 0);
         const buf = new Float64Array(cap);
@@ -576,12 +692,13 @@
      * The first request asks for the latest samples; each later one asks for the
      * sample after the last one received. A reply that starts later than asked means
      * the samples between were overwritten: they are counted as lost.
-     * → { first(), accept(decoded) → {samples, lost}, reset(), lost, received }
+     * → { first(), accept(decoded) → {samples, lost, restarted, gapBefore}, reset(), lost, received }
      */
     function createSampleCursor() {
         let next = null;
         let lost = 0;
         let received = 0;
+        let pendingGap = false;
         return {
             first() {
                 return next === null ? GW.SAMPLES_LATEST : next;
@@ -591,20 +708,27 @@
                 let gap = 0;
                 if (next !== null && d.count > 0 && d.first > next) gap = d.first - next;
                 // The controller restarted: its sample numbers start again.
+                let restarted = false;
                 if (next !== null && d.next < next) {
                     next = null;
                     gap = 0;
+                    restarted = true;
+                    pendingGap = true; // the reply after a restart is often empty
                 }
                 if (d.count > 0) next = (d.first + d.count) >>> 0;
                 else if (next === null) next = d.next;
                 lost += gap;
                 received += d.count;
-                return { samples: d.samples, lost: gap };
+                // The samples of this reply do not follow the ones before them.
+                const gapBefore = d.count > 0 && (gap > 0 || pendingGap);
+                if (d.count > 0) pendingGap = false;
+                return { samples: d.samples, lost: gap, restarted, gapBefore };
             },
             reset() {
                 next = null;
                 lost = 0;
                 received = 0;
+                pendingGap = false;
             },
             get lost() {
                 return lost;
@@ -624,13 +748,37 @@
      * @param {object} cursor  createSampleCursor()
      * @param {function(number):Promise<object|null>} readOne  first → decodeAnalogSamples() result
      * @param {number} [maxReplies=160]
-     * @returns {Promise<{samples, lost, replies, last}>}  `last` = the last reply decoded
+     * @returns {Promise<{samples, lost, gaps, restarted, behind, error, replies, last}>}
+     *   `last` = the last reply decoded; `gaps` = the indexes in `samples` before which
+     *   samples are missing (lost, or the controller restarted): values on the two sides do
+     *   not follow each other. `restarted` = the controller's sample numbers started again
+     *   (also when no sample came yet). `behind` = how many samples (ms) the controller
+     *   had beyond the last one returned: the age of the newest sample here. `error` = why
+     *   a later read of this pass failed ('' = none): the samples before it are returned.
      */
     async function drainSamples(cursor, readOne, maxReplies) {
-        const out = { samples: [], lost: 0, replies: 0, last: null };
+        const out = {
+            samples: [],
+            lost: 0,
+            gaps: [],
+            restarted: false,
+            behind: 0,
+            error: '',
+            replies: 0,
+            last: null
+        };
         const limit = maxReplies || 160;
         for (let i = 0; i < limit; i++) {
-            const d = await readOne(cursor.first());
+            let d;
+            try {
+                d = await readOne(cursor.first());
+            } catch (e) {
+                // The samples already taken stay (the cursor has moved past them), and
+                // the failure is reported with them.
+                if (i === 0) throw e;
+                out.error = (e && e.message) || String(e);
+                break;
+            }
             if (!d) {
                 if (i === 0) throw new Error('the samples reply could not be read');
                 break;
@@ -638,9 +786,15 @@
             const r = cursor.accept(d);
             out.replies++;
             out.lost += r.lost;
+            if (r.restarted) out.restarted = true;
+            if (r.gapBefore) out.gaps.push(out.samples.length);
             for (const s of r.samples) out.samples.push(s);
             out.last = d;
             if (d.count < GW.SAMPLES_MAX) break;
+        }
+        if (out.last) {
+            const read = out.last.count > 0 ? out.last.first + out.last.count : out.last.next;
+            out.behind = Math.max(0, out.last.next - read);
         }
         return out;
     }
@@ -891,7 +1045,10 @@
      * @param {object} o.lookup       patternLookup() of the card
      * @param {boolean} o.rangeFirmware  the controller has the brightness range (bit 14)
      * @param {number|null} o.refreshHz  refresh rate in force, null = not known
-     * @returns {{blockers:string[], warnings:string[], conditionsByName:Map, patterns:[{name,index,by}],
+     * @param {function(number):(number|undefined)} [o.frameCount]  frames of the pattern
+     *        with this card index, when the page has read them (a pattern of one frame is
+     *        not stepped and gets no note about its rate)
+     * @returns {{blockers:string[], warnings:string[], notes:string[], conditionsByName:Map, patterns:[{name,index,by}],
      *            trials:number, seconds:number, resolvePatternId:function}}
      *   A run starts only with no blockers. `conditionsByName` holds copies of the
      *   conditions with each trial's range written where the runner sends it (`duty`,
@@ -901,6 +1058,8 @@
         const opt = o || {};
         const blockers = [];
         const warnings = [];
+        const notes = []; // by design: not a warning. One per rate, with its conditions.
+        const unevenRates = new Map();
         const steps = opt.steps || [];
         const used = new Set(steps.map((s) => s.conditionName).filter(Boolean));
         const conditionsByName = new Map();
@@ -971,6 +1130,15 @@
                 if (mode === 2) {
                     const why = rateProblem(cmd.frame_rate, opt.refreshHz);
                     if (why) warnings.push(where + ': ' + why);
+                    const uneven = rateNote(
+                        cmd.frame_rate,
+                        opt.refreshHz,
+                        opt.frameCount ? opt.frameCount(res.index) : undefined
+                    );
+                    if (uneven) {
+                        if (!unevenRates.has(uneven)) unevenRates.set(uneven, new Set());
+                        unevenRates.get(uneven).add(cond.name);
+                    }
                 }
             }
         }
@@ -979,9 +1147,16 @@
                 blockers.push('Condition ' + name + ' is not defined.');
         }
         if (!steps.length) blockers.push('The protocol has no trials.');
+        for (const [text, names] of unevenRates) {
+            const list = Array.from(names);
+            notes.push(
+                (list.length === 1 ? 'Condition ' : 'Conditions ') + list.join(', ') + ': ' + text
+            );
+        }
         return {
             blockers,
             warnings,
+            notes,
             conditionsByName,
             patterns: Array.from(patterns.values()),
             trials: steps.filter((s) => s.kind !== 'iti').length,
@@ -1082,6 +1257,13 @@
         rangeText,
         rangeLimitNote,
         rateProblem,
+        rateNote,
+        SUPPLY_MEAN_MS,
+        SUPPLY_MEAN_MIN_MS,
+        SUPPLY_STALE_MS,
+        createSupplyMean,
+        supplyValueNote,
+        calNote,
         TEST_FRAMES,
         testFrame,
         createTrace,
