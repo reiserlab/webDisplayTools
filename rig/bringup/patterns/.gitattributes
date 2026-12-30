@@ -1,0 +1,5 @@
+# The pattern files are bytes. The two lists are compared line by line with a fresh set,
+# and INDEX.txt is read by a tool that expects plain line ends.
+*/card/*.pat binary
+*/card/INDEX.txt text eol=lf
+*/set.json text eol=lf

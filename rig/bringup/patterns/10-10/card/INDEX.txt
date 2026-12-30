@@ -1,0 +1,10 @@
+ 1 bringup_01_bank0.pat         status 0     8144 B sha1 a78145bb30bb
+ 2 bringup_02_bank1.pat         status 0     8144 B sha1 0a1ee9f14c39
+ 3 bringup_03_bank2.pat         status 0     8144 B sha1 1a1ec733795f
+ 4 bringup_04_bank3.pat         status 0     8144 B sha1 cf30e43a3cb3
+ 5 bringup_05_all_banks.pat     status 0     8144 B sha1 07666aae887f
+ 6 bringup_06_bank_cycle_4f.pat status 0    32522 B sha1 327b27fbcd16
+ 7 bringup_07_levels_16f.pat    status 0   130034 B sha1 2b8a2fe7c68e
+ 8 bringup_08_ramp_move_20f.pat status 0   162538 B sha1 e221eb862449
+ 9 bringup_09_panel_map.pat     status 0     8144 B sha1 2f9d02d0185a
+# end: 9 files

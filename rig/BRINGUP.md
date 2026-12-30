@@ -198,6 +198,13 @@ lists every check with what it needs and the time it may take. The catalog is
 `rig/bringup/checks.toml`: one entry per check, in plain text, and the run plan at its end.
 `pixi run bringup -- --list --markdown` prints it as one table.
 
+## Test patterns for the SD card
+
+`rig/bringup/patterns/10-10/card/` holds nine small pattern files for the SD card: one per LED
+bank, all LEDs, the 16 levels, a moving ramp and a panel map. `rig/bringup/patterns/README.md`
+says what each shows and which LED color each bank is on each panel version. The script does
+not load them yet (the check "Test patterns on the card" is planned).
+
 ## What the script never does (this version)
 
 - It never opens a serial port that you did not name or pick.
@@ -251,11 +258,15 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout. |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
 | `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`. |
+| `bringup/patfile.py` | Reads a pattern file and checks every byte of it. |
+| `bringup/patterns/` | The test patterns for the SD card and the script that makes them. |
+| `tests/test-rig-bringup-patterns.py` (repository root) | The tests of the patterns. No hardware. |
 
 Rules:
 
 - There is one description of the wire: the JavaScript modules. `wire.py` is a port, and the test
-  runs both on the same bytes. Change the JavaScript first, then the port.
+  runs both on the same bytes. Change the JavaScript first, then the port. One exception: the
+  list of feature bits is the firmware contract's. The pages name only the bits they use.
 - There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
   simulated controller does not give gets that reply added there.
 - A new check is one entry in `checks.toml` and one function in `checks.py`.
