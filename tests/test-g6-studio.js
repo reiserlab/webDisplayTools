@@ -554,7 +554,7 @@ console.log('\n=== core: status line ===');
         }),
         { text: 'mode record version 1: not known to this page', level: 'warn' }
     );
-    const twoP = { versionKnown: true, custom: false, mode: 1 };
+    const twoP = { versionKnown: true, custom: false, mode: 1, panelDisplay: 2 };
     check('range 4 in 2P imaging: nothing to say', Core.rangeLimitNote(twoP, 4), '');
     checkBool(
         'ranges 5 and 6 in 2P imaging: not exact halvings',
@@ -563,8 +563,37 @@ console.log('\n=== core: status line ===');
     );
     check(
         'range 6 in Standard: nothing to say',
-        Core.rangeLimitNote({ versionKnown: true, custom: false, mode: 0 }, 6),
+        Core.rangeLimitNote({ versionKnown: true, custom: false, mode: 0, panelDisplay: 0 }, 6),
         ''
+    );
+    check('range 4 with triggered panels is named 1/16', Core.rangeText(twoP, 4), '1/16');
+    check(
+        'range 5 with triggered panels keeps its name, with an asterisk',
+        Core.rangeText(twoP, 5),
+        '1/32*'
+    );
+    check(
+        'range 6 with triggered panels keeps its name, with an asterisk',
+        Core.rangeText(twoP, 6),
+        '1/64*'
+    );
+    check(
+        'range 6 in Standard is 1/64',
+        Core.rangeText({ versionKnown: true, mode: 0, panelDisplay: 0 }, 6),
+        '1/64'
+    );
+    check('range 6 with no mode record is 1/64', Core.rangeText(null, 6), '1/64');
+    checkBool(
+        'the note is the legend of the asterisk',
+        Core.rangeLimitNote(twoP, 6).startsWith('* ')
+    );
+    checkBool(
+        'a custom mode with triggered panels has the same limit',
+        Core.rangeInexact({ versionKnown: true, custom: true, mode: 255, panelDisplay: 2 }, 5)
+    );
+    checkBool(
+        'a record of an unknown version says nothing about the ranges',
+        !Core.rangeInexact({ versionKnown: false, mode: 1, panelDisplay: 2 }, 6)
     );
     check('no record: nothing to say', Core.rangeLimitNote(null, 6), '');
     check(
@@ -1268,7 +1297,7 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
     );
 
     // Patterns.
-    check('file count', Wire.decodeFileCount(ask(Wire.encodeGetFileCount())), 3);
+    check('file count', Wire.decodeFileCount(ask(Wire.encodeGetFileCount())), 4);
     check(
         'file name',
         Wire.decodePatternFilename(ask(Wire.encodeGetPatternFilename(2))),
@@ -1321,6 +1350,282 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         'a command the model does not know is an error, as on the firmware',
         Wire.decodeResponse(ask(Uint8Array.from([1, 0x77]))).ok,
         false
+    );
+}
+
+// ─────────────── the rows the controller drives, and a larger pattern ───────────────
+console.log('\n=== rows the controller drives, a pattern with more rows ===');
+{
+    const fw2 = { rows: 2, cols: 10, rowsSetting: true };
+    const rows2of4 = { rows: 2, buildRows: 4, cols: 10, source: 1 };
+    check(
+        'firmware without the setting drives the rows of its build',
+        Core.displayGeom({ rows: 4, cols: 10 }, null),
+        { rows: 4, cols: 10, buildRows: 4 }
+    );
+    check(
+        'the setting names the driven rows and the rows of the build',
+        Core.displayGeom(fw2, rows2of4),
+        {
+            rows: 2,
+            cols: 10,
+            buildRows: 4
+        }
+    );
+    check('no firmware record: no geometry', Core.displayGeom(null, null), null);
+    check(
+        'the board chip names the rows of the build and the driven rows',
+        Core.boardText(fw2, 2, rows2of4),
+        '10-10 v2, 10 columns x 4 rows, 2 driven'
+    );
+    check(
+        'all rows driven: no extra words',
+        Core.boardText({ rows: 4, cols: 10 }, 0, { rows: 4, buildRows: 4, cols: 10, source: 0 }),
+        '10 columns x 4 rows, board not reported'
+    );
+    check('a stored setting is no problem', Core.rowsProblem(rows2of4), '');
+    checkBool(
+        'a damaged setting is named',
+        /damaged/.test(Core.rowsProblem({ rows: 4, buildRows: 4, cols: 10, source: 2 }))
+    );
+    check(
+        'the gate follows the version record',
+        [
+            Core.gates(null, { rowsSetting: true }).rows,
+            Core.gates(null, { rowsSetting: false }).rows,
+            Core.gates(null, null).rows
+        ],
+        [true, false, false]
+    );
+
+    // The 10-10 as found on 2026-12-21: 4 rows driven, panels fitted in rows 1 and 2.
+    const inv = { entries: [] };
+    for (let i = 1; i <= 40; i++) inv.entries.push({ panel: i, status: i <= 20 ? 4 : 1 });
+    const g4 = { rows: 4, cols: 10, buildRows: 4 };
+    check('rows where no panel answers', Core.emptyRows(inv, g4), [3, 4]);
+    checkBool(
+        'the hint names the rows and the setting that fits',
+        /row 3 and 4/.test(Core.emptyRowsText(inv, g4)) &&
+            /set to drive 2/.test(Core.emptyRowsText(inv, g4))
+    );
+    inv.entries[25].status = 4;
+    check('one panel in a row is enough', Core.emptyRows(inv, g4), [4]);
+    check(
+        'an arena where nothing answers is not a row problem',
+        Core.emptyRows({ entries: inv.entries.map((e) => ({ panel: e.panel, status: 1 })) }, g4),
+        []
+    );
+    check(
+        'an inventory of another size is not judged',
+        Core.emptyRows(inv, { rows: 2, cols: 10 }),
+        []
+    );
+    const mid = { entries: [] };
+    for (let i = 1; i <= 30; i++) mid.entries.push({ panel: i, status: i > 10 && i <= 20 ? 1 : 4 });
+    checkBool(
+        'an empty row in the middle gets no setting advice',
+        /row 2/.test(Core.emptyRowsText(mid, { rows: 3, cols: 10 })) &&
+            !/set to drive/.test(Core.emptyRowsText(mid, { rows: 3, cols: 10 }))
+    );
+
+    // How a pattern fits.
+    const g2 = { rows: 2, cols: 10, buildRows: 4 };
+    check('the same size fits', Core.patternFit({ rows: 2, cols: 10 }, g2).fit, 'exact');
+    const larger = Core.patternFit({ rows: 4, cols: 10 }, g2);
+    check('more rows, the same columns: larger', larger.fit, 'larger');
+    checkBool(
+        'the warning names both sizes, the rows that reach the arena and the timing',
+        /4 x 10 panels/.test(larger.text) &&
+            /drives 2 x 10/.test(larger.text) &&
+            /rows 1 to 2 of 4/.test(larger.text) &&
+            /browser/.test(larger.text)
+    );
+    check('fewer rows: another size', Core.patternFit({ rows: 2, cols: 10 }, g4).fit, 'other');
+    check('other columns: another size', Core.patternFit({ rows: 4, cols: 12 }, g2).fit, 'other');
+    check(
+        'no pattern info or no geometry: not judged',
+        [Core.patternFit(null, g2).fit, Core.patternFit({ rows: 2, cols: 10 }, null).fit],
+        ['unknown', 'unknown']
+    );
+
+    // The frames sent for a larger pattern are the first rows of the file, byte for byte.
+    const R = 80;
+    const C = 200;
+    const frames = [];
+    for (let f = 0; f < 3; f++) {
+        const g = new Uint8Array(R * C);
+        for (let r = 0; r < R; r++) for (let c = 0; c < C; c++) g[r * C + c] = (r + c + f) % 16;
+        frames.push(g);
+    }
+    const enc = (rowCount, fr, stretch) =>
+        new Uint8Array(
+            PatEncoder.encode({
+                generation: 'G6',
+                gs_val: 16,
+                numFrames: fr.length,
+                rowCount,
+                colCount: 10,
+                pixelRows: rowCount * 20,
+                pixelCols: C,
+                frames: fr,
+                stretchValues: fr.map(() => stretch)
+            })
+        );
+    const tall = enc(4, frames, 0);
+    const info = { rows: 4, cols: 10, frameCount: 3, gsVal: 2 };
+    check(
+        'the gray-level byte of the file: 1 = 2 levels, 2 = 16 levels',
+        [Core.patternLevels({ gsVal: 1 }), Core.patternLevels({ gsVal: 2 })],
+        [2, 16]
+    );
+    const lay = Core.patternLayout(tall, info);
+    check(
+        'layout of a version 2 file',
+        [lay.headerSize, lay.block, lay.panels, lay.frameSize],
+        [18, 203, 40, 4 + 40 * 203 + 2]
+    );
+    throws('a file of another length is refused', () =>
+        Core.patternLayout(tall.subarray(0, tall.length - 1), info)
+    );
+    const v1 = new Uint8Array(17 + 3 * (4 + 40 * 203));
+    v1[17] = 0x46;
+    v1[18] = 0x52;
+    check(
+        'a version 1 file has a 17-byte header and no frame check',
+        [Core.patternLayout(v1, info).headerSize, Core.patternLayout(v1, info).frameSize],
+        [17, 4 + 40 * 203]
+    );
+    // The same picture, its two bottom panel rows only, at range 3.
+    const low = enc(2, [frames[2].subarray(0, 40 * C)], 3);
+    const want = low.subarray(
+        PatEncoder.G6_HEADER_SIZE,
+        PatEncoder.G6_HEADER_SIZE + Wire.streamFrameBytes(20, 16)
+    );
+    const got = Core.streamPayload(tall, lay, 2, 20, 3);
+    check(
+        'frame 2, rows 1 and 2, at range 3 = the 2-row pattern of the same picture',
+        Array.from(got),
+        Array.from(want)
+    );
+    checkBool(
+        'the payload is what the stream request takes',
+        Wire.encodeStreamFrame(got, { panels: 20 }).length === 3 + got.length
+    );
+    check(
+        'range null keeps the byte of the file',
+        Core.streamPayload(tall, lay, 0, 20, null)[4 + 202],
+        0
+    );
+    throws('a frame past the end is refused', () => Core.streamPayload(tall, lay, 3, 20, 0));
+    throws('more panels than the file has is refused', () =>
+        Core.streamPayload(tall, lay, 0, 41, 0)
+    );
+
+    check(
+        'frame index by time, forward',
+        [0, 49, 50, 999, 1000].map((ms) => Core.streamFrameAt(ms, 20, 0, 8)),
+        [0, 0, 1, 3, 4]
+    );
+    check('… wraps at the last frame', Core.streamFrameAt(1000, 20, 6, 8), 2);
+    check(
+        '… backward',
+        [0, 50, 100].map((ms) => Core.streamFrameAt(ms, -20, 0, 8)),
+        [0, 7, 6]
+    );
+
+    // Firmware with feature bit 17: the controller leaves out the rows itself.
+    const byCtl = Core.patternFit({ rows: 4, cols: 10 }, g2, true);
+    check(
+        'with feature bit 17 the controller plays a larger pattern',
+        [byCtl.fit, byCtl.by],
+        ['larger', 'controller']
+    );
+    checkBool(
+        'its warning names the rows and not the browser',
+        /rows 1 to 2 of 4/.test(byCtl.text) &&
+            /controller leaves out/.test(byCtl.text) &&
+            !/browser/.test(byCtl.text)
+    );
+    check('without the bit the page sends the rows', larger.by, 'browser');
+    check(
+        'the gate is feature bit 17',
+        [
+            Core.gates({ featureBits: 1 << 17 }, null).largerPattern,
+            Core.gates({ featureBits: 0xffff }, null).largerPattern
+        ],
+        [true, false]
+    );
+
+    // The simulated controller: a build of 4 rows that drives 2, without feature bit 17.
+    const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+    const old = Sim.createController({
+        patterns: pats,
+        buildRows: 4,
+        features: (Sim.DEFAULT_FEATURES & ~(1 << 17)) >>> 0
+    });
+    const rowsRec = Wire.decodeActiveRows(old.handle(Wire.encodeGetActiveRows()));
+    check(
+        'simulator: active rows reply',
+        [rowsRec.rows, rowsRec.buildRows, rowsRec.cols, rowsRec.stored],
+        [2, 4, 10, true]
+    );
+    const tallInfo = Wire.decodePatternInfo(old.handle(Wire.encodeGetPatternInfo(4)));
+    check(
+        'simulator: the fourth file has 4 rows',
+        [tallInfo.rows, tallInfo.cols, tallInfo.frameCount],
+        [4, 10, 8]
+    );
+    const playTall = Wire.encodeTrialParams({ mode: 2, patternId: 4, frameRate: 10, duty: 1 });
+    const refused = Wire.decodeResponse(old.handle(playTall));
+    check(
+        'simulator without bit 17: the controller refuses to play it',
+        [refused.ok, GW.refusalText(refused)],
+        [false, 'TRIAL_PARAMS: load failed']
+    );
+    const sLay = Core.patternLayout(pats[3].bytes, tallInfo);
+    const sent = Core.streamPayload(pats[3].bytes, sLay, 1, 20, 2);
+    checkBool(
+        'simulator: its first two rows are accepted as a streamed frame',
+        Wire.decodeResponse(old.handle(Wire.encodeStreamFrame(sent, { panels: 20 }))).ok
+    );
+    check(
+        'simulator: the display runs at the range sent',
+        [old.state.displayActive, old.state.streamed],
+        [true, 1]
+    );
+    checkBool(
+        'simulator: all 4 rows as one streamed frame are refused',
+        !Wire.decodeResponse(
+            old.handle(
+                Wire.encodeStreamFrame(Core.streamPayload(pats[3].bytes, sLay, 1, 40, 2), {
+                    panels: 40
+                })
+            )
+        ).ok
+    );
+
+    // With feature bit 17 (the default of the simulator, as the contract's other bits).
+    const ctl = Sim.createController({ patterns: pats, buildRows: 4 });
+    checkBool(
+        'simulator: feature bit 17 is in the list',
+        GW.hasFeature(Wire.decodeControllerInfo(ctl.handle(Wire.encodeGetControllerInfo())), 17)
+    );
+    check(
+        'simulator with bit 17: the controller plays the larger pattern and skips 2 rows',
+        [Wire.decodeResponse(ctl.handle(playTall)).ok, ctl.state.pattern, ctl.state.rowsSkipped],
+        [true, 4, 2]
+    );
+    // A build that drives 4 rows: a 2-row pattern has fewer rows and stays refused.
+    const four = Sim.createController({ patterns: pats, rows: 4 });
+    const small = Wire.decodeResponse(
+        four.handle(Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 10, duty: 1 }))
+    );
+    checkBool(
+        'simulator with bit 17: fewer rows stay refused, and the text names both sizes',
+        !small.ok &&
+            /^TRIAL_PARAMS: load failed: the pattern is 2 x 10 panels, the controller drives 4 x 10/.test(
+                GW.refusalText(small)
+            )
     );
 }
 

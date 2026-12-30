@@ -50,7 +50,9 @@
         PATTERN_BLOCK_READ: 13,
         RANGE: 14,
         MODES: 15,
-        POWER_INPUT: 16
+        POWER_INPUT: 16,
+        // The controller plays a pattern with more panel rows than it drives (contract section 10).
+        LARGER_PATTERN: 17
     };
 
     // `info` is ArenaWireG6.decodeControllerInfo(); a reply without the list has no feature.

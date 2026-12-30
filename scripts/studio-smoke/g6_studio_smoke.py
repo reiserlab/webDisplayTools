@@ -156,7 +156,7 @@ async def run(args):
         rep.check(await p.js("!document.getElementById('simBanner').hidden && navigator.serial.simulated === true"),
                   'the simulator banner is shown and navigator.serial is the fake')
         await click(p, '#btnConnect')
-        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 3')
+        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
         rep.check(ok, 'Connect: connected and the card list is read')
         await asyncio.sleep(1.6)  # one status poll
         status = await text('#status')
@@ -184,11 +184,17 @@ async def run(args):
         await asyncio.sleep(0.3)
         rep.check(await p.js(f'{SIM}.allOnRange === 5'), 'a new range is applied to the all-on that is showing')
         rep.check('not exact halvings' in await text('#rangeNote'), 'range 5 in 2P imaging: the limit is named', await text('#rangeNote'))
+        opts = await p.js("Array.from(document.querySelectorAll('#rangeSel option')).map((o) => o.textContent).join('|')")
+        rep.check('5 · 1/32*' in opts and '6 · 1/64*' in opts and '4 · 1/16|' in opts,
+                  '2P imaging: ranges 5 and 6 keep their names with an asterisk, range 4 has none', opts)
+        rep.check((await text('#rangeNote')).count('*') >= 2, 'and the note beside the control is the legend of the asterisk', await text('#rangeNote'))
         await set_value(p, '#modeSel', 0)
         await asyncio.sleep(0.4)
         rep.check(await p.js(f'{SIM}.selected === 0 && !{SIM}.displayActive'),
                   'a mode change while the display runs: the page darkens the display first, then the mode changes')
         rep.check('halvings' not in await text('#rangeNote'), 'range 5 in Standard: no limit note', await text('#rangeNote'))
+        opts = await p.js("Array.from(document.querySelectorAll('#rangeSel option')).map((o) => o.textContent).join('|')")
+        rep.check('1/32' in opts and '1/64' in opts and '*' not in opts, 'Standard: ranges 5 and 6 are 1/32 and 1/64, no asterisk', opts)
         await p.js('window.G6SimController.handle(Uint8Array.from([2, 0xff, 0])); true')  # another tool starts the display
         await set_value(p, '#modeSel', 1)
         await asyncio.sleep(0.4)
@@ -250,6 +256,25 @@ async def run(args):
         await asyncio.sleep(0.4)
         rep.check(await p.js(f'{SIM}.frameIndex === 3') and 'arena: frame 3 of 4' in await text('#patFrameNote'),
                   'one frame forward, and the position is read back from the controller', await text('#patFrameNote'))
+
+        print('\n== a pattern with more panel rows than the controller drives (feature bit 17) ==')
+        await set_value(p, '#patList', 4)
+        ok = await wait_for(p, 'window.G6Studio.st.patBytes && window.G6Studio.st.patBytes.index === 4 && window.G6Studio.st.pat')
+        warn = await text('#patWarn')
+        rep.check(ok and await p.js("!document.getElementById('patWarn').hidden") and '4 x 10 panels' in warn
+                  and 'drives 2 x 10' in warn and 'rows 1 to 2 of 4' in warn and 'controller leaves out' in warn and 'browser' not in warn,
+                  'a larger pattern gets a warning that names both sizes and the rows that reach the arena', warn)
+        n0 = await p.js(f'{SIM}.streamed || 0')
+        await set_value(p, '#patRate', 20, 'input')
+        await click(p, '#btnPlay')
+        await asyncio.sleep(0.4)
+        rep.check(await p.js(f'{SIM}.pattern === 4 && {SIM}.displayActive && {SIM}.rowsSkipped === 2 && ({SIM}.streamed || 0) === {n0}'),
+                  'Play: the controller plays it and leaves out 2 rows; the page streams nothing')
+        rep.check('Only panel rows 1 to 2 of 4 reach the arena' in await p.js(LOG), 'and the warning is in the log')
+        await click(p, '#btnAllOff')
+        await set_value(p, '#patList', 1)
+        await wait_for(p, "document.getElementById('patWarn').hidden", 5)
+        rep.check(await p.js("document.getElementById('patWarn').hidden"), 'a pattern of the right size has no warning')
 
         print('\n== outputs and Stop (rows 6, 13 to 16) ==')
         await set_value(p, '#aoMv', 2500, 'input')
@@ -320,6 +345,13 @@ async def run(args):
         lines = await text('#protoLines')
         rep.check('2 trials' in lines, 'the protocol is opened and checked against the card', lines)
         rep.check('skips frames' in lines, 'its 500 frames/s trial is warned about before the run', lines)
+        tall = PROTOCOL.replace('pattern: "grating_20px"', 'pattern: "tall_4x10"').replace('pattern_ID: 1', 'pattern_ID: 4')
+        await p.js('window.G6Studio.openProtocol(%s, "tall.yaml"); true' % json.dumps(tall))
+        await wait_for(p, "document.getElementById('protoLines').textContent.includes('reach the arena')", 5)
+        lines = await text('#protoLines')
+        rep.check('004_tall_4x10.pat is 4 x 10 panels' in lines and 'rows 1 to 2 of 4 reach the arena' in lines,
+                  'a protocol with a larger pattern: the rows that reach the arena are named before the run', lines)
+        await p.js('window.G6Studio.openProtocol(%s, "smoke.yaml"); true' % json.dumps(PROTOCOL))
         await click(p, '#btnRun')
         ran = await wait_for(p, 'window.G6Studio.session.running', 3)
         rep.check(ran, 'Run started')
@@ -374,10 +406,65 @@ async def run(args):
         rep.check('not connected' in await text('#stConn') and await p.js("document.getElementById('btnAllOn').disabled"),
                   'Disconnect: the status says so and the controls are off')
         await click(p, '#btnConnect')
-        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 3')
+        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
         rep.check(ok, 'Connect works again without a reload')
         with open(os.path.join(out, 'log.txt'), 'w') as f:
             f.write(await p.js(LOG.replace('textContent', 'innerText')))
+
+        print('\n== a build of 4 rows that drives 2 ==')
+        await p.goto(f'{base}/g6_studio.html?sim=1&build=4&bit17=0', settle=1.5)
+        await p.js('window.confirm = () => true; true')
+        await click(p, '#btnConnect')
+        ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.rows')
+        await asyncio.sleep(0.5)
+        rep.check(ok and '4 rows, 2 driven' in await text('#stBoard'), 'the status line names the rows of the build and the rows driven', await text('#stBoard'))
+        rep.check('19 of 20 panels' in await text('#stPanels'), 'the panel count is of the driven rows', await text('#stPanels'))
+        rep.check('drives 2 of its 4 panel rows' in await p.js(LOG), 'and the log says so')
+        print('\n== firmware without feature bit 17: the page sends the driven rows ==')
+        await set_value(p, '#patList', 4)
+        ok = await wait_for(p, 'window.G6Studio.st.patBytes && window.G6Studio.st.patBytes.index === 4 && window.G6Studio.st.pat')
+        warn = await text('#patWarn')
+        rep.check(ok and await p.js("!document.getElementById('patWarn').hidden") and '4 x 10 panels' in warn
+                  and 'drives 2 x 10' in warn and 'rows 1 to 2 of 4' in warn and 'browser' in warn,
+                  'a larger pattern is not refused: a warning names both sizes, the rows that reach the arena and the timing', warn)
+        box = await p.js("(()=>{const r=document.getElementById('patWarn').getBoundingClientRect(); const c=getComputedStyle(document.getElementById('patWarn')); return {h:r.height, w:r.width, weight:c.fontWeight, border:c.borderLeftWidth};})()")
+        rep.check(box['h'] > 20 and box['w'] > 200 and int(box['weight']) >= 600, 'the warning is a block of its own in bold', box)
+        dim = await p.js("(()=>{const c=document.getElementById('patCanvas'); const x=c.getContext('2d'); const top=x.getImageData(100,5,1,1).data, bot=x.getImageData(100,75,1,1).data; return {h:c.height, top:top[0]+top[1]+top[2], bot:bot[0]+bot[1]+bot[2]};})()")
+        rep.check(dim['h'] == 80, 'the preview shows all 4 rows of the file', dim)
+        n0 = await p.js(f'{SIM}.streamed || 0')
+        await set_value(p, '#patRate', 20, 'input')
+        await click(p, '#btnPlay')
+        await asyncio.sleep(1.5)
+        n1 = await p.js(f'{SIM}.streamed || 0')
+        rep.check(n1 - n0 >= 15 and await p.js(f'{SIM}.displayActive && {SIM}.lastStream.length === 4 + 20 * 203'),
+                  'Play: the page sends rows 1 and 2 of each frame as streamed frames at about the rate', n1 - n0)
+        rep.check(await p.js(f'{SIM}.lastStream[4 + 202] === window.G6Studio.st.range'), 'each block carries the selected range')
+        rep.check('from the browser' in await text('#patNote'), 'the note says the frames come from the browser', await text('#patNote'))
+        rep.check('load failed' not in await p.js(LOG), 'the controller was not asked to play the file itself')
+        await click(p, '#btnStop')
+        await asyncio.sleep(0.3)
+        n2 = await p.js(f'{SIM}.streamed || 0')
+        await asyncio.sleep(0.6)
+        rep.check(await p.js(f'({SIM}.streamed || 0) === {n2} && !{SIM}.displayActive'), 'Stop ends it: no frame follows the STOP')
+        await click(p, '#btnShowOne')
+        await asyncio.sleep(0.3)
+        rep.check(await p.js(f'({SIM}.streamed || 0) === {n2} + 1 && {SIM}.displayActive'), 'Show frame holds one frame of the larger pattern')
+        await click(p, '#btnFrameNext')
+        await asyncio.sleep(0.4)
+        rep.check(await p.js(f'({SIM}.streamed || 0) === {n2} + 2') and 'browser' in await text('#patFrameNote'),
+                  'the frame slider steps it', await text('#patFrameNote'))
+        await p.shot(os.path.join(out, '05-larger-pattern-from-browser.jpg'))
+        await click(p, '#btnAllOff')
+        await set_value(p, '#patList', 1)
+        await wait_for(p, "document.getElementById('patWarn').hidden", 5)
+        rep.check(await p.js("document.getElementById('patWarn').hidden"), 'a pattern of the right size has no warning')
+        tall = PROTOCOL.replace('pattern: "grating_20px"', 'pattern: "tall_4x10"').replace('pattern_ID: 1', 'pattern_ID: 4')
+        await p.js('window.G6Studio.openProtocol(%s, "tall.yaml"); true' % json.dumps(tall))
+        await wait_for(p, "document.getElementById('protoLines').textContent.includes('another size')", 5)
+        lines = await text('#protoLines')
+        rep.check('004_tall_4x10.pat is 4 x 10 panels' in lines and 'refuses one of another size' in lines,
+                  'a protocol with a larger pattern: the refusal to come is named before the run', lines)
+        rep.check(not errors(), 'no console errors', errors())
     finally:
         if b:
             b.close()
