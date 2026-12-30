@@ -409,6 +409,15 @@ def main() -> int:
     js_feature = {k.lower(): v for k, v in const["feature"].items()}
     off = {k: v for k, v in js_feature.items() if wire.FEATURE.get(k) != v}
     check("the feature bits equal the page's", not off, str(off))
+    # The bits the page does not name, by number: from the firmware contract, section 1.
+    check(
+        "the feature bits the page does not name are the contract's, and no bit is used twice",
+        {k: v for k, v in wire.FEATURE.items() if k not in js_feature}
+        == {"ai_sampler": 2, "mode4_input": 4, "psram_range": 5, "panel_diag": 6, "ai_cal_short_span": 7, "boot_scan_flag": 12, "led_scan": 18, "panel_raw": 19}
+        and sorted(wire.FEATURE.values()) == list(range(20))
+        and set(wire.FEATURE_TEXT) == set(wire.FEATURE.values()),
+        str({k: v for k, v in wire.FEATURE.items() if k not in js_feature}),
+    )
     check("panel display and USB-C state names equal the page's", wire.PANEL_DISPLAY_NAMES == const["panelDisplayNames"] and wire.PD_STATE_NAMES == const["pdStateNames"])
     check("a cut reply decodes to nothing", wire.decode_response(bytes([5, 0, 0xC2])) is None and wire.decode_controller_info(bytes([2, 0, 0xC2])) is None)
     check("a refused reply gives its reason", wire.refusal_text(bytes([5, 1, 0x1D]) + b"no!") == "no!" and wire.decode_operating_mode(bytes([5, 1, 0x1D]) + b"no!") is None)

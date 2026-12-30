@@ -463,7 +463,7 @@ def check_firmware(ctx: Context) -> Result:
             why.append("it was built from changed code")
         if fw["debug"]:
             why.append("it is a debug build")
-        return Result("firmware", CHECK, summary + " This is a bench build: " + " and ".join(why) + ".", details)
+        return Result("firmware", CHECK, summary + " This is not a release build: " + " and ".join(why) + ".", details)
     return Result("firmware", PASS, summary, details)
 
 

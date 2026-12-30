@@ -33,7 +33,10 @@ GET_PANEL_REPLY_STATS = 0xD4
 GET_PANEL_TAIL = 0xD8
 GET_PANEL_IDENTITY = 0xDE
 
-# Bits of the 0xC2 feature list. A bit is never reused.
+# Bits of the 0xC2 feature list. A bit is never reused. The list is the one of the firmware
+# contract (section 1; `feature_bit_*` in the firmware's constants.h). The web pages name only
+# the bits they use, so this table is longer than theirs: the test compares the bits both name
+# and lists the ones only this table has.
 FEATURE = {
     "panel_inventory": 0,
     "qwiic": 1,
@@ -53,6 +56,8 @@ FEATURE = {
     "modes": 15,
     "power_input": 16,
     "larger_pattern": 17,
+    "led_scan": 18,
+    "panel_raw": 19,
 }
 FEATURE_TEXT = {
     0: "panel inventory",
@@ -73,6 +78,8 @@ FEATURE_TEXT = {
     15: "operating modes and metronome",
     16: "power input",
     17: "plays a pattern with more rows than it drives",
+    18: "single-LED current scan",
+    19: "raw panel message",
 }
 CAP_HEALTH = 0x80  # capability bit 7 of 0xC2: never send 0xCA without it
 
