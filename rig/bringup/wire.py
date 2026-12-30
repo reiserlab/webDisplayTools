@@ -286,6 +286,8 @@ def decode_firmware_version(resp) -> dict | None:
         "dirty": bool(flags & 0x01),
         "debug": bool(flags & 0x02),
         "telemetry": bool(flags & 0x04),
+        "crash_report": bool(flags & 0x08),  # the only gate of 0xCC
+        "sd_fast_path": bool(flags & 0x20),  # the only gate of 0xCD
         "dio34": bool(flags & 0x80),
         "rows_setting": p[0] >= 2,
         "sha": _ascii(p[4:12]),
@@ -490,6 +492,9 @@ def decode_health(resp) -> dict | None:
         "pattern_open": bool(flags & 0x02),
         "display_active": bool(flags & 0x04),
         "uptime_ms": _u32(p, 2),
+        "breadcrumb_valid": bool(flags & 0x08),
+        "reset_cause": _u32(p, 46),
+        "prev_breadcrumb": p[50],
     }
     if p[0] >= 6 and len(p) >= 140:
         h["load"] = {
@@ -995,4 +1000,336 @@ def decode_analog_samples(resp) -> dict | None:
         "first": _u32(p, 6),
         "count": count,
         "samples": samples,
+    }
+
+
+# ── outputs and inputs of the test kit (rig/bringup/checks.py, sections E and F) ────────
+# Ports of the functions of the same name in js/arena-wire-g6.js and js/g6-studio-wire.js.
+
+SET_REFRESH_RATE = 0x16
+SET_OPERATING_MODE = 0x1D
+SET_DIO34_PWM = 0x92
+GET_DIO34_PWM = 0x93
+SET_AO_VOLTAGE = 0xA0
+GET_AO_VOLTAGE = 0xA1
+SET_AO_MODE = 0xA3
+GET_ANALOG_IN = 0xA4
+GET_ANALOG_CAL = 0xA7
+SET_DIGITAL_OUT = 0xAA
+SET_DIO_ROLE = 0xAC
+GET_DIO_ROLE = 0xAD
+SET_DIO34 = 0xAE
+GET_DIO34 = 0xAF
+GET_CRASHREPORT = 0xCC
+GET_SD_INFO = 0xCD
+
+AO_MAX_MV = 5000
+DIO_ROLE_NAMES = ["off", "in_trigger", "out_programmable", "out_debug_framescan"]
+ROLE_OFF, ROLE_IN, ROLE_OUT, ROLE_FRAMESCAN = 0, 1, 2, 3
+DIO34_INPUTS, DIO34_OUTPUTS = 0, 1
+DIO34_MODE_NAMES = ["inputs", "outputs"]
+PWM_DUTY_MAX = 1000
+PWM_PERIOD_MIN_US, PWM_PERIOD_MAX_US = 100, 1000000
+# The nominal scale of Analog In (firmware constants.h, ai_cal_nominal_*): the converter's
+# counts (12 bits) against the voltage at the BNC, before a calibration.
+AI_NOMINAL_MV_PER_COUNT = 19800.0 / 4095.0
+AI_NOMINAL_ZERO_COUNTS = 10000.0 / 19800.0 * 4095.0
+ANALOG_CAL_VERSION = 2
+ANALOG_CAL_METHODS = {1: "driven points, meter reading", 2: "Analog Out, meter reading", 3: "Analog Out, commanded values"}
+ANALOG_CAL_GAIN_TOLERANCE = {1: 0.03, 2: 0.03, 3: 0.05}  # what the firmware accepts at a commit, by method
+AO_BOOT_DAC_ANSWERED = 0x01  # 0xA1 boot status: the converter of Analog Out answered at start-up
+# Bits of the reset cause (the processor's SRC_SRSR register, read at start-up).
+RESET_CAUSE_BITS = [
+    (0x01, "power-on"),
+    (0x02, "processor lockup or software reset"),
+    (0x04, "security unit"),
+    (0x08, "reset pin"),
+    (0x10, "watchdog"),
+    (0x20, "debugger"),
+    (0x40, "debugger (software)"),
+    (0x80, "watchdog 3"),
+    (0x100, "over-temperature"),
+]
+SD_CARD_TYPES = ["none", "SD1", "SD2", "SDHC/SDXC"]
+
+
+def reset_cause_text(value: int) -> str:
+    names = [name for bit, name in RESET_CAUSE_BITS if value & bit]
+    return ", ".join(names) if names else f"not named (0x{value:X})"
+
+
+def encode_set_operating_mode(mode: int) -> bytes:
+    if not mode_by_value(mode):
+        raise ValueError(f"mode must be one of the table, got {mode}")
+    return frame(SET_OPERATING_MODE, [mode])
+
+
+def encode_set_refresh_rate(hz: int) -> bytes:
+    if not 0 <= hz <= 0xFFFF:
+        raise ValueError("hz: 0 to 65535")
+    return frame(SET_REFRESH_RATE, struct.pack("<H", hz))
+
+
+def encode_set_ao_voltage(mv: int) -> bytes:
+    if not 0 <= mv <= AO_MAX_MV:
+        raise ValueError(f"mv must be 0 to {AO_MAX_MV}")
+    return frame(SET_AO_VOLTAGE, struct.pack("<H", mv))
+
+
+def encode_get_ao_voltage() -> bytes:
+    return frame(GET_AO_VOLTAGE)
+
+
+def decode_ao_voltage(resp) -> dict | None:
+    """The level of Analog Out as its converter holds it (mV, 12 bits). Firmware with the
+    6-byte reply adds the status of the converter at start-up and its power-on default."""
+    p = _ok_payload(resp, 2)
+    if p is None:
+        return None
+    out = {"mv": _u16(p, 0), "boot_status": None, "default_mv": None, "power_down": None, "power_down_stored": None}
+    if len(p) >= 6:
+        # byte 5: the power-down bits as they are now (bits 1:0) and as stored for the next
+        # start (bits 5:4); 0 = the output is on (firmware CommandProcessor.cpp, 0xA1)
+        out.update({"boot_status": p[2], "default_mv": _u16(p, 3), "power_down": p[5] & 0x03, "power_down_stored": (p[5] >> 4) & 0x03})
+    return out
+
+
+def encode_set_ao_mode(mode: int) -> bytes:
+    """0 = programmable (a level set with 0xA0), 1 = Analog Out follows the frame number."""
+    if mode not in (0, 1):
+        raise ValueError("mode must be 0 (programmable) or 1 (frame number)")
+    return frame(SET_AO_MODE, [mode])
+
+
+def encode_get_analog_in() -> bytes:
+    return frame(GET_ANALOG_IN)
+
+
+def decode_analog_in(resp) -> dict | None:
+    p = _ok_payload(resp, 4)
+    if p is None:
+        return None
+    flags = p[4] if len(p) >= 5 else None
+    f = flags or 0
+    return {
+        "ain1_mv": struct.unpack_from("<h", p, 0)[0],
+        "ain2_mv": struct.unpack_from("<h", p, 2)[0],
+        "flags": flags,
+        "cal1": bool(f & 0x01),
+        "cal2": bool(f & 0x02),
+        "bits12": bool(f & 0x04),
+        "over1": bool(f & 0x08),  # Analog In 1 at an end of the converter's range
+        "over2": bool(f & 0x10),
+    }
+
+
+def encode_get_analog_cal() -> bytes:
+    return frame(GET_ANALOG_CAL)
+
+
+def decode_analog_cal(resp) -> dict | None:
+    """The stored calibration of Analog In 1 and 2 (record version 2, 34 bytes). `ch2_repeat`
+    (flags bit 6) is not named in the JavaScript module: the points of Analog In 2 were taken
+    on the other converter, so its calibration must be repeated (firmware constants.h)."""
+    p = _ok_payload(resp, 34)
+    if p is None or len(p) != 34 or p[0] != ANALOG_CAL_VERSION:
+        return None
+    flags = p[3]
+
+    def channel(i: int) -> dict:
+        o = 4 + 15 * i
+        held = (flags >> (1 + 2 * i)) & 3
+        return {
+            "valid": p[o] != 0,
+            "method": p[o],
+            "raw_a": _u16(p, o + 1) / 16,
+            "mv_a": struct.unpack_from("<h", p, o + 3)[0],
+            "raw_b": _u16(p, o + 5) / 16,
+            "mv_b": struct.unpack_from("<h", p, o + 7)[0],
+            "deadband_mv": _u16(p, o + 9),
+            "unix_time": _u32(p, o + 11),
+            "held_a": bool(held & 1),
+            "held_b": bool(held & 2),
+        }
+
+    return {
+        "version": p[0],
+        "adc_bits": p[1],
+        "source": p[2],
+        "flags": flags,
+        "sd_copy_written": bool(flags & 0x01),
+        "one_good_copy": bool(flags & 0x20),
+        "ch2_repeat": bool(flags & 0x40),
+        "channels": [channel(0), channel(1)],
+    }
+
+
+def encode_set_digital_out(channel: int, state) -> bytes:
+    if channel not in (1, 2, 3, 4):
+        raise ValueError(f"channel must be 1 to 4, got {channel}")
+    return frame(SET_DIGITAL_OUT, [channel, 1 if state else 0])
+
+
+def encode_set_dio_role(port: int, role: int) -> bytes:
+    if port not in (1, 2):
+        raise ValueError(f"port must be 1 or 2, got {port}")
+    if role not in (0, 1, 2, 3):
+        raise ValueError(f"role must be 0 to 3, got {role}")
+    return frame(SET_DIO_ROLE, [port, role])
+
+
+def encode_get_dio_role() -> bytes:
+    return frame(GET_DIO_ROLE)
+
+
+def decode_dio_role(resp) -> list[dict] | None:
+    """Digital IO 1 and 2: the role of each port and the level at its pin now."""
+    p = _ok_payload(resp, 4)
+    if p is None:
+        return None
+
+    def name(code: int) -> str:
+        return DIO_ROLE_NAMES[code] if code < len(DIO_ROLE_NAMES) else f"role{code}"
+
+    return [
+        {"port": 1, "role": name(p[0]), "role_code": p[0], "level": 1 if p[1] else 0},
+        {"port": 2, "role": name(p[2]), "role_code": p[2], "level": 1 if p[3] else 0},
+    ]
+
+
+def encode_set_dio34(mode: int, edges: int = 0) -> bytes:
+    """Digital IO 3 and 4 share one direction: 0 = both inputs, 1 = both outputs. `edges`
+    (inputs only): which edges are recorded, bits 1:0 port 3 and 3:2 port 4."""
+    if mode not in (0, 1):
+        raise ValueError(f"mode must be 0 (inputs) or 1 (outputs), got {mode}")
+    if not 0 <= edges <= 0x0F:
+        raise ValueError("edges: 0 to 15")
+    if mode == 1 and edges:
+        raise ValueError("edges are recorded on inputs only")
+    return frame(SET_DIO34, [mode, edges])
+
+
+def encode_get_dio34() -> bytes:
+    return frame(GET_DIO34)
+
+
+def decode_dio34(resp) -> dict | None:
+    p = _ok_payload(resp, 7)
+    if p is None:
+        return None
+    return {
+        "flags": p[0],
+        "present": bool(p[0] & 0x01),
+        "recording": bool(p[0] & 0x02),
+        "mode_code": p[1],
+        "mode": DIO34_MODE_NAMES[p[1]] if p[1] < len(DIO34_MODE_NAMES) else f"mode{p[1]}",
+        "edges": p[2],
+        "level3": 1 if p[3] else 0,
+        "level4": 1 if p[4] else 0,
+        "overflow_episodes": _u16(p, 5),
+    }
+
+
+def _pwm_channel(ch: int) -> int:
+    if ch not in (3, 4):
+        raise ValueError(f"PWM channel must be 3 or 4, got {ch}")
+    return ch
+
+
+def _pwm_duty(duty: int) -> bytes:
+    if not 0 <= duty <= PWM_DUTY_MAX:
+        raise ValueError(f"PWM duty must be 0 to {PWM_DUTY_MAX} thousandths, got {duty}")
+    return struct.pack("<H", duty)
+
+
+def _pwm_period(us: int) -> bytes:
+    if not PWM_PERIOD_MIN_US <= us <= PWM_PERIOD_MAX_US:
+        raise ValueError(f"PWM period must be {PWM_PERIOD_MIN_US} to {PWM_PERIOD_MAX_US} us, got {us}")
+    return struct.pack("<I", us)
+
+
+def encode_get_dio34_pwm() -> bytes:
+    return frame(GET_DIO34_PWM)
+
+
+def encode_set_dio34_pwm_duty(ch: int, duty: int) -> bytes:
+    return frame(SET_DIO34_PWM, bytes([_pwm_channel(ch)]) + _pwm_duty(duty))
+
+
+def encode_set_dio34_pwm(ch: int, duty: int, period_us: int) -> bytes:
+    """The duty of one port (thousandths) and the period of both, in one step."""
+    return frame(SET_DIO34_PWM, bytes([_pwm_channel(ch)]) + _pwm_duty(duty) + _pwm_period(period_us))
+
+
+def decode_dio34_pwm(resp) -> dict | None:
+    p = _ok_payload(resp, 14)
+    if p is None or p[0] != 1:
+        return None
+    return {
+        "ver": p[0],
+        "present": bool(p[1] & 0x01),
+        "outputs": bool(p[1] & 0x02),
+        "running": bool(p[1] & 0x04),
+        "timed_out": bool(p[1] & 0x08),
+        "duty3": _u16(p, 2),
+        "duty4": _u16(p, 4),
+        "period_us": _u32(p, 6),
+        "periods": _u32(p, 10),
+        "timeout_s": p[14] if len(p) >= 16 else None,
+        "timeouts": p[15] if len(p) >= 16 else None,
+    }
+
+
+def encode_get_crash_report() -> bytes:
+    return frame(GET_CRASHREPORT)
+
+
+def decode_crash_report(resp) -> dict | None:
+    """The record the processor writes when it stops on a fault. `present`: there is one."""
+    p = _ok_payload(resp, 44)
+    if p is None:
+        return None
+    length, ipsr = _u32(p, 0), _u32(p, 4)
+    names = {3: "HardFault", 4: "MemManage", 5: "BusFault", 6: "UsageFault"}
+    return {
+        "len": length,
+        "ipsr": ipsr,
+        "cfsr": _u32(p, 8),
+        "hfsr": _u32(p, 12),
+        "ret_addr": _u32(p, 24),
+        "present": length in (11, 44) and ipsr != 0,
+        "fault_name": names.get(ipsr, f"exception_{ipsr}") if ipsr else None,
+    }
+
+
+def encode_get_sd_info() -> bytes:
+    return frame(GET_SD_INFO)
+
+
+def decode_sd_info(resp) -> dict | None:
+    """The card and its volume. A reply with status 1 (no card) still carries the record."""
+    r = _as_response(resp)
+    if not r or r["status"] not in (0, 1) or len(r["payload"]) < 30:
+        return None
+    p = r["payload"]
+    # A refusal has status 1 too, and its payload is a text. The record is version 1, and
+    # with status 1 it says that no card is mounted.
+    if p[0] != 1 or bool(p[1] & 0x01) != (r["status"] == 0):
+        return None
+    cid = p[12:28]
+    return {
+        "ver": p[0],
+        "flags": p[1],
+        "mounted": bool(p[1] & 0x01),
+        "cid_valid": bool(p[1] & 0x02),
+        "card_type": p[2],
+        "card_type_name": SD_CARD_TYPES[p[2]] if p[2] < len(SD_CARD_TYPES) else f"type_{p[2]}",
+        "fat_type": p[3],
+        "fat_type_name": "exFAT" if p[3] == 64 else (f"FAT{p[3]}" if p[3] else "unknown"),
+        "sectors": _u32(p, 4),
+        "capacity_gb": int(_u32(p, 4) * 512 / 1e7 + 0.5) / 100,
+        "bytes_per_cluster": _u32(p, 8),
+        "mid": cid[0],
+        "pnm": _ascii(cid[3:8]),
+        "sd_diag": p[29],
     }

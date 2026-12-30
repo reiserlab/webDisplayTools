@@ -3,13 +3,14 @@
 The bring-up is one script. It asks what you have, runs every check it can, and writes a report.
 You do not need a coding agent to run it.
 
-**State, 2026-12-30: second version.** Without your OK it only reads from the controller: it
-shows no frame, drives no output and changes no setting, calibration or file. Two things need
-your OK, each with its own question: the panel identity query (see "The panel identity query")
-and the display checks, which show light on the arena (see "The display checks"). 22 of 63
-checks are built. It has run on one bench arena (a 10-10 v2 with 2 rows of panels) and against a
-simulated controller. The other checks are in the catalog as planned, with the two test kits and
-the time each check may take.
+**State, 2026-12-30: third version.** Without your OK it only reads from the controller: it
+shows no frame, drives no output and changes no setting, calibration or file. Three things need
+your OK, each with its own question: the panel identity query (see "The panel identity query"),
+the display checks, which show light on the arena (see "The display checks"), and the checks of
+the test kit, which drive Analog Out and the Digital IO ports (see "The checks of the test
+kit"). 38 of 64 checks are built. It has run on one bench arena (a 10-10 v2 with 2 rows of
+panels) and against a simulated controller. The other checks are in the catalog as planned: they
+need an AD3, a light sensor, or a part of the firmware that is not there yet.
 
 ## What you get
 
@@ -62,7 +63,7 @@ On Windows the port is a name like `COM5`.
 - Disconnect G6 Studio and close every other program that is connected to the arena. Only one
   program can hold the port.
 
-Without the display checks the script only reads. But any command to the controller counts as activity: an
+Without the display checks and the kit checks the script only reads. But any command to the controller counts as activity: an
 output that another program left on does not time out while the script runs, the first command
 ends a running LED scan and closes a pattern that is being read, and an upload that is not
 finished takes the script's bytes for file data. So also make sure that no LED scan runs, no PWM
@@ -82,11 +83,13 @@ arena is idle. Enter alone means no.
    2P microscope, FicTrac, and so on.
 7. If it may send the panel identity query.
 8. If it may show light on the arena (the display checks). Enter alone means no.
+9. If it may drive Analog Out and the Digital IO ports through the test kit (the kit checks).
+   Enter alone means no.
 
 To skip the questions, give the answers as flags and add `--yes`:
 
 ```
-pixi run bringup -- --port COM5 --rig rig03 --by Ana --board 10-10-v2 --rows 2 --have ad3,light-sensor --panel-query --display --save-record --yes
+pixi run bringup -- --port COM5 --rig rig03 --by Ana --board 10-10-v2 --rows 2 --have ad3,light-sensor --panel-query --display --kit plain --save-record --yes
 ```
 
 With `--yes` you state that the arena is idle. The script cannot check that statement before it
@@ -95,10 +98,15 @@ bytes for file data, so the promise that nothing is changed holds for an idle ar
 controller is never tested without that statement: when there is no terminal to ask on (a script, a scheduled job), `--port` alone is
 refused and `--yes` is needed.
 
-## The two runs and the two test kits (planned)
+## The two runs and the two test kits
+
+The kit without an AD3 is used by this version (see "The checks of the test kit"). The kit with
+an AD3, and the times below, are the plan.
 
 The full bring-up will take 15 minutes. With an AD3 there is also an extended run of 25 minutes.
-You connect one test kit, once, before the run. No cable is moved during a run.
+You connect one test kit, once. At a terminal the script tells you when (see "The checks of
+the test kit"). With `--yes` nobody is asked, so connect it before the run, to an arena that was
+just switched on. No cable is moved during a run.
 
 ```
 pixi run bringup -- --cabling
@@ -123,12 +131,148 @@ drives (`drives` in `checks.toml`), and the catalog is refused when a step would
 
 The times are a plan, not a measurement: the script does not yet cut a check off at its time.
 
-**Do not connect a kit yet.** Stop does not change the direction of a Digital IO port, so a port
-that an earlier program left as an output would drive against the other end of the cable. The
-planned cabling check makes all four ports inputs first, reads that back, and only then asks you
-to connect the kit.
+**Do not connect the kit with an AD3 yet.** This version of the script does not run its checks.
 
-The cabled checks are in the catalog as planned. This version of the script does not run them.
+## The checks of the test kit
+
+Eight checks drive Analog Out or a Digital IO port and read the result on another connector of
+the controller, through the kit without an AD3:
+
+| From | To |
+|---|---|
+| Analog Out | Analog In 1 (and Analog In 2, when you use a tee in place of the light sensor) |
+| Digital IO 1 | Digital IO 3 |
+| Digital IO 2 | Digital IO 4 |
+
+They run only when you allow it: type `y` at the question "May the script drive Analog Out and
+the Digital IO ports through this kit", or give `--kit plain`. Enter alone means no. Without it
+the eight checks are NOT RUN, and the script drives nothing.
+
+| Check | What the script drives | What proves it |
+|---|---|---|
+| Cabling of the test kit | Analog Out 0 V, then 3 V and 4.5 V. Digital IO 1 high and low, then Digital IO 2. | Each input follows its output, and no other input does. A missing cable is named. Two swapped cables are named. Two lines that are joined are named, and then no Digital IO check runs. A Digital IO port that goes high with Analog Out is named (Analog Out is on a Digital IO port), and then no port is made an output. |
+| Analog Out | 0, 1, 2.5, 4 and 5 V. | Each level reads back from the output's converter within 3 mV. Analog In 1 follows as a line. |
+| Analog In 1 and 2 | Analog Out 0 V and 2.5 V. | The single reading and the 1 ms samples agree. No input is at an end of its range. |
+| Digital IO 1 and 2 as outputs | All four pairs of levels. | Each level reads back, and Digital IO 3 and 4 read it. |
+| Digital IO 1 and 2 as inputs | Digital IO 3 and 4, all four pairs of levels. | Digital IO 1 and 2 read each level. |
+| Digital IO 3 and 4 | Both directions. | They follow as inputs and drive as outputs. A level sent while they are inputs is refused. |
+| PWM on Digital IO 3 and 4 | 10 Hz at 50 % and 25 %, then 1 kHz at 50 %. | The other end of the cable sees the edges and the duty. The controller counts the periods. At the end both duties are 0 and the period is the one the check found. After a lost reply the script sends no more PWM command: the report then says that the period may be changed. |
+| Stop | Analog Out 2.5 V, Digital IO 1 and 2 high, PWM, and all LEDs on at range 6. | Stop turns all of them off and keeps the directions. All-off ends the display and leaves the outputs. This check needs the display OK too. |
+
+What the script does around them:
+
+- Before it drives anything it makes all four Digital IO ports inputs and sets Analog Out to
+  0 V, and reads that back. Digital IO 3 and 4 come first. It does the same after each check
+  and on every way out: a failed check, a lost reply, Ctrl-C.
+- At a terminal the cabling check asks you to connect the kit only after the ports are inputs.
+  With `--yes` it cannot ask, so the kit must be connected before. Stop does not change the
+  direction of a port: a port that an earlier program left as an output drives against the
+  other end of its cable until the script's first commands. So connect the kit to an arena that
+  was just switched on. After a start only Digital IO 1 is an output, and it is low.
+- At a terminal, after you answer the cabling question, the script reads the ports again
+  before it drives anything.
+- The two ends of a cable are never outputs at the same time. Digital IO 3 and 4 become outputs
+  only after Digital IO 1 and 2 read back as inputs.
+- The cabling check drives one port at a time, and reads that the port is an input again
+  before it drives the next. When a port also moves the port of the other cable, the two lines
+  are joined. The check fails, and no check sets two outputs to different levels.
+- Before the cabling check makes any Digital IO port an output, it sets Analog Out to 3 V and
+  then to 4.5 V and reads all four ports. A port that goes high has Analog Out on it. The check
+  fails there. (The Digital IO ports are 5 V logic: an input is sure to read high only from
+  3.5 V on.)
+- When the cable from Analog Out to Analog In 1 is not found, the script does not know where
+  Analog Out is connected. It makes no Digital IO port an output, and no kit check runs.
+- Every read in the cabling check also reads the directions. A port that is not an input before
+  the script made it one ends the check and the run.
+- A check that drives one end of the cables reads the direction of the other end at every step:
+  the cabling check, the Digital IO checks, the PWM check (at every read of its watch) and the
+  Stop check. When the other end is an output too, the script did not set that: another program
+  is using the controller, or it restarted. The check stops at that step and the run ends.
+- When the script finds the arena in use before it has set anything (a display of another
+  program), it changes nothing: no port, no mode, no Stop.
+- The Stop check shows light and drives outputs. When it goes wrong, Stop is sent first, then
+  the ports are made inputs.
+- When the controller restarted during the run, the report says that its ports are as after a
+  start (Digital IO 1 is an output), not as the script left them.
+- After a restart of the controller or a fault of its supply during a display, no kit check
+  runs either. A restart is seen at every reading of the up-time, and each kit check and each
+  display check reads it before it starts.
+- When the Stop check fails, no later check shows light or drives an output: Stop is how every
+  display and output is ended.
+- The run ends with all four ports as inputs and Analog Out at 0 V. It does not put back what it
+  found: after a start Digital IO 1 is an output again.
+- When Analog Out was left in frame-number mode, the script sets it to programmable and says
+  so. That stays until the controller restarts.
+- "Cannot confirm" also means a safe state that is not read back before anything was driven:
+  the script then does not know what the ports do.
+- When the script cannot confirm that its outputs are off, the check fails, the run prints
+  **ANALOG OUT OR A DIGITAL IO PORT MAY STILL BE DRIVEN**, and the report shows it in red. The
+  run ends there: no later check shows light, changes the mode or drives anything, and on a
+  real controller the script sends no more commands. It exits with status 1.
+- The PWM check is CHECK, not FAIL, when this computer read the ports too slowly to see every
+  edge. What the controller itself reports (the read-back, its count of periods, PWM off) is
+  judged all the same, and a fault there fails the check.
+- Nothing is stored. No check of the kit writes a calibration.
+
+Without an AD3 no voltage and no time is measured against an outside reference. The checks show
+that each output moves its input and that each input follows. They do not show that 2.5 V is
+2.5 V: that needs a meter or an AD3.
+
+What the bench arena showed (10-10 v2, kit with a tee on Analog Out, 2026-12-30), for
+comparison. Every check of this section passed on its first run on hardware. That run was
+before the changes that three code reviews asked for (joined lines, the PWM period, the mode on
+every way out, the direction of the other end at every read); the code after them has run
+against the simulated controller only.
+
+| What | Bench value |
+|---|---|
+| Analog Out read back | 0, 1000, 2499, 4000, 5000 mV |
+| Analog In 1, not calibrated | 148 mV + 1.045 x Analog Out, each reading within 4 mV of that line |
+| Analog In 2, not calibrated (tee) | 156 mV + 1.045 x Analog Out, within 5 mV |
+| Single reading against the mean of the 1 ms samples | within 3 mV |
+| PWM, period 100 ms | 20 rising edges in 2.0 s, high in 50 % and 25 % of the reads, 20 periods counted |
+| PWM, period 1 ms | 1000 periods in 1.00 s, high in 51 % of the reads |
+| Standard mode | 801 frames in 2.00 s of the controller's clock: 399.6 per second |
+| Read a pattern back | 162538 bytes at 1258 kB per second |
+
+The check "Analog In calibration check" needs no kit. It reads the stored calibration and
+compares it with the nominal scale of the board. With no calibration stored it is CHECK.
+
+## Stop, range limits and mode rules
+
+Three more checks show light and need the display OK only:
+
+| Check | What it does | What proves it |
+|---|---|---|
+| Range limits | All LEDs on at range 6. Then all-on with range 7, and a frame with range 7. | Both are refused, and the display does not change. |
+| Standard mode | Selects Standard and shows all LEDs on at range 6 for 2 s. | The mode record says Standard, and the controller counts 400 frames per second. |
+| Mode rules | Tries to change the mode during a display. Sets the refresh rate to 200. Selects Standard again. Selects a mode that does not exist. | The first and the last are refused. After the refresh rate the mode reads custom. Standard comes back by name. |
+
+"Mode rules" changes the refresh rate for a moment. Neither the rate nor the mode is stored.
+"Standard mode" and "Mode rules" select Standard again on every way out, after their display
+has ended. After a lost reply the script still sends that selection and reads the mode, as it
+does with Stop. When it cannot confirm Standard, the check fails, no later check shows
+anything, the report says in red that **the controller may not be in Standard mode**, and the
+script exits with status 1.
+
+"Range limits" is CHECK when the supply current cannot be read: the refusals and the mode
+record are right, and the light itself was not judged. It is also CHECK when the controller
+refuses range 7 with an answer that does not name the range: the refusal may have another cause.
+"Mode rules" fails when the display stops after the refused mode change.
+
+## Controller health and the SD card
+
+- "Controller health" runs last. It compares every up-time the run read with the clock: an
+  up-time that went back means that the controller restarted during the run. It reads the crash
+  record when the firmware gives it. A crash record fails the check.
+- "SD card and pattern list" reads the card's type and size and the info of every pattern file.
+  A pattern made for another arena is CHECK. A file whose info cannot be read fails. When the
+  shape of the arena is not known, the fit of the files is not judged: CHECK.
+- Every read of the card in one run must see the same file list (the card's generation
+  number, and the number of files). A list that changed between two checks means that another
+  program wrote to the card: the check fails and the run stops.
+- "Old pattern files" lists the files that store a duty in place of a brightness range.
+- "Read a pattern back" reads one test pattern a second time and compares every byte.
 
 ## The shape of the arena
 
@@ -203,7 +347,8 @@ panel that got new firmware since then shows its old fingerprint until the contr
 
 ## The display checks
 
-Five checks show light on the arena, and "Panel reply errors" shows a test frame first. They do
+Five checks show light on the arena, and "Panel reply errors" shows a test frame first. (Four
+more are in "The checks of the test kit" and "Stop, range limits and mode rules".) They do
 so only when you allow it: type `y` at the question "May the script show light on the arena", or
 give `--display`. Enter alone means no. A simulated run needs the same OK. Without it the five
 checks are NOT RUN, and "Panel reply errors" judges the counters as they are.
@@ -239,7 +384,7 @@ What the script does around them:
   fails and no later check shows anything.
 - "Panel reply errors" clears the panel reply counters before its test frame. Nothing is stored.
   The controller keeps the range of the last all-on until it restarts.
-- The script sets no output. But an output that an earlier program set to follow the display
+- These checks set no output. But an output that an earlier program set to follow the display
   follows these displays too: Analog Out in frame-number mode, or a Digital IO port that gives a
   pulse per frame. Disconnect what must not get such a signal, or set those outputs back first.
 - The frames are the script's own test pattern files (`rig/bringup/patterns`), streamed from the
@@ -283,8 +428,9 @@ For each check the report says what the function is, what the script did, what p
 the result means for your arena.
 
 The script exits with status 0 when no check failed, 1 when a check failed, when the run was
-stopped early (the link failed or the arena was found in use), or when `--save-record` was asked
-and the rig's record was not replaced, and 2 when it could not run.
+stopped early (the link failed or the arena was found in use), when it could not confirm that
+its outputs are off, or when `--save-record` was asked and the rig's record was not replaced,
+and 2 when it could not run.
 
 ## The checks
 
@@ -323,19 +469,22 @@ empty bus fails. An empty bus with no part listed passes, but it does not prove 
 - It never opens a serial port that you did not name or pick.
 - It never shows a frame unless you allow the display checks. With them it never shows all LEDs
   on brighter than range 2, and it never leaves a display on.
-- It never sets Analog Out or a Digital IO port, and it never changes a mode. (Stop, at the end
-  of a display, sets Analog Out to 0 V and the Digital IO outputs low. An output that was set
-  to follow the display follows the script's displays: see "The display checks".)
+- It never sets Analog Out or a Digital IO port unless you allow the checks of the test kit.
+  With them it never drives both ends of a cable, and it never leaves an output on. (Stop, at
+  the end of a display, sets Analog Out to 0 V and the Digital IO outputs low. An output that
+  was set to follow the display follows the script's displays: see "The display checks".)
+- It never leaves a mode or a refresh rate changed. Only "Standard mode" and "Mode rules" set
+  them, with the display OK, and they select Standard again.
 - It never talks to the panels unless you allow the panel identity query or the display checks.
 - It never sends a command that the firmware does not list. Old firmware shows an error on the
   arena when it gets a command it does not know.
-- It never changes a setting, a calibration or a file on the controller, the panels or the SD
-  card. The controller notes every command it gets in its own log (telemetry, in memory), as it
+- It never changes a stored setting, a calibration or a file on the controller, the panels or
+  the SD card. The controller notes every command it gets in its own log (telemetry, in memory), as it
   does for any program, and counts it as activity.
 - It never formats the SD card.
 
-Later versions will drive outputs, show frames in every mode, calibrate and store. Each stored
-change will ask first.
+Later versions will measure with an AD3, show frames in every mode, calibrate and store. Each
+stored change will ask first.
 
 ## If something goes wrong
 
@@ -374,6 +523,31 @@ change will ask first.
 | Panel order fails | A panel shows another panel's number. Check the order of the columns and the row cables. |
 | Color banks and gray levels fails and names a bank | That LED bank added no current on the whole arena. Look at the arena during the check, and run the LED scan when it is built. |
 | Play a pattern from the card is NOT RUN: "is not on the card" | Load the test patterns on the SD card (see "Test patterns for the SD card"). |
+| A kit check is NOT RUN: "You did not say that the kit is connected" | Connect the kit without an AD3 (`pixi run bringup -- --cabling`), then run again with `--kit plain`, or answer `y` to the question about the kit. |
+| Cabling of the test kit fails and names a connection | That cable does not carry its signal. Check the cable and both connectors, then run again. The checks that need it did not run. |
+| Cabling of the test kit fails: "The two Digital IO cables are swapped" | Digital IO 1 must go to Digital IO 3, and Digital IO 2 to Digital IO 4. Move one end of each. |
+| Cabling of the test kit fails: "the port of the other cable" | One port moves both inputs. The two Digital IO lines touch, or a cable is on a wrong connector. Check the kit against `pixi run bringup -- --cabling`. No Digital IO check ran. |
+| Cabling of the test kit fails: "Analog Out moves Digital IO" | Analog Out is connected to a Digital IO connector. Move that cable to Analog In 1. No port was made an output. |
+| Cabling fails: "does not know where Analog Out is connected" | The cable from Analog Out to Analog In 1 is missing or bad. No Digital IO port was driven. Fix that cable first, then run again. |
+| Digital IO 3 and 4 or Mode rules is CHECK: "does not name" | The controller refused the command for another reason than the rule under test (busy, for one). Run again. |
+| A check is NOT RUN: "Stop or all-off did not do what it must" | The Stop check failed. Read it first. Nothing more is shown or driven in that run. |
+| A Digital IO check fails: "both ends of a cable drive" | A port changed direction, and the script did not do it. Another program is using the controller, or it restarted. Close other programs and run again. |
+| The report says: "The PWM period of Digital IO 3 and 4 may be changed" | A reply was lost during the PWM check. Set the period together with the duty, or restart the controller. |
+| PWM on Digital IO 3 and 4 is CHECK: "too slowly" | This computer was busy, and the script could not see every edge. Close other programs and run again. The controller's own values were right. |
+| Range limits is CHECK: "was not judged" | The supply current could not be read, so the script did not see the light. See Supply power. |
+| **The controller may not be in Standard mode** | The script changed the refresh rate or the mode and could not confirm Standard. Select Standard in Arena Studio, or restart the controller. |
+| A kit check fails: "did not get every port to a safe state" | A port did not read back as an input, or Analog Out did not read back as 0 V. Nothing was driven. Restart the controller and run again. Report it with the `bringup.json` if it stays. |
+| **ANALOG OUT OR A DIGITAL IO PORT MAY STILL BE DRIVEN** | The script could not confirm that its outputs are off. Switch the arena's power off and on before you connect anything else to these connectors. Then check the USB cable and run again. |
+| Analog Out fails: "slope" or "do not lie on a line" | Analog In 1 does not follow Analog Out as it should. Check the cable. If Analog Out reads back right, the input stage or the output stage is at fault: report it with the `bringup.json`. |
+| Analog In calibration check is CHECK: "has no stored calibration" | The inputs read on the nominal scale of the board. Calibrate in Arena Studio when you need readings in volts. |
+| Stop fails | Stop left an output or the display on. This is a firmware fault: report it with the `bringup.json`. |
+| Mode rules fails: "could not confirm that Standard is selected again" | Select Standard in Arena Studio, or restart the controller. |
+| Controller health fails: "up-time did not grow" | The health record gives the same up-time through the whole run. Send the report to the firmware's authors. |
+| SD card fails: "did not give the SD card record" or names files with "When a second run says the same" | The controller refused a request (it names why). Close other programs and run again. Only when a second run says the same: copy what you need, then format the card in Arena Studio. |
+| Controller health fails: "restarted during this run" | The controller lost power or reset. Check the supply and the USB cable. With a USB-C PD supply, report it with the `bringup.json`. |
+| Controller health fails: "holds a crash record" | The firmware stopped on a fault at some time before the run. Send the report to the firmware's authors. The record stays until the power is switched off. |
+| SD card and pattern list is CHECK: "made for another arena" | Those patterns cannot be played on this arena. Delete them in Arena Studio, or leave them. |
+| Old pattern files is CHECK | Those files store a duty in place of a brightness range. Make them again in Arena Studio. |
 | A panel shows PE04 after the run | Its panel firmware is older than the identity query. Update the panel firmware. |
 | Many checks are NOT RUN with "This firmware does not have" | The controller firmware is older than the bring-up expects. Install the current release. |
 
@@ -389,7 +563,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/checks.py` | The code of the built checks, and the runner. The limits are at the top. |
 | `bringup/wire.py` | The controller commands in Python: a port of `js/arena-wire-g6.js` and `js/g6-studio-wire.js`. |
 | `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). |
-| `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout. |
+| `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
 | `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`. |
 | `bringup/patfile.py` | Reads a pattern file and checks every byte of it. |
@@ -404,15 +578,37 @@ Rules:
 - There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
   simulated controller does not give gets that reply added there. For now three things the
   display checks need are added in `sim_server.js` instead (a trial that plays and ends with
-  time, a supply current that follows the gray levels, the clear of the reply counters): they
-  move into the page's file with the Studio work.
+  time, a supply current that follows the gray levels, the clear of the reply counters), and
+  so is what the kit checks need (the cables of the kit, PWM that counts its periods, the
+  calibration, crash and SD card records): they move into the page's file with the Studio work.
 - A check that shows light runs its body through `_shown` (`checks.py`, section C). `_show` marks
   the display as the script's own before the command is sent, and the mark is cleared only when
-  the controller says that no display runs. `Context.last_stop` sends the only commands that
-  still go out after the link has failed: Stop, and the mode record that confirms it. `_shown`
+  the controller says that no display runs. `Context.last_stop` sends Stop and the mode record that
+  confirms it also after the link has failed (the other two last resorts do the same for the
+  outputs and the mode). `_shown`
   also reads the up-time and the power input before and after: a restart or a supply fault
   fails the check and keeps every later check from showing anything. A new display check uses
   these and nothing else.
+- A check that drives an output runs its body through `_driven` (`checks.py`, section E), and
+  sends every command that drives with `drives_output=True`. `_driven` starts from the safe
+  state (`_kit_safe`: all four ports inputs, Analog Out 0 V, each read back) and makes it again
+  after the body. `Context.last_outputs_off` sends the same commands after the link has failed.
+  A check that also shows light wraps the two: `_shown(ctx, cid, lambda: _driven(ctx, cid, body))`.
+  A new check of the kit uses these and nothing else.
+- A check that changes the mode or the refresh rate sets `state["own_mode"]` before the first
+  change and runs through `_mode_owned`, outside `_shown`:
+  `_mode_owned(ctx, cid, lambda: _shown(ctx, cid, body))`. Standard is then selected and read
+  back after the display ended, on every way out. `Context.last_standard` sends the same after
+  the link has failed. A mode that is not confirmed sets `state["mode_left"]`.
+- The three last resorts (`last_stop`, `last_outputs_off`, `last_standard`) wait 3 s for each
+  reply, not 10 s. An output that cannot be confirmed off is a fault of the run
+  (`Context.fault`): nothing more is shown, driven or, on a real port, sent.
+- The cabling check is the only place that learns how the kit is connected. A check that makes
+  two ports outputs must name both cables in `_no_kit`, so it does not run when a line is
+  missing or joined.
+- The limits of the analog checks come from one arena (bench, 2026-12-30: an input that is not
+  calibrated reads 151 mV + 1.046 x the output). An input that is not calibrated is judged
+  against a line fitted to its own readings.
 - The dark supply current is read `SETTLE_S` after the display before it ended. The mean reaches
   back `SUPPLY_WINDOW_MS`; without the wait the dark value held the light of the check before
   (bench, 2026-12-30). The simulated controller cannot show this fault.

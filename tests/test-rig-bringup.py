@@ -55,7 +55,8 @@ def check(name: str, ok: bool, info: str = "") -> None:
 
 # Requests that only read. 0xD0 with action 2 asks the panels for their identity.
 # d2: the row setting. 80, 82, 8c: the list of the card and the bytes of a file. b0: the Qwiic bus scan.
-READ_ONLY = {"c2", "cb", "d1", "1e", "de", "d4", "d8", "95", "9b", "ca", "d2", "80", "82", "8c", "b0"}
+# 88: the info of a pattern. a7: the calibration record of Analog In. cd: the SD card record. cc: the crash record.
+READ_ONLY = {"c2", "cb", "d1", "1e", "de", "d4", "d8", "95", "9b", "ca", "d2", "80", "82", "8c", "b0", "88", "a7", "cd", "cc"}
 
 
 def snake(name: str) -> str:
@@ -307,7 +308,13 @@ def main() -> int:
         "each part is measured alone first, then everything at once; the 10 minute run is on request",
         by_id["everything"]["run"] == "quick" and by_id["everything"]["quick_s"] == 120 and by_id["everything"]["extended_s"] == 300 and by_id["long-run"]["run"] == "special" and by_id["frame-timing"]["run"] == "quick",
     )
-    check("no built check needs a cable yet", all(c["kit"] == "none" for c in cat["checks"] if c["built"]))
+    check("no built check needs an AD3 yet", all(c["kit"] != "ad3" for c in cat["checks"] if c["built"]))
+    kit_built = sorted(c["id"] for c in cat["checks"] if c["built"] and c["kit"] == "any")
+    check(
+        "the built checks of the test kit are the cabling, analog, Digital IO and Stop checks, and each says what it drives",
+        kit_built == sorted(["cabling", "analog-out", "analog-in", "dio-12-out", "dio-12-in", "dio-34", "dio-34-pwm", "stop"]) and all(c["drives"] for c in cat["checks"] if c["id"] in kit_built),
+        str(kit_built),
+    )
     clash = copy.deepcopy(cat)
     next(c for c in clash["checks"] if c["id"] == "stop")["drives"] = [["Analog Out", "Digital IO 1", "Digital IO 3"]]
     check(
@@ -474,9 +481,104 @@ def main() -> int:
         "analog_samples_1": wire.encode_get_analog_samples(None, 1),
         "analog_samples_at": wire.encode_get_analog_samples(70000, 5),
         "stream_frame": wire.encode_stream_frame(bytes(i & 0xFF for i in range(4 + 20 * 203))),
+        "set_operating_mode_0": wire.encode_set_operating_mode(0),
+        "set_operating_mode_1": wire.encode_set_operating_mode(1),
+        "set_refresh_rate_200": wire.encode_set_refresh_rate(200),
+        "set_ao_0": wire.encode_set_ao_voltage(0),
+        "set_ao_5000": wire.encode_set_ao_voltage(5000),
+        "get_ao": wire.encode_get_ao_voltage(),
+        "set_ao_mode_0": wire.encode_set_ao_mode(0),
+        "set_ao_mode_1": wire.encode_set_ao_mode(1),
+        "get_analog_in": wire.encode_get_analog_in(),
+        "get_analog_cal": wire.encode_get_analog_cal(),
+        "digital_out_1_high": wire.encode_set_digital_out(1, 1),
+        "digital_out_4_low": wire.encode_set_digital_out(4, 0),
+        "dio_role_1_in": wire.encode_set_dio_role(1, wire.ROLE_IN),
+        "dio_role_2_out": wire.encode_set_dio_role(2, wire.ROLE_OUT),
+        "get_dio_role": wire.encode_get_dio_role(),
+        "dio34_inputs": wire.encode_set_dio34(wire.DIO34_INPUTS),
+        "dio34_outputs": wire.encode_set_dio34(wire.DIO34_OUTPUTS),
+        "get_dio34": wire.encode_get_dio34(),
+        "get_dio34_pwm": wire.encode_get_dio34_pwm(),
+        "pwm_duty_3_250": wire.encode_set_dio34_pwm_duty(3, 250),
+        "pwm_4_500_100ms": wire.encode_set_dio34_pwm(4, 500, 100000),
+        "get_crash_report": wire.encode_get_crash_report(),
+        "get_sd_info": wire.encode_get_sd_info(),
     }
     wrong = [k for k, v in pairs.items() if v.hex(" ") != enc[k]]
-    check("every request is the same bytes as the JavaScript encoder", not wrong and set(pairs) == set(enc), str(wrong))
+    check("every request is the same bytes as the JavaScript encoder", not wrong and set(pairs) == set(enc), str(wrong) + str(set(pairs) ^ set(enc)))
+    # The records of the outputs and inputs. The replies come from the bring-up's own simulated
+    # controller (rig/bringup/sim_server.js), which adds the three records the page's one does
+    # not answer; the page's decoders read the same bytes.
+    kit_link = SimLink({"uniform": True, "kit": "plain", "tee": True, "cal": "ch2-repeat", "crash": "fault", "upMs": 1000})
+    try:
+        for f in (wire.encode_set_dio34(wire.DIO34_INPUTS), wire.encode_set_dio_role(2, wire.ROLE_IN), wire.encode_set_dio_role(1, wire.ROLE_OUT), wire.encode_set_digital_out(1, 1), wire.encode_set_ao_voltage(1234)):
+            kit_link.request(f)
+        kit_steps = [
+            (wire.encode_get_ao_voltage(), "ArenaWireG6.decodeAoVoltage", wire.decode_ao_voltage),
+            (wire.encode_get_analog_in(), "ArenaWireG6.decodeAnalogIn", wire.decode_analog_in),
+            (wire.encode_get_analog_cal(), "ArenaWireG6.decodeAnalogCal", wire.decode_analog_cal),
+            (wire.encode_get_dio_role(), "ArenaWireG6.decodeDioRole", wire.decode_dio_role),
+            (wire.encode_get_dio34(), "ArenaWireG6.decodeDio34", wire.decode_dio34),
+            (wire.encode_get_dio34_pwm(), "ArenaWireG6.decodeDio34Pwm", wire.decode_dio34_pwm),
+            (wire.encode_get_crash_report(), "ArenaWireG6.decodeCrashReport", wire.decode_crash_report),
+            (wire.encode_get_sd_info(), "ArenaWireG6.decodeSdInfo", wire.decode_sd_info),
+        ]
+        kit_replies = [kit_link.request(f) for f, _d, _p in kit_steps]
+    finally:
+        kit_link.close()
+    kit_js = run_helper(node, {}, [{"raw": r.hex(" "), "decoder": d} for r, (_f, d, _p) in zip(kit_replies, kit_steps)])["replies"]
+    kit_py = {}
+    for (frame, decoder, py_decode), raw_reply, reply in zip(kit_steps, kit_replies, kit_js):
+        py, js = py_decode(raw_reply), reply["decoded"]
+        kit_py[frame[1]] = py
+        diffs = []
+        if py is None or js is None:
+            diffs.append(f"Python {'None' if py is None else 'record'}, JavaScript {'null' if js is None else 'record'}")
+        elif frame[1] == 0xA1:  # the page gives the level alone
+            if py["mv"] != js:
+                diffs.append(f"{py['mv']} != {js}")
+        else:
+            # Python only: ch2_repeat (a flag bit the page does not name). The page calls the capacity capacityGB.
+            same({k: v for k, v in py.items() if k not in ("ch2_repeat", "capacity_gb")} if isinstance(py, dict) else py, js, "reply", diffs)
+            if isinstance(py, dict) and "capacity_gb" in py and py["capacity_gb"] != js["capacityGB"]:
+                diffs.append(f"capacity {py['capacity_gb']} != {js['capacityGB']}")
+        check(f"0x{frame[1]:02X} {decoder.split('.')[1]} decodes the same in Python", not diffs, "; ".join(diffs[:4]))
+    check(
+        "those records hold what was set: Analog Out 1234 mV, Digital IO 1 an output and high, and Digital IO 3 reads it over the kit's cable",
+        kit_py[0xA1] and kit_py[0xA1]["mv"] == 1234 and kit_py[0xAD][0] == {"port": 1, "role": "out_programmable", "role_code": 2, "level": 1} and kit_py[0xAF]["level3"] == 1 and kit_py[0xAF]["level4"] == 0 and kit_py[0xA4]["ain1_mv"] == 1234,
+        f"{kit_py[0xA1]} {kit_py[0xAD]} {kit_py[0xAF]} {kit_py[0xA4]}",
+    )
+    cal_py, crash_py, sd_py = kit_py[0xA7], kit_py[0xCC], kit_py[0xCD]
+    check(
+        "the calibration record: two points per input, the method, and the flag that Analog In 2 must be repeated",
+        cal_py and cal_py["ch2_repeat"] and cal_py["sd_copy_written"] and [c["valid"] for c in cal_py["channels"]] == [True, True] and cal_py["channels"][0]["mv_b"] == 5000 and cal_py["channels"][0]["method"] == 3 and abs(cal_py["channels"][0]["raw_a"] - wire.AI_NOMINAL_ZERO_COUNTS) < 0.1,
+        str(cal_py),
+    )
+    check("the crash record: the fault and its address", crash_py and crash_py["present"] and crash_py["fault_name"] == "HardFault" and crash_py["ret_addr"] == 0x6000ABCD, str(crash_py))
+    check("the SD card record: mounted, type, size, file system, product name", sd_py and sd_py["mounted"] and sd_py["card_type_name"] == "SDHC/SDXC" and sd_py["capacity_gb"] == 31.91 and sd_py["fat_type_name"] == "FAT32" and sd_py["pnm"] == "SIM32", str(sd_py))
+    check("a record of the wrong length decodes to nothing", wire.decode_analog_cal(kit_replies[2][:-1]) is None and wire.decode_dio_role(bytes([4, 0, 0xAD, 1, 0])) is None and wire.decode_dio34(bytes([5, 0, 0xAF, 1, 0, 0])) is None)
+    check("the reset cause is named by its bits", wire.reset_cause_text(0x01) == "power-on" and wire.reset_cause_text(0x11) == "power-on, watchdog" and "not named" in wire.reset_cause_text(0))
+    for what, call in (
+        ("Analog Out above 5 V", lambda: wire.encode_set_ao_voltage(5001)),
+        ("a negative level of Analog Out", lambda: wire.encode_set_ao_voltage(-1)),
+        ("a role for Digital IO 3", lambda: wire.encode_set_dio_role(3, 1)),
+        ("role 4", lambda: wire.encode_set_dio_role(1, 4)),
+        ("a level for port 5", lambda: wire.encode_set_digital_out(5, 1)),
+        ("direction 2 of Digital IO 3 and 4", lambda: wire.encode_set_dio34(2)),
+        ("edges to record on outputs", lambda: wire.encode_set_dio34(1, 1)),
+        ("a PWM duty above 1000", lambda: wire.encode_set_dio34_pwm_duty(3, 1001)),
+        ("PWM on Digital IO 1", lambda: wire.encode_set_dio34_pwm_duty(1, 500)),
+        ("a PWM period of 50 us", lambda: wire.encode_set_dio34_pwm(3, 500, 50)),
+        ("an operating mode that is not in the table", lambda: wire.encode_set_operating_mode(2)),
+        ("an Analog Out mode 2", lambda: wire.encode_set_ao_mode(2)),
+    ):
+        try:
+            call()
+            ok = False
+        except ValueError:
+            ok = True
+        check(f"{what} is refused before it is sent", ok)
     const = helper["constants"]
     diffs = []
     same(wire.MODES, const["modes"], "MODES", diffs)
@@ -551,6 +653,11 @@ def main() -> int:
             "panel-temperature": "pass", "metronome-rest": "pass", "power-input": "pass", "controller-load": "pass",
             "hardware-record": "pass", "active-rows": "pass", "sd-demo-patterns": "pass", "qwiic": "pass",
             "panel-map": "not_run", "all-on-off": "not_run", "colors-gray": "not_run", "range": "not_run", "play-pattern": "not_run",
+            # the display checks of the second batch, and the checks of the test kit: not allowed in a default run
+            "range-refused": "not_run", "mode-standard": "not_run", "mode-locks": "not_run", "stop": "not_run",
+            "cabling": "not_run", "analog-out": "not_run", "analog-in": "not_run", "dio-12-out": "not_run", "dio-12-in": "not_run", "dio-34": "not_run", "dio-34-pwm": "not_run",
+            # the card of the simulated arena holds one old file; no calibration is stored
+            "sd-card": "pass", "old-patterns": "check", "sd-readback": "pass", "analog-cal-check": "check", "health": "pass",
         }  # fmt: skip
         check("every built check has the expected result (the simulated arena has two panel versions, and its card holds the test patterns)", st == want, str({k: v for k, v in st.items() if want.get(k) != v}))
         if run_dir:
@@ -577,6 +684,10 @@ def main() -> int:
                 "without --display the run says that it shows no frame, and each display check says how to allow it",
                 "This run shows no frame" in out and all("--display" in r["summary"] for r in data["results"] if r["id"] in ("panel-map", "all-on-off", "colors-gray", "range", "play-pattern")) and "not allowed (--display)" in html_text,
                 out[:300],
+            )
+            check(
+                "without --kit the report says that the script drove no output, and each check of the kit says how to allow it",
+                "not allowed (--kit): the script drove no output" in html_text and all("--kit plain" in r["summary"] for r in data["results"] if r["id"] in ("cabling", "analog-out", "dio-12-out", "dio-34-pwm")),
             )
             blocks = [t for t in data["trace"] if t["what"] == "pattern block"]
             check(
@@ -938,7 +1049,7 @@ def main() -> int:
         15: {0x1D, 0x1E, 0x94, 0x95, 0x97},
         16: {0x9A, 0x9B},
         1: {0xB0},
-        13: {0x80, 0x82, 0x8C},
+        13: {0x80, 0x82, 0x8C, 0x88},
     }
     for bit, ops in gated.items():
         res, link, ctx = run_patched(cat, sim_options={"uniform": True, "features": all_bits & ~(1 << bit)})
@@ -1101,7 +1212,7 @@ def main() -> int:
             builtins.input, sys.stdin = old_input, real_tty
 
     def namespace(**kw):
-        base = dict(have="cable", rig="r", by="b", board="10-10-v2", rows=2, yes=False, sim=False, panel_query=False, display=False)
+        base = dict(have="cable", rig="r", by="b", board="10-10-v2", rows=2, yes=False, sim=False, panel_query=False, display=False, kit=None)
         base.update(kw)
         return bringup.argparse.Namespace(**base)
 
@@ -1693,13 +1804,18 @@ def main() -> int:
     )
 
     # ── Test patterns on the card ──
+    # These cases are about the check of the test patterns alone: the other checks that read the
+    # card (the card as a whole, old files, the read-back) have their own cases further down.
+    tp_cat = copy.deepcopy(cat)
+    for c in tp_cat["checks"]:
+        c["built"] = c["built"] and c["id"] not in ("sd-card", "old-patterns", "sd-readback")
     def card(res_):
         return res_["sd-demo-patterns"]
 
     def rows_of(res_) -> dict:
         return {r[0]: r[3] for r in card(res_).table["rows"]}
 
-    res, link, ctx = run_patched(cat)
+    res, link, ctx = run_patched(tp_cat)
     tp = ctx.state.get("test_patterns") or {}
     check(
         "the simulated card holds the test patterns: PASS, every file equal, and the run remembers where each one is",
@@ -1720,7 +1836,7 @@ def main() -> int:
     check("every byte of every test pattern was asked for exactly once, in order, in blocks of at most 184", tiled and sum(f[8] for f in blocks) == want_bytes and max(f[8] for f in blocks) == 184, f"{sum(f[8] for f in blocks)} of {want_bytes}")
     heads = [int.from_bytes(f[2:4], "little") for f in blocks if f[8] == 0]
     check("the list is one header per file, and the first file's header once more after the second count", heads == list(range(1, 14)) + [1] and [f[1] for f in link.sent if f[1] in (0x80,)] == [0x80, 0x80], str(heads))
-    res, link, ctx = run_patched(cat, sim_options={"uniform": True, "testPatterns": False})
+    res, link, ctx = run_patched(tp_cat, sim_options={"uniform": True, "testPatterns": False})
     check(
         "a card without the test patterns: CHECK, each file is named, the tester is told how to load them, and no file is read",
         card(res).status == "check"
@@ -1734,9 +1850,9 @@ def main() -> int:
         and len([f for f in link.sent if f[1] == 0x8C]) == 5,  # one per file, and the first one again to close the list
         card(res).summary,
     )
-    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "patterns": False, "testPatterns": False})
+    res, _, ctx = run_patched(tp_cat, sim_options={"uniform": True, "patterns": False, "testPatterns": False})
     check("an empty card: CHECK, every test pattern is missing", card(res).status == "check" and "9 of the 9" in card(res).summary and ("Pattern files on the card", "0") in card(res).details, card(res).summary)
-    res, _, _ = run_patched(cat, sim_options={"uniform": True, "patterns": False})
+    res, _, _ = run_patched(tp_cat, sim_options={"uniform": True, "patterns": False})
     check("a card with only the test patterns passes, with no list of other files", card(res).status == "pass" and not any(k == "Other files on the card" for k, _ in card(res).details), card(res).summary)
 
     def other_byte(index: int, offset: int):
@@ -1746,7 +1862,7 @@ def main() -> int:
 
         return fn
 
-    res, _, ctx = run_patched(cat, patches={0x8C: other_byte(5, 368)})
+    res, _, ctx = run_patched(tp_cat, patches={0x8C: other_byte(5, 368)})
     check(
         "one changed bit in one file on the card: CHECK, that file is named with the byte, the others are equal",
         card(res).status == "check"
@@ -1763,7 +1879,7 @@ def main() -> int:
     def size_plus_one(p: bytearray) -> None:
         p[0:4] = (int.from_bytes(p[0:4], "little") + 1).to_bytes(4, "little")
 
-    res, link, _ = run_patched(cat, patches={0x8C: size_plus_one})
+    res, link, _ = run_patched(tp_cat, patches={0x8C: size_plus_one})
     check(
         "a file with the name of a test pattern and another size is not read: CHECK, 'another file of this name', and the advice is to delete it first",
         card(res).status == "check"
@@ -1781,7 +1897,7 @@ def main() -> int:
 
         return fn
 
-    res, link, ctx = run_patched(cat, patches={0x8C: block_field(8, 184, 9)})
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: block_field(8, 184, 9)})
     def data_blocks(link_) -> list:
         return [f for f in link_.sent if f[1] == 0x8C and f[8] > 0]
 
@@ -1798,7 +1914,7 @@ def main() -> int:
 
         return fn
 
-    res, link, ctx = run_patched(cat, patches={0x8C: generation_of_file(7, 2)})
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: generation_of_file(7, 2)})
     check(
         "the generation differs between two files (not inside one): FAIL already while the card is listed, and no file is compared",
         card(res).status == "fail" and "The files on the card changed while they were read" in card(res).summary and not data_blocks(link) and ctx.state["test_patterns"]["complete"] is False and "files on the card changed" in ctx.state.get("link_failed", ""),
@@ -1812,7 +1928,7 @@ def main() -> int:
 
         return fn
 
-    res, link, ctx = run_patched(cat, patches={0x8C: data_generation_of_file(7, 2)})
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: data_generation_of_file(7, 2)})
     done_files = {int.from_bytes(f[2:4], "little") for f in data_blocks(link)}
     check(
         "the generation changes between two files that are read (after files 5 and 6 were read whole): FAIL at the first block of file 7, never PASS",
@@ -1824,7 +1940,7 @@ def main() -> int:
         if len([f for f in link_.sent if f[1] == 0x80]) >= 2:  # after the second count: the header that closes the list
             p[8:10] = (77).to_bytes(2, "little")
 
-    res, link, ctx = run_patched(cat, sim_options={"uniform": True, "testPatterns": False}, patches={0x8C: last_header_generation})
+    res, link, ctx = run_patched(tp_cat, sim_options={"uniform": True, "testPatterns": False}, patches={0x8C: last_header_generation})
     check(
         "a card with no test pattern whose file list changes after the last name: FAIL, not CHECK with advice to load files",
         card(res).status == "fail" and "The files on the card changed" in card(res).summary and "Load" not in card(res).summary,
@@ -1838,7 +1954,7 @@ def main() -> int:
 
         return fn
 
-    res, link, ctx = run_patched(cat, patches={0x8C: size_at(5, 920)})
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: size_at(5, 920)})
     odd = [t for t in ctx.trace if t["what"] == "pattern block" and t.get("error")]
     html_ = report.build_html({"rig": "r", "by": "b", "when": "w", "simulated": True, "link": "sim", "run": "x"}, cat, res, ctx.trace, ctx.state)
     check(
@@ -1860,13 +1976,13 @@ def main() -> int:
 
         return fn
 
-    res, link, ctx = run_patched(cat, patches={0x80: count_then(1, 14)})
+    res, link, ctx = run_patched(tp_cat, patches={0x80: count_then(1, 14)})
     check("the file count changes while the card is listed: FAIL, and no file is compared", card(res).status == "fail" and "The files on the card changed" in card(res).summary and not data_blocks(link), card(res).summary)
 
     def one_name(p: bytearray) -> None:
         p[:] = bytes([5]) + b"a.pat"
 
-    res, link, ctx = run_patched(cat, patches={0x82: one_name})
+    res, link, ctx = run_patched(tp_cat, patches={0x82: one_name})
     check(
         "two files of one name on the card: FAIL, the list cannot be used, and the run is no longer whole",
         card(res).status == "fail" and "Two files on the card have the name a.pat (patterns 1 and 2)" in card(res).summary and not data_blocks(link) and "pattern name" in ctx.state.get("link_failed", ""),
@@ -1876,7 +1992,7 @@ def main() -> int:
     def name_with_tail(p: bytearray) -> None:
         p[0] -= 1  # the length says one character less than the reply holds
 
-    res, link, ctx = run_patched(cat, patches={0x82: name_with_tail})
+    res, link, ctx = run_patched(tp_cat, patches={0x82: name_with_tail})
     check(
         "a name reply whose length does not fit its bytes: FAIL, no file is called missing, and the run is no longer whole",
         card(res).status == "fail" and "no usable name for pattern 1 of 13" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
@@ -1886,7 +2002,7 @@ def main() -> int:
     def no_name(p: bytearray) -> None:
         p[:] = bytes([0])
 
-    res, link, ctx = run_patched(cat, patches={0x82: no_name})
+    res, link, ctx = run_patched(tp_cat, patches={0x82: no_name})
     check(
         "an accepted name reply with no name: FAIL, the list cannot be used, and no file is called missing",
         card(res).status == "fail" and "no usable name for pattern 1 of 13" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
@@ -1896,7 +2012,7 @@ def main() -> int:
     def card_out(p: bytearray) -> None:
         p[1] &= 0xFE
 
-    res, link, _ = run_patched(cat, patches={0xCA: card_out})
+    res, link, _ = run_patched(tp_cat, patches={0xCA: card_out})
     check(
         "the health record says no card is mounted: FAIL 'no SD card', and the tester is not told to load files",
         card(res).status == "fail" and "no SD card that it can read" in card(res).summary and "Load" not in card(res).summary and not [f for f in link.sent if f[1] in (0x80, 0x8C)],
@@ -1916,7 +2032,7 @@ def main() -> int:
         link_ = PatchLink(SimLink({"uniform": True}), patches=patches, raw=raw, simulated=False)
         try:
             ctx_ = checks.Context(link_, dict(ANSWERS))
-            res_ = checks.run_checks(ctx_, cat)
+            res_ = checks.run_checks(ctx_, tp_cat)
         finally:
             link_.close()
         return res_, link_, ctx_
@@ -1972,13 +2088,13 @@ def main() -> int:
     res, link, ctx = real_run(raw={0x8C: refused_block(4, b"SD card not present")})
     check(
         "a real port: a block refused for 'no card' (status 4): FAIL 'no SD card', and the run goes on to the Qwiic scan",
-        card(res).status == "fail" and "no SD card that it can read" in card(res).summary and not ctx.state.get("link_failed") and res["qwiic"].status == "pass" and link.sent[-1][1] == 0xB0,
+        card(res).status == "fail" and "no SD card that it can read" in card(res).summary and not ctx.state.get("link_failed") and res["qwiic"].status == "pass" and 0xB0 in [f[1] for f in link.sent],
         f"{card(res).summary} / {res['qwiic'].status}",
     )
     real_limit = checks.CARD_READ_LIMIT_S
     try:
         checks.CARD_READ_LIMIT_S = -1.0
-        res, link, _ = run_patched(cat)
+        res, link, _ = run_patched(tp_cat)
         check("a card read that takes longer than its limit ends: FAIL, with where it stopped", card(res).status == "fail" and "took longer than" in card(res).summary and len([f for f in link.sent if f[1] == 0x8C]) == 0, card(res).summary)
         checks.CARD_READ_LIMIT_S = 0.5
 
@@ -1989,7 +2105,7 @@ def main() -> int:
             if names_seen[0] == 2:
                 time.sleep(0.7)
 
-        res, link, _ = run_patched(cat, patches={0x82: slow_name})
+        res, link, _ = run_patched(tp_cat, patches={0x82: slow_name})
         check(
             "the limit is watched during the listing too: a slow reply in the list ends the check at the next request",
             card(res).status == "fail" and "took longer than" in card(res).summary and "pattern 3 of 13" in card(res).summary and len([f for f in link.sent if f[1] == 0x82]) == 2,
@@ -1997,7 +2113,7 @@ def main() -> int:
         )
     finally:
         checks.CARD_READ_LIMIT_S = real_limit
-    res, link, ctx = run_patched(cat, patches={0x8C: block_field(10, 184, 7)})
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: block_field(10, 184, 7)})
     check(
         "a block that is for another file: FAIL, the link is no longer trusted, and the read stops",
         card(res).status == "fail" and "a block did not fit its request" in card(res).summary and "pattern block" in ctx.state.get("link_failed", "") and len(data_blocks(link)) == 2,
@@ -2008,19 +2124,19 @@ def main() -> int:
         if int.from_bytes(p[4:8], "little") == 184:
             del p[-1]
 
-    res, _, ctx = run_patched(cat, patches={0x8C: short_block})
+    res, _, ctx = run_patched(tp_cat, patches={0x8C: short_block})
     check("a block one byte short of its request: FAIL, never taken for the file", card(res).status == "fail" and "a block did not fit its request" in card(res).summary, card(res).summary)
-    res, _, _ = run_patched(cat, dead={0x80})
+    res, _, _ = run_patched(tp_cat, dead={0x80})
     check("no answer to the pattern count fails the card check", card(res).status == "fail", card(res).summary)
     real_board_sets = dict(checks.PATTERN_SET_OF_BOARD)
     try:
         checks.PATTERN_SET_OF_BOARD[2] = "no-such-folder"
-        res, link, _ = run_patched(cat)
+        res, link, _ = run_patched(tp_cat)
         check("a board whose pattern set is named and whose folder is missing: FAIL as a fault of the script, not 'no patterns for this board'", card(res).status == "fail" and "set.json is missing" in card(res).summary and "fault of the script's files" in card(res).summary, card(res).summary)
     finally:
         checks.PATTERN_SET_OF_BOARD.clear()
         checks.PATTERN_SET_OF_BOARD.update(real_board_sets)
-    res, _, _ = run_patched(cat, sim_options={"uniform": True, "boardId": 3}, answers={**ANSWERS, "board": "10-14"})
+    res, _, _ = run_patched(tp_cat, sim_options={"uniform": True, "boardId": 3}, answers={**ANSWERS, "board": "10-14"})
     check("a board with no test pattern set yet: NOT RUN, and it says so", card(res).status == "not_run" and "no test patterns for this board yet" in card(res).summary, card(res).summary)
     real_sets = checks.PATTERN_SETS
     broken = Path(tempfile.mkdtemp(prefix="bringup-set-"))
@@ -2031,7 +2147,7 @@ def main() -> int:
         data[200] ^= 0x10
         victim.write_bytes(data)
         checks.PATTERN_SETS = broken
-        res, link, _ = run_patched(cat)
+        res, link, _ = run_patched(tp_cat)
         check(
             "a test pattern in the script's own folder that is not the file set.json names: FAIL as a fault of the script, and the card is not read",
             card(res).status == "fail" and "bringup_05_all_banks.pat" in card(res).summary and "fault of the script's files, not of the arena" in card(res).summary and not [f for f in link.sent if f[1] in (0x80, 0x8C)],
@@ -2045,7 +2161,7 @@ def main() -> int:
         (empty_set / "10-10").mkdir()
         (empty_set / "10-10" / "set.json").write_text(json.dumps({"board": "10-10", "files": []}), encoding="utf-8")
         checks.PATTERN_SETS = empty_set
-        res, _, _ = run_patched(cat)
+        res, _, _ = run_patched(tp_cat)
         check("a set.json that names no file: FAIL as a fault of the script, never 'all 0 test patterns are on the card'", card(res).status == "fail" and "names no file" in card(res).summary, card(res).summary)
     finally:
         checks.PATTERN_SETS = real_sets
@@ -2514,7 +2630,11 @@ def main() -> int:
     rc, out = run_main(["--sim", "--save-record"])
     check("--sim with --save-record is refused", rc == 2 and "real controller" in out, out[-200:])
     rc, out = run_main(["--cabling"])
-    check("--cabling says not to connect a kit yet, and why", "DO NOT CONNECT A KIT YET" in out and "inputs" in out)
+    check(
+        "--cabling says how the kit without an AD3 is allowed, that the ports are made inputs first, and not to connect the AD3 kit yet",
+        "--kit plain" in out and "makes all four Digital IO ports inputs" in out and "DO NOT CONNECT THE KIT WITH AN AD3 YET" in out and "DO NOT CONNECT A KIT YET" not in out,
+        out[-600:],
+    )
 
     def sweep_ack_empty(p: bytearray) -> None:
         del p[:]
@@ -2602,9 +2722,14 @@ def main() -> int:
         data = json.loads((run_dir / "bringup.json").read_text(encoding="utf-8")) if run_dir else {"trace": [], "results": [], "meta": {}}
         trace = data["trace"]
         all_on = [t["tx"] for t in trace if t["tx"].split()[1:2] == ["ff"] and not t["tx"].startswith("32")]
-        check("every all-on names its range, and none is brighter than range 2", len(all_on) >= 8 and all(re.fullmatch(r"02 ff 0[2-6]", tx) for tx in all_on), str(all_on))
+        seven = [t for t in trace if t["tx"] == "02 ff 07"]  # the range limit check: sent to be refused
+        check(
+            "every all-on names its range, and none is brighter than range 2; the one with range 7 is the range limit check's, and it was refused",
+            len(all_on) >= 8 and all(re.fullmatch(r"02 ff 0[2-6]", tx) for tx in all_on if tx != "02 ff 07") and len(seven) == 1 and seven[0]["rx"].split()[1] == "01",
+            str(all_on),
+        )
         streamed = [t for t in trace if t["tx"].startswith("32 e0 0f 46 52")]
-        check("22 frames were streamed (the panel numbers, a dark frame, 4 banks, all banks, 15 levels), and the trace keeps their first bytes only", len(streamed) == 22 and all("and 4060 more bytes" in t["tx"] and not t.get("error") for t in streamed), f"{len(streamed)}")
+        check("23 frames were streamed (the panel numbers, a dark frame, 4 banks, all banks, 15 levels, and one with range 7 that must be refused), and the trace keeps their first bytes only", len(streamed) == 23 and all("and 4060 more bytes" in t["tx"] and not t.get("error") for t in streamed), f"{len(streamed)}")
         shows = [i for i, t in enumerate(trace) if t["tx"].startswith("32 ") or t["tx"].split()[1] in ("ff", "08")]
         ends = [i for i, t in enumerate(trace) if t["tx"] == "01 30"]  # Stop; all-off leaves the outputs as they are
         modes = [t for t in trace if t["tx"] == "01 1e" and t["rx"]]
@@ -2637,20 +2762,47 @@ def main() -> int:
         """The commands sent so far; a streamed frame counts as 0x32."""
         return [0x32 if f[0] == 0x32 and len(f) > 1000 else f[1] for f in link.sent]
 
-    def display_run(only, patches=None, dead=None, raw=None, sim_options=None, answers=None, simulated=True, person=None):
+    def display_run(only, patches=None, dead=None, raw=None, sim_options=None, answers=None, simulated=True, person=None, late=None):
         """The checks that fill the state, then the checks named in `only`."""
         sub = copy.deepcopy(cat)
         for c in sub["checks"]:
             c["built"] = c["built"] and c["id"] in SHOWN | set(only)
         # A controller that has been up for a second: its 1 ms samples reach back past the window of the supply current.
-        link = PatchLink(SimLink({"upMs": 1000, **(sim_options or {"uniform": True})}), patches, dead, None, simulated=simulated, raw=raw)
+        link = PatchLink(SimLink({"upMs": 1000, **(sim_options or {"uniform": True})}), patches, dead, late, simulated=simulated, raw=raw)
         try:
             ctx = checks.Context(link, answers or dict(DISPLAY_ANSWERS))
             ctx.person = person
             res = checks.run_checks(ctx, sub)
         finally:
+            try:
+                link.end = end_state(link.inner)
+            except Exception:
+                link.end = None
             link.close()
         return res, link, ctx
+
+    def end_state(inner) -> dict:
+        """What the simulated controller itself says after a run, asked past the patches: the
+        directions, Analog Out, the PWM. (What the commands of a run say is not proof: a
+        command can be refused or lost.)"""
+        inner.resync()
+
+        def ask(frame: bytes):
+            return wire.decode_response(inner.request(frame, 2.0))
+
+        pair, roles, ao = wire.decode_dio34(ask(wire.encode_get_dio34())), wire.decode_dio_role(ask(wire.encode_get_dio_role())), wire.decode_ao_voltage(ask(wire.encode_get_ao_voltage()))
+        pwm = wire.decode_dio34_pwm(ask(wire.encode_get_dio34_pwm()))
+        mode = wire.decode_operating_mode(ask(wire.encode_get_operating_mode()))
+        return {
+            "d34": pair["mode_code"],
+            "r1": roles[0]["role_code"],
+            "r2": roles[1]["role_code"],
+            "ao": ao["mv"],
+            "period": pwm["period_us"] if pwm else None,
+            "duty": (pwm["duty3"], pwm["duty4"]) if pwm else None,
+            "standard": bool(mode and not mode["custom"] and mode["mode"] == 0),
+            "running": bool(mode and mode["running"]),
+        }
 
     def set_supply(payload, ma) -> None:
         for i in range(payload[10]):
@@ -3343,6 +3495,1248 @@ def main() -> int:
     check("--help names --display and says what it allows", rc == 0 and "--display" in out and "ends each display it starts" in out, out[-500:])
     for k, v in slow.items():
         setattr(checks, k, v)
+
+    # ── 4e. the checks of the test kit, Stop, the range limits, the mode rules, health and the card ──
+    print("== the test kit: outputs and inputs")
+    KIT_IDS = ["cabling", "analog-out", "analog-in", "dio-12-out", "dio-12-in", "dio-34", "dio-34-pwm"]
+    KIT_ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": False, "display": True, "kit": "plain"}
+
+    def kit_run(only, patches=None, dead=None, raw=None, sim=None, answers=None, simulated=True, person=None, late=None):
+        return display_run(only, patches, dead, raw, {"uniform": True, "kit": "plain", "tee": True, **(sim or {})}, answers or dict(KIT_ANSWERS), simulated, person, late)
+
+    def left(link_) -> dict:
+        """What the commands of a run leave: the direction of each port and the level of Analog Out."""
+        st_ = {"d34": None, "r1": None, "r2": None, "ao": None}
+        for f in link_.sent:
+            if f[1] == 0xAE:
+                st_["d34"] = f[2]
+            elif f[1] == 0xAC:
+                st_[f"r{f[2]}"] = f[3]
+            elif f[1] == 0xA0:
+                st_["ao"] = int.from_bytes(f[2:4], "little")
+        return st_
+
+    SAFE = {"d34": 0, "r1": 1, "r2": 1, "ao": 0}
+
+    def drove(link_) -> list[str]:
+        """The commands that put a level on a connector: Analog Out above 0 V, a port made an output, a level, PWM."""
+        return [bytes(f).hex(" ") for f in link_.sent if (f[1] == 0xA0 and int.from_bytes(f[2:4], "little") > 0) or (f[1] == 0xAC and f[3] >= 2) or (f[1] == 0xAE and f[2] == 1) or f[1] in (0xAA, 0x92)]
+
+    def both_ends(link_) -> bool:
+        """True when the commands ever made both ends of a cable outputs: Digital IO 3 and 4 while port 1 or 2 was not an input."""
+        r, d34 = {1: None, 2: None}, None
+        for f in link_.sent:
+            if f[1] == 0xAC:
+                r[f[2]] = f[3]
+            elif f[1] == 0xAE:
+                d34 = f[2]
+            if d34 == 1 and (r[1] != 1 or r[2] != 1):
+                return True
+        return False
+
+    def last_ao(link_) -> int:
+        sent = [f for f in link_.sent if f[1] == 0xA0]
+        return int.from_bytes(sent[-1][2:4], "little") if sent else 0
+
+    def summaries(res_, ids) -> str:
+        return str({k: f"{res_[k].status}: {res_[k].summary[:110]}" for k in ids if k in res_})
+
+    # consent, and what comes first
+    res, link, ctx = kit_run(KIT_IDS + ["stop"], answers={**KIT_ANSWERS, "kit": None})
+    check(
+        "without --kit no check of the kit runs, each says how to allow it, and no output command is sent",
+        all(res[k].status == "not_run" and "--kit plain" in res[k].summary for k in KIT_IDS + ["stop"]) and not {0xA0, 0xA3, 0xAA, 0xAC, 0xAE, 0x92} & set(ops(link)),
+        summaries(res, KIT_IDS),
+    )
+    res, link, ctx = kit_run(KIT_IDS, answers={**KIT_ANSWERS, "board": None})
+    check(
+        "with --kit and no board named nothing is driven: the board check comes first",
+        all(res[k].status == "not_run" and "board check" in res[k].summary for k in KIT_IDS) and not {0xA0, 0xA3, 0xAA, 0xAC, 0xAE, 0x92} & set(ops(link)),
+        summaries(res, KIT_IDS),
+    )
+
+    def no_port_roles(p: bytearray) -> None:
+        p[1] &= ~0x20
+
+    res, link, ctx = kit_run(KIT_IDS, patches={0xC2: no_port_roles})
+    check(
+        "firmware that does not list the port roles: nothing is driven, because the ports cannot be made inputs first",
+        all(res[k].status == "not_run" for k in KIT_IDS) and "cannot make every port an input" in res["cabling"].summary and not {0xA0, 0xAA, 0xAC, 0xAE, 0x92} & set(ops(link)),
+        summaries(res, KIT_IDS),
+    )
+
+    # the whole kit, a tee on Analog In 2
+    res, link, ctx = kit_run(KIT_IDS + ["health"])
+    check("with the kit and a tee every check of the kit passes", all(res[k].status == "pass" for k in KIT_IDS), summaries(res, KIT_IDS))
+    first = [bytes(f) for f in link.sent if f[1] in (0xA0, 0xA3, 0xAA, 0xAC, 0xAE, 0x92)][:4]
+    check(
+        "the first commands that touch an output make Digital IO 3 and 4 inputs, then ports 1 and 2, then Analog Out 0 V",
+        first == [wire.encode_set_dio34(wire.DIO34_INPUTS), wire.encode_set_dio_role(1, wire.ROLE_IN), wire.encode_set_dio_role(2, wire.ROLE_IN), wire.encode_set_ao_voltage(0)],
+        str([f.hex(" ") for f in first]),
+    )
+    check("the run leaves all four ports as inputs and Analog Out at 0 V, and knows it", left(link) == SAFE and not ctx.state.get("own_outputs") and not ctx.state.get("outputs_left_on"), str(left(link)))
+    check("the two ends of a cable are never outputs at the same time", not both_ends(link))
+    check("the cabling check records what it found", ctx.state.get("kit") == {"ao_ai1": True, "ao_ai2": True, "d1_d3": True, "d2_d4": True}, str(ctx.state.get("kit")))
+    check("the health check runs last, after the checks of the kit", list(res)[-1] == "health" and res["health"].status == "pass", f"{list(res)[-3:]} {res['health'].summary}")
+    ao_levels = sorted({int.from_bytes(f[2:4], "little") for f in link.sent if f[1] == 0xA0})
+    check("Analog Out is set to each of its five levels and to the 4.5 V of the cabling check, and to no level above 5 V", ao_levels == [0, 1000, 2500, 3000, 4000, 4500, 5000], str(ao_levels))
+    pwm_table = res["dio-34-pwm"].table["rows"]
+    check("the PWM check counts about 20 edges of a 100 ms period on the other end of each cable", len(pwm_table) == 4 and all(row[-1] == "ok" for row in pwm_table) and "rising edges" in pwm_table[0][2], str(pwm_table))
+
+    # the kit as it can be connected
+    res, link, ctx = kit_run(KIT_IDS[:3], sim={"tee": False})
+    check(
+        "no tee: the cabling check passes and says that Analog In 2 does not follow, and the analog checks judge Analog In 1 only",
+        res["cabling"].status == "pass" and ctx.state["kit"]["ao_ai2"] is False and any("light sensor" in n for n in res["cabling"].notes) and res["analog-out"].status == "pass" and res["analog-out"].table["rows"][0][3] == "not connected to Analog Out" and res["analog-in"].status == "pass" and res["analog-in"].summary.startswith("Analog In 1 read"),
+        summaries(res, KIT_IDS[:3]),
+    )
+    res, link, ctx = kit_run(KIT_IDS[:5], sim={"noCable": "d2"})
+    check(
+        "the cable from Digital IO 2 to 4 is missing: the cabling check fails and names it, the Digital IO checks do not run, the analog checks still do",
+        res["cabling"].status == "fail" and "1 of the 3 connections" in res["cabling"].summary and "Digital IO 2 to Digital IO 4" in res["cabling"].summary and all(res[k].status == "not_run" and "from Digital IO 2 to Digital IO 4" in res[k].summary for k in ("dio-12-out", "dio-12-in")) and res["analog-out"].status == "pass" and left(link) == SAFE,
+        summaries(res, KIT_IDS[:5]),
+    )
+    res, link, ctx = kit_run(KIT_IDS[:4], sim={"noCable": "ao"})
+    check(
+        "the cable from Analog Out is missing: the cabling check names it, and no check of the kit runs (the script does not know where Analog Out goes)",
+        res["cabling"].status == "fail" and "Analog Out to Analog In 1" in res["cabling"].summary and all(res[k].status == "not_run" for k in ("analog-out", "analog-in", "dio-12-out")),
+        summaries(res, KIT_IDS[:4]),
+    )
+    res, link, ctx = kit_run(KIT_IDS[:4], sim={"swap": True})
+    check(
+        "the two Digital IO cables swapped: the cabling check says so, and no Digital IO check runs",
+        res["cabling"].status == "fail" and "swapped" in res["cabling"].summary and res["dio-12-out"].status == "not_run" and left(link) == SAFE,
+        summaries(res, KIT_IDS[:4]),
+    )
+    res, link, ctx = kit_run(["cabling"], sim={"aoMode": 1})
+    check(
+        "Analog Out left in frame-number mode by another program: the script sets it to programmable, says so, and goes on",
+        res["cabling"].status == "pass" and wire.encode_set_ao_mode(0) in [bytes(f) for f in link.sent] and any("followed the frame number" in v for _k, v in res["cabling"].details),
+        f"{res['cabling'].summary} {res['cabling'].details}",
+    )
+    res, link, ctx = kit_run(["cabling"])
+    check("Analog Out in programmable mode: its mode is not touched", res["cabling"].status == "pass" and 0xA3 not in ops(link))
+
+    # a person at the terminal
+    asked: list[str] = []
+
+    def says(answer: bool):
+        def person(question: str) -> bool:
+            asked.append(question)
+            return answer
+
+        return person
+
+    res, link, ctx = kit_run(KIT_IDS[:3], person=says(False))
+    check(
+        "a person who does not confirm the kit: the ports were made safe before the question, nothing is driven, and the other checks do not run",
+        res["cabling"].status == "not_run" and "did not confirm" in res["cabling"].summary and len(asked) == 1 and "Digital IO 1" in asked[0] and "Analog Out" in asked[0] and not drove(link) and left(link) == SAFE and all(res[k].status == "not_run" and "cabling check did not finish" in res[k].summary for k in KIT_IDS[1:3]),
+        f"{summaries(res, KIT_IDS[:3])} {drove(link)}",
+    )
+    del asked[:]
+    res, link, ctx = kit_run(["cabling"], person=says(True))
+    check("a person who confirms the kit: the cabling check goes on and passes", res["cabling"].status == "pass" and len(asked) == 1 and drove(link), res["cabling"].summary)
+
+    # the safe state cannot be made, or cannot be read
+    def role1_stuck(p: bytearray) -> None:
+        p[0] = 2
+
+    res, link, ctx = kit_run(KIT_IDS[:4], patches={0xAD: role1_stuck})
+    check(
+        "a port that still reads as an output after it was made an input: the cabling check fails, nothing is driven, and no later check drives",
+        res["cabling"].status == "fail" and "reads back as out_programmable after it was made an input" in res["cabling"].summary and "drove nothing" in res["cabling"].summary and not drove(link) and all(res[k].status == "not_run" for k in KIT_IDS[1:4]),
+        f"{summaries(res, KIT_IDS[:4])} {drove(link)}",
+    )
+    res, link, ctx = kit_run(["cabling"], raw={0xA1: refuse("I2C read failed (boot status 0x80)")})
+    check(
+        "the converter of Analog Out does not answer: the cabling check fails before anything is set",
+        res["cabling"].status == "fail" and "could not be read back" in res["cabling"].summary and "I2C read failed" in res["cabling"].summary and not drove(link),
+        res["cabling"].summary,
+    )
+
+    def no_pair(p: bytearray) -> None:
+        p[0] &= ~0x01
+
+    res, link, ctx = kit_run(["cabling"], patches={0xAF: no_pair})
+    check("a board that says it has no Digital IO 3 and 4: the cabling check fails, and nothing is driven", res["cabling"].status == "fail" and "no Digital IO 3 and 4" in res["cabling"].summary and not drove(link), res["cabling"].summary)
+
+    # Analog Out
+    def ao_reads_high(p: bytearray, link_) -> None:
+        if last_ao(link_) == 4000:
+            p[0:2] = (4050).to_bytes(2, "little")
+
+    res, link, ctx = kit_run(["cabling", "analog-out"], patches={0xA1: ao_reads_high})
+    check("Analog Out that reads back 50 mV off fails, with the level", res["analog-out"].status == "fail" and "4000 mV reads back as 4050 mV" in res["analog-out"].summary and left(link) == SAFE, res["analog-out"].summary)
+
+    def powered_down(p: bytearray, link_) -> None:
+        if last_ao(link_) > 0 and len(p) >= 6:
+            p[5] = 1
+
+    res, link, ctx = kit_run(["cabling", "analog-out"], patches={0xA1: powered_down})
+    check("a converter of Analog Out that reports its output switched off fails", res["analog-out"].status == "fail" and "switched off" in res["analog-out"].summary, res["analog-out"].summary)
+    res, link, ctx = kit_run(["cabling", "analog-out"], sim={"aiScale": [151, 1.046]})
+    check(
+        "an input that is not calibrated and reads as on the bench (151 mV + 1.046 x the output) passes, and the line is reported",
+        res["analog-out"].status == "pass" and "reads 151 mV + 1.046 x Analog Out" in res["analog-out"].summary and "(not calibrated)" in res["analog-out"].summary,
+        res["analog-out"].summary,
+    )
+    res, link, ctx = kit_run(["cabling", "analog-out"], sim={"aiScale": [0, 1.3]})
+    check("an input with a slope of 1.3 fails", res["analog-out"].status == "fail" and "slope of 1.300" in res["analog-out"].summary, res["analog-out"].summary)
+    res, link, ctx = kit_run(["cabling", "analog-out"], sim={"aiScale": [700, 1.0]})
+    check("an input that reads 700 mV at 0 V fails", res["analog-out"].status == "fail" and "reads 700 mV with Analog Out at 0 V" in res["analog-out"].summary, res["analog-out"].summary)
+    res, link, ctx = kit_run(["cabling", "analog-out"], sim={"cal": "both"})
+    check("a calibrated input that reads Analog Out passes, and is called calibrated", res["analog-out"].status == "pass" and "(calibrated)" in res["analog-out"].summary, res["analog-out"].summary)
+    res, link, ctx = kit_run(["cabling", "analog-out"], sim={"cal": "both", "aiScale": [150, 1.0]})
+    check("a calibrated input that reads 150 mV off fails: the limits of a calibrated input are in mV", res["analog-out"].status == "fail" and "is calibrated and reads" in res["analog-out"].summary, res["analog-out"].summary)
+
+    def bent(p: bytearray, link_) -> None:
+        if last_ao(link_) == 2500:
+            for i in range(p[10]):
+                at = 11 + 7 * i
+                p[at : at + 2] = (int.from_bytes(p[at : at + 2], "little", signed=True) + 80).to_bytes(2, "little", signed=True)
+
+    res, link, ctx = kit_run(["cabling", "analog-out"], patches={0x97: bent})
+    check("readings that do not lie on a line fail", res["analog-out"].status == "fail" and "do not lie on a line" in res["analog-out"].summary, res["analog-out"].summary)
+
+    def clipped(p: bytearray, link_) -> None:
+        if last_ao(link_) == 5000:
+            for i in range(p[10]):
+                p[11 + 7 * i + 6] |= 0x08
+
+    res, link, ctx = kit_run(["cabling", "analog-out"], patches={0x97: clipped})
+    check("samples at an end of the converter's range with 5 V on the input fail: the input clips", res["analog-out"].status == "fail" and "The input clips" in res["analog-out"].summary, res["analog-out"].summary)
+
+    # Analog In
+    def single_off(p: bytearray) -> None:
+        p[0:2] = (int.from_bytes(p[0:2], "little", signed=True) + 300).to_bytes(2, "little", signed=True)
+
+    res, link, ctx = kit_run(["cabling", "analog-in"], patches={0xA4: single_off})
+    check("a single reading 300 mV from the mean of the 1 ms samples fails", res["analog-in"].status == "fail" and "do not agree" in res["analog-in"].summary, res["analog-in"].summary)
+
+    def no_flags(p: bytearray) -> None:
+        del p[4:]
+
+    res, link, ctx = kit_run(["cabling", "analog-in"], patches={0xA4: no_flags})
+    check("firmware whose reading has no flags: CHECK, not PASS", res["analog-in"].status == "check" and "does not say" in res["analog-in"].summary, res["analog-in"].summary)
+
+    def over(p: bytearray) -> None:
+        p[4] |= 0x08
+
+    res, link, ctx = kit_run(["cabling", "analog-in"], patches={0xA4: over})
+    check("an input at an end of its range with 0 to 2.5 V on it fails", res["analog-in"].status == "fail" and "at an end of its converter's range" in res["analog-in"].summary, res["analog-in"].summary)
+
+    # the stored calibration (read only: needs no kit)
+    res, link, ctx = display_run(["analog-cal-check"])
+    check("no calibration stored: CHECK, and it says what to do", res["analog-cal-check"].status == "check" and "Analog In 1 has no stored calibration" in res["analog-cal-check"].summary and "Calibrate in Arena Studio" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both"})
+    check("a calibration on the nominal scale passes", res["analog-cal-check"].status == "pass" and res["analog-cal-check"].table["rows"][0][-1] == "within the limits", f"{res['analog-cal-check'].summary} {res['analog-cal-check'].table}")
+    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "ch2-repeat"})
+    check("a calibration of Analog In 2 that must be repeated: CHECK", res["analog-cal-check"].status == "check" and "repeat its calibration" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+
+    def gain_off(p: bytearray) -> None:
+        p[11:13] = (5600).to_bytes(2, "little")  # Analog In 1, point B: 5.6 V where 5 V was read
+
+    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both"}, patches={0xA7: gain_off})
+    check("a stored gain 12 % from the nominal one fails", res["analog-cal-check"].status == "fail" and "the gain of Analog In 1 is +12.0 %" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+
+    def zero_off(p: bytearray) -> None:
+        for at in (5, 9):  # both points of Analog In 1, 150 counts higher
+            p[at : at + 2] = (int.from_bytes(p[at : at + 2], "little") + 150 * 16).to_bytes(2, "little")
+
+    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both"}, patches={0xA7: zero_off})
+    check("a stored zero 150 counts from the nominal one fails", res["analog-cal-check"].status == "fail" and "the zero of Analog In 1 is +150 counts" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+
+    def cal_v3(p: bytearray) -> None:
+        p[0] = 3
+
+    res, link, ctx = display_run(["analog-cal-check"], patches={0xA7: cal_v3})
+    check("a calibration record of another version: CHECK, not a guess", res["analog-cal-check"].status == "check" and "not the one this script knows" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+
+    def no_cal_bit(p: bytearray) -> None:
+        p[1] &= ~0x40
+
+    res, link, ctx = display_run(["analog-cal-check"], patches={0xC2: no_cal_bit})
+    check("firmware that does not list the calibration: NOT RUN, and the record is not asked for", res["analog-cal-check"].status == "not_run" and 0xA7 not in ops(link), res["analog-cal-check"].summary)
+
+    # Digital IO
+    def shorted(p: bytearray) -> None:
+        if p[3]:
+            p[4] = 1  # Digital IO 4 reads high whenever Digital IO 3 does
+
+    def two_outputs(link_) -> bool:
+        """True when the commands ever made Digital IO 1 and 2 outputs at the same time."""
+        r = {1: 1, 2: 1}
+        for f in link_.sent:
+            if f[1] == 0xAC:
+                r[f[2]] = f[3]
+                if r[1] >= 2 and r[2] >= 2:
+                    return True
+        return False
+
+    res, link, ctx = kit_run(["cabling", "dio-12-out"], patches={0xAF: shorted})
+    check(
+        "Digital IO 4 that follows Digital IO 3: cabling fails, and the outputs check does not set the two ports to different levels",
+        res["cabling"].status == "fail" and "the port of the other cable" in res["cabling"].summary and res["dio-12-out"].status == "not_run" and not two_outputs(link) and left(link) == SAFE,
+        summaries(res, ["cabling", "dio-12-out"]),
+    )
+
+    def port2_low(p: bytearray) -> None:
+        p[3] = 0
+
+    res, link, ctx = kit_run(["cabling", "dio-12-in"], patches={0xAD: port2_low})
+    check(
+        "Digital IO 2 that never reads high: the inputs check fails and names the step",
+        res["dio-12-in"].status == "fail" and "Digital IO 3, 4 driven low, high: Digital IO 1, 2 read low, low" in res["dio-12-in"].summary and left(link) == SAFE,
+        res["dio-12-in"].summary,
+    )
+
+    def accepted(reply: bytes) -> bytes:
+        return bytes([2, 0, reply[2]]) if reply[1] else reply
+
+    res, link, ctx = kit_run(["cabling", "dio-34"], raw={0xAA: accepted})
+    check(
+        "a level for Digital IO 3 that is accepted while the pair is inputs fails, and nothing more is driven in the check",
+        res["dio-34"].status == "fail" and "took a level for Digital IO 3" in res["dio-34"].summary and left(link) == SAFE,
+        res["dio-34"].summary,
+    )
+
+    def no_periods(p: bytearray) -> None:
+        p[10:14] = bytes(4)
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: no_periods})
+    check(
+        "a PWM whose periods the controller does not count fails, and the PWM is off after the check",
+        res["dio-34-pwm"].status == "fail" and "counted 0 periods" in res["dio-34-pwm"].summary and left(link) == SAFE,
+        res["dio-34-pwm"].summary,
+    )
+
+    def no_pwm_bit(p: bytearray) -> None:
+        p[10] &= ~0x02  # feature bit 9
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xC2: no_pwm_bit})
+    check("firmware without PWM on Digital IO 3 and 4: the PWM check is NOT RUN, and no PWM command is sent", res["dio-34-pwm"].status == "not_run" and not {0x92, 0x93} & set(ops(link)), res["dio-34-pwm"].summary)
+
+    # the link fails while an output is on
+    class DeadAfter:
+        """Opcodes that get no reply from the first time `trigger` is sent."""
+
+        def __init__(self, trigger: int, opcodes: set) -> None:
+            self.trigger, self.opcodes, self.on = trigger, opcodes, False
+
+        def __contains__(self, op: int) -> bool:
+            if op == self.trigger:
+                self.on = True
+            return self.on and op in self.opcodes
+
+    res, link, ctx = kit_run(KIT_IDS[:4], dead=DeadAfter(0xAA, {0xAA}), simulated=False)
+    check(
+        "a real port: no reply to a level while a port is an output: the check fails, the ports are made inputs all the same, and nothing more is driven",
+        res["cabling"].status == "fail" and left(link) == SAFE and not ctx.state.get("outputs_left_on") and not ctx.state.get("own_outputs") and ctx.state.get("link_failed") and all(res[k].status == "not_run" for k in KIT_IDS[1:4]),
+        f"{summaries(res, KIT_IDS[:4])} {left(link)}",
+    )
+    res_left, link, ctx_left = kit_run(KIT_IDS[:4], dead=DeadAfter(0xAA, {0xAA, 0xAE, 0xAC, 0xA0}), simulated=False)
+    check(
+        "a real port: the commands that turn the outputs off get no reply: the check says in capitals that an output may still be driven, and no later check drives",
+        res_left["cabling"].status == "fail" and "MAY STILL BE DRIVEN" in res_left["cabling"].summary and ctx_left.state.get("outputs_left_on") and all(res_left[k].status == "not_run" for k in KIT_IDS[1:4]),
+        summaries(res_left, KIT_IDS[:4]),
+    )
+    tried = [bytes(f) for f in link.sent[-7:]]
+    check(
+        "the last commands of that run are the ones that turn the outputs off, and their read-backs",
+        [f[1] for f in tried] == [0xAE, 0xAC, 0xAC, 0xA0, 0xAF, 0xAD, 0xA1] and tried[0] == wire.encode_set_dio34(wire.DIO34_INPUTS) and tried[3] == wire.encode_set_ao_voltage(0),
+        str([f.hex(" ") for f in tried]),
+    )
+    check("a run that may have left an output on exits with status 1", bringup.exit_status(0, False, {"outputs_left_on": True}) == 1 and bringup.exit_status(0, False, {"own_outputs": True}) == 1 and bringup.exit_status(0, False, {}) == 0)
+    check(
+        "the report says what the kit checks left, in each case",
+        "COULD NOT CONFIRM" in report._kit_said({"kit": "plain"}, {"outputs_left_on": True}) and "not allowed (--kit)" in report._kit_said({"kit": ""}, {}) and "left as inputs" in report._kit_said({"kit": "plain"}, {"kit": {}}) and "did not finish" in report._kit_said({"kit": "plain"}, {}),
+    )
+    page = report.build_html({"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": False, "board": "10-10-v2", "rows": None, "have": [], "script": "s", "kit": "plain"}, cat, res_left, ctx_left.trace, ctx_left.state)
+    check("the report of that run starts with a card that says an output may still be driven", 0 < page.find("An output may still be driven") < page.find('id="checklist"'))
+
+    # ── Stop, the range limits and the mode rules ──
+    print("== Stop, range limits, mode rules")
+    res, link, ctx = kit_run(["cabling", "stop"])
+    stop_rows = res["stop"].table["rows"] if res["stop"].table else []
+    check(
+        "Stop passes with the kit: display, Analog Out, Digital IO and PWM off, directions kept; all-off leaves the outputs",
+        res["stop"].status == "pass" and {r[0] for r in stop_rows} == {"Stop", "Stop with PWM", "All-off"} and all(r[-1] == "ok" for r in stop_rows) and left(link) == SAFE and not ctx.state.get("own_display") and not both_ends(link),
+        f"{res['stop'].summary} {[r for r in stop_rows if r[-1] != 'ok']}",
+    )
+    res, link, ctx = kit_run(["cabling", "stop"], answers={**KIT_ANSWERS, "display": False})
+    check("Stop needs the display OK too", res["stop"].status == "not_run" and "--display" in res["stop"].summary and 0x30 not in ops(link), res["stop"].summary)
+    res, link, ctx = display_run(["stop"])
+    check("Stop needs the kit: without --kit it does not run", res["stop"].status == "not_run" and "--kit plain" in res["stop"].summary, res["stop"].summary)
+
+    def after_stop(link_, op: int) -> bool:
+        """True when Stop was sent after the last command `op`."""
+        seq = ops(link_)
+        return 0x30 in seq and (op not in seq or len(seq) - 1 - seq[::-1].index(0x30) > len(seq) - 1 - seq[::-1].index(op))
+
+    def ao_stays(p: bytearray, link_) -> None:
+        if after_stop(link_, 0xA0) and last_ao(link_) > 0:
+            p[0:2] = (2500).to_bytes(2, "little")
+
+    res, link, ctx = kit_run(["cabling", "stop"], patches={0xA1: ao_stays})
+    check(
+        "Analog Out that stays at 2.5 V after Stop fails the Stop check, and the script sets it to 0 V itself",
+        res["stop"].status == "fail" and "Stop, Analog Out: reads back 2500 mV" in res["stop"].summary and left(link) == SAFE,
+        res["stop"].summary,
+    )
+
+    def pwm_stays(p: bytearray, link_) -> None:
+        if after_stop(link_, 0x92):
+            p[1] |= 0x04
+            p[2:4] = (500).to_bytes(2, "little")
+
+    res, link, ctx = kit_run(["cabling", "stop"], patches={0x93: pwm_stays})
+    check("a PWM that still runs after Stop fails the Stop check", res["stop"].status == "fail" and "Stop with PWM, PWM: running" in res["stop"].summary and left(link) == SAFE, res["stop"].summary)
+
+    def ended(link_) -> bool:
+        """After the run's last display command the script sent Stop, and read the mode record after it."""
+        seq = ops(link_)
+        last = max(i for i, o in enumerate(seq) if o in (0xFF, 0x08, 0x32))
+        return 0x30 in seq[last + 1 :] and 0x1E in seq[last + 1 + seq[last + 1 :].index(0x30) :]
+
+    res, link, ctx = display_run(["range-refused"])
+    check(
+        "range 7 is refused for all-on and for a streamed frame, with the display unchanged, and the check ends its display",
+        res["range-refused"].status == "pass" and bytes([2, 0xFF, 7]) in [bytes(f) for f in link.sent] and ended(link) and not ctx.state.get("own_display"),
+        res["range-refused"].summary,
+    )
+    res, link, ctx = display_run(["range-refused"], raw={0xFF: accepted})
+    check("an all-on with range 7 that is accepted fails", res["range-refused"].status == "fail" and "all-on with range 7 was accepted" in res["range-refused"].summary, res["range-refused"].summary)
+    res, link, ctx = display_run(["range-refused"], raw={0xE0: accepted})  # a streamed frame: its second byte is the low byte of its length
+    check("a streamed frame with range 7 that is accepted fails", res["range-refused"].status == "fail" and "a streamed frame whose range byte is 7 was accepted" in res["range-refused"].summary, res["range-refused"].summary)
+
+    res, link, ctx = display_run(["mode-standard"])
+    counted = re.search(r"The controller sent (\d+\.\d) frames per second", res["mode-standard"].summary)
+    check("Standard mode: the record and 400 frames per second, counted by the controller", res["mode-standard"].status == "pass" and counted and abs(float(counted.group(1)) - 400) <= 4 and ended(link), res["mode-standard"].summary)
+
+    def other_mode(p: bytearray) -> None:
+        p[1] = 1
+
+    res, link, ctx = display_run(["mode-standard"], patches={0x1D: other_mode})
+    check("a controller that answers the selection of Standard with another mode fails, and nothing is shown", res["mode-standard"].status == "fail" and "After Standard was selected" in res["mode-standard"].summary and 0xFF not in ops(link), res["mode-standard"].summary)
+
+    first_frames: list[int] = []
+
+    def half_rate(p: bytearray) -> None:
+        # the frame counter of the metronome record moves at half its rate
+        frames = int.from_bytes(p[12:16], "little")
+        first_frames.append(frames)
+        p[12:16] = (first_frames[0] + (frames - first_frames[0]) // 2).to_bytes(4, "little")
+
+    res, link, ctx = display_run(["mode-standard"], patches={0x95: half_rate})
+    check("Standard at half the frame rate fails, with the rate", res["mode-standard"].status == "fail" and "It must send 400" in res["mode-standard"].summary, res["mode-standard"].summary)
+
+    res, link, ctx = display_run(["mode-locks"])
+    modes_set = [bytes(f) for f in link.sent if f[1] == 0x1D]
+    check(
+        "the mode rules pass: a change during a display is refused, a low-level change reads custom, Standard comes back, a mode that does not exist is refused",
+        res["mode-locks"].status == "pass" and len(res["mode-locks"].table["rows"]) == 4 and wire.encode_set_refresh_rate(200) in [bytes(f) for f in link.sent] and bytes([2, 0x1D, 2]) in modes_set,
+        res["mode-locks"].summary,
+    )
+    check("the mode check leaves Standard selected and confirmed", modes_set[-1] == wire.encode_set_operating_mode(0) and not ctx.state.get("own_mode") and not ctx.state.get("no_more_display") and ops(link)[len(ops(link)) - ops(link)[::-1].index(0x1D)] == 0x1E, f"{[f.hex(' ') for f in modes_set]} {[hex(o) for o in ops(link)[-6:]]}")
+    res, link, ctx = display_run(["mode-locks"], raw={0x16: refuse("no")})
+    modes_set = [bytes(f) for f in link.sent if f[1] == 0x1D]
+    check(
+        "a refresh rate that is refused fails the mode rules, and Standard is selected again all the same",
+        res["mode-locks"].status == "fail" and "A mode rule does not hold" in res["mode-locks"].summary and modes_set[-1] == wire.encode_set_operating_mode(0) and not ctx.state.get("own_mode"),
+        res["mode-locks"].summary,
+    )
+
+    def stays_custom(p: bytearray, link_) -> None:
+        if 0x16 in ops(link_):
+            p[1] = 0xFF
+
+    res, link, ctx = display_run(["mode-locks", "play-pattern"], patches={0x1E: stays_custom})
+    check(
+        "a mode that still reads custom after Standard was selected: the check fails and says so, and nothing more is shown in the run",
+        res["mode-locks"].status == "fail" and "could not confirm that Standard is selected again" in res["mode-locks"].summary and res["play-pattern"].status == "not_run" and 0x08 not in ops(link),
+        f"{res['mode-locks'].summary} / {res['play-pattern'].summary}",
+    )
+
+    # ── what the review of 2026-12-30 found ──
+    print("== the kit, the modes and the card: faults the review found")
+    DIO_IDS = ["dio-12-out", "dio-12-in", "dio-34", "dio-34-pwm"]
+    res, link, ctx = kit_run(KIT_IDS + ["stop"], sim={"join": True})
+    check(
+        "two Digital IO lines that are joined: cabling fails and says so, no Digital IO check and no Stop check runs, the analog checks still do",
+        res["cabling"].status == "fail"
+        and "the port of the other cable" in res["cabling"].summary
+        and all(res[k].status == "not_run" for k in DIO_IDS + ["stop"])
+        and res["analog-out"].status == "pass"
+        and res["analog-in"].status == "pass"
+        and left(link) == SAFE,
+        summaries(res, KIT_IDS + ["stop"]),
+    )
+    check(
+        "with joined lines no two ports are ever outputs together: Digital IO 1 and 2 one at a time, Digital IO 3 and 4 never, no PWM",
+        not two_outputs(link) and not both_ends(link) and not any(f[1] == 0xAE and f[2] == 1 for f in link.sent) and 0x92 not in ops(link),
+        str(drove(link)),
+    )
+    joined_row = res["cabling"].table["rows"][2]
+    check("the cabling table names the port that is reached by mistake", "REACHES DIGITAL IO 4" in joined_row[-1] and "Digital IO 4 read high, then low" in joined_row[2], str(joined_row))
+
+    def stuck_output(p: bytearray, link_) -> None:
+        if any(f[1] == 0xAC and f[3] >= 2 for f in link_.sent):
+            p[0] = 2  # Digital IO 1 reads back as an output, whatever is sent
+
+    after = ["range-refused", "mode-standard", "mode-locks", "stop"]
+    res, link, ctx = kit_run(["cabling"] + after, patches={0xAD: stuck_output})
+    check(
+        "an output that cannot be confirmed off ends the run for all that shows light or changes the mode: no display, no refresh rate, no mode command",
+        res["cabling"].status == "fail" and "MAY STILL BE DRIVEN" in res["cabling"].summary and all(res[k].status == "not_run" for k in after) and not {0xFF, 0x32, 0x08, 0x16, 0x1D} & set(ops(link)) and "could not be confirmed off" in ctx.state.get("link_failed", ""),
+        summaries(res, ["cabling"] + after),
+    )
+    res, link, ctx = kit_run(["cabling"] + after + ["sd-card"], patches={0xAD: stuck_output}, simulated=False)
+    check(
+        "on a real port that run sends nothing after its try to turn the outputs off, and is no whole run",
+        all(res[k].status == "not_run" for k in after + ["sd-card"]) and ops(link)[-3:] == [0xAF, 0xAD, 0xA1] and bringup.exit_status(0, False, ctx.state) == 1 and bringup.why_not_promote(res, ctx.state, None, "2026-12-30T00:00:00.000000Z") != "",
+        f"{summaries(res, after + ['sd-card'])} {[hex(o) for o in ops(link)[-5:]]}",
+    )
+
+    # Analog Out that was not at 0 V when the run started
+    res, link, ctx = kit_run(["cabling"], sim={"aoStartMv": 3000})
+    check(
+        "Analog Out that another program left at 3 V: the 1 ms samples of before are not taken for the reading at 0 V",
+        res["cabling"].status == "pass" and "Analog Out 3000 mV" in dict(res["cabling"].details)["As found"],
+        f"{res['cabling'].summary} {res['cabling'].details}",
+    )
+    real_settle = checks.AO_SETTLE_S
+    try:
+        checks.AO_SETTLE_S = 0.0
+        res, link, ctx = kit_run(["cabling"], sim={"aoStartMv": 3000})
+    finally:
+        checks.AO_SETTLE_S = real_settle
+    check("the simulated samples are of the moment they were taken: without the wait that same run does not find the cable", res["cabling"].status == "fail" and "Analog Out to Analog In 1" in res["cabling"].summary, res["cabling"].summary)
+
+    # the cabling question
+    asked_kit = []
+
+    def kit_person(question: str) -> bool:
+        asked_kit.append(question)
+        return True
+
+    def output_after_question(p: bytearray) -> None:
+        if asked_kit:
+            p[0] = 2
+
+    res, link, ctx = kit_run(["cabling"], patches={0xAD: output_after_question}, person=kit_person)
+    check(
+        "a port that reads as an output from the cabling question on (a restart while the tester connected the kit): nothing is driven, and the run ends with the warning",
+        res["cabling"].status == "fail" and "MAY STILL BE DRIVEN" in res["cabling"].summary and drove(link) == [] and len(asked_kit) == 1 and ctx.state.get("outputs_left_on"),
+        f"{res['cabling'].summary} {drove(link)}",
+    )
+    asked_kit.clear()
+    once = []
+
+    def output_once_after_question(p: bytearray) -> None:
+        if asked_kit and not once:
+            once.append(1)
+            p[0] = 2
+
+    res, link, ctx = kit_run(["cabling"], patches={0xAD: output_once_after_question}, person=kit_person)
+    check(
+        "a port that reads as an output once after the cabling question and is an input at the end: the cabling check fails, nothing is driven, no warning",
+        res["cabling"].status == "fail" and "are not now" in res["cabling"].summary and drove(link) == [] and len(asked_kit) == 1 and not ctx.state.get("outputs_left_on") and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{res['cabling'].summary} {drove(link)} {link.end}",
+    )
+
+    # Analog Out: the power-down bits now and the stored ones
+    def stored_bits(p: bytearray) -> None:
+        p[5] = 0x10
+
+    def live_bits(p: bytearray) -> None:
+        p[5] = 0x01
+
+    res, link, ctx = kit_run(["cabling", "analog-out"], patches={0xA1: stored_bits})
+    res_live, link, ctx = kit_run(["cabling", "analog-out"], patches={0xA1: live_bits})
+    check(
+        "power-down bits of the Analog Out converter: the stored ones (bits 5:4) do not fail the check, the ones in use (bits 1:0) do",
+        res["analog-out"].status == "pass" and res_live["analog-out"].status == "fail" and "power-down" in res_live["analog-out"].summary,
+        f"{res['analog-out'].summary} / {res_live['analog-out'].summary}",
+    )
+
+    # calibration record
+    def same_voltage(p: bytearray) -> None:
+        p[4 + 7 : 4 + 9] = p[4 + 3 : 4 + 5]  # the second point of Analog In 1 has the voltage of the first
+
+    def method_9(p: bytearray) -> None:
+        p[4] = 9
+
+    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both"}, patches={0xA7: same_voltage})
+    check(
+        "a calibration whose two points have one voltage fails as a fault of the record, not of the script",
+        res["analog-cal-check"].status == "fail" and "same voltage" in res["analog-cal-check"].summary and "fault of the script" not in res["analog-cal-check"].summary,
+        res["analog-cal-check"].summary,
+    )
+    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both"}, patches={0xA7: method_9})
+    check("a calibration method the script does not know: CHECK, with its number", res["analog-cal-check"].status == "check" and "method 9" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+
+    # PWM
+    def slow_reads(p: bytearray) -> None:
+        time.sleep(0.025)  # every edge of the 100 ms period is still seen, with fewer reads than the check asks for
+
+    def no_periods(p: bytearray) -> None:
+        p[10:14] = bytes(4)
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: slow_reads})
+    check(
+        "a computer that reads too slowly to see every edge: CHECK, and the check says that the controller's own values are right",
+        res["dio-34-pwm"].status == "check" and "too slowly" in res["dio-34-pwm"].summary and "counts its periods right" in res["dio-34-pwm"].summary and left(link) == SAFE,
+        res["dio-34-pwm"].summary,
+    )
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: slow_reads, 0x93: no_periods})
+    check(
+        "slow reads do not hide a fault of the controller: a period counter that stands still fails",
+        res["dio-34-pwm"].status == "fail" and "the controller counted 0 periods" in res["dio-34-pwm"].summary,
+        res["dio-34-pwm"].summary,
+    )
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm", "stop"], sim={"pwmPeriodUs": 2000})
+    pwm_sent = [bytes(f) for f in link.sent if f[1] == 0x92]
+    with_period = [f for f in pwm_sent if len(f) > len(wire.encode_set_dio34_pwm_duty(3, 0))]
+    check(
+        "the PWM check sets the period back to the one it found, with both duties 0, and the Stop check sets no period",
+        res["dio-34-pwm"].status == "pass" and res["stop"].status == "pass" and with_period[-1] == wire.encode_set_dio34_pwm(3, 0, 2000) and len(with_period) == 3 and ("Period as found", "2000 us; the script sets it back at the end, with both duties 0") in res["dio-34-pwm"].details,
+        f"{summaries(res, ['dio-34-pwm', 'stop'])} {[f.hex(' ') for f in with_period]}",
+    )
+
+    def cut_pwm(reply: bytes) -> bytes:
+        return bytes([2 + 4]) + reply[1:7]  # accepted, with 4 bytes of the record
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm", "sd-card"], raw={0x92: cut_pwm}, simulated=False)
+    check(
+        "a real port: a PWM reply that is accepted and cut short stops the run, like every reply that does not decode; the ports are made inputs",
+        res["dio-34-pwm"].status == "fail" and "does not decode" in ctx.state.get("link_failed", "") and res["sd-card"].status == "not_run" and left(link) == SAFE and not ctx.state.get("own_outputs") and not ctx.state.get("outputs_left_on"),
+        f"{summaries(res, ['dio-34-pwm', 'sd-card'])} {ctx.state.get('link_failed')}",
+    )
+
+    # range limits without a current reading
+    def supply_held(p: bytearray) -> None:
+        for i in range(p[10]):
+            p[11 + 7 * i + 6] |= 0x04
+
+    res, link, ctx = display_run(["range-refused"], patches={0x97: supply_held})
+    check(
+        "range limits with no reading of the supply current: CHECK, because the light itself was not judged",
+        res["range-refused"].status == "check" and "was not judged" in res["range-refused"].summary and "not judged by the current" in res["range-refused"].table["rows"][0][-1],
+        res["range-refused"].summary,
+    )
+
+    # the mode, on every way out
+    def custom_after_select(p: bytearray, link_) -> None:
+        if 0x1D in ops(link_):
+            p[1] = 0xFF
+
+    res, link, ctx = display_run(["mode-standard", "mode-locks", "play-pattern"], patches={0x1D: other_mode, 0x1E: custom_after_select})
+    check(
+        "Standard that the Standard check cannot confirm: the check says so, and nothing is shown in the rest of the run",
+        res["mode-standard"].status == "fail" and "could not confirm that Standard is selected again" in res["mode-standard"].summary and res["mode-locks"].status == "not_run" and res["play-pattern"].status == "not_run" and not {0xFF, 0x08, 0x32} & set(ops(link)) and ctx.state.get("mode_left"),
+        summaries(res, ["mode-standard", "mode-locks", "play-pattern"]),
+    )
+    res, link, ctx = display_run(["mode-locks", "play-pattern"], late={0x16}, simulated=False)
+    check(
+        "a real port: the reply to the refresh rate is lost after the controller took it: Standard is selected again all the same, and read back",
+        res["mode-locks"].status == "fail" and ops(link)[-3:] == [0x16, 0x1D, 0x1E] and bytes(link.sent[-2]) == wire.encode_set_operating_mode(0) and not ctx.state.get("own_mode") and not ctx.state.get("mode_left") and res["play-pattern"].status == "not_run",
+        f"{res['mode-locks'].summary} {[hex(o) for o in ops(link)[-4:]]} {ctx.state.get('own_mode')} {ctx.state.get('mode_left')}",
+    )
+    res, link, ctx = display_run(["mode-locks", "play-pattern"], late={0x16}, dead=DeadAfter(0x16, {0x1D, 0x1E}), simulated=False)
+    check(
+        "the same, and no answer after it: the check says that Standard is not confirmed, and the run exits with status 1",
+        res["mode-locks"].status == "fail" and "could not confirm that Standard is selected again" in res["mode-locks"].summary and ctx.state.get("mode_left") and bringup.exit_status(0, False, {"mode_left": True}) == 1 and bringup.exit_status(0, False, {"own_mode": True}) == 1,
+        res["mode-locks"].summary,
+    )
+    page = report.build_html({"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": False, "board": "10-10-v2", "rows": None, "have": [], "script": "s", "display": True}, cat, res, ctx.trace, ctx.state)
+    check("the report of that run starts with a card that says the controller may not be in Standard mode", 0 < page.find("may not be in Standard mode") < page.find('id="checklist"'))
+    ctx_end = checks.Context(PatchLink(SimLink({"uniform": True, "upMs": 1000})), dict(DISPLAY_ANSWERS))
+    try:
+        ctx_end.ask(wire.encode_set_refresh_rate(200), "a rate set by a check that then failed")
+        ctx_end.state["own_mode"] = True
+        first_try = ctx_end.last_standard()
+        rec_end = wire.decode_operating_mode(ctx_end.ask(wire.encode_get_operating_mode(), "mode"))
+        second_try_sent = len(ctx_end.link.sent)
+        ctx_end.last_standard()
+    finally:
+        ctx_end.link.close()
+    check(
+        "the last resort of the run selects Standard and reads it back, and sends nothing when the mode is not the script's",
+        first_try is True and not rec_end["custom"] and rec_end["refresh_hz"] == 400 and "own_mode" not in ctx_end.state and len(ctx_end.link.sent) == second_try_sent,
+        str(rec_end),
+    )
+
+    # the card
+    res, link, ctx = display_run(["sd-card"], patches={0xD1: set_byte(2, 0)})
+    check(
+        "a card on an arena whose shape is not known: CHECK, the fit of the files is not judged",
+        res["sd-card"].status == "check" and "was not judged" in res["sd-card"].summary and all(r[-1] == "not judged" for r in res["sd-card"].table["rows"]),
+        res["sd-card"].summary,
+    )
+    real_max = checks.CARD_INFO_MAX
+    try:
+        checks.CARD_INFO_MAX = 3
+        res, link, ctx = display_run(["sd-card"])
+    finally:
+        checks.CARD_INFO_MAX = real_max
+    check("a card with more files than the check reads: CHECK, with how many were read", res["sd-card"].status == "check" and "The first 3 of its 13 pattern files" in res["sd-card"].summary, res["sd-card"].summary)
+
+    list_changed = {"on": False}
+
+    def new_generation(p: bytearray) -> None:
+        if list_changed["on"]:
+            p[8:10] = ((int.from_bytes(p[8:10], "little") + 1) & 0xFFFF).to_bytes(2, "little")
+
+    real_readback = checks.CHECKS["sd-readback"]
+
+    def readback_after_change(ctx_):
+        list_changed["on"] = True
+        return real_readback(ctx_)
+
+    checks.CHECKS["sd-readback"] = readback_after_change
+    try:
+        res, link, ctx = display_run(["sd-demo-patterns", "sd-readback"], patches={0x8C: new_generation})
+    finally:
+        checks.CHECKS["sd-readback"] = real_readback
+    check(
+        "a file list that changed between the first read of the test patterns and the read-back: the read-back fails and the run stops",
+        res["sd-demo-patterns"].status == "pass" and res["sd-readback"].status == "fail" and "changed while they were read" in res["sd-readback"].summary and "changed" in ctx.state.get("link_failed", ""),
+        f"{res['sd-demo-patterns'].summary} / {res['sd-readback'].summary}",
+    )
+
+    # ── what the second review of 2026-12-30 found ──
+    print("== the kit, the modes and the card: faults the second review found")
+
+    def really(link_) -> dict:
+        """The four values of SAFE as the simulated controller itself gives them after the run."""
+        return {k: link_.end[k] for k in SAFE} if link_.end else {}
+
+    res, link, ctx = kit_run(KIT_IDS + ["stop"])
+    check(
+        "after a whole run of the kit checks the simulated controller itself has all four ports as inputs, Analog Out at 0 V, both duties 0, the period it had, Standard, no display",
+        really(link) == SAFE and link.end["duty"] == (0, 0) and link.end["period"] == 1000 and link.end["standard"] and not link.end["running"],
+        str(link.end),
+    )
+
+    def never_input(p: bytearray) -> None:
+        p[0] = 2  # Digital IO 1 reads back as an output from the first read on
+
+    after_unsafe = ["range-refused", "mode-locks", "analog-out", "dio-12-out"]
+    res, link, ctx = kit_run(["cabling"] + after_unsafe, patches={0xAD: never_input})
+    check(
+        "a safe state that is not reached before anything was driven: the run ends like after an output left on, and the report does not say that the ports are inputs",
+        res["cabling"].status == "fail"
+        and "MAY STILL BE DRIVEN" in res["cabling"].summary
+        and all(res[k].status == "not_run" for k in after_unsafe)
+        and drove(link) == []
+        and not {0xFF, 0x32, 0x16, 0x1D} & set(ops(link))
+        and ctx.state.get("outputs_left_on")
+        and "COULD NOT CONFIRM" in report._kit_said({"kit": "plain"}, ctx.state),
+        f"{summaries(res, ['cabling'] + after_unsafe)} {drove(link)}",
+    )
+
+    def no_pair(p: bytearray, link_) -> None:
+        if any(f[1] == 0xAC and f[3] >= 2 for f in link_.sent):
+            p[0] &= ~0x01  # the record of Digital IO 3 and 4 says that the board has none
+
+    res, link, ctx = kit_run(["cabling", "analog-out"], patches={0xAF: no_pair})
+    check(
+        "the last resort does not take a record that says the board has no Digital IO 3 and 4 for inputs",
+        res["cabling"].status == "fail" and ctx.state.get("outputs_left_on") and res["analog-out"].status == "not_run",
+        summaries(res, ["cabling", "analog-out"]),
+    )
+
+    # Analog Out on a Digital IO port
+    for port in (1, 3):
+        res, link, ctx = kit_run(KIT_IDS, sim={"aoOn": port, "noCable": "ao"})
+        check(
+            f"Analog Out connected to Digital IO {port} by mistake: cabling says so, no Digital IO port is made an output, and no kit check runs",
+            res["cabling"].status == "fail"
+            and f"Analog Out moves Digital IO {port}" in res["cabling"].summary
+            and all(res[k].status == "not_run" for k in KIT_IDS[1:])
+            and not any((f[1] == 0xAC and f[3] >= 2) or (f[1] == 0xAE and f[2] == 1) or f[1] in (0xAA, 0x92) for f in link.sent)
+            and really(link) == SAFE,
+            f"{summaries(res, KIT_IDS)} {drove(link)}",
+        )
+
+    def not_released(p: bytearray, link_) -> None:
+        if any(f[1] == 0xAC and f[2] == 1 and f[3] >= 2 for f in link_.sent):
+            p[0] = 2  # Digital IO 1 stays an output after it was made an input again
+
+    res, link, ctx = kit_run(["cabling", "dio-12-out"], patches={0xAD: not_released})
+    check(
+        "cabling: Digital IO 1 that is not an input again is found before Digital IO 2 is made an output",
+        res["cabling"].status == "fail" and not any(f[1] == 0xAC and f[2] == 2 and f[3] >= 2 for f in link.sent) and not two_outputs(link) and res["dio-12-out"].status == "not_run",
+        f"{summaries(res, ['cabling', 'dio-12-out'])} {drove(link)}",
+    )
+
+    def pair_turns_output(p: bytearray, link_) -> None:
+        r = {1: 1, 2: 1}
+        for f in link_.sent:
+            if f[1] == 0xAC:
+                r[f[2]] = f[3]
+        if r[1] >= 2 and r[2] >= 2:
+            p[1] = 1  # somebody else made Digital IO 3 and 4 outputs while ports 1 and 2 drive
+
+    res, link, ctx = kit_run(["cabling", "dio-12-out", "dio-12-in"], patches={0xAF: pair_turns_output})
+    levels_sent = [f for f in link.sent if f[1] == 0xAA]
+    check(
+        "both ends of a cable found as outputs in the middle of a check: the check stops at that step, the run ends, and the ports are made inputs",
+        res["dio-12-out"].status == "fail" and "both ends of a cable drive" in res["dio-12-out"].summary and "both ends of a cable drive" in ctx.state.get("link_failed", "") and res["dio-12-in"].status == "not_run" and len(levels_sent) == 4 + 2 and really(link) == SAFE,
+        f"{summaries(res, ['dio-12-out', 'dio-12-in'])} {len(levels_sent)} {link.end}",
+    )
+
+    # a restart of the controller during a display: nothing more is driven either
+    def restart_in_display(p: bytearray, link_) -> None:
+        if 0xFF in ops(link_):
+            p[2:6] = (300).to_bytes(4, "little")
+
+    res, link, ctx = kit_run(["cabling", "range-refused", "analog-out", "dio-12-out"], patches={0xCA: restart_in_display})
+    check(
+        "a restart of the controller during a display: the kit checks after it do not run, and nothing is driven after it",
+        res["cabling"].status == "pass" and res["range-refused"].status == "fail" and all(res[k].status == "not_run" and "Nothing more is driven either" in res[k].summary for k in ("analog-out", "dio-12-out")),
+        summaries(res, ["cabling", "range-refused", "analog-out", "dio-12-out"]),
+    )
+
+    # PWM
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], sim={"pwmPeriodUs": 2000}, late={0x92}, simulated=False)
+    page = report.build_html({"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": False, "board": "10-10-v2", "rows": None, "have": [], "script": "s", "kit": "plain"}, cat, res, ctx.trace, ctx.state)
+    check(
+        "a real port: the reply to the first PWM command is lost: the ports are made inputs, and the check and the report say that the period may be changed",
+        res["dio-34-pwm"].status == "fail"
+        and any("could not set it back to the 2000 us" in n for n in res["dio-34-pwm"].notes)
+        and "The PWM period of Digital IO 3 and 4 may be changed" in page
+        and really(link) == SAFE
+        and link.end["period"] == 100000
+        and link.end["duty"] == (0, 0)
+        and not ctx.state.get("outputs_left_on"),
+        f"{res['dio-34-pwm'].summary} {res['dio-34-pwm'].notes} {link.end}",
+    )
+
+    def fast_reads_off(p: bytearray, link_) -> None:
+        if bytes(link_.sent[-1]) == wire.encode_set_dio34_pwm(3, 500, 1000):
+            p[1] &= ~0x04
+            p[2:4] = bytes(2)
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: fast_reads_off})
+    check(
+        "a PWM record that reads back duty 0 and not running at the fast period fails, whatever the other end saw",
+        res["dio-34-pwm"].status == "fail" and "read back duty 0 %" in res["dio-34-pwm"].summary and "not running" in res["dio-34-pwm"].summary,
+        res["dio-34-pwm"].summary,
+    )
+
+    # refusals for the right reason
+    def busy(reply: bytes) -> bytes:
+        return bytes([2 + 4, 1, reply[2]]) + b"busy" if reply[1] else reply
+
+    res, link, ctx = display_run(["range-refused"], raw={0xFF: busy})
+    check(
+        "a range 7 that is refused with an answer that does not name the range: CHECK, the refusal may have another cause",
+        res["range-refused"].status == "check" and "does not name the range" in res["range-refused"].summary and "busy" in res["range-refused"].summary,
+        res["range-refused"].summary,
+    )
+
+    def display_gone(p: bytearray, link_) -> None:
+        if len(link_.sent) >= 2 and bytes(link_.sent[-2]) == wire.encode_set_operating_mode(1):
+            p[7] &= ~0x01
+
+    res, link, ctx = display_run(["mode-locks"], patches={0x1E: display_gone})
+    check(
+        "a refused mode change that stops the display fails the mode rules",
+        res["mode-locks"].status == "fail" and "the display STOPPED" in res["mode-locks"].summary and link.end["standard"],
+        res["mode-locks"].summary,
+    )
+
+    # calibration record of the known version, cut short
+    res, link, ctx = display_run(["analog-cal-check", "sd-card"], raw={0xA7: lambda reply: bytes([2 + 3, 0, 0xA7, 2, 12, 0])}, simulated=False)
+    check(
+        "a real port: a calibration record of the known version that is cut short stops the run, like every reply that does not decode",
+        res["analog-cal-check"].status == "fail" and "does not decode" in ctx.state.get("link_failed", "") and res["sd-card"].status == "not_run",
+        f"{res['analog-cal-check'].summary} / {res['sd-card'].summary}",
+    )
+
+    # the card: the number of files between two checks
+    emptied = {"on": False}
+
+    def no_files(p: bytearray) -> None:
+        if emptied["on"]:
+            p[:] = bytes(len(p))
+
+    real_patterns = checks.CHECKS["sd-demo-patterns"]
+
+    def patterns_after_change(ctx_):
+        emptied["on"] = True
+        return real_patterns(ctx_)
+
+    checks.CHECKS["sd-demo-patterns"] = patterns_after_change
+    try:
+        res, link, ctx = display_run(["sd-card", "sd-demo-patterns"], patches={0x80: no_files})
+    finally:
+        checks.CHECKS["sd-demo-patterns"] = real_patterns
+    check(
+        "a card that held 13 files in one check and none in the next: the second check fails, and the run stops",
+        res["sd-card"].status == "pass" and res["sd-demo-patterns"].status == "fail" and "changed while they were read" in res["sd-demo-patterns"].summary and "holds 0 now" in ctx.state.get("link_failed", ""),
+        f"{res['sd-card'].summary} / {res['sd-demo-patterns'].summary} / {ctx.state.get('link_failed')}",
+    )
+
+    # ── health, and the card as a whole ──
+    print("== health and the SD card")
+    res, link, ctx = display_run(["health"])
+    check(
+        "health passes when the up-time grows with the clock; firmware that does not give the crash record is not asked for it",
+        res["health"].status == "pass" and ("Crash record", "this firmware does not give it") in res["health"].details and 0xCC not in ops(link),
+        f"{res['health'].summary} {res['health'].details}",
+    )
+    res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": True})
+    check("an empty crash record passes", res["health"].status == "pass" and ("Crash record", "none") in res["health"].details and 0xCC in ops(link), str(res["health"].details))
+    res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": "fault"})
+    check("a crash record fails, with the fault and its address", res["health"].status == "fail" and "HardFault at 0x6000ABCD" in res["health"].summary, res["health"].summary)
+
+    def restarted_late(p: bytearray, link_) -> None:
+        if len([f for f in link_.sent if f[1] == 0xCA]) >= 2:
+            p[2:6] = (300).to_bytes(4, "little")
+
+    res, link, ctx = display_run(["health"], patches={0xCA: restarted_late})
+    check("an up-time that goes back during the run fails: the controller restarted", res["health"].status == "fail" and "restarted during this run" in res["health"].summary, res["health"].summary)
+
+    def frozen(p: bytearray) -> None:
+        p[2:6] = (5000).to_bytes(4, "little")
+
+    real_slack = checks.UPTIME_SLACK_MS
+    try:
+        checks.UPTIME_SLACK_MS = -1  # any reading that did not grow with the clock counts
+        res, link, ctx = display_run(["health"], patches={0xCA: frozen})
+    finally:
+        checks.UPTIME_SLACK_MS = real_slack
+    check("an up-time that does not grow with the clock is taken as a restart", res["health"].status == "fail" and "restarted during this run" in res["health"].summary, res["health"].summary)
+
+    res, link, ctx = display_run(["sd-card", "old-patterns", "sd-readback"])
+    check(
+        "the card check lists every pattern with its info, and names the card",
+        res["sd-card"].status == "pass" and "all 13 pattern files" in res["sd-card"].summary and ("Card", "SDHC/SDXC, 31.9 GB, FAT32, SIM32") in res["sd-card"].details and len(res["sd-card"].table["rows"]) == 13,
+        f"{res['sd-card'].summary} {res['sd-card'].details}",
+    )
+    check("the old file on the simulated card is found: CHECK, with its name", res["old-patterns"].status == "check" and "003_old_duty_file.pat" in res["old-patterns"].summary and len(res["old-patterns"].table["rows"]) == 1, res["old-patterns"].summary)
+    check("the list of the card is read once for the two checks that use it", len([f for f in link.sent if f[1] == 0x88]) == 13, str(len([f for f in link.sent if f[1] == 0x88])))
+    check("a test pattern is read back a second time, byte for byte", res["sd-readback"].status == "pass" and "byte for byte" in res["sd-readback"].summary and "bringup_08_ramp_move_20f.pat" in res["sd-readback"].summary, res["sd-readback"].summary)
+    res, link, ctx = display_run(["sd-card"], sim_options={"uniform": True, "sdCard": False})
+    check("firmware that does not give the card record: the list is still checked, and the record is not asked for", res["sd-card"].status == "pass" and 0xCD not in ops(link) and not any(k == "Card" for k, _v in res["sd-card"].details), res["sd-card"].summary)
+    res, link, ctx = display_run(["sd-card", "old-patterns"], sim_options={"uniform": True, "patterns": False, "testPatterns": False})
+    check("an empty card: CHECK for the card, and no old file", res["sd-card"].status == "check" and "holds no pattern file" in res["sd-card"].summary and res["old-patterns"].status == "pass", f"{res['sd-card'].summary} / {res['old-patterns'].summary}")
+    res, link, ctx = display_run(["old-patterns"], sim_options={"uniform": True, "patterns": False})
+    check("a card with the test patterns only holds no old file", res["old-patterns"].status == "pass" and "all 9 pattern files store a brightness range" in res["old-patterns"].summary, res["old-patterns"].summary)
+
+    def not_mounted(reply: bytes) -> bytes:
+        b = bytearray(reply)
+        b[1], b[4] = 1, b[4] & ~0x01  # as the firmware sends it: status 1, and the record with the mounted flag clear
+        return bytes(b)
+
+    res, link, ctx = display_run(["sd-card"], raw={0xCD: not_mounted})
+    check("a card record that says no card is mounted fails, and the list is not read", res["sd-card"].status == "fail" and "no SD card" in res["sd-card"].summary and 0x88 not in ops(link), res["sd-card"].summary)
+
+    def flag_only(p: bytearray) -> None:
+        p[1] &= ~0x01
+
+    res, link, ctx = display_run(["sd-card"], patches={0xCD: flag_only})
+    check("a card record whose mounted flag and status do not agree is not taken as a record", res["sd-card"].status == "fail" and "does not decode" in res["sd-card"].summary and 0x88 not in ops(link), res["sd-card"].summary)
+
+    def twelve_columns(p: bytearray, link_) -> None:
+        if link_.sent[-1][2] == 2:
+            p[4] = 12
+
+    res, link, ctx = display_run(["sd-card"], patches={0x88: twelve_columns})
+    check(
+        "a pattern made for another arena: CHECK, with the file and why",
+        res["sd-card"].status == "check" and "1 of its 13 pattern files is made for another arena" in res["sd-card"].summary and "12 columns, and this arena has 10" in res["sd-card"].table["rows"][1][-1],
+        f"{res['sd-card'].summary}",
+    )
+
+    def third_refused(reply: bytes, n=[0]) -> bytes:
+        n[0] += 1
+        return reply if n[0] != 3 else bytes([12, 1, 0x88]) + b"File error"
+
+    res, link, ctx = display_run(["sd-card", "old-patterns"], raw={0x88: third_refused})
+    check(
+        "a pattern whose info the controller cannot read: the card check fails and names it; the old-file check says that one was not read",
+        res["sd-card"].status == "fail" and "could not read 1 of the pattern files" in res["sd-card"].summary and res["old-patterns"].status == "check" and "1 more were not read" in res["old-patterns"].summary,
+        f"{res['sd-card'].summary} / {res['old-patterns'].summary}",
+    )
+
+    def second_read_differs(p: bytearray, link_) -> None:
+        req = link_.sent[-1]
+        if req[8] and req[4:8] == bytes(4):
+            starts = [f for f in link_.sent if f[1] == 0x8C and f[2:4] == req[2:4] and f[8] and f[4:8] == bytes(4)]
+            if len(starts) >= 2:
+                p[-1] ^= 0xFF  # the last byte of the first block of the second read
+
+    res, link, ctx = display_run(["sd-readback"], patches={0x8C: second_read_differs})
+    check("a file that reads back with other content the second time fails, with the byte", res["sd-readback"].status == "fail" and "other content from byte 183" in res["sd-readback"].summary, res["sd-readback"].summary)
+    res, link, ctx = display_run(["sd-readback"], sim_options={"uniform": True, "testPatterns": False})
+    check("no test pattern on the card: the read-back is NOT RUN and says why", res["sd-readback"].status == "not_run" and "No test pattern is on the card" in res["sd-readback"].summary, res["sd-readback"].summary)
+
+    # ── what the third review of 2026-12-30 found ──
+    print("== the kit, the modes and the card: faults the third review found")
+
+    def now_out_12(link_) -> bool:
+        r = {1: 1, 2: 1}
+        for f in link_.sent:
+            if f[1] == 0xAC:
+                r[f[2]] = f[3]
+        return r[1] >= 2 or r[2] >= 2
+
+    def pair_out_while_a_port_drives(p: bytearray, link_) -> None:
+        if now_out_12(link_):
+            p[1] = 1  # Digital IO 3 and 4 read as outputs while port 1 or 2 drives
+
+    res, link, ctx = kit_run(["cabling", "dio-12-out"], patches={0xAF: pair_out_while_a_port_drives})
+    check(
+        "cabling: Digital IO 3 and 4 found as outputs while port 1 drives: one level was sent and no more, the run ends, the ports are inputs",
+        res["cabling"].status == "fail"
+        and "both ends of a cable drive" in res["cabling"].summary
+        and "both ends of a cable drive" in ctx.state.get("link_failed", "")
+        and len([f for f in link.sent if f[1] == 0xAA]) == 1
+        and ctx.state.get("kit") is None
+        and res["dio-12-out"].status == "not_run"
+        and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{summaries(res, ['cabling', 'dio-12-out'])} {len([f for f in link.sent if f[1] == 0xAA])} {link.end}",
+    )
+
+    def port1_out_while_pwm(p: bytearray, link_) -> None:
+        d34 = [f[2] for f in link_.sent if f[1] == 0xAE]
+        if d34 and d34[-1] == 1 and any(f[1] == 0x92 for f in link_.sent):
+            p[0] = 2  # Digital IO 1 reads as an output while PWM runs on ports 3 and 4
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: port1_out_while_pwm})
+    zero_pwm = (wire.encode_set_dio34_pwm(3, 0, 1000), wire.encode_set_dio34_pwm_duty(3, 0), wire.encode_set_dio34_pwm_duty(4, 0))
+    with_duty = [f for f in link.sent if f[1] == 0x92 and bytes(f) not in zero_pwm]
+    check(
+        "PWM: Digital IO 1 found as an output while ports 3 and 4 drive: no PWM command with a duty follows, the run ends, the ports are inputs",
+        res["dio-34-pwm"].status == "fail" and "both ends of a cable drive" in res["dio-34-pwm"].summary and "both ends of a cable drive" in ctx.state.get("link_failed", "") and len(with_duty) == 1 and {k: link.end[k] for k in SAFE} == SAFE and link.end["duty"] == (0, 0),
+        f"{res['dio-34-pwm'].summary} {[bytes(f).hex(' ') for f in with_duty]} {link.end}",
+    )
+
+    once_after_stop = []
+
+    def pair_out_after_stop(p: bytearray, link_) -> None:
+        o = [f[1] for f in link_.sent]
+        if 0xFF in o and 0x30 in o[o.index(0xFF) :] and not once_after_stop:
+            once_after_stop.append(1)
+            p[1] = 1  # read once as outputs after Stop, while Digital IO 1 and 2 are still outputs
+
+    res, link, ctx = kit_run(["cabling", "stop"], patches={0xAF: pair_out_after_stop})
+    check(
+        "Stop check: Digital IO 3 and 4 found as outputs while ports 1 and 2 are outputs: the check stops there, the run ends, the ports are inputs",
+        res["stop"].status == "fail" and "both ends of a cable drive" in res["stop"].summary and "both ends of a cable drive" in ctx.state.get("link_failed", "") and ops(link).count(0xFF) == 1 and {k: link.end[k] for k in SAFE} == SAFE and not link.end.get("running"),
+        f"{res['stop'].summary} {ops(link).count(0xFF)} {link.end}",
+    )
+
+    # A display of another program, seen by the readings before a display: nothing of the
+    # check is sent, and no last resort changes what the script never set.
+    writes = {0xAE, 0xAC, 0xA0, 0xA3, 0xAA, 0x92, 0x1D, 0x16, 0x30, 0xFF}
+    for ids in (["cabling", "stop"], ["mode-standard"]):
+        res, link, ctx = kit_run(ids, sim={"features": no_current["features"]})
+        n_health = ops(link)[: ops(link).index(0xFF)].count(0xCA)
+        for real in (True, False):
+            res, link, ctx = kit_run(ids, sim={"features": no_current["features"]}, patches={0xCA: display_at(n_health)}, simulated=not real)
+            o = ops(link)
+            after = o[[i for i, x in enumerate(o) if x == 0xCA][n_health - 1] + 1 :]
+            check(
+                f"{ids[-1]}: somebody's display seen by the reading before the display ({'a real port' if real else 'the simulated controller'}): no port, mode or display command follows, also not at the end",
+                res[ids[-1]].status == "fail" and "changed nothing" in res[ids[-1]].summary and not writes & set(after) and not ctx.state.get("own_outputs") and not ctx.state.get("own_mode") and not ctx.state.get("own_display") and not ctx.state.get("outputs_left_on"),
+                f"{res[ids[-1]].summary[:160]} {[hex(x) for x in after]}",
+            )
+
+    # Stop comes before the outputs when the script's display may be on
+    res, link, ctx = kit_run(["cabling", "stop"], dead={0xFF}, simulated=False)
+    o = ops(link)
+    check(
+        "a real port: no reply to all-on in the Stop check: Stop is the next command, before the seven requests of the outputs",
+        res["stop"].status == "fail" and o[o.index(0xFF) + 1] == 0x30 and 0xAE in o[o.index(0xFF) + 2 :] and {k: link.end[k] for k in SAFE} == SAFE and not ctx.state.get("outputs_left_on") and not ctx.state.get("display_left_on"),
+        f"{res['stop'].summary[:160]} {[hex(x) for x in o[o.index(0xFF) : o.index(0xFF) + 12]]} {link.end}",
+    )
+
+    # the two replies that set the PWM period back go through the decode rule
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"])
+    n92 = ops(link).count(0x92)
+
+    def cut_nth_pwm(n: int):
+        seen = []
+
+        def cut(reply: bytes) -> bytes:
+            seen.append(1)
+            return bytes([2 + 4]) + reply[1:7] if len(seen) == n else reply
+
+        return cut
+
+    for n, what in ((n92 - 1, "the period"), (n92, "the duty of Digital IO 4")):
+        res, link, ctx = kit_run(["cabling", "dio-34-pwm", "sd-card"], raw={0x92: cut_nth_pwm(n)}, simulated=False)
+        check(
+            f"a real port: the reply that sets {what} back is accepted and cut short: the check fails and the run stops",
+            res["dio-34-pwm"].status == "fail" and "does not decode" in ctx.state.get("link_failed", "") and res["sd-card"].status == "not_run" and {k: link.end[k] for k in SAFE} == SAFE,
+            f"{res['dio-34-pwm'].summary[:200]} {ctx.state.get('link_failed')} {link.end}",
+        )
+
+    # a restart: seen when the up-time is read, and the report does not say that the ports were left as inputs
+    res, link, ctx = kit_run(["mode-standard", "cabling", "dio-12-out", "health"], patches={0xCA: restarted_late})
+    said = report._kit_said({"kit": "plain"}, ctx.state)
+    check(
+        "a restart between two checks: the checks after it show nothing and drive nothing, and the report says that the ports are as after a start",
+        all(res[k].status == "not_run" for k in ("mode-standard", "cabling", "dio-12-out")) and res["health"].status == "fail" and ctx.state.get("restarted") and drove(link) == [] and 0xFF not in ops(link) and 0x1D not in ops(link) and "RESTARTED" in said and "left as inputs" not in said,
+        f"{summaries(res, ['mode-standard', 'cabling', 'dio-12-out', 'health'])} {drove(link)} {said}",
+    )
+
+    # health: an up-time that stands still
+    real_span = checks.UPTIME_MIN_SPAN_S
+    try:
+        checks.UPTIME_MIN_SPAN_S = 0.0  # this run is shorter than a second
+        res, link, ctx = display_run(["health"], patches={0xCA: frozen})
+    finally:
+        checks.UPTIME_MIN_SPAN_S = real_span
+    check("an up-time that stands still through the run fails, with the tolerance of a real run", res["health"].status == "fail" and "did not grow" in res["health"].summary, res["health"].summary)
+    res, link, ctx = display_run(["health"])
+    check("firmware that gives no crash record: the health check does not say that there is none", res["health"].status == "pass" and ("No crash record" in res["health"].summary) == bool((ctx.state.get("fw") or {}).get("crash_report")), res["health"].summary)
+
+    # the card record: a refusal is not a record
+    def busy_card(reply: bytes) -> bytes:
+        text = b"controller busy: try again in a moment, please"
+        return bytes([2 + len(text), 1, 0xCD]) + text  # status 1, like every refusal, and as long as the record
+
+    res, link, ctx = display_run(["sd-card"], raw={0xCD: busy_card})
+    check("a refusal of the card record that is as long as the record is not taken for a mounted card", res["sd-card"].status == "fail" and "did not give the SD card record" in res["sd-card"].summary and 0x88 not in ops(link), res["sd-card"].summary)
+
+    def refused_info(reply: bytes) -> bytes:
+        text = b"busy"
+        return bytes([2 + len(text), 3, 0x88]) + text
+
+    res, link, ctx = display_run(["sd-card"], raw={0x88: refused_info})
+    check("pattern info that is refused: the card check fails with the controller's answer and does not call the card damaged on one run", res["sd-card"].status == "fail" and "busy" in res["sd-card"].summary and "When a second run says the same" in res["sd-card"].summary, res["sd-card"].summary)
+
+    # ── what the fourth review of 2026-12-30 found ──
+    print("== the kit, the modes and the card: faults the fourth review found")
+
+    def pair_out_while_ao_up(p: bytearray, link_) -> None:
+        ao = [int.from_bytes(f[2:4], "little") for f in link_.sent if f[1] == 0xA0]
+        if ao and ao[-1] > 0:
+            p[1] = 1  # Digital IO 3 and 4 read as outputs at the first step of the cabling check
+
+    res, link, ctx = kit_run(["cabling", "dio-12-out"], patches={0xAF: pair_out_while_ao_up})
+    check(
+        "cabling: Digital IO 3 and 4 found as outputs before any port was driven: no port is made an output, the run ends",
+        res["cabling"].status == "fail"
+        and "did not read as an input" in res["cabling"].summary
+        and "not an input in the cabling check" in ctx.state.get("link_failed", "")
+        and not [f for f in link.sent if (f[1] == 0xAC and f[3] >= 2) or f[1] == 0xAA or (f[1] == 0xAE and f[2] == 1)]
+        and res["dio-12-out"].status == "not_run"
+        and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{summaries(res, ['cabling', 'dio-12-out'])} {drove(link)} {link.end}",
+    )
+    for port in (1, 3):
+        res, link, ctx = kit_run(["cabling", "dio-12-out"], sim={"aoOn": port, "noCable": "ao", "dioHighMv": 3500})
+        check(
+            f"Analog Out on Digital IO {port}, and an input that reads high only from 3.5 V on (5 V logic): found at the 4.5 V step, and no port is made an output",
+            res["cabling"].status == "fail" and "Analog Out is connected to a Digital IO port" in res["cabling"].summary and not [f for f in link.sent if (f[1] == 0xAC and f[3] >= 2) or f[1] == 0xAA or (f[1] == 0xAE and f[2] == 1)] and res["dio-12-out"].status == "not_run",
+            f"{summaries(res, ['cabling', 'dio-12-out'])} {drove(link)}",
+        )
+    res, link, ctx = kit_run(["cabling", "dio-12-out", "dio-34"], sim={"noCable": "ao"})
+    check(
+        "the cable from Analog Out to Analog In 1 is not found: the script does not know where Analog Out goes, so no Digital IO port is made an output",
+        res["cabling"].status == "fail"
+        and "does not know where Analog Out is connected" in res["cabling"].summary
+        and not [f for f in link.sent if (f[1] == 0xAC and f[3] >= 2) or f[1] == 0xAA or (f[1] == 0xAE and f[2] == 1)]
+        and res["dio-12-out"].status == "not_run"
+        and res["dio-34"].status == "not_run",
+        f"{summaries(res, ['cabling', 'dio-12-out', 'dio-34'])} {drove(link)}",
+    )
+
+    # the reply to a mode selection says whether a display runs
+    def says_running(p: bytearray) -> None:
+        p[7] |= 0x01
+
+    for real in (True, False):
+        res, link, ctx = display_run(["mode-standard"], patches={0x1D: says_running}, simulated=not real)
+        check(
+            f"the reply to the selection of Standard says that a display runs ({'a real port' if real else 'the simulated controller'}): the display is not the script's, so no all-on and no Stop follow",
+            res["mode-standard"].status == "fail" and "a display is running" in ctx.state.get("link_failed", "") and not {0xFF, 0x30, 0x32, 0x08} & set(ops(link)) and not ctx.state.get("own_display"),
+            f"{res['mode-standard'].summary[:160]} {ctx.state.get('link_failed')} {[hex(x) for x in ops(link)[-6:]]}",
+        )
+
+    def cut_mode(reply: bytes) -> bytes:
+        return bytes([2 + 3]) + reply[1:6]  # accepted, with 3 bytes of the record
+
+    res, link, ctx = display_run(["mode-standard", "mode-locks"], raw={0x1D: cut_mode}, simulated=False)
+    check(
+        "a real port: the reply to the selection of Standard is accepted and cut short: the run stops, and nothing is shown",
+        res["mode-standard"].status == "fail" and "does not decode" in ctx.state.get("link_failed", "") and res["mode-locks"].status == "not_run" and 0xFF not in ops(link),
+        f"{res['mode-standard'].summary[:160]} {ctx.state.get('link_failed')}",
+    )
+
+    # Stop: a step that is wrong ends the check and what shows light or drives
+    def duty4_zero(p: bytearray, link_) -> None:
+        if bytes(link_.sent[-1]) == wire.encode_set_dio34_pwm_duty(4, 500):
+            p[4:6] = bytes(2)  # the controller says that Digital IO 4 has no duty
+
+    res, link, ctx = kit_run(["cabling", "stop", "dio-12-out"], patches={0x92: duty4_zero})
+    check(
+        "Stop check: PWM that did not start on both ports before Stop is not credited; the last step is not run, and nothing more is shown or driven in the run",
+        res["stop"].status == "fail" and "PWM or all-on does not run" in res["stop"].summary and ops(link).count(0xFF) == 2 and res["dio-12-out"].status == "not_run" and "Stop or all-off did not do what it must" in res["dio-12-out"].summary and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{summaries(res, ['stop', 'dio-12-out'])} {ops(link).count(0xFF)} {link.end}",
+    )
+
+    # a refusal for another reason is not the rule that the check looks for
+    def busy_refusal(op: int):
+        def fn(reply: bytes) -> bytes:
+            text = b"busy"
+            return bytes([2 + len(text), 1, op]) + text if reply[1] else reply
+
+        return fn
+
+    res, link, ctx = kit_run(["cabling", "dio-34"], raw={0xAA: busy_refusal(0xAA)})
+    check(
+        "Digital IO 3 and 4: a level refused with an answer that does not name the direction is CHECK, not PASS",
+        res["dio-34"].status == "check" and "does not name the direction" in res["dio-34"].summary and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{res['dio-34'].summary} {link.end}",
+    )
+    res, link, ctx = display_run(["mode-locks"], raw={0x1D: busy_refusal(0x1D)})
+    check(
+        "mode rules: a refusal that does not name the display is CHECK, not PASS, and Standard is selected at the end",
+        res["mode-locks"].status == "check" and "does not name the display" in res["mode-locks"].summary and link.end["standard"] and not link.end["running"],
+        f"{res['mode-locks'].summary} {link.end}",
+    )
+
+    # ── the kit through the command line ──
+    tmp = Path(tempfile.mkdtemp(prefix="bringup-kit-"))
+    try:
+        rc, out, run_dir = run_bringup(["--sim", "--display", "--kit", "plain", "--by", "tester", "--sim-options", '{"uniform": true}'], tmp / "a")
+        st = statuses(run_dir) if run_dir else {}
+        want = {k: "pass" for k in KIT_IDS + ["stop", "range-refused", "mode-standard", "mode-locks", "health", "sd-card", "sd-readback"]}
+        check("a simulated run with --display and --kit plain exits 0, and every check of the kit passes", rc == 0 and {k: st.get(k) for k in want} == want, f"{rc} {({k: v for k, v in st.items() if want.get(k, v) != v})} {out[-300:]}")
+        check("the run says at its start what the kit checks do", "You allowed the checks of the test kit" in out and "makes the ports inputs and Analog Out 0 V after each check" in out, out[:600])
+        html_text = (run_dir / "report.html").read_text(encoding="utf-8") if run_dir else ""
+        data = json.loads((run_dir / "bringup.json").read_text(encoding="utf-8")) if run_dir else {"trace": [], "meta": {}}
+        check("the report says what the kit checks left, and shows no warning card", "all four Digital IO ports were left as inputs and Analog Out at 0 V" in html_text and "An output may still be driven" not in html_text and data["meta"].get("kit") == "plain")
+        end = {"d34": None, "r1": None, "r2": None, "ao": None}
+        for t in data["trace"]:
+            b = [int(x, 16) for x in t["tx"].split()[:4]]
+            if b[1] == 0xAE:
+                end["d34"] = b[2]
+            elif b[1] == 0xAC:
+                end[f"r{b[2]}"] = b[3]
+            elif b[1] == 0xA0:
+                end["ao"] = b[2] | b[3] << 8
+        check("the whole run ends with all four ports inputs and Analog Out at 0 V", end == SAFE, str(end))
+        last_out = max(i for i, t in enumerate(data["trace"]) if t["tx"].split()[1] in ("a0", "aa", "ac", "ae", "92"))
+        check("the health check is the last one that talks to the controller", data["trace"][-1]["tx"] in ("01 ca", "01 cc") and last_out < len(data["trace"]) - 1, data["trace"][-1]["tx"])
+        rc, out, run_dir = run_bringup(["--sim", "--kit", "plain", "--by", "tester", "--sim-options", '{"uniform": true, "kit": "plain", "swap": true}'], tmp / "b")
+        st = statuses(run_dir) if run_dir else {}
+        check("swapped cables through the command line: the cabling check fails and the run exits 1", rc == 1 and st.get("cabling") == "fail" and st.get("dio-12-out") == "not_run", f"{rc} {st.get('cabling')}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    def kit_asked(reply):
+        return typed({"arena idle": "y", "drive Analog Out": reply}, lambda: bringup.gather_answers(namespace()))["kit"]
+
+    check("Enter alone at the kit question means no", kit_asked("") is None and kit_asked(EOFError()) is None)
+    check("a typed y allows the kit checks, and --kit plain is not asked again", kit_asked("y") == "plain" and typed({"arena idle": "y"}, lambda: bringup.gather_answers(namespace(kit="plain")))["kit"] == "plain")
 
     # ── 4c. SerialLink against a stand-in for pyserial (no port is opened) ──
     print("== SerialLink (stand-in for pyserial)")

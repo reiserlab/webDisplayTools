@@ -168,7 +168,7 @@ def _tiles(meta: dict, cat: dict, results: dict, state: dict) -> list[str]:
     n_all = len(cat["checks"])
     tiles.append(
         f'<div class="tile"><div class="k">Checks in this version</div><div class="v">{len(results)} of {n_all}</div>'
-        f'<div class="s">{n_all - len(results)} planned</div><div>{st("na", "second version")}</div></div>'
+        f'<div class="s">{n_all - len(results)} planned</div><div>{st("na", "third version")}</div></div>'
     )
     return tiles
 
@@ -306,6 +306,18 @@ def _display_said(meta: dict, state: dict) -> str:
     return f"allowed: the script sent {n} display commands, and {end}"
 
 
+def _kit_said(meta: dict, state: dict) -> str:
+    if not meta.get("kit"):
+        return "not allowed (--kit): the script drove no output"
+    if state.get("outputs_left_on") or state.get("own_outputs"):
+        return "allowed (the kit without an AD3). THE SCRIPT COULD NOT CONFIRM THAT ITS OUTPUTS ARE OFF"
+    if state.get("restarted"):
+        return "allowed (the kit without an AD3). THE CONTROLLER RESTARTED DURING THE RUN: its ports are as after a start (Digital IO 1 is an output), not as the script left them"
+    if state.get("kit") is None:
+        return "allowed (the kit without an AD3); the cabling check did not finish, so nothing more was driven"
+    return "allowed (the kit without an AD3): all four Digital IO ports were left as inputs and Analog Out at 0 V"
+
+
 def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | None = None) -> str:
     """meta: rig, by, when, link, simulated, board, rows, have (list), script (version text).
     state: what the checks read (checks.Context.state); the tiles and the cards come from it."""
@@ -322,7 +334,7 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
     board = (state.get("mode") or {}).get("board_name")
     what = f"Arena {board}" if board else "G6 arena"
     w("<h1>Arena bring-up report</h1>")
-    w(f'<p class="sub">{esc(what)}, rig "{esc(meta["rig"])}", on {esc(meta["link"])}, measured {esc(meta["when"])} by {esc(meta["by"])}. Second version of the bring-up.</p>')
+    w(f'<p class="sub">{esc(what)}, rig "{esc(meta["rig"])}", on {esc(meta["link"])}, measured {esc(meta["when"])} by {esc(meta["by"])}. Third version of the bring-up.</p>')
     if meta["simulated"]:
         w(
             '<div class="card sim"><strong>Simulated controller.</strong> This run did not touch an arena. '
@@ -333,6 +345,24 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
         w(
             f'<div class="card">{badge(FAIL)} &nbsp;<strong>The arena may still show light.</strong> The script could not confirm that its own display stopped. '
             "Send Stop from Arena Studio, or switch the arena's power off and on.</div>"
+        )
+
+    if state.get("outputs_left_on") or state.get("own_outputs"):
+        w(
+            f'<div class="card">{badge(FAIL)} &nbsp;<strong>An output may still be driven.</strong> The script could not confirm that Analog Out is at 0 V '
+            "and that all four Digital IO ports are inputs. Switch the arena's power off and on before you connect anything else to these connectors.</div>"
+        )
+
+    if state.get("mode_left") or state.get("own_mode"):
+        w(
+            f'<div class="card">{badge(FAIL)} &nbsp;<strong>The controller may not be in Standard mode.</strong> The script changed the operating mode or the refresh rate '
+            "and could not confirm that Standard is selected again. Select Standard in Arena Studio, or restart the controller.</div>"
+        )
+
+    if state.get("pwm_period_found") is not None:
+        w(
+            f'<div class="card">{badge(CHECK)} &nbsp;<strong>The PWM period of Digital IO 3 and 4 may be changed.</strong> It was {esc(str(state["pwm_period_found"]))} us before the PWM check, '
+            "and the script could not set it back. Both duties are 0 when the ports are inputs. Set the period with the duty, or restart the controller.</div>"
         )
 
     # ── 1. the summary: tiles, then the checklist ──
@@ -361,7 +391,7 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
         if meta.get("simulated"):
             head, tail = "A fault that stops a run on a real controller.", "The simulated controller went on, so the checks after it are shown."
         else:
-            head, tail = "The run was stopped early.", "The script sent no more commands after that (Stop only, when its own display was on), so this is not a whole run."
+            head, tail = "The run was stopped early.", "The script sent no more commands after that (only Stop, its outputs off and Standard again, each when the script had set it), so this is not a whole run."
         w(
             f'<div class="card">{badge(FAIL)} &nbsp;<strong>{head}</strong> {esc(stopped[:1].upper() + stopped[1:])}. {tail} '
             "Check the cable, close every other program that uses the arena, stop any display, then run again.</div>"
@@ -450,6 +480,7 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
                 ("Panel rows named by the tester", meta.get("rows") or "not named"),
                 ("Equipment the tester has", ", ".join(meta.get("have") or []) or "none named"),
                 ("Display checks", _display_said(meta, state)),
+                ("Test kit checks", _kit_said(meta, state)),
                 ("Script", meta.get("script") or ""),
             ]
         )
@@ -639,7 +670,8 @@ def hardware_yaml(meta: dict, state: dict) -> str:
     head = (
         "# G6 rig hardware record. Written by the bring-up (`pixi run bringup`). Do not edit by hand:\n"
         "# run the bring-up again. A null value was not read; it does not mean the part is absent.\n"
-        "# calibration.analog_in is empty until the calibration check is built.\n"
+        "# calibration.analog_in is empty until the check that calibrates is built (the calibration check\n"
+        "# of this version only reads the stored record, and says what it found in the report).\n"
     )
     return head + to_yaml(hardware_record(meta, state)) + "\n"
 
@@ -728,10 +760,13 @@ def run_plan_text(cat: dict) -> str:
         out.append("")
     out.append("The kit is connected once, and no cable is moved during a run.")
     out.append("")
-    out.append("DO NOT CONNECT A KIT YET. This version of the script does not run the cabled checks, and it cannot")
-    out.append("make the ports safe first. A Digital IO port that an earlier program left as an output would drive")
-    out.append("against the port (or the AD3 pin) at the other end of the cable. Stop does not change that.")
-    out.append("The planned order: the script makes all four Digital IO ports inputs and sets Analog Out to 0 V,")
-    out.append("reads that back, and only then asks you to connect the kit. Between two steps it makes the")
-    out.append("driving ports inputs before the other end drives.")
+    out.append("The kit without an AD3 is used now: give --kit plain, or answer yes to the question at the start.")
+    out.append("On a terminal the script first makes all four Digital IO ports inputs and sets Analog Out to 0 V,")
+    out.append("reads that back, and only then asks you to connect the kit. With --yes it cannot ask: the kit must")
+    out.append("be connected before, and the first thing the script does is the same safe state. A Digital IO port")
+    out.append("that an earlier program left as an output drives against the port at the other end of the cable")
+    out.append("until then, so connect the kit to an arena that was just switched on, not to one in use.")
+    out.append("Between two steps the script makes the driving ports inputs before the other end drives.")
+    out.append("")
+    out.append("DO NOT CONNECT THE KIT WITH AN AD3 YET. This version of the script does not run its checks.")
     return "\n".join(out) + "\n"

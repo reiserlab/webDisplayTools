@@ -4,12 +4,15 @@ The catalog (what each check is, what proves it, what it needs) is data: checks.
 This module holds the code of the checks that are built, keyed by the catalog id, and the
 runner that decides for each catalog row: run it, or mark it NOT RUN with the reason.
 
-Without the tester's OK every check only READS. Two things need an OK each. The panel identity
-check makes the controller scan for panels again and read three pages from every panel that
-answers (see check_panel_identity). The display checks (section C) show light on the arena:
-all-on at a dim range, streamed test frames and one pattern from the card; they end what they
-start, and they clear the panel reply counters. No check sets Analog Out or a Digital IO port,
-or changes a stored setting, a calibration or a file on the controller, the panels or the card.
+Without the tester's OK every check only READS. Three things need an OK each. The panel
+identity check makes the controller scan for panels again and read three pages from every panel
+that answers (see check_panel_identity). The display checks (section C) show light on the
+arena: all-on at a dim range, streamed test frames and one pattern from the card; they end what
+they start, and they clear the panel reply counters. Two of them change the operating mode or
+the refresh rate for a moment and select Standard again. The kit checks (section E) drive
+Analog Out and the Digital IO ports through the test kit; before and after each of them every
+Digital IO port is an input and Analog Out is at 0 V, and that is read back. No check changes a
+stored setting, a calibration or a file on the controller, the panels or the card.
 Two reads reach beyond the controller's own records: the card check reads pattern files from
 the SD card, and the Qwiic check asks every address of the Qwiic jack for an answer.
 
@@ -68,6 +71,7 @@ STATUS_SD_FILE = 5  # controller status: a file is not on the card or cannot be 
 # fingerprint step; a fingerprint sweep with every panel failing takes 102 s on 30 panels
 # (js/arena-session.js, BOOT_GATE_DEFAULTS).
 REQUEST_TIMEOUT_S = 10.0  # a reply can wait behind two fingerprint steps of 3.4 s each
+LAST_TIMEOUT_S = 3.0  # a request of the last resort (Stop, outputs off, Standard): several are sent in a row
 FIRST_REQUEST_TIMEOUT_S = 25.0  # the page's own limit for silence while the controller starts
 SCAN_WAIT_S = 120.0
 IDENTITY_WAIT_S = 60.0
@@ -158,8 +162,8 @@ def catalog_problems(cat: dict) -> list[str]:
             out.append(f"{cid}: a check of the extended run only needs 0 s in the standard run and its seconds in the extended run")
         elif c["run"] == "special" and (c["quick_s"] or c["extended_s"]):
             out.append(f"{cid}: a check on request takes no time in the two runs")
-        elif c["built"] and c["kit"] != "none":
-            out.append(f"{cid}: a built check must not need cabling yet")
+        elif c["built"] and c["kit"] == "ad3":
+            out.append(f"{cid}: a built check must not need an AD3 yet")
         # A check that uses the kit says which connectors it makes outputs, step by step
         # (`drives`). In the kit without an AD3 a cable joins two ports of the controller: the
         # two ends must never be outputs in the same step. Digital IO 3 and 4 share one
@@ -238,7 +242,7 @@ class Context:
         self.person = None
         self.trace_file = None  # an open text file: every exchange is appended as one JSON line
 
-    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S, keep: int = 0, judge=None, opcode: int | None = None, starts_display: bool = False) -> dict:
+    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S, keep: int = 0, judge=None, opcode: int | None = None, starts_display: bool = False, drives_output: bool = False) -> dict:
         """Send one request. Returns the decoded reply. Raises LinkError when there is none.
 
         The request goes into the trace before it is sent, so one that gets no reply is still
@@ -256,6 +260,10 @@ class Context:
         is marked as the script's own only when the request is really sent: a request that is
         refused here, before the port, must not end in a Stop that would stop a display the
         script never started.
+
+        `drives_output`: the request makes a port an output or sets a level on one. The same
+        rule: the outputs are marked as the script's own ("own_outputs") only when the request
+        is really sent, and from then on every way out makes the ports inputs again.
         """
         op = frame[1] if opcode is None else opcode
         if self.halted:
@@ -267,6 +275,10 @@ class Context:
                 # also on a simulated controller: after a fault the display may be somebody's
                 raise LinkError(f"not sent ({what}): the run was stopped earlier ({self.state['link_failed']}), so nothing is shown")
             self.state["own_display"] = True  # from here on a lost reply still ends in Stop
+        if drives_output:
+            if self.state.get("link_failed") and not self.state.get("own_outputs"):
+                raise LinkError(f"not sent ({what}): the run was stopped earlier ({self.state['link_failed']}), so nothing is driven")
+            self.state["own_outputs"] = True  # from here on a lost reply still ends with the ports as inputs
         tx = frame.hex(" ") if opcode is None or len(frame) <= 16 else frame[:7].hex(" ") + f" ... and {len(frame) - 7} more bytes"
         entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": tx, "rx": ""}
         self.trace.append(entry)
@@ -333,34 +345,16 @@ class Context:
 
     def last_stop(self) -> None:
         """Stop, when the script's own display may still be on: after a check that showed light,
-        and when the run ends for any reason. Stop and the mode record that confirms it are the
-        only commands still sent after the link has failed, because a display that the script
-        started must not be left on. Both replies must echo their command. Only a mode record
+        and when the run ends for any reason. Stop and the mode record that confirms it are
+        still sent after the link has failed, because a display that the script started must
+        not be left on (the two other last resorts, last_outputs_off and last_standard, do the
+        same for the outputs and the mode that the script set). Both replies must echo their command. Only a mode record
         that says no display runs clears "own_display" and "display_left_on"; otherwise the
         state keeps "display_left_on", and the caller tells the tester."""
         if not self.state.get("own_display"):
             return
 
-        def send(frame: bytes, what: str) -> dict | None:
-            entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": frame.hex(" "), "rx": ""}
-            self.trace.append(entry)
-            n = len(self.trace)
-            self._log({"n": n, "t": entry["t"], "what": what, "tx": entry["tx"]})
-            r = None
-            try:
-                reply = self.link.request(frame, timeout=REQUEST_TIMEOUT_S)
-                entry["rx"] = reply.hex(" ")
-                r = wire.decode_response(reply)
-                if not r or r["echo_cmd"] != frame[1]:
-                    entry["error"], r = "the reply is not for this command", None
-            except Exception as e:  # the link is gone, or the port: nothing more can be sent
-                entry["error"] = f"no reply: {e}"
-            done = {"n": n, "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
-            if "error" in entry:
-                done["error"] = entry["error"]
-            self._log(done)
-            return r
-
+        send = self._send_last
         try:
             if self.state.get("link_failed"):
                 self.link.resync()
@@ -375,6 +369,94 @@ class Context:
             self.state.pop("display_left_on", None)
         else:
             self.state["display_left_on"] = True
+
+    def _send_last(self, frame: bytes, what: str) -> dict | None:
+        """One request of the last resort (last_stop, last_outputs_off): sent also after the
+        link has failed, never raises. None when there is no reply for this command."""
+        entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": frame.hex(" "), "rx": ""}
+        self.trace.append(entry)
+        n = len(self.trace)
+        self._log({"n": n, "t": entry["t"], "what": what, "tx": entry["tx"]})
+        r = None
+        try:
+            reply = self.link.request(frame, timeout=LAST_TIMEOUT_S)
+            entry["rx"] = reply.hex(" ")
+            r = wire.decode_response(reply)
+            if not r or r["echo_cmd"] != frame[1]:
+                entry["error"], r = "the reply is not for this command", None
+        except Exception as e:  # the link is gone, or the port: nothing more can be sent
+            entry["error"] = f"no reply: {e}"
+        done = {"n": n, "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
+        if "error" in entry:
+            done["error"] = entry["error"]
+        self._log(done)
+        return r
+
+    def last_outputs_off(self) -> None:
+        """Make every Digital IO port an input and set Analog Out to 0 V, when an output that
+        the script set may still be on: after a kit check that could not end itself, and when
+        the run ends for any reason. Like last_stop, these commands are sent also after the
+        link has failed. Digital IO 3 and 4 first: with the kit without an AD3 each of them is
+        joined to Digital IO 1 or 2. Only read-backs that say inputs and 0 V clear
+        "own_outputs" and "outputs_left_on"."""
+        if not self.state.get("own_outputs"):
+            return
+        try:
+            if self.state.get("link_failed"):
+                self.link.resync()
+        except Exception:
+            pass
+        end = " (the script's own outputs, at the end)"
+        # Seven requests, each with the short wait of the last resort (LAST_TIMEOUT_S). The
+        # read-backs are sent also when no command was answered: a reply can be lost while the
+        # command was done, and only a read-back can say that the outputs are off.
+        self._send_last(wire.encode_set_dio34(wire.DIO34_INPUTS), "Digital IO 3 and 4: inputs" + end)
+        self._send_last(wire.encode_set_dio_role(1, wire.ROLE_IN), "Digital IO 1: input" + end)
+        self._send_last(wire.encode_set_dio_role(2, wire.ROLE_IN), "Digital IO 2: input" + end)
+        self._send_last(wire.encode_set_ao_voltage(0), "Analog Out: 0 V" + end)
+        pair = wire.decode_dio34(self._send_last(wire.encode_get_dio34(), "Digital IO 3 and 4 (after that)"))
+        roles = wire.decode_dio_role(self._send_last(wire.encode_get_dio_role(), "Digital IO 1 and 2 (after that)"))
+        ao = wire.decode_ao_voltage(self._send_last(wire.encode_get_ao_voltage(), "Analog Out (after that)"))
+        safe = (
+            pair is not None
+            and pair["present"]
+            and pair["mode_code"] == wire.DIO34_INPUTS
+            and roles is not None
+            and all(r["role_code"] == wire.ROLE_IN for r in roles)
+            and ao is not None
+            and ao["mv"] <= AO_BACK_MV
+        )
+        if safe:
+            self.state["own_outputs"] = False
+            self.state.pop("outputs_left_on", None)
+        else:
+            # The run ends here: nothing more is shown or driven, and on a real port nothing
+            # more is sent (each command would also renew the time limit of a PWM output).
+            self.state["outputs_left_on"] = True
+            self.fault("an output that the script set could not be confirmed off")
+
+    def last_standard(self) -> bool:
+        """Select Standard again and read it back, when the script changed the operating mode
+        or the refresh rate ("own_mode") and has not read Standard since. Like last_stop, the
+        two commands are sent also after the link has failed. Only a mode record that says
+        Standard clears "own_mode" and "mode_left". Call it after last_stop: the controller
+        refuses a mode change while a display runs."""
+        if not self.state.get("own_mode"):
+            return True
+        try:
+            if self.state.get("link_failed"):
+                self.link.resync()
+        except Exception:
+            pass
+        end = " (the script changed the mode, at the end)"
+        self._send_last(wire.encode_set_operating_mode(wire.MODES[0]["value"]), "select Standard" + end)
+        rec = wire.decode_operating_mode(self._send_last(wire.encode_get_operating_mode(), "operating mode (after that)"))
+        if rec is not None and _is_standard(rec):
+            self.state.pop("own_mode", None)
+            self.state.pop("mode_left", None)
+            return True
+        self.state["mode_left"] = True
+        return False
 
     def fault(self, text: str) -> None:
         """The run cannot go on as a whole run. Either the link can no longer be trusted (a reply
@@ -427,6 +509,7 @@ def _decode_health_whole(r) -> dict | None:
 _SAYS_DISPLAY_RUNS = {
     wire.encode_get_health()[1]: (wire.decode_health, "display_active"),
     wire.encode_get_operating_mode()[1]: (wire.decode_operating_mode, "running"),
+    wire.SET_OPERATING_MODE: (wire.decode_operating_mode, "running"),  # the same record, in the reply to a selection
     wire.encode_get_metronome()[1]: (wire.decode_metronome, "sending"),
 }
 
@@ -1444,6 +1527,7 @@ def check_panel_temperature(ctx: Context) -> Result:
 DISPLAY_NOTE = (
     "With --display the script shows light on the arena: all LEDs on at a dim brightness range (never brighter than range 2, a quarter of full), "
     "its own test frames at range 3, and a test pattern from the SD card. It ends every display, with Stop or with all-off, and reads that no display runs. "
+    "For the mode checks it selects Standard, sets the refresh rate to 200 per second for a moment, and selects Standard again. "
     "Stop also sets Analog Out to 0 V and the Digital IO outputs low. The script clears the panel reply counters. "
     "An output that is set to follow the display (Analog Out in frame-number mode, a Digital IO port that gives a pulse per frame) follows these displays too. "
     "No setting is stored. The controller keeps the range of the last all-on until it restarts."
@@ -1498,6 +1582,8 @@ def _no_display(ctx: Context, cid: str) -> Result | None:
         return Result(cid, NOT_RUN, "This check shows light on the arena. You did not allow it. Run again with --display to allow it.")
     if ctx.state.get("display_left_on"):
         return Result(cid, NOT_RUN, DISPLAY_LEFT_ON)
+    if ctx.state.get("outputs_left_on"):
+        return Result(cid, NOT_RUN, OUTPUTS_LEFT_ON)
     if ctx.state.get("link_failed"):
         return Result(cid, NOT_RUN, f"The run was stopped earlier ({ctx.state['link_failed']}). Nothing more is shown.")
     if ctx.state.get("no_more_display"):
@@ -1527,12 +1613,9 @@ def _no_more_display(ctx: Context, why: str) -> None:
     ctx.state.setdefault("no_more_display", f"{why} Nothing more is shown in this run. Find the cause, then run again.")
 
 
-def _supply_ma(ctx: Context, what: str, window_ms: int = SUPPLY_WINDOW_MS) -> float | None:
-    """The mean supply current of the last `window_ms` milliseconds, in mA. None when there is
-    no reading: a board or firmware without one, or too few fresh samples in the window."""
-    if not (ctx.has(wire.FEATURE["ai_sampler"]) and ctx.has(wire.FEATURE["modes"]) and ctx.has(wire.FEATURE["power_input"])):
-        return None  # 0x97 came with the modes (bit 15), on top of the sampler (bit 2); the supply needs bit 16
-    label = f"supply current ({what})"
+def _sample_window(ctx: Context, label: str, window_ms: int, usable=None) -> tuple[dict, list[dict]] | None:
+    """(the newest record, the 1 ms samples of the last `window_ms` milliseconds). None when
+    `usable(record)` says that the record does not hold what the caller needs."""
 
     def judge(r: dict) -> str:
         return "" if wire.decode_analog_samples(r) else ("refused" if not r["ok"] else "does not decode")
@@ -1546,11 +1629,11 @@ def _supply_ma(ctx: Context, what: str, window_ms: int = SUPPLY_WINDOW_MS) -> fl
         return rec
 
     head = samples(None, 1)
-    if head is None or not head["supply_present"]:
+    if head is None or (usable and not usable(head)):
         return None
     end = head["next"]
     first = max(0, end - window_ms)
-    values: list[int] = []
+    values: list[dict] = []
     deadline = time.monotonic() + SUPPLY_READ_S
     while first < end and time.monotonic() < deadline:
         want = min(wire.SAMPLES_MAX, end - first)
@@ -1561,8 +1644,20 @@ def _supply_ma(ctx: Context, what: str, window_ms: int = SUPPLY_WINDOW_MS) -> fl
             # every page must start at or after the sample asked for, or this loop never ends
             ctx.fault("the 1 ms samples came back out of order")
             raise LinkError(f"the 1 ms samples came back out of order (asked from {first}, got {rec['count']} from {rec['first']})")
-        values += [s["supply_ma"] for s in rec["samples"] if not s["supply_held"]]
+        values += rec["samples"]
         first = rec["first"] + rec["count"]
+    return head, values
+
+
+def _supply_ma(ctx: Context, what: str, window_ms: int = SUPPLY_WINDOW_MS) -> float | None:
+    """The mean supply current of the last `window_ms` milliseconds, in mA. None when there is
+    no reading: a board or firmware without one, or too few fresh samples in the window."""
+    if not (ctx.has(wire.FEATURE["ai_sampler"]) and ctx.has(wire.FEATURE["modes"]) and ctx.has(wire.FEATURE["power_input"])):
+        return None  # 0x97 came with the modes (bit 15), on top of the sampler (bit 2); the supply needs bit 16
+    got = _sample_window(ctx, f"supply current ({what})", window_ms, lambda head: head["supply_present"])
+    if got is None:
+        return None
+    values = [x["supply_ma"] for x in got[1] if not x["supply_held"]]
     if len(values) < window_ms // 4:
         return None  # too few fresh values to call it a mean
     return sum(values) / len(values)
@@ -1649,6 +1744,7 @@ def _guard_end(ctx: Context, start: tuple) -> str:
         _no_more_display(ctx, "The controller could not be read after a display.")
         return f"The controller could not be read after the display ({e}), so a restart is not ruled out."
     if _restarted(start[0], up1):
+        ctx.state["restarted"] = True  # the ports are as after a start, not as the script left them
         _no_more_display(ctx, "The controller restarted during a display.")
         return "The controller restarted during this check (its up-time went back). The supply did not hold the display, or the release of its load."
     problem = _power_problem(ctx, start[1], power1)
@@ -1661,7 +1757,14 @@ def _shown(ctx: Context, cid: str, body) -> Result:
     """Run the part of a check that shows light. Whatever happens in it, the display is
     stopped after it; a display that could not be stopped fails the check. So does a restart
     of the controller or a fault of its supply while the display was shown."""
+    fault_at_entry = ctx.state.get("link_failed")
     start = _guard_start(ctx)
+    if ctx.state.get("link_failed") and not fault_at_entry:
+        # for one, a display of another program, seen in the health record: nothing of this
+        # check is sent, and nothing is the script's to stop, to turn off or to set back
+        return Result(cid, FAIL, f"The run was stopped before this check showed anything ({ctx.state['link_failed']}). The script changed nothing.")
+    if ctx.state.get("no_more_display"):
+        return Result(cid, NOT_RUN, ctx.state["no_more_display"])  # a restart, seen by the up-time just read
     not_ready = _supply_not_ready(ctx, start)
     if not_ready:
         return Result(cid, NOT_RUN, not_ready)
@@ -2434,6 +2537,7 @@ def _health(ctx: Context) -> dict | None:
                 ctx.fault("the health record is cut short or does not decode")
                 raise LinkError("the health record is cut short or does not decode")
             ctx.state["health"] = health
+            _note_uptime(ctx, health)
     return ctx.state["health"]
 
 
@@ -2446,7 +2550,28 @@ def _health_now(ctx: Context) -> dict | None:
     health = ctx.read(_decode_health_whole, wire.encode_get_health(), "controller health")
     if health is None:
         ctx.fault("the health record does not decode")
+    else:
+        _note_uptime(ctx, health)
     return health
+
+
+def _note_uptime(ctx: Context, health: dict) -> None:
+    """Every up-time the run reads is kept with the time of this computer: the health check
+    looks at all of them at the end of the run (a restart of the controller in between)."""
+    log = ctx.state.setdefault("uptime_log", [])
+    now = (time.monotonic(), health["uptime_ms"])
+    if log and _went_back(log[-1], now):
+        # What the run read and set before is of another start of the controller: its ports
+        # are as after a start, not as the script left them.
+        ctx.state["restarted"] = True
+        _no_more_display(ctx, "The controller restarted during this run (its up-time went back).")
+    log.append(now)
+
+
+def _went_back(a: tuple, b: tuple) -> bool:
+    """Two (time of this computer, up-time in ms) readings between which the controller
+    restarted: the up-time went back, or it grew less than the clock allows."""
+    return b[1] < a[1] or (b[1] - a[1]) < (b[0] - a[0]) * 1000 - UPTIME_SLACK_MS
 
 
 def _uptime_ms(ctx: Context) -> int | None:
@@ -2586,6 +2711,7 @@ def _card_block(ctx: Context, card: dict, index: int, offset: int, want: int, la
         raise _CardStop(FAIL, f"{label} could not be read back: a block did not fit its request ({wrong}). Run again.")
     if card["generation"] is None:
         card["generation"] = blk["generation"]
+        ctx.state["card_generation"] = blk["generation"]  # every later read of the run must see the same list
     elif blk["generation"] != card["generation"]:
         ctx.fault("the files on the card changed while they were read: another program is using this controller")
         raise _CardStop(FAIL, CARD_CHANGED)
@@ -2612,6 +2738,12 @@ def _card_list(ctx: Context, card: dict) -> tuple[dict[str, int], dict[int, int]
     check. (An empty card has no file to ask a generation of: its count is read twice.)"""
     count = _card_count(ctx, card)
     card["count"] = count
+    known = ctx.state.get("card_count")
+    if known is not None and count != known:
+        # an empty list has no file to ask a generation of, so the number is kept too
+        ctx.fault(f"the card held {known} pattern files earlier in this run and holds {count} now: another program is using this controller")
+        raise _CardStop(FAIL, CARD_CHANGED)
+    ctx.state["card_count"] = count
     if count > CARD_FILES_MAX:
         raise _CardStop(NOT_RUN, f"The card holds {count} pattern files. The script reads the list of a card with up to {CARD_FILES_MAX}.")
     on_card: dict[str, int] = {}
@@ -2678,7 +2810,7 @@ def _sd_test_patterns(ctx: Context) -> Result:
         return Result(cid, FAIL, NO_CARD, details)
     head = ["File", "Number on the card", "Bytes", "Result"]
     rows: list[list[str]] = []
-    card = {"generation": None, "deadline": time.monotonic() + CARD_READ_LIMIT_S, "count": None}
+    card = {"generation": ctx.state.get("card_generation"), "deadline": time.monotonic() + CARD_READ_LIMIT_S, "count": None}
     t0 = time.monotonic()
     missing, different, equal, read = [], [], {}, 0
     ctx.state["test_patterns"] = {"set": set_name, "range": man.get("range"), "on_card": {}, "complete": False}
@@ -2764,6 +2896,1457 @@ def check_qwiic(ctx: Context) -> Result:
     return Result("qwiic", PASS, f"{len(addrs)} address{'es answer' if len(addrs) > 1 else ' answers'} on the Qwiic jack: {names}.", details, notes, table)
 
 
+# ── E. the test kit: Analog Out, Analog In, Digital IO ───────────────────────────────────
+#
+# The kit without an AD3 (checks.toml, [[kit]] "plain"): Analog Out to Analog In 1, Digital IO 1
+# to Digital IO 3, Digital IO 2 to Digital IO 4. Analog In 2 holds a light sensor, or a tee
+# from Analog Out; the cabling check finds out which.
+#
+# The rule of every check here: before anything is driven, all four Digital IO ports are made
+# inputs and Analog Out is set to 0 V, and that is read back (_kit_safe). The same is done when
+# the check ends, on every way out (_driven, and Context.last_outputs_off as the last resort).
+# The two ends of a cable are never outputs at the same time: Digital IO 3 and 4 share one
+# direction, so either ports 1 and 2 drive, or ports 3 and 4 do.
+#
+# Limits and their source (bench arena 10-10 v2, 2026-12-30, one arena): Analog Out reads back
+# within 1 mV of the value set. Analog In, not calibrated, reads 151 mV + 1.046 x the output,
+# and the readings lie on that line within a few mV. So an input that is not calibrated is
+# judged against a line fitted to its own readings, not against a fixed error in mV.
+
+KIT_NOTE = (
+    "With --kit plain the script drives Analog Out (0 to 5 V) and the Digital IO ports through the test kit without an AD3: "
+    "Analog Out to Analog In 1, Digital IO 1 to Digital IO 3, Digital IO 2 to Digital IO 4, and nothing else on these connectors: what is connected to them gets these signals. "
+    "Before and after each of these checks the script makes all four Digital IO ports inputs and sets Analog Out to 0 V, and reads that back. "
+    "It leaves them so: a controller start makes Digital IO 1 an output again. No setting is stored."
+)
+OUTPUTS_LEFT_ON = (
+    "The script could not confirm that the outputs it set are off. ANALOG OUT OR A DIGITAL IO PORT MAY STILL BE DRIVEN. "
+    "Switch the arena's power off and on before you connect anything else to these connectors."
+)
+CAP_IO_EXT = 0x20  # capability bit 5 of 0xC2: port roles (0xAC, 0xAD) and the Analog Out mode
+CAP_AI_CAL = 0x40  # capability bit 6 of 0xC2: the calibration record of Analog In (0xA7)
+AO_BACK_MV = 3  # Analog Out read back: this close to the value set (its converter has 12 bits: 1.2 mV a step)
+AO_SETTLE_S = 0.15  # after Analog Out changed, before Analog In is read
+AI_WINDOW_MS = 100  # Analog In is the mean of this many 1 ms samples
+KIT_FOLLOW_MV = 3000  # the cabling check sets Analog Out to this
+KIT_MISWIRE_MV = 4500  # and then to this, with every port an input: above the 3.5 V from which a 5 V logic input must read high
+KIT_FOLLOW_SHARE = 0.8  # an input that rises by this share of it follows Analog Out
+AO_LEVELS_MV = (0, 1000, 2500, 4000, 5000)
+AI_GAIN_RANGE = (0.90, 1.20)  # an input that is not calibrated: the slope of its line (bench: 1.046)
+AI_OFFSET_MAX_MV = 500  # and its reading at 0 V (bench: 151 mV)
+AI_FIT_RESIDUAL_MV = 25.0  # and how far a reading may lie from the line
+AI_CAL_LIMIT_MV = 100.0  # a calibrated input reads Analog Out this close
+AI_PATHS_MV = 80.0  # the single reading (0xA4) and the mean of the 1 ms samples agree this close
+AI_SINGLE_READS = 5  # the single reading is the median of this many
+DIO_SETTLE_S = 0.02
+DIO_LEVELS = ((0, 0), (1, 0), (0, 1), (1, 1), (0, 0))
+PWM_SLOW_US = 100000  # 10 periods a second: slow enough to count each edge by reading the other end
+PWM_WATCH_S = 2.0
+PWM_FAST_US = 1000
+PWM_FAST_S = 1.0
+PWM_RATE_TOLERANCE = 0.05  # the fast period, timed by this computer
+PWM_SHARE_TOLERANCE = 0.10
+PWM_READS_PER_PERIOD = 8  # fewer reads than this in one period: the edges cannot be counted
+PWM_SHARE_READS = 150  # the share of high reads at the fast period is judged from this many reads (bench: about 400)
+WATCH_PAUSE_S = 0.001  # between two reads of the levels of Digital IO 1 and 2: this, up to twice this
+CAL_ZERO_COUNTS = 100.0  # a stored calibration: its zero is this close to the nominal one (about 480 mV)
+CABLES = {
+    "ao_ai1": "from Analog Out to Analog In 1",
+    "d1_d3": "from Digital IO 1 to Digital IO 3",
+    "d2_d4": "from Digital IO 2 to Digital IO 4",
+}
+
+
+def _no_kit(ctx: Context, cid: str, needs: tuple = ()) -> Result | None:
+    """Why a check that drives an output through the kit does not run now, or None."""
+    if ctx.answers.get("kit") != "plain":
+        return Result(cid, NOT_RUN, "This check drives Analog Out or a Digital IO port through the test kit. You did not say that the kit is connected. Run again with --kit plain (see --cabling for the cables).")
+    if ctx.state.get("outputs_left_on"):
+        return Result(cid, NOT_RUN, OUTPUTS_LEFT_ON)
+    if ctx.state.get("link_failed"):
+        return Result(cid, NOT_RUN, f"The run was stopped earlier ({ctx.state['link_failed']}). Nothing more is driven.")
+    if ctx.state.get("no_more_display"):
+        # a restart of the controller, a fault of its supply, or a mode that is not confirmed
+        return Result(cid, NOT_RUN, f"{ctx.state['no_more_display']} Nothing more is driven either.")
+    if not ctx.state.get("board_verified"):
+        return Result(cid, NOT_RUN, "The board check did not pass (see Board id). Nothing is driven until the firmware is known to be the build for the board you named.")
+    info, fw = ctx.state.get("info") or {}, ctx.state.get("fw") or {}
+    if not info.get("capability", 0) & CAP_IO_EXT or not fw.get("dio34"):
+        return Result(cid, NOT_RUN, "This firmware does not list the port roles of Digital IO 1 and 2 (capability bit 5) and Digital IO 3 and 4 (firmware flag 7). The script cannot make every port an input, so it drives nothing.")
+    if not (ctx.has(wire.FEATURE["ai_sampler"]) and ctx.has(wire.FEATURE["modes"])):
+        return Result(cid, NOT_RUN, "This firmware does not give the 1 ms samples of Analog In (feature bits 2 and 15), which the kit checks read.")
+    if cid != "cabling":
+        kit = ctx.state.get("kit")
+        if kit is None:
+            return Result(cid, NOT_RUN, "The cabling check did not finish (see Cabling of the test kit), so the script does not know what is connected. Nothing is driven.")
+        missing = [CABLES[n] for n in needs if not kit.get(n)]
+        if missing:
+            return Result(cid, NOT_RUN, f"The cabling check did not find the cable {' and the cable '.join(missing)}. This check needs it.")
+    return None
+
+
+def _must(ctx: Context, frame: bytes, what: str, drives: bool = False) -> None:
+    """A command the kit checks rely on. A refusal ends the check: _Refused carries the text."""
+    r = ctx.ask(frame, what, drives_output=drives)
+    if not r["ok"]:
+        raise _Refused(f"The controller refused: {what} ({_refused(r)}).")
+
+
+def _roles(ctx: Context, what: str) -> list[dict]:
+    rec = ctx.read(wire.decode_dio_role, wire.encode_get_dio_role(), f"Digital IO 1 and 2 ({what})")
+    if rec is None:
+        raise _Refused(f"The controller did not give the roles of Digital IO 1 and 2 ({what}).")
+    return rec
+
+
+def _pair(ctx: Context, what: str) -> dict:
+    rec = ctx.read(wire.decode_dio34, wire.encode_get_dio34(), f"Digital IO 3 and 4 ({what})")
+    if rec is None:
+        raise _Refused(f"The controller did not give the state of Digital IO 3 and 4 ({what}).")
+    return rec
+
+
+def _ao_back(ctx: Context, what: str) -> dict:
+    r = ctx.ask(wire.encode_get_ao_voltage(), f"Analog Out read back ({what})")
+    rec = wire.decode_ao_voltage(r)
+    if rec is None:
+        if r["ok"]:
+            ctx.fault("the Analog Out read-back does not decode")
+        raise _Refused(f"Analog Out could not be read back ({what}): {_refused(r) if not r['ok'] else 'the reply does not decode'}. Its converter does not answer.")
+    return rec
+
+
+def _ai_mv(ctx: Context, what: str, window_ms: int = AI_WINDOW_MS) -> dict:
+    """Analog In 1 and 2 as the mean of the last `window_ms` 1 ms samples: {"ai1", "sd1",
+    "end1" (samples at an end of the converter's range), "ai2", "sd2", "end2", "cal" (per
+    input: a calibration is applied)}."""
+    got = _sample_window(ctx, f"Analog In ({what})", window_ms)
+    if got is None:
+        raise _Refused(f"The 1 ms samples of Analog In could not be read ({what}).")
+    head, samples = got
+    out: dict = {"cal": (head["ai1_calibrated"], head["ai2_calibrated"])}
+    for i in (1, 2):
+        v = [x[f"ai{i}_mv"] for x in samples if not x[f"ai{i}_held"]]
+        if len(v) < window_ms // 4:
+            raise _Refused(f"Too few of the 1 ms samples of Analog In {i} were fresh ({len(v)} of {window_ms}, {what}).")
+        mean = sum(v) / len(v)
+        out[f"ai{i}"] = mean
+        out[f"sd{i}"] = (sum((x - mean) ** 2 for x in v) / len(v)) ** 0.5
+        out[f"end{i}"] = sum(1 for x in samples if x[f"ai{i}_at_end"])
+    return out
+
+
+def _set_ao(ctx: Context, mv: int, what: str = "") -> None:
+    _must(ctx, wire.encode_set_ao_voltage(mv), f"Analog Out {mv} mV{what}", drives=mv > 0)
+    time.sleep(AO_SETTLE_S)
+
+
+def _kit_safe(ctx: Context) -> str:
+    """Every Digital IO port an input and Analog Out at 0 V, each read back. '' when every
+    read-back agrees, else what did not. Nothing here drives a level above 0 V. Digital IO 3
+    and 4 come first: each is joined to Digital IO 1 or 2 by a cable of the kit."""
+    # From the first command on, the state of the outputs is the script's to confirm: until
+    # every read-back below agrees, "own_outputs" says that it is not known. A safe state that
+    # is not reached then ends in last_outputs_off, like an output that the script set.
+    # Not after a fault of the run, when the script has set nothing: the arena may be in use by
+    # another program, and its ports are not the script's to change (the rule of Context.ask).
+    if ctx.state.get("link_failed") and not ctx.state.get("own_outputs"):
+        return f"The run was stopped earlier ({ctx.state['link_failed']}), so no port was changed."
+    ctx.state["own_outputs"] = True
+    try:
+        _must(ctx, wire.encode_set_dio34(wire.DIO34_INPUTS), "Digital IO 3 and 4: inputs")
+        _must(ctx, wire.encode_set_dio_role(1, wire.ROLE_IN), "Digital IO 1: input")
+        _must(ctx, wire.encode_set_dio_role(2, wire.ROLE_IN), "Digital IO 2: input")
+        r = ctx.ask(wire.encode_set_ao_voltage(0), "Analog Out 0 mV")
+        if not r["ok"] and "frame_number" in wire.refusal_text(r):
+            # Another program left Analog Out following the frame number. There is no command
+            # to read that mode, so the refusal is how the script learns of it.
+            ctx.state["ao_mode_changed"] = True  # before the command: its reply can be lost
+            _must(ctx, wire.encode_set_ao_mode(0), "Analog Out: programmable mode")
+            r = ctx.ask(wire.encode_set_ao_voltage(0), "Analog Out 0 mV")
+        if not r["ok"]:
+            return f"The controller refused to set Analog Out to 0 V ({_refused(r)})."
+        pair = _pair(ctx, "read back")
+        if not pair["present"]:
+            return "The controller says that this board has no Digital IO 3 and 4."
+        if pair["mode_code"] != wire.DIO34_INPUTS:
+            return f"Digital IO 3 and 4 read back as {pair['mode']} after they were made inputs."
+        roles = _roles(ctx, "read back")
+        for port in roles:
+            if port["role_code"] != wire.ROLE_IN:
+                return f"Digital IO {port['port']} reads back as {port['role']} after it was made an input."
+        ao = _ao_back(ctx, "0 V")
+        if ao["mv"] > AO_BACK_MV:
+            return f"Analog Out reads back as {ao['mv']} mV after it was set to 0 V."
+    except _Refused as e:
+        return str(e)
+    ctx.state["own_outputs"] = False
+    return ""
+
+
+def _kit_end(ctx: Context) -> str:
+    """The end of every check that drives an output. Never raises. '' when the ports are
+    inputs again and Analog Out is at 0 V."""
+    problem = ""
+    # A display of the script comes first (the Stop check shows light and drives): Stop is one
+    # command, it also sets Analog Out to 0 V and the Digital IO levels low, and it must not
+    # wait behind the seven requests of the outputs when the link has failed.
+    _end_display(ctx)
+    try:
+        if not ctx.halted and (ctx.state.get("own_outputs") or not ctx.state.get("link_failed")):
+            problem = _kit_safe(ctx)
+    except LinkError as e:
+        ctx.fault(f"outputs off: {e}")
+        problem = str(e)
+    ctx.last_outputs_off()  # sends nothing when the outputs are known to be off
+    return problem
+
+
+def _driven(ctx: Context, cid: str, body) -> Result:
+    """Run the part of a check that drives outputs. It starts from the safe state, and
+    whatever happens in it the ports are made inputs again after it; outputs that could not
+    be turned off fail the check."""
+    fault_before = ctx.state.get("link_failed")
+    _health_now(ctx)  # a display of another program, or a restart, since the last check
+    if ctx.state.get("link_failed") and not fault_before:
+        return Result(cid, FAIL, f"The run was stopped before this check drove anything ({ctx.state['link_failed']}). The script changed nothing.")
+    if ctx.state.get("no_more_display"):
+        return Result(cid, NOT_RUN, f"{ctx.state['no_more_display']} Nothing more is driven either.")
+    try:
+        problem = _kit_safe(ctx)
+        if problem:
+            return Result(cid, FAIL, f"{problem} The script did not get every port to a safe state, so it drove nothing in this check.")
+        time.sleep(AO_SETTLE_S)  # Analog Out may have been above 0 V until now: the 1 ms samples of before must be gone
+        try:
+            res = body()
+        except _Refused as e:
+            res = Result(cid, FAIL, str(e))
+    finally:
+        end_problem = _kit_end(ctx)
+    if ctx.state.get("outputs_left_on") or ctx.state.get("own_outputs"):
+        return Result(cid, FAIL, OUTPUTS_LEFT_ON, res.details, res.notes, res.table)
+    if ctx.state.get("link_failed") and not fault_before and res.status != FAIL:
+        return Result(cid, FAIL, f"The run was stopped during this check ({ctx.state['link_failed']}). The outputs are off now.", res.details, res.notes, res.table)
+    if end_problem and res.status != FAIL:
+        return Result(cid, FAIL, f"After the check: {end_problem}", res.details, res.notes, res.table)
+    return res
+
+
+def _level_text(level: int) -> str:
+    return "high" if level else "low"
+
+
+def check_cabling(ctx: Context) -> Result:
+    cid = "cabling"
+    no = _no_kit(ctx, cid)
+    if no:
+        return no
+    _health(ctx)  # the run's first up-time, when no earlier check read one: a restart while outputs are driven is then seen (Controller health)
+    try:
+        roles0, pair0, ao0 = _roles(ctx, "as found"), _pair(ctx, "as found"), _ao_back(ctx, "as found")
+    except _Refused as e:
+        return Result(cid, FAIL, str(e))
+    found = (
+        f"Digital IO 1 {roles0[0]['role']} ({_level_text(roles0[0]['level'])}), Digital IO 2 {roles0[1]['role']} ({_level_text(roles0[1]['level'])}), "
+        f"Digital IO 3 and 4 {pair0['mode']}, Analog Out {ao0['mv']} mV"
+    )
+    details = [("As found", found)]
+
+    def body() -> Result:
+        details.append(("Before anything was driven", "all four Digital IO ports inputs, Analog Out 0 V, read back"))
+        if ctx.state.get("ao_mode_changed"):
+            details.append(("Analog Out mode", "it followed the frame number (left by another program); the script set it to programmable, and it stays so"))
+        if ctx.person:
+            lines = "\n".join(f"  {a}  to  {b}" for a, b, _why in _plain_kit(ctx))
+            ok = ctx.person(
+                "All Digital IO ports are inputs now and Analog Out is at 0 V. Connect the test kit now, if it is not connected yet:\n"
+                f"{lines}\nIs the kit connected like this, with nothing else on these connectors?"
+            )
+            if not ok:
+                return Result(cid, NOT_RUN, "You did not confirm that the kit is connected. Nothing was driven. Connect the kit, then run again.", details)
+            # The answer can take minutes. The arena must still be idle (a display of another
+            # program stops the run here), and the safe state is read again before anything is driven.
+            _health_now(ctx)
+            if ctx.state.get("no_more_display"):
+                return Result(cid, NOT_RUN, f"{ctx.state['no_more_display']} Nothing was driven.", details)
+            problem = _kit_safe(ctx)
+            if problem:
+                return Result(cid, FAIL, f"{problem} The ports were safe before the question and are not now, so the script drove nothing.", details)
+            time.sleep(AO_SETTLE_S)
+        rows: list[list[str]] = []
+        # Analog Out to Analog In 1 (and to Analog In 2 over a tee)
+        def digital_now(what: str) -> list[int]:
+            """The levels of the four ports. All four must be inputs here: nothing has been made
+            an output yet, so a port that is one was set by another program, or by a restart."""
+            roles, pair = _roles(ctx, what), _pair(ctx, what)
+            out = [f"Digital IO {r['port']}" for r in roles if r["role_code"] != wire.ROLE_IN]
+            if not pair["present"] or pair["mode_code"] != wire.DIO34_INPUTS:
+                out.append("Digital IO 3 and 4")
+            if out:
+                ctx.fault(f"{' and '.join(out)} not an input in the cabling check, and the script did not set that")
+                raise _Refused(f"{' and '.join(out)} did not read as an input ({what}). The script did not set that, so another program is using the controller, or it restarted. No Digital IO port was made an output.")
+            return [roles[0]["level"], roles[1]["level"], pair["level3"], pair["level4"]]
+
+        low, d_low = _ai_mv(ctx, "Analog Out 0 V"), digital_now("Analog Out 0 V")
+        _set_ao(ctx, KIT_FOLLOW_MV)
+        high, d_high = _ai_mv(ctx, f"Analog Out {KIT_FOLLOW_MV} mV"), digital_now(f"Analog Out {KIT_FOLLOW_MV} mV")
+        # The Digital IO ports are 5 V logic: an input is sure to read high from 3.5 V on
+        # (0.7 x 5 V), so 3 V alone could miss Analog Out on one of them.
+        _set_ao(ctx, KIT_MISWIRE_MV)
+        d_top = digital_now(f"Analog Out {KIT_MISWIRE_MV} mV")
+        _set_ao(ctx, 0)
+        # A Digital IO port that goes high with Analog Out: Analog Out is connected to it. The
+        # ports are all inputs now. As an output that port would drive against Analog Out.
+        ao_on = [n for n, (a, b, c) in enumerate(zip(d_low, d_high, d_top), start=1) if not a and (b or c)]
+        if ao_on:
+            ctx.state["kit"] = {"ao_ai1": False, "ao_ai2": False, "d1_d3": False, "d2_d4": False}
+            rows.append(["Analog Out", f"Analog Out 0 V, then {KIT_FOLLOW_MV / 1000:.0f} V and {KIT_MISWIRE_MV / 1000:.1f} V", f"Digital IO {_panels(ao_on)} went high with it", "ANALOG OUT IS ON A DIGITAL IO PORT"])
+            return Result(
+                cid,
+                FAIL,
+                f"Analog Out moves Digital IO {_panels(ao_on)}: Analog Out is connected to a Digital IO port. No Digital IO port was made an output, and no check of the kit runs. "
+                "Connect the kit as `pixi run bringup -- --cabling` shows, then run again.",
+                details,
+                table={"head": ["Connection", "The script set", "The other end", "Result"], "rows": rows},
+            )
+        rise = {i: high[f"ai{i}"] - low[f"ai{i}"] for i in (1, 2)}
+        follows = {i: rise[i] >= KIT_FOLLOW_SHARE * KIT_FOLLOW_MV for i in (1, 2)}
+        step = f"Analog Out 0 V, then {KIT_FOLLOW_MV / 1000:.0f} V"
+        rows.append(["Analog Out to Analog In 1", step, f"Analog In 1 rose by {rise[1]:.0f} mV", "found" if follows[1] else "NOT FOUND"])
+        rows.append(["Analog In 2", step, f"Analog In 2 rose by {rise[2]:.0f} mV", "follows Analog Out (a tee)" if follows[2] else "does not follow Analog Out (a light sensor, or nothing)"])
+        if not follows[1]:
+            # The script does not know where Analog Out is connected. A port it makes an output
+            # could be the one: nothing is driven until the cable is found.
+            ctx.state["kit"] = {"ao_ai1": False, "ao_ai2": False, "d1_d3": False, "d2_d4": False}
+            return Result(
+                cid,
+                FAIL,
+                "The cable from Analog Out to Analog In 1 was not found, so the script does not know where Analog Out is connected. "
+                "It made no Digital IO port an output, and no check of the kit runs. Connect the kit as `pixi run bringup -- --cabling` shows, then run again.",
+                details,
+                table={"head": ["Connection", "The script set", "The other end", "Result"], "rows": rows},
+            )
+        # Digital IO 1 to 3 and 2 to 4: ports 3 and 4 are inputs, one of ports 1 and 2 drives at a time
+        seen: dict[int, list] = {}
+        for port in (1, 2):
+            _must(ctx, wire.encode_set_dio_role(port, wire.ROLE_OUT), f"Digital IO {port}: output", drives=True)
+            got = []
+            for level in (1, 0):
+                _must(ctx, wire.encode_set_digital_out(port, level), f"Digital IO {port} {_level_text(level)}", drives=True)
+                time.sleep(DIO_SETTLE_S)
+                pair = _pair(ctx, f"Digital IO {port} {_level_text(level)}")
+                _one_end_drives(ctx, pair=pair, want_12_out=True)
+                got.append((pair["level3"], pair["level4"]))
+            _must(ctx, wire.encode_set_dio_role(port, wire.ROLE_IN), f"Digital IO {port}: input")
+            back = _roles(ctx, f"Digital IO {port} an input again")[port - 1]
+            if back["role_code"] != wire.ROLE_IN:  # the next port is driven only when this one no longer does
+                raise _Refused(f"Digital IO {port} reads back as {back['role']} after it was made an input again. Nothing more was driven.")
+            seen[port] = got
+        own = {1: [g[0] for g in seen[1]], 2: [g[1] for g in seen[2]]}  # port 1 on port 3, port 2 on port 4
+        other = {1: [g[1] for g in seen[1]], 2: [g[0] for g in seen[2]]}  # port 1 on port 4, port 2 on port 3
+        cable = {port: own[port] == [1, 0] for port in (1, 2)}
+        swapped = not cable[1] and not cable[2] and other[1] == [1, 0] and other[2] == [1, 0]
+        # A port that also moves the port of the other cable: the two lines are joined, or a
+        # cable is on a wrong port. Later checks set Digital IO 1 and 2 (and 3 and 4) to different
+        # levels, so two outputs could drive one line. (On the bench arena the other port stays
+        # at one level while a port is driven: 2026-12-30.)
+        joined = [port for port in (1, 2) if not swapped and other[port] == [1, 0]]
+        for port in (1, 2):
+            far = port + 2
+            text = f"Digital IO {far} read {_level_text(own[port][0])}, then {_level_text(own[port][1])}"
+            verdict = "found" if cable[port] else "NOT FOUND"
+            if port in joined:
+                text += f"; Digital IO {7 - far} read {_level_text(other[port][0])}, then {_level_text(other[port][1])}"
+                verdict = f"REACHES DIGITAL IO {7 - far}"
+            rows.append([f"Digital IO {port} to Digital IO {far}", f"Digital IO {port} high, then low", text, verdict])
+        ctx.state["kit"] = {"ao_ai1": follows[1], "ao_ai2": follows[2], "d1_d3": cable[1] and not joined, "d2_d4": cable[2] and not joined}
+        table = {"head": ["Connection", "The script set", "The other end", "Result"], "rows": rows}
+        notes = ["The script leaves all four Digital IO ports as inputs and Analog Out at 0 V. A controller start makes Digital IO 1 an output again."]
+        if not follows[2]:
+            notes.append("Analog In 2 does not follow Analog Out. With the light sensor of the kit on it, that is right. The checks of Analog Out then read Analog In 1 only.")
+        missing = [name for name, key in (("Analog Out to Analog In 1", "ao_ai1"), ("Digital IO 1 to Digital IO 3", "d1_d3"), ("Digital IO 2 to Digital IO 4", "d2_d4")) if not ctx.state["kit"][key]]
+        if joined:
+            return Result(
+                cid,
+                FAIL,
+                f"Digital IO {joined[0]} moves Digital IO {5 - joined[0]}, the port of the other cable: the two Digital IO lines are joined, or the kit is not connected as --cabling shows. "
+                "The checks of the Digital IO ports do not run, because two outputs could drive one line. Check the kit and the connectors, then run again.",
+                details,
+                notes,
+                table,
+            )
+        if swapped:
+            return Result(cid, FAIL, "The two Digital IO cables are swapped: Digital IO 1 reaches Digital IO 4, and Digital IO 2 reaches Digital IO 3. Move one end of each, then run again.", details, notes, table)
+        if missing:
+            return Result(
+                cid,
+                FAIL,
+                f"{len(missing)} of the 3 connections of the kit {'do' if len(missing) > 1 else 'does'} not carry its signal: {'; '.join(missing)}. "
+                "Check that cable and its connectors, then run again. The checks that need it do not run.",
+                details,
+                notes,
+                table,
+            )
+        tee = " Analog In 2 follows Analog Out too (a tee)." if follows[2] else ""
+        return Result(cid, PASS, f"All 3 connections of the kit carry their signal.{tee}", details, notes, table)
+
+    return _driven(ctx, cid, body)
+
+
+def _plain_kit(ctx: Context) -> list:
+    """The connections of the kit without an AD3, from the catalog."""
+    cat = ctx.state.get("catalog") or load_catalog()
+    return next((k["connect"] for k in cat["kits"] if k.get("id") == "plain"), [])
+
+
+def _line_fit(xs: list[float], ys: list[float]) -> tuple[float, float, float]:
+    """(offset, slope, the largest distance of a point from the line) of a least-squares line."""
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    offset = my - slope * mx
+    return offset, slope, max(abs(y - (offset + slope * x)) for x, y in zip(xs, ys))
+
+
+def _input_problem(i: int, levels: list[int], readings: list[float], calibrated: bool) -> tuple[str, str]:
+    """(what is wrong with Analog In `i` against Analog Out, how it reads) for the levels set."""
+    offset, slope, residual = _line_fit([float(v) for v in levels], readings)
+    how = f"Analog In {i} reads {offset + 0.0:.0f} mV + {slope:.3f} x Analog Out, within {residual:.0f} mV".replace("reads -0 mV", "reads 0 mV")
+    if calibrated:
+        worst = max(zip(levels, readings), key=lambda lr: abs(lr[1] - lr[0]))
+        if abs(worst[1] - worst[0]) > AI_CAL_LIMIT_MV:
+            return f"Analog In {i} is calibrated and reads {worst[1]:.0f} mV with Analog Out at {worst[0]} mV (limit {AI_CAL_LIMIT_MV:.0f} mV). Its calibration does not fit, or Analog Out is off.", how
+        return "", how + " (calibrated)"
+    how += " (not calibrated)"
+    if not AI_GAIN_RANGE[0] <= slope <= AI_GAIN_RANGE[1]:
+        return f"Analog In {i} follows Analog Out with a slope of {slope:.3f} (expected {AI_GAIN_RANGE[0]:.2f} to {AI_GAIN_RANGE[1]:.2f}). Its input stage or Analog Out has the wrong gain.", how
+    if abs(offset) > AI_OFFSET_MAX_MV:
+        return f"Analog In {i} reads {offset:.0f} mV with Analog Out at 0 V (limit {AI_OFFSET_MAX_MV} mV).", how
+    if residual > AI_FIT_RESIDUAL_MV:
+        return f"The readings of Analog In {i} do not lie on a line: one is {residual:.0f} mV off (limit {AI_FIT_RESIDUAL_MV:.0f} mV). Analog Out or the input is not linear, or the cable is loose.", how
+    return "", how
+
+
+def check_analog_out(ctx: Context) -> Result:
+    cid = "analog-out"
+    no = _no_kit(ctx, cid, ("ao_ai1",))
+    if no:
+        return no
+    tee = ctx.state["kit"]["ao_ai2"]
+
+    def body() -> Result:
+        rows, back_wrong, ends = [], [], 0
+        readings: dict[int, list[float]] = {1: [], 2: []}
+        cal = (False, False)
+        boot = None
+        for mv in AO_LEVELS_MV:
+            _set_ao(ctx, mv)
+            back = _ao_back(ctx, f"{mv} mV")
+            boot = back
+            ai = _ai_mv(ctx, f"Analog Out {mv} mV")
+            cal = ai["cal"]
+            ends += ai["end1"] + (ai["end2"] if tee else 0)
+            for i in (1, 2):
+                readings[i].append(ai[f"ai{i}"])
+            if abs(back["mv"] - mv) > AO_BACK_MV:
+                back_wrong.append(f"{mv} mV reads back as {back['mv']} mV")
+            rows.append([f"{mv} mV", f"{back['mv']} mV", f"{ai['ai1']:.0f} mV (sd {ai['sd1']:.0f})", f"{ai['ai2']:.0f} mV (sd {ai['sd2']:.0f})" if tee else "not connected to Analog Out"])
+        _set_ao(ctx, 0)
+        table = {"head": ["Analog Out set", "Reads back", "Analog In 1", "Analog In 2"], "rows": rows}
+        details = []
+        if boot and boot["boot_status"] is not None:
+            details.append(("Analog Out converter at start-up", "answered" if boot["boot_status"] & wire.AO_BOOT_DAC_ANSWERED else "did not answer"))
+            details.append(("Power-on level of Analog Out", f"{boot['default_mv']} mV"))
+        problems, hows = [], []
+        for i in (1, 2) if tee else (1,):
+            problem, how = _input_problem(i, list(AO_LEVELS_MV), readings[i], cal[i - 1])
+            hows.append(how)
+            if problem:
+                problems.append(problem)
+        details += [(f"Analog In {i + 1} against Analog Out", how) for i, how in enumerate(hows)]
+        if back_wrong:
+            return Result(cid, FAIL, f"Analog Out does not hold the value set: {'; '.join(back_wrong)} (limit {AO_BACK_MV} mV).", details, table=table)
+        if boot and boot["power_down"]:
+            return Result(cid, FAIL, "The converter of Analog Out reports that its output is switched off (power-down bits set).", details, table=table)
+        if ends:
+            return Result(cid, FAIL, f"{ends} samples of Analog In were at an end of the converter's range while Analog Out was between 0 and 5 V. The input clips.", details, table=table)
+        if problems:
+            return Result(cid, FAIL, " ".join(problems), details, table=table)
+        notes = ["Without an AD3 the true voltage of Analog Out is not measured: the check shows that the output moves an input as a line. A calibration of the inputs needs a meter or an AD3."]
+        return Result(cid, PASS, f"Analog Out reads back each of {len(AO_LEVELS_MV)} levels within {AO_BACK_MV} mV. {hows[0]}.", details, notes, table)
+
+    return _driven(ctx, cid, body)
+
+
+def check_analog_in(ctx: Context) -> Result:
+    cid = "analog-in"
+    no = _no_kit(ctx, cid, ("ao_ai1",))
+    if no:
+        return no
+    tee = ctx.state["kit"]["ao_ai2"]
+
+    def body() -> Result:
+        rows = []
+        worst, at_end, flags_missing = 0.0, [], False
+        last = None
+        for mv in (0, 2500):
+            _set_ao(ctx, mv)
+            ai = _ai_mv(ctx, f"Analog Out {mv} mV")
+            # The single reading is one conversion, and one conversion can be 3 standard
+            # deviations off (bench: 22 to 31 mV at 0 V). So it is read AI_SINGLE_READS times,
+            # and the median is compared.
+            reads = [ctx.read(wire.decode_analog_in, wire.encode_get_analog_in(), f"Analog In, one reading (Analog Out {mv} mV)") for _ in range(AI_SINGLE_READS)]
+            if any(r is None for r in reads):
+                return Result(cid, FAIL, "The controller did not give a reading of Analog In (0xA4).")
+            one = dict(reads[-1])
+            for i in (1, 2):
+                one[f"ain{i}_mv"] = sorted(r[f"ain{i}_mv"] for r in reads)[len(reads) // 2]
+                one[f"over{i}"] = any(r[f"over{i}"] for r in reads)
+            last = one
+            flags_missing = one["flags"] is None
+            for i in (1, 2) if tee else (1,):
+                worst = max(worst, abs(one[f"ain{i}_mv"] - ai[f"ai{i}"]))
+                if one[f"over{i}"] or ai[f"end{i}"]:
+                    at_end.append(f"Analog In {i} with Analog Out at {mv} mV")
+            rows.append([f"{mv} mV", f"{one['ain1_mv']} mV", f"{ai['ai1']:.0f} mV", f"{one['ain2_mv']} mV", f"{ai['ai2']:.0f} mV"])
+        _set_ao(ctx, 0)
+        table = {"head": ["Analog Out", f"Analog In 1, median of {AI_SINGLE_READS} readings", "Analog In 1, mean of 1 ms samples", f"Analog In 2, median of {AI_SINGLE_READS} readings", "Analog In 2, mean of 1 ms samples"], "rows": rows}
+        cal = [("calibrated" if last[f"cal{i}"] else "not calibrated") for i in (1, 2)]
+        details = [
+            ("Analog In 1", cal[0]),
+            ("Analog In 2", cal[1] + ("" if tee else "; it does not follow Analog Out (a light sensor, or nothing), so its level is not judged")),
+            ("Converter", "12 bits" if last["bits12"] else "10 bits"),
+        ]
+        if flags_missing:
+            return Result(cid, CHECK, "Both inputs read. This firmware does not say whether they are calibrated or at an end of their range.", details, table=table)
+        if at_end:
+            return Result(cid, FAIL, f"An input is at an end of its converter's range with 0 to 2.5 V on it: {'; '.join(at_end)}.", details, table=table)
+        if worst > AI_PATHS_MV:
+            return Result(cid, FAIL, f"The single reading of an input and the mean of its 1 ms samples differ by {worst:.0f} mV (limit {AI_PATHS_MV:.0f} mV). The two ways to read Analog In do not agree.", details, table=table)
+        notes = []
+        if not (last["cal1"] and last["cal2"]):
+            notes.append("An input that is not calibrated reads on the nominal scale of the board: see Analog In calibration check.")
+        if not tee and last["over2"]:
+            notes.append("Analog In 2 is at an end of its range. With nothing connected that is expected.")
+        both = "Both inputs" if tee else "Analog In 1"
+        return Result(cid, PASS, f"{both} read, and the single reading agrees with the 1 ms samples within {worst:.0f} mV. Analog In 1 is {cal[0]}, Analog In 2 is {cal[1]}.", details, notes, table)
+
+    return _driven(ctx, cid, body)
+
+
+def check_analog_cal(ctx: Context) -> Result:
+    """Read only: the stored calibration against the nominal scale of the board."""
+    cid = "analog-cal-check"
+    info = ctx.state.get("info") or {}
+    if not info.get("capability", 0) & CAP_AI_CAL:
+        return Result(cid, NOT_RUN, "This firmware does not list the calibration of Analog In (capability bit 6).")
+    r = ctx.ask(wire.encode_get_analog_cal(), "Analog In calibration record")
+    rec = wire.decode_analog_cal(r)
+    if rec is None:
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused to give the calibration record ({_refused(r)}).")
+        if r["payload"] and r["payload"][0] == wire.ANALOG_CAL_VERSION:
+            # the version the script knows, and not its length: the rule of Context.read
+            ctx.fault("Analog In calibration record: the reply does not decode")
+            return Result(cid, FAIL, f"The calibration record says version {wire.ANALOG_CAL_VERSION} and has {len(r['payload'])} bytes, not the 34 of that version. The reply cannot be read, so the run stops here.")
+        return Result(cid, CHECK, f"The calibration record of this firmware is not the one this script knows (version {r['payload'][0] if r['payload'] else '?'}, {len(r['payload'])} bytes; the script knows version {wire.ANALOG_CAL_VERSION}).")
+    rows, bad, todo = [], [], []
+    for i, ch in enumerate(rec["channels"], start=1):
+        if not ch["valid"]:
+            rows.append([f"Analog In {i}", "none stored", "", "", "", ""])
+            todo.append(f"Analog In {i} has no stored calibration")
+            continue
+        span = ch["raw_b"] - ch["raw_a"]
+        if span == 0 or ch["mv_b"] == ch["mv_a"]:
+            rows.append([f"Analog In {i}", "stored", f"{ch['mv_a']} mV and {ch['mv_b']} mV", "", "", "its two points are the same"])
+            bad.append(f"the two points of Analog In {i} are the same {'reading' if span == 0 else 'voltage'}")
+            continue
+        if ch["method"] not in wire.ANALOG_CAL_METHODS:
+            todo.append(f"Analog In {i} was calibrated with method {ch['method']}, which this script does not know")
+        gain = (ch["mv_b"] - ch["mv_a"]) / span
+        zero = ch["raw_a"] - ch["mv_a"] / gain
+        ratio = gain / wire.AI_NOMINAL_MV_PER_COUNT
+        limit = wire.ANALOG_CAL_GAIN_TOLERANCE.get(ch["method"], 0.05)
+        when = time.strftime("%Y-%m-%d", time.gmtime(ch["unix_time"])) if ch["unix_time"] else "no date"
+        verdict = "within the limits"
+        if abs(ratio - 1) > limit:
+            verdict = f"gain {100 * (ratio - 1):+.1f} % from nominal (limit {100 * limit:.0f} %)"
+            bad.append(f"the gain of Analog In {i} is {100 * (ratio - 1):+.1f} % from the nominal one (limit {100 * limit:.0f} %)")
+        elif abs(zero - wire.AI_NOMINAL_ZERO_COUNTS) > CAL_ZERO_COUNTS:
+            verdict = f"zero {zero - wire.AI_NOMINAL_ZERO_COUNTS:+.0f} counts from nominal (limit {CAL_ZERO_COUNTS:.0f})"
+            bad.append(f"the zero of Analog In {i} is {zero - wire.AI_NOMINAL_ZERO_COUNTS:+.0f} counts from the nominal one (limit {CAL_ZERO_COUNTS:.0f})")
+        method = wire.ANALOG_CAL_METHODS.get(ch["method"], "method " + str(ch["method"]))
+        rows.append([f"Analog In {i}", f"{method}, {when}", f"{ch['mv_a']} mV and {ch['mv_b']} mV", f"{gain:.3f} mV per count ({100 * (ratio - 1):+.1f} %)", f"{zero:.0f} counts", verdict])
+        if ch["held_a"] or ch["held_b"]:
+            todo.append(f"a calibration point of Analog In {i} waits in the controller's memory (another program started a calibration and did not finish it)")
+    table = {"head": ["Input", "Calibration", "Points", "Gain", "Zero", "Against the nominal scale"], "rows": rows}
+    details = [
+        ("Nominal scale", f"{wire.AI_NOMINAL_MV_PER_COUNT:.3f} mV per count, zero at {wire.AI_NOMINAL_ZERO_COUNTS:.0f} counts ({rec['adc_bits']} bits)"),
+        ("Copy on the SD card", "written" if rec["sd_copy_written"] else "not written"),
+    ]
+    if rec["ch2_repeat"]:
+        todo.append("the points of Analog In 2 were taken on the other converter: repeat its calibration")
+    if rec["one_good_copy"]:
+        todo.append("only one of the two stored copies of the record is good")
+    if bad:
+        return Result(cid, FAIL, f"The stored calibration does not fit the board: {'; '.join(bad)}. Repeat the calibration in Arena Studio.", details, table=table)
+    if todo:
+        text = "; ".join(todo)
+        return Result(cid, CHECK, f"{text[0].upper()}{text[1:]}. Calibrate in Arena Studio (the extended run of this script will do it with an AD3). Until then the readings are on the nominal scale of the board.", details, table=table)
+    return Result(cid, PASS, "A calibration is stored for both inputs, and each is within the limits of the nominal scale.", details, table=table)
+
+
+def _drive_12(ctx: Context) -> None:
+    for port in (1, 2):
+        _must(ctx, wire.encode_set_dio_role(port, wire.ROLE_OUT), f"Digital IO {port}: output", drives=True)
+
+
+def _one_end_drives(ctx: Context, roles: list | None = None, pair: dict | None = None, want_12_out: bool = False) -> None:
+    """Called with what a check just read while it drives one end of the kit's cables. The
+    other end must still be inputs. When it is not, the script did not make it so: another
+    program is using the controller, or it restarted. The run ends here, and the ports are
+    made inputs (see _driven)."""
+    problem = ""
+    if want_12_out and pair is not None and pair["mode_code"] != wire.DIO34_INPUTS:
+        problem = "Digital IO 3 and 4 are outputs while Digital IO 1 and 2 drive"
+    if not want_12_out and roles is not None:
+        out = [str(r["port"]) for r in roles if r["role_code"] != wire.ROLE_IN]
+        if out:
+            problem = f"Digital IO {' and '.join(out)} {'is an output' if len(out) == 1 else 'are outputs'} while Digital IO 3 and 4 drive"
+    if problem:
+        ctx.fault(f"{problem}: both ends of a cable drive, and the script did not set that")
+        raise _Refused(f"{problem}: both ends of a cable drive. The script did not set that, so another program is using the controller, or it restarted. Nothing more is driven.")
+
+
+def _drive_34(ctx: Context) -> None:
+    """Digital IO 3 and 4 as outputs. Ports 1 and 2 must read back as inputs first: each is
+    joined to port 3 or 4 by a cable."""
+    for port in _roles(ctx, "before ports 3 and 4 drive"):
+        if port["role_code"] != wire.ROLE_IN:
+            raise _Refused(f"Digital IO {port['port']} is not an input ({port['role']}), so Digital IO 3 and 4 were not made outputs.")
+    _must(ctx, wire.encode_set_dio34(wire.DIO34_OUTPUTS), "Digital IO 3 and 4: outputs", drives=True)
+
+
+def check_dio_12_out(ctx: Context) -> Result:
+    cid = "dio-12-out"
+    no = _no_kit(ctx, cid, ("d1_d3", "d2_d4"))
+    if no:
+        return no
+
+    def body() -> Result:
+        _drive_12(ctx)
+        rows, wrong = [], []
+        for s1, s2 in DIO_LEVELS:
+            _must(ctx, wire.encode_set_digital_out(1, s1), f"Digital IO 1 {_level_text(s1)}", drives=True)
+            _must(ctx, wire.encode_set_digital_out(2, s2), f"Digital IO 2 {_level_text(s2)}", drives=True)
+            time.sleep(DIO_SETTLE_S)
+            roles, pair = _roles(ctx, "levels"), _pair(ctx, "levels")
+            _one_end_drives(ctx, pair=pair, want_12_out=True)
+            back, far = (roles[0]["level"], roles[1]["level"]), (pair["level3"], pair["level4"])
+            ok = back == (s1, s2) and far == (s1, s2) and all(r["role_code"] == wire.ROLE_OUT for r in roles)
+            rows.append([f"{_level_text(s1)}, {_level_text(s2)}", f"{_level_text(back[0])}, {_level_text(back[1])}", f"{_level_text(far[0])}, {_level_text(far[1])}", "ok" if ok else "WRONG"])
+            if not ok:
+                wrong.append(f"set {_level_text(s1)}, {_level_text(s2)}: read back {_level_text(back[0])}, {_level_text(back[1])}; Digital IO 3 and 4 read {_level_text(far[0])}, {_level_text(far[1])}")
+        table = {"head": ["Digital IO 1, 2 set", "Read back", "Digital IO 3, 4 read", "Result"], "rows": rows}
+        if wrong:
+            return Result(cid, FAIL, f"Digital IO 1 and 2 as outputs: {len(wrong)} of {len(DIO_LEVELS)} steps are wrong. First: {wrong[0]}.", table=table)
+        return Result(cid, PASS, f"Digital IO 1 and 2 drive both levels: all {len(DIO_LEVELS)} steps read back and reach Digital IO 3 and 4.", table=table)
+
+    return _driven(ctx, cid, body)
+
+
+def check_dio_12_in(ctx: Context) -> Result:
+    cid = "dio-12-in"
+    no = _no_kit(ctx, cid, ("d1_d3", "d2_d4"))
+    if no:
+        return no
+
+    def body() -> Result:
+        _drive_34(ctx)
+        rows, wrong = [], []
+        for s3, s4 in DIO_LEVELS:
+            _must(ctx, wire.encode_set_digital_out(3, s3), f"Digital IO 3 {_level_text(s3)}", drives=True)
+            _must(ctx, wire.encode_set_digital_out(4, s4), f"Digital IO 4 {_level_text(s4)}", drives=True)
+            time.sleep(DIO_SETTLE_S)
+            roles = _roles(ctx, "levels")
+            _one_end_drives(ctx, roles=roles)
+            got = (roles[0]["level"], roles[1]["level"])
+            ok = got == (s3, s4) and all(r["role_code"] == wire.ROLE_IN for r in roles)
+            rows.append([f"{_level_text(s3)}, {_level_text(s4)}", f"{_level_text(got[0])}, {_level_text(got[1])}", "ok" if ok else "WRONG"])
+            if not ok:
+                wrong.append(f"Digital IO 3, 4 driven {_level_text(s3)}, {_level_text(s4)}: Digital IO 1, 2 read {_level_text(got[0])}, {_level_text(got[1])}")
+        table = {"head": ["Digital IO 3, 4 driven", "Digital IO 1, 2 read", "Result"], "rows": rows}
+        if wrong:
+            return Result(cid, FAIL, f"Digital IO 1 and 2 as inputs: {len(wrong)} of {len(DIO_LEVELS)} steps are wrong. First: {wrong[0]}.", table=table)
+        return Result(cid, PASS, f"Digital IO 1 and 2 follow the level driven into them: all {len(DIO_LEVELS)} steps.", table=table)
+
+    return _driven(ctx, cid, body)
+
+
+def check_dio_34(ctx: Context) -> Result:
+    cid = "dio-34"
+    no = _no_kit(ctx, cid, ("d1_d3", "d2_d4"))
+    if no:
+        return no
+
+    def body() -> Result:
+        rows, wrong, unsure = [], [], []
+        # 1. as inputs, a level on port 3 is refused: the pair has one direction, and nothing changes it but its own command
+        r = ctx.ask(wire.encode_set_digital_out(3, 1), "Digital IO 3 high while the pair is inputs (must be refused)", drives_output=True)
+        pair = _pair(ctx, "after the refused level")
+        refused = not r["ok"] and pair["mode_code"] == wire.DIO34_INPUTS
+        if refused and "input" not in wire.refusal_text(r).lower():
+            unsure.append(f"the level on Digital IO 3 was refused, and the answer does not name the direction ({_refused(r)})")
+        rows.append(["inputs", "Digital IO 3 high", "refused, still inputs" if refused else "ACCEPTED", "ok" if refused else "WRONG"])
+        if not refused:
+            wrong.append("a level on Digital IO 3 was accepted while the pair was inputs")
+            return Result(cid, FAIL, "The controller took a level for Digital IO 3 while Digital IO 3 and 4 were inputs. The pair must change direction only by its own command.", table={"head": HEAD_34, "rows": rows})
+        # 2. as inputs they follow ports 1 and 2
+        _drive_12(ctx)
+        for s1, s2 in ((1, 0), (0, 1), (0, 0)):
+            _must(ctx, wire.encode_set_digital_out(1, s1), f"Digital IO 1 {_level_text(s1)}", drives=True)
+            _must(ctx, wire.encode_set_digital_out(2, s2), f"Digital IO 2 {_level_text(s2)}", drives=True)
+            time.sleep(DIO_SETTLE_S)
+            pair = _pair(ctx, "as inputs")
+            _one_end_drives(ctx, pair=pair, want_12_out=True)
+            got = (pair["level3"], pair["level4"])
+            ok = got == (s1, s2) and pair["mode_code"] == wire.DIO34_INPUTS
+            rows.append(["inputs", f"Digital IO 1, 2 driven {_level_text(s1)}, {_level_text(s2)}", f"read {_level_text(got[0])}, {_level_text(got[1])}", "ok" if ok else "WRONG"])
+            if not ok:
+                wrong.append(f"as inputs, with Digital IO 1, 2 driven {_level_text(s1)}, {_level_text(s2)} they read {_level_text(got[0])}, {_level_text(got[1])}")
+        for port in (1, 2):
+            _must(ctx, wire.encode_set_dio_role(port, wire.ROLE_IN), f"Digital IO {port}: input")
+        # 3. as outputs: the level reads back, and it reaches ports 1 and 2
+        _drive_34(ctx)
+        for s3, s4 in DIO_LEVELS:
+            _must(ctx, wire.encode_set_digital_out(3, s3), f"Digital IO 3 {_level_text(s3)}", drives=True)
+            _must(ctx, wire.encode_set_digital_out(4, s4), f"Digital IO 4 {_level_text(s4)}", drives=True)
+            time.sleep(DIO_SETTLE_S)
+            pair, roles = _pair(ctx, "as outputs"), _roles(ctx, "as outputs")
+            _one_end_drives(ctx, roles=roles)
+            back, far = (pair["level3"], pair["level4"]), (roles[0]["level"], roles[1]["level"])
+            ok = back == (s3, s4) and far == (s3, s4) and pair["mode_code"] == wire.DIO34_OUTPUTS
+            rows.append(["outputs", f"set {_level_text(s3)}, {_level_text(s4)}", f"read back {_level_text(back[0])}, {_level_text(back[1])}; Digital IO 1, 2 read {_level_text(far[0])}, {_level_text(far[1])}", "ok" if ok else "WRONG"])
+            if not ok:
+                wrong.append(f"as outputs set {_level_text(s3)}, {_level_text(s4)}: read back {_level_text(back[0])}, {_level_text(back[1])}; Digital IO 1, 2 read {_level_text(far[0])}, {_level_text(far[1])}")
+        table = {"head": HEAD_34, "rows": rows}
+        notes = ["Counting pulses on Digital IO 3 and 4 (100 edges in, 100 counted) is a check of its own and is not built yet."]
+        if wrong:
+            return Result(cid, FAIL, f"Digital IO 3 and 4: {len(wrong)} steps are wrong. First: {wrong[0]}.", notes=notes, table=table)
+        if unsure:
+            return Result(cid, CHECK, f"Digital IO 3 and 4 follow as inputs and drive both levels as outputs. One step was not judged: {unsure[0]}. Run again.", notes=notes, table=table)
+        return Result(cid, PASS, "Digital IO 3 and 4 follow as inputs and drive both levels as outputs. A level sent while they were inputs was refused.", notes=notes, table=table)
+
+    return _driven(ctx, cid, body)
+
+
+HEAD_34 = ["Digital IO 3 and 4", "Step", "Seen", "Result"]
+
+
+def _pwm(ctx: Context, what: str) -> dict:
+    rec = ctx.read(wire.decode_dio34_pwm, wire.encode_get_dio34_pwm(), f"PWM on Digital IO 3 and 4 ({what})")
+    if rec is None:
+        raise _Refused(f"The controller did not give the PWM record ({what}).")
+    return rec
+
+
+def _set_pwm(ctx: Context, frame: bytes, what: str, drives: bool = True) -> dict:
+    r = ctx.ask(frame, what, drives_output=drives)
+    rec = wire.decode_dio34_pwm(r)
+    if rec is None:
+        if r["ok"]:  # the rule of Context.read: accepted, and the script cannot read the record
+            ctx.fault(f"{what}: the reply does not decode")
+            raise LinkError(f"{what}: the reply does not decode")
+        raise _Refused(f"The controller refused: {what} ({_refused(r)}).")
+    return rec
+
+
+def _watch_12(ctx: Context, seconds: float, what: str) -> list[tuple[float, int, int]]:
+    """(time, level of Digital IO 1, level of Digital IO 2), read about 400 times a second.
+    The pause between two reads changes from read to read (1.0 to 2.0 ms), so the reads do not
+    fall on one phase of a PWM period. (Read as fast as a real link gives, one run sent 54,000
+    of these requests and its trace took 10 MB: bench, 2026-12-30.)"""
+
+    def judge(r: dict) -> str:
+        return "" if wire.decode_dio_role(r) else ("refused" if not r["ok"] else "does not decode")
+
+    out = []
+    t0 = time.monotonic()
+    while True:
+        r = ctx.ask(wire.encode_get_dio_role(), what, keep=7, judge=judge)
+        roles = wire.decode_dio_role(r)
+        if roles is None:
+            if r["ok"]:
+                ctx.fault(f"{what}: the reply does not decode")
+                raise LinkError(f"{what}: the reply does not decode")
+            raise _Refused(f"The controller did not give the levels of Digital IO 1 and 2 ({what}).")
+        _one_end_drives(ctx, roles=roles)  # ports 3 and 4 drive while this watches: ports 1 and 2 must be inputs
+        t = time.monotonic() - t0
+        out.append((t, roles[0]["level"], roles[1]["level"]))
+        if t >= seconds:
+            return out
+        time.sleep(WATCH_PAUSE_S + (len(out) * 0.000137) % WATCH_PAUSE_S)
+
+
+def _edges(samples: list[tuple[float, int, int]], port: int) -> tuple[int, float]:
+    """(rising edges, the share of the reads that were high) of Digital IO `port` (1 or 2)."""
+    levels = [x[port] for x in samples]
+    return sum(1 for a, b in zip(levels, levels[1:]) if not a and b), sum(levels) / len(levels)
+
+
+def check_dio_34_pwm(ctx: Context) -> Result:
+    cid = "dio-34-pwm"
+    no = _no_kit(ctx, cid, ("d1_d3", "d2_d4"))
+    if no:
+        return no
+
+    def body() -> Result:
+        found = _pwm(ctx, "as found")
+        ctx.state["pwm_period_found"] = found["period_us"]  # until it is read back: the report says when it is not
+        try:
+            res = counted(found)
+        finally:
+            problem = period_back(found)
+        if problem and res.status != FAIL:
+            return Result(cid, FAIL, f"The period of the PWM could not be set back to the {found['period_us']} us it had before this check: {problem}.", res.details, res.notes, res.table)
+        return res
+
+    def period_back(found: dict) -> str:
+        """Both duties 0 and the period as it was found, on every way out: a program that sets
+        a duty alone gets the frequency it had before this check, and a duty that stayed set
+        would run again as soon as the pair is made outputs. Never raises. '' when done."""
+        try:
+            if not ctx.state.get("own_outputs"):
+                ctx.state.pop("pwm_period_found", None)  # the pair was never made outputs, so no PWM command was taken
+                return ""
+            if ctx.halted:
+                return ""  # nothing more is sent: the period may stay changed, and the report says so (pwm_period_found)
+            _set_pwm(ctx, wire.encode_set_dio34_pwm(3, 0, found["period_us"]), f"PWM, Digital IO 3: duty 0, period {found['period_us']} us (as found)", drives=False)
+            rec = _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(4, 0), "PWM, Digital IO 4: duty 0", drives=False)
+            if rec["period_us"] != found["period_us"] or rec["duty3"] or rec["duty4"]:
+                return f"it reads back period {rec['period_us']} us, duty {rec['duty3'] / 10:.0f} % and {rec['duty4'] / 10:.0f} %"
+        except _Refused as e:
+            return str(e)
+        except LinkError as e:
+            ctx.fault(f"PWM period as found: {e}")
+            return str(e)
+        ctx.state.pop("pwm_period_found", None)
+        return ""
+
+    def counted(found: dict) -> Result:
+        _drive_34(ctx)
+        rows, wrong, unsure = [], [], []
+        expect = PWM_WATCH_S * 1e6 / PWM_SLOW_US
+        for port, duty, frame, label in (
+            (3, 500, wire.encode_set_dio34_pwm(3, 500, PWM_SLOW_US), f"Digital IO 3: duty 50 %, period {PWM_SLOW_US // 1000} ms"),
+            (4, 250, wire.encode_set_dio34_pwm_duty(4, 250), "Digital IO 4: duty 25 %"),
+        ):
+            rec = _set_pwm(ctx, frame, "PWM, " + label)
+            back = rec[f"duty{port}"] == duty and rec["period_us"] == PWM_SLOW_US and rec["running"] and rec["outputs"]
+            before = _pwm(ctx, "before the count")
+            seen = _watch_12(ctx, PWM_WATCH_S, f"Digital IO 1 and 2 while PWM runs on Digital IO {port}")
+            after = _pwm(ctx, "after the count")
+            elapsed = seen[-1][0]
+            rising, share = _edges(seen, port - 2)
+            periods = _delta32(after["periods"], before["periods"])
+            want = elapsed * 1e6 / PWM_SLOW_US
+            # What the controller says (the read-back, its count of periods) is judged whatever
+            # this computer did. What the other end of the cable saw is judged only when the
+            # reads were fast enough to see every edge.
+            told = back and abs(periods - want) <= 2
+            fast_enough = len(seen) >= PWM_READS_PER_PERIOD * want
+            seen_ok = abs(rising - want) <= 2 and abs(share - duty / 1000) <= PWM_SHARE_TOLERANCE
+            verdict = "WRONG" if not told or (fast_enough and not seen_ok) else ("ok" if fast_enough else "the edges were not judged (too few reads)")
+            rows.append([label, f"duty {rec[f'duty{port}'] / 10:.0f} %, period {rec['period_us'] / 1000:.0f} ms" + ("" if rec["running"] else ", NOT RUNNING"), f"{rising} rising edges and high in {100 * share:.0f} % of {len(seen)} reads on Digital IO {port - 2}, in {elapsed:.1f} s", f"{periods} periods", verdict])
+            if verdict == "WRONG":
+                wrong.append(f"{label}: read back duty {rec[f'duty{port}'] / 10:.0f} % and period {rec['period_us'] / 1000:.0f} ms; Digital IO {port - 2} saw {rising} rising edges (expected about {want:.0f}) and was high in {100 * share:.0f} % of the reads; the controller counted {periods} periods (expected about {want:.0f})")
+            elif verdict != "ok":
+                unsure.append(f"{len(seen)} reads in {elapsed:.1f} s on Digital IO {port - 2}")
+        # the fast period: counted by the controller, timed by this computer
+        rec = _set_pwm(ctx, wire.encode_set_dio34_pwm(3, 500, PWM_FAST_US), f"PWM, Digital IO 3: duty 50 %, period {PWM_FAST_US} us")
+        before, t0 = _pwm(ctx, "before the count"), time.monotonic()
+        seen = _watch_12(ctx, PWM_FAST_S, "Digital IO 1 and 2 while fast PWM runs on Digital IO 3")
+        after, elapsed = _pwm(ctx, "after the count"), time.monotonic() - t0
+        periods = _delta32(after["periods"], before["periods"])
+        want = elapsed * 1e6 / PWM_FAST_US
+        _rising, share = _edges(seen, 1)
+        told = rec["period_us"] == PWM_FAST_US and rec["duty3"] == 500 and rec["running"] and rec["outputs"] and abs(periods - want) <= PWM_RATE_TOLERANCE * want
+        enough = len(seen) >= PWM_SHARE_READS  # the share of the reads that were high is a sample
+        seen_ok = abs(share - 0.5) <= PWM_SHARE_TOLERANCE
+        verdict = "WRONG" if not told or (enough and not seen_ok) else ("ok" if enough else "the duty was not judged (too few reads)")
+        rows.append([f"Digital IO 3: duty 50 %, period {PWM_FAST_US} us", f"duty {rec['duty3'] / 10:.0f} %, period {rec['period_us']} us" + ("" if rec["running"] else ", NOT RUNNING"), f"high in {100 * share:.0f} % of {len(seen)} reads on Digital IO 1", f"{periods} periods in {elapsed:.2f} s", verdict])
+        if verdict == "WRONG":
+            wrong.append(f"period {PWM_FAST_US} us: read back duty {rec['duty3'] / 10:.0f} %, period {rec['period_us']} us{'' if rec['running'] else ', not running'}; the controller counted {periods} periods in {elapsed:.2f} s (expected {want:.0f}), and Digital IO 1 was high in {100 * share:.0f} % of the reads")
+        elif verdict != "ok":
+            unsure.append(f"{len(seen)} reads in {elapsed:.2f} s on Digital IO 1")
+        # off again
+        _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(3, 0), "PWM, Digital IO 3: duty 0")
+        rec = _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(4, 0), "PWM, Digital IO 4: duty 0")
+        quiet = _watch_12(ctx, 0.3, "Digital IO 1 and 2 after PWM was set to 0")
+        off = not rec["running"] and rec["duty3"] == 0 and rec["duty4"] == 0 and not any(a or b for _t, a, b in quiet)
+        rows.append(["both: duty 0", "running" if rec["running"] else "not running", "Digital IO 1 and 2 low" if not any(a or b for _t, a, b in quiet) else "a port still read high", "", "ok" if off else "WRONG"])
+        if not off:
+            wrong.append("after duty 0 on both ports the PWM still runs, or a port still reads high")
+        table = {"head": ["Set", "Reads back", "On the other end of the cable", "Counted by the controller", "Result"], "rows": rows}
+        details = [
+            ("Host timeout of the PWM", f"{rec['timeout_s']} s without a command" if rec["timeout_s"] else "none"),
+            ("Period as found", f"{found['period_us']} us; the script sets it back at the end, with both duties 0"),
+        ]
+        if wrong:
+            return Result(cid, FAIL, f"PWM on Digital IO 3 and 4: {len(wrong)} steps are wrong. First: {wrong[0]}.", details, table=table)
+        if unsure:
+            return Result(
+                cid,
+                CHECK,
+                f"The controller reads back the PWM it was set to, counts its periods right, and turns it off. This computer read Digital IO 1 and 2 too slowly to judge what the other end of the cable saw ({'; '.join(unsure)}). Run again with fewer programs open.",
+                details,
+                table=table,
+            )
+        notes = ["Without an AD3 the edges are counted by reading the other end of the cable, and the period is timed by this computer. Duty and period are not measured to 1 %: that needs an AD3."]
+        return Result(cid, PASS, f"PWM on Digital IO 3 and 4 reads back, and the other end of each cable sees it: about {expect:.0f} edges in {PWM_WATCH_S:.0f} s at a {PWM_SLOW_US // 1000} ms period, and the duty set.", details, notes, table)
+
+    return _driven(ctx, cid, body)
+
+
+# ── F. Stop, the range limits and the mode rules (display and kit together) ──────────────
+
+OUT_RANGE = wire.RANGE_MAX  # the all-on of these checks: the dimmest
+STOP_AO_MV = 2500
+MODE_OTHER_HZ = 200  # a refresh rate that is not the one of a mode: the mode then reads custom
+MODE_FRAMES_S = 2.0  # frames are counted for this long
+MODE_RATE_TOLERANCE = 0.01
+PWM_PERIOD_LEFT = (
+        "The PWM check changed the period of Digital IO 3 and 4 and could not set it back to the {found} us it found. Both duties are 0 when the ports are inputs. "
+        "A program that sets a duty alone gets the changed period: set the period with the duty, or restart the controller (the period is then 1000 us)."
+    )
+MODE_LEFT = "The script changed the refresh rate or the mode and could not confirm that Standard is selected again. Select Standard in Arena Studio, or restart the controller."
+
+
+def check_range_refused(ctx: Context) -> Result:
+    cid = "range-refused"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    frames = _test_frames(ctx, cid)
+    if isinstance(frames, Result):
+        return frames
+    files, positions = frames
+    bad_range = wire.RANGE_MAX + 1
+
+    def body() -> Result:
+        r = _show(ctx, wire.encode_all_on(OUT_RANGE), f"all-on at range {OUT_RANGE}")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused all-on at range {OUT_RANGE} ({_refused(r)}).")
+        time.sleep(SETTLE_S)
+        before = _supply_ma(ctx, "all-on")
+        rows = []
+        wrong, blind, other_reason = [], [], []
+        payload = bytearray(wire.stream_payload(files[FILE_ALL_BANKS], 0, positions))
+        block = (len(payload) - 4) // positions
+        for i in range(positions):
+            payload[4 + (i + 1) * block - 1] = bad_range
+        for what, frame, opcode in (
+            (f"all-on with range {bad_range}", wire.frame(wire.ALL_ON, [bad_range]), None),
+            (f"a streamed frame whose range byte is {bad_range}", wire.encode_stream_frame(bytes(payload)), wire.STREAM_FRAME),
+        ):
+            r = _show(ctx, frame, what + " (must be refused)", opcode=opcode)
+            time.sleep(SETTLE_S)
+            after = _supply_ma(ctx, "after " + what)
+            rec = ctx.read(wire.decode_operating_mode, wire.encode_get_operating_mode(), f"operating mode (after {what})")
+            if rec is None:
+                raise LinkError("the operating mode record does not decode")
+            same = rec["running"] and rec["all_on_range"] == OUT_RANGE
+            measured = before is not None and after is not None
+            moved = measured and abs(after - before) > RETURN_MA
+            ok = not r["ok"] and same and not moved
+            if ok and "range" not in _refused(r).lower():
+                other_reason.append(f"{what}: {_refused(r)}")  # refused, and not for its range (busy, for one): no proof of the limit
+            if not measured:
+                blind.append(what)
+            display = "CHANGED" if not same or moved else ("unchanged" if measured else "unchanged by the mode record; the current was not read")
+            rows.append([what, f"refused ({_refused(r)})" if not r["ok"] else "ACCEPTED", display, _ma(after), "WRONG" if not ok else ("ok" if measured else "not judged by the current")])
+            if r["ok"]:
+                wrong.append(f"{what} was accepted")
+            elif not ok:
+                wrong.append(f"{what} was refused, and the display changed")
+        table = {"head": ["Sent", "Answer", "Display", "Supply current after", "Result"], "rows": rows}
+        details = [("Display during the check", f"all-on at range {OUT_RANGE}"), ("Supply current before", _ma(before))]
+        if wrong:
+            return Result(cid, FAIL, f"A range above {wire.RANGE_MAX} must be refused with the display unchanged: {'; '.join(wrong)}.", details, table=table)
+        if other_reason:
+            return Result(cid, CHECK, f"A range above {wire.RANGE_MAX} was refused, and the answer does not name the range, so the refusal may have another cause: {'; '.join(other_reason)}.", details, table=table)
+        if blind:
+            return Result(cid, CHECK, f"All-on with range {bad_range} and a frame with range {bad_range} were both refused, and the mode record did not change. {NO_SUPPLY} So the light itself was not judged.", details, table=table)
+        return Result(cid, PASS, f"All-on with range {bad_range} and a frame with range {bad_range} were both refused, and the display did not change.", details, table=table)
+
+    return _shown(ctx, cid, body)
+
+
+def _mode_now(ctx: Context, what: str) -> dict:
+    rec = ctx.read(wire.decode_operating_mode, wire.encode_get_operating_mode(), f"operating mode ({what})")
+    if rec is None:
+        ctx.fault("the operating mode record does not decode")
+        raise LinkError("the operating mode record does not decode")
+    return rec
+
+
+def _is_standard(rec: dict) -> bool:
+    return not rec["custom"] and rec["mode"] == wire.MODES[0]["value"] and not wire.mode_problem(rec)
+
+
+def _select_standard(ctx: Context) -> bool:
+    """Select Standard and read it back. Never raises. False: the mode is not confirmed, and
+    nothing more is shown in this run."""
+    try:
+        if not ctx.halted:
+            ctx.ask(wire.encode_set_operating_mode(wire.MODES[0]["value"]), "select Standard")
+            if _is_standard(_mode_now(ctx, "after Standard was selected")):
+                ctx.state.pop("own_mode", None)
+                ctx.state.pop("mode_left", None)
+                return True
+    except LinkError as e:
+        ctx.fault(f"select Standard: {e}")
+    if ctx.last_standard():
+        return True  # one more try, sent also after the link failed (then nothing more is shown anyway)
+    ctx.state["mode_left"] = True
+    _no_more_display(ctx, MODE_LEFT)
+    return False
+
+
+def _mode_owned(ctx: Context, cid: str, body) -> Result:
+    """Run a check that changes the operating mode or the refresh rate. It sets "own_mode"
+    before its first change. On every way out Standard is selected again and read back, after
+    the display of the check has ended (the controller refuses a mode change while a display
+    runs). A mode that is not confirmed fails the check, and nothing more is shown."""
+    try:
+        res = body()
+    finally:
+        left = ctx.state.get("own_mode") and not _select_standard(ctx)
+    if left:
+        return Result(cid, FAIL, MODE_LEFT, res.details, res.notes, res.table)
+    return res
+
+
+def check_mode_standard(ctx: Context) -> Result:
+    cid = "mode-standard"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    std = wire.MODES[0]
+
+    def body() -> Result:
+        if ctx.state.get("link_failed"):
+            raise LinkError(f"not sent (select Standard): the run was stopped earlier ({ctx.state['link_failed']})")
+        ctx.state["own_mode"] = True  # a mode command is sent: until Standard is read back, the mode is not known
+        r = ctx.ask(wire.encode_set_operating_mode(std["value"]), "select Standard")
+        rec = wire.decode_operating_mode(r)
+        if rec is None:
+            if r["ok"]:  # the rule of Context.read: accepted, and the script cannot read the record
+                ctx.fault("select Standard: the reply does not decode")
+            return Result(cid, FAIL, f"The controller did not answer the selection of Standard with its mode record ({_refused(r) if not r['ok'] else 'the reply does not decode'}).")
+        if rec["running"]:  # the script shows nothing now: a display is of another program (the run was stopped for it)
+            return Result(cid, FAIL, "The mode record says that a display runs, and the script started none. Close every other program that uses the arena, then run again.")
+        problem = wire.mode_problem(rec)
+        details = [("Mode record", f"{rec['label']}: {rec['panel_display_name']}, {rec['refresh_hz']} frames per second, errors {'dark' if rec['dark_on_error'] else 'shown'}")]
+        if rec["custom"] or rec["mode"] != std["value"] or problem:
+            return Result(cid, FAIL, f"After Standard was selected the controller reports {rec['label']}{': ' + problem if problem else ''}.", details)
+        ctx.state.pop("own_mode", None)
+        r = _show(ctx, wire.encode_all_on(OUT_RANGE), f"all-on at range {OUT_RANGE}")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused all-on at range {OUT_RANGE} ({_refused(r)}).", details)
+        time.sleep(SETTLE_S)
+        a = ctx.read(wire.decode_metronome, wire.encode_get_metronome(), "metronome (first)")
+        time.sleep(MODE_FRAMES_S)
+        b = ctx.read(wire.decode_metronome, wire.encode_get_metronome(), "metronome (second)")
+        if a is None or b is None:
+            raise LinkError("the metronome record does not decode")
+        ticks, frames = _delta32(b["ticks"], a["ticks"]), _delta32(b["frames"], a["frames"])
+        if not ticks or not b["metronome_hz"]:
+            return Result(cid, FAIL, "The metronome did not count between two readings, so the frame rate cannot be taken.", details)
+        rate = frames / (ticks / b["metronome_hz"])
+        details.append(("Frames counted", f"{frames} in {ticks / b['metronome_hz']:.2f} s of the controller's clock: {rate:.1f} per second"))
+        if abs(rate - std["refresh_hz"]) > MODE_RATE_TOLERANCE * std["refresh_hz"]:
+            return Result(cid, FAIL, f"In Standard the controller sent {rate:.1f} frames per second. It must send {std['refresh_hz']} within {100 * MODE_RATE_TOLERANCE:.0f} %.", details)
+        return Result(cid, PASS, f"Standard: one-shot, {std['refresh_hz']} frames per second, errors shown. The controller sent {rate:.1f} frames per second.", details)
+
+    return _mode_owned(ctx, cid, lambda: _shown(ctx, cid, body))
+
+
+def check_mode_locks(ctx: Context) -> Result:
+    cid = "mode-locks"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    std = wire.MODES[0]["value"]
+
+    def body() -> Result:
+        rows, wrong, unsure = [], [], []
+
+        def row(step: str, seen: str, ok: bool) -> None:
+            rows.append([step, seen, "ok" if ok else "WRONG"])
+            if not ok:
+                wrong.append(f"{step}: {seen}")
+
+        # 1. a change while a display runs is refused
+        r = _show(ctx, wire.encode_all_on(OUT_RANGE), f"all-on at range {OUT_RANGE}")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused all-on at range {OUT_RANGE} ({_refused(r)}).")
+        ctx.state["own_mode"] = True  # from here on every way out selects Standard again
+        r = ctx.ask(wire.encode_set_operating_mode(wire.MODES[1]["value"]), f"select {wire.MODES[1]['label']} while a display runs (must be refused)")
+        rec = _mode_now(ctx, "after the refused change")
+        if not r["ok"] and "display" not in wire.refusal_text(r).lower():
+            unsure.append(f"the change while a display runs was refused, and the answer does not name the display ({_refused(r)})")
+        row(
+            f"Select {wire.MODES[1]['label']} while a display runs",
+            f"{'refused (' + _refused(r) + ')' if not r['ok'] else 'ACCEPTED'}; the mode reads {rec['label']}; the display {'still runs' if rec['running'] else 'STOPPED'}",
+            not r["ok"] and _is_standard(rec) and rec["running"],
+        )
+        if not _stop_display(ctx):
+            return Result(cid, FAIL, "The display did not stop, so the other mode rules were not tried.", table={"head": HEAD_LOCKS, "rows": rows})
+        if not r["ok"] and _is_standard(rec):
+            # 2. a low-level change makes the mode read custom
+            r = ctx.ask(wire.encode_set_refresh_rate(MODE_OTHER_HZ), f"refresh rate {MODE_OTHER_HZ} per second (a low-level change)")
+            rec = _mode_now(ctx, "after the low-level change")
+            row(f"Set the refresh rate to {MODE_OTHER_HZ} per second", f"{'taken' if r['ok'] else 'refused (' + _refused(r) + ')'}; the mode reads {rec['label']}, {rec['refresh_hz']} frames per second", r["ok"] and rec["custom"] and rec["refresh_hz"] == MODE_OTHER_HZ)
+            # 3. selecting the mode again gives its name back
+            r = ctx.ask(wire.encode_set_operating_mode(std), "select Standard again")
+            rec = _mode_now(ctx, "after Standard was selected again")
+            row("Select Standard again", f"the mode reads {rec['label']}, {rec['refresh_hz']} frames per second", r["ok"] and _is_standard(rec))
+            # 4. a mode that is not in the table is refused
+            r = ctx.ask(wire.frame(wire.SET_OPERATING_MODE, [len(wire.MODES)]), f"select mode {len(wire.MODES)} (must be refused)")
+            rec = _mode_now(ctx, "after the refused mode")
+            if not r["ok"] and "mode" not in wire.refusal_text(r).lower():
+                unsure.append(f"mode {len(wire.MODES)} was refused, and the answer does not name the mode ({_refused(r)})")
+            row(f"Select mode {len(wire.MODES)}, which does not exist", f"{'refused' if not r['ok'] else 'ACCEPTED'}; the mode reads {rec['label']}", not r["ok"] and _is_standard(rec))
+        table = {"head": HEAD_LOCKS, "rows": rows}
+        if wrong:
+            return Result(cid, FAIL, f"A mode rule does not hold. {wrong[0]}.", table=table)
+        if unsure:
+            return Result(cid, CHECK, f"The mode rules held, and one refusal was not judged: {unsure[0]}. Run again.", table=table)
+        return Result(cid, PASS, "The mode cannot change while a display runs, reads custom after a low-level change, gets its name back when it is selected again, and a mode that does not exist is refused.", table=table)
+
+    return _mode_owned(ctx, cid, lambda: _shown(ctx, cid, body))
+
+
+HEAD_LOCKS = ["Step", "Seen", "Result"]
+
+
+def check_stop(ctx: Context) -> Result:
+    cid = "stop"
+    no = _no_display(ctx, cid) or _no_kit(ctx, cid, ("ao_ai1", "d1_d3", "d2_d4"))
+    if no:
+        return no
+
+    def body() -> Result:
+        rows, wrong = [], []
+
+        def row(step: str, what: str, seen: str, ok: bool) -> None:
+            rows.append([step, what, seen, "ok" if ok else "WRONG"])
+            if not ok:
+                wrong.append(f"{step}, {what}: {seen}")
+
+        def stop_failed(rest: str) -> Result:
+            # Stop is how the script and every other program end a display and its outputs.
+            # When it does not, nothing more is shown or driven in this run.
+            _no_more_display(ctx, "Stop or all-off did not do what it must (see Stop).")
+            return Result(cid, FAIL, f"Stop or all-off did not do what it must. {wrong[0]}.{' ' + rest if rest else ''}", table={"head": HEAD_STOP, "rows": rows})
+
+        def outputs_on(step: str) -> float:
+            """Analog Out at 2.5 V and Digital IO 1 and 2 high, seen on the inputs of the kit;
+            then all-on. Returns the reading of Analog In 1 at 0 V."""
+            zero = _ai_mv(ctx, "Analog Out 0 V")["ai1"]
+            _set_ao(ctx, STOP_AO_MV)
+            _drive_12(ctx)
+            for port in (1, 2):
+                _must(ctx, wire.encode_set_digital_out(port, 1), f"Digital IO {port} high", drives=True)
+            time.sleep(DIO_SETTLE_S)
+            ai, pair = _ai_mv(ctx, f"Analog Out {STOP_AO_MV} mV")["ai1"], _pair(ctx, "outputs on")
+            _one_end_drives(ctx, pair=pair, want_12_out=True)
+            on = ai - zero >= KIT_FOLLOW_SHARE * STOP_AO_MV and (pair["level3"], pair["level4"]) == (1, 1)
+            row(step, "outputs on before", f"Analog In 1 {ai:.0f} mV, Digital IO 3 and 4 read {_level_text(pair['level3'])}, {_level_text(pair['level4'])}", on)
+            r = _show(ctx, wire.encode_all_on(OUT_RANGE), f"all-on at range {OUT_RANGE}")
+            lit = r["ok"] and _running_now(ctx, "all-on")
+            row(step, "display on before", "all-on runs" if lit else "all-on does not run", lit)
+            return zero
+
+        # Step 1: Stop turns the display and the outputs off
+        zero = outputs_on("Stop")
+        stopped = _stop_display(ctx)
+        time.sleep(AO_SETTLE_S)
+        ao, ai, pair, roles = _ao_back(ctx, "after Stop"), _ai_mv(ctx, "after Stop")["ai1"], _pair(ctx, "after Stop"), _roles(ctx, "after Stop")
+        _one_end_drives(ctx, pair=pair, want_12_out=True)
+        row("Stop", "display", "stopped" if stopped else "NOT STOPPED, or Stop answered with an error", stopped)
+        row("Stop", "Analog Out", f"reads back {ao['mv']} mV; Analog In 1 {ai:.0f} mV", ao["mv"] <= AO_BACK_MV and abs(ai - zero) < (1 - KIT_FOLLOW_SHARE) * STOP_AO_MV)
+        row("Stop", "Digital IO 1 and 2", f"read back {_level_text(roles[0]['level'])}, {_level_text(roles[1]['level'])}; Digital IO 3 and 4 read {_level_text(pair['level3'])}, {_level_text(pair['level4'])}", (roles[0]["level"], roles[1]["level"], pair["level3"], pair["level4"]) == (0, 0, 0, 0))
+        row("Stop", "directions", f"Digital IO 1 {roles[0]['role']}, Digital IO 2 {roles[1]['role']}", all(r["role_code"] == wire.ROLE_OUT for r in roles))
+        if wrong:
+            return stop_failed("The other steps were not run.")
+        problem = _kit_safe(ctx)
+        if problem:
+            return Result(cid, FAIL, f"{problem} The other steps were not run.", table={"head": HEAD_STOP, "rows": rows})
+        # Step 2: Stop turns PWM off
+        if ctx.has(wire.FEATURE["dio34_pwm"]):
+            _drive_34(ctx)
+            # duties only: the period stays as it is, so this check leaves it as it found it
+            _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(3, 500), "PWM, Digital IO 3: duty 50 %")
+            rec = _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(4, 500), "PWM, Digital IO 4: duty 50 %")
+            r = _show(ctx, wire.encode_all_on(OUT_RANGE), f"all-on at range {OUT_RANGE}")
+            pwm_on = bool(rec["running"] and rec["outputs"] and rec["duty3"] == 500 and rec["duty4"] == 500 and r["ok"])
+            row("Stop with PWM", "PWM and display on before", "PWM runs on both ports, all-on runs" if pwm_on else f"PWM or all-on does not run (duty {rec['duty3']} and {rec['duty4']})", pwm_on)
+            stopped = _stop_display(ctx)
+            rec = _pwm(ctx, "after Stop")
+            quiet = _watch_12(ctx, 0.3, "Digital IO 1 and 2 after Stop")
+            low = not any(a or b for _t, a, b in quiet)
+            row("Stop with PWM", "display", "stopped" if stopped else "NOT STOPPED, or Stop answered with an error", stopped)
+            row("Stop with PWM", "PWM", f"{'running' if rec['running'] else 'not running'}, duty {rec['duty3']} and {rec['duty4']}; Digital IO 1 and 2 {'low' if low else 'still saw a high level'}", not rec["running"] and rec["duty3"] == 0 and rec["duty4"] == 0 and low)
+            row("Stop with PWM", "direction", "Digital IO 3 and 4 still outputs" if rec["outputs"] else "Digital IO 3 and 4 are inputs", rec["outputs"])
+            if wrong:
+                return stop_failed("The last step was not run.")
+            problem = _kit_safe(ctx)
+            if problem:
+                return Result(cid, FAIL, f"{problem} The last step was not run.", table={"head": HEAD_STOP, "rows": rows})
+        # Step 3: all-off ends the display and leaves the outputs
+        zero = outputs_on("All-off")
+        r = ctx.ask(wire.encode_all_off(), "all-off")
+        time.sleep(AO_SETTLE_S)
+        running = _running_now(ctx, "after all-off")
+        if not running:
+            ctx.state["own_display"] = False
+        ao, ai, pair = _ao_back(ctx, "after all-off"), _ai_mv(ctx, "after all-off")["ai1"], _pair(ctx, "after all-off")
+        _one_end_drives(ctx, pair=pair, want_12_out=True)
+        row("All-off", "display", "stopped" if r["ok"] and not running else "NOT STOPPED", r["ok"] and not running)
+        row("All-off", "Analog Out", f"reads back {ao['mv']} mV; Analog In 1 {ai:.0f} mV", abs(ao["mv"] - STOP_AO_MV) <= AO_BACK_MV and ai - zero >= KIT_FOLLOW_SHARE * STOP_AO_MV)
+        row("All-off", "Digital IO 1 and 2", f"Digital IO 3 and 4 read {_level_text(pair['level3'])}, {_level_text(pair['level4'])}", (pair["level3"], pair["level4"]) == (1, 1))
+        if wrong:
+            return stop_failed("")
+        table = {"head": HEAD_STOP, "rows": rows}
+        pwm = ", PWM off" if ctx.has(wire.FEATURE["dio34_pwm"]) else ""
+        return Result(cid, PASS, f"Stop: display stopped, Analog Out 0 V, Digital IO low{pwm}, directions unchanged. All-off: display stopped, outputs as they were. Each was measured on the inputs of the kit.", table=table)
+
+    return _shown(ctx, cid, lambda: _driven(ctx, cid, body))
+
+
+HEAD_STOP = ["Step", "What", "Seen", "Result"]
+
+
+# ── G. controller health, and the SD card as a whole ─────────────────────────────────────
+
+UPTIME_SLACK_MS = 2000  # the controller's up-time may fall this far behind this computer's clock between two readings
+UPTIME_MIN_SPAN_S = 1.0  # over a run at least this long the up-time must have grown at all
+CARD_INFO_MAX = 300  # the info of more pattern files than this is not read
+
+
+def check_health(ctx: Context) -> Result:
+    """Runs last (RUN_LAST): it looks at every up-time the run read."""
+    cid = "health"
+    try:
+        _health(ctx)  # the run's first reading, when no earlier check took one
+    except LinkError:
+        pass
+    health = _health_now(ctx)
+    if health is None:
+        if (ctx.state.get("info") or {}).get("capability", 0) & wire.CAP_HEALTH:
+            return Result(cid, FAIL, "The health record does not decode.")
+        return Result(cid, NOT_RUN, "This firmware has no health record.")
+    log = ctx.state.get("uptime_log", [])
+    details = [
+        ("Up for", f"{health['uptime_ms'] / 1000:.0f} s"),
+        ("Cause of the last reset", wire.reset_cause_text(health["reset_cause"])),
+        ("SD card mounted", "yes" if health["sd_mounted"] else "no"),
+        ("Up-time readings in this run", str(len(log))),
+    ]
+    restarts = []
+    for (t_a, up_a), (t_b, up_b) in zip(log, log[1:]):
+        if _went_back((t_a, up_a), (t_b, up_b)):
+            restarts.append(f"up-time {up_a / 1000:.0f} s, then {up_b / 1000:.0f} s after {t_b - t_a:.0f} s")
+    if restarts:
+        ctx.state["restarted"] = True  # before anything else is read: the report must say it
+    crash = None
+    if (ctx.state.get("fw") or {}).get("crash_report"):
+        crash = ctx.read(wire.decode_crash_report, wire.encode_get_crash_report(), "crash record")
+        if crash is None:
+            return Result(cid, FAIL, "The crash record could not be read.", details)
+        details.append(("Crash record", f"{crash['fault_name']} at 0x{crash['ret_addr']:08X}" if crash["present"] else "none"))
+    else:
+        details.append(("Crash record", "this firmware does not give it"))
+    if len(log) >= 2:
+        span, grew = log[-1][0] - log[0][0], log[-1][1] - log[0][1]
+        if span >= UPTIME_MIN_SPAN_S and grew <= 0 and not restarts:
+            return Result(cid, FAIL, f"The controller's up-time did not grow in {span:.0f} s ({log[0][1]} ms, then {log[-1][1]} ms). Its health record does not show that it runs.", details)
+    if restarts:
+        ctx.state["restarted"] = True  # the ports are as after a start, not as the script left them
+        return Result(cid, FAIL, f"The controller restarted during this run ({restarts[0]}). Every check after that read another start of the controller. Find the cause (supply, cable), then run again.", details)
+    if crash and crash["present"]:
+        return Result(cid, FAIL, f"The controller holds a crash record: {crash['fault_name']} at 0x{crash['ret_addr']:08X}. Its firmware stopped on a fault at some time before this run. Send this report to the firmware's authors. The record stays until the controller's power is switched off.", details)
+    if len(log) < 2:
+        return Result(cid, CHECK, "The up-time was read once only, so the run does not show that the controller kept running.", details)
+    span = log[-1][0] - log[0][0]
+    no_crash = "No crash record, and the" if crash is not None else "The"
+    not_given = "" if crash is not None else " This firmware does not give a crash record."
+    return Result(cid, PASS, f"{no_crash} controller ran through the whole run: its up-time grew with the clock in all {len(log)} readings over {span:.0f} s.{not_given}", details)
+
+
+def _card_patterns(ctx: Context) -> dict:
+    """The list of the card with the info of every pattern, read once in a run:
+    {"stop": _CardStop or None, "count", "rows": [{index, name, size, info or None, refusal}], "cut": bool}."""
+    if "card_patterns" in ctx.state:
+        return ctx.state["card_patterns"]
+    card = {"generation": ctx.state.get("card_generation"), "deadline": time.monotonic() + CARD_READ_LIMIT_S, "count": None}
+    out: dict = {"stop": None, "count": None, "rows": [], "cut": False}
+    try:
+        on_card, sizes = _card_list(ctx, card)
+        out["count"] = card["count"]
+        by_index = sorted((i, name) for name, i in on_card.items())
+        out["cut"] = len(by_index) > CARD_INFO_MAX
+        for i, name in by_index[:CARD_INFO_MAX]:
+            _card_time(card, name)
+            r = ctx.ask(wire.encode_get_pattern_info(i), "pattern info")
+            info = wire.decode_pattern_info(r)
+            if info is None and r["ok"]:
+                ctx.fault("pattern info: the reply does not decode")
+                raise _CardStop(FAIL, f"The info of {name} does not decode. Run again.")
+            if info is not None and info["file_size"] != sizes[i]:
+                ctx.fault("the files on the card changed while they were read")
+                raise _CardStop(FAIL, CARD_CHANGED)
+            out["rows"].append({"index": i, "name": name, "size": sizes[i], "info": info, "refusal": "" if info else _refused(r)})
+        if by_index:
+            _card_block(ctx, card, by_index[0][0], 0, 0, by_index[0][1], size=sizes[by_index[0][0]])  # closes the list: one more reply with the generation
+    except _CardStop as stop:
+        out["stop"] = stop
+        out["count"] = card["count"]
+    ctx.state["card_patterns"] = out
+    return out
+
+
+def _fits(ctx: Context, info: dict) -> str | None:
+    """'' when this controller can play the pattern, else why not. None when the shape of the
+    arena is not known, so the question has no answer."""
+    shape = _shape(ctx)
+    if not shape:
+        return None
+    if info["cols"] != shape["cols"]:
+        return f"{info['cols']} columns, and this arena has {shape['cols']}"
+    if info["rows"] == shape["driven"]:
+        return ""
+    if ctx.has(wire.FEATURE["larger_pattern"]) and info["rows"] > shape["driven"] and info["rows"] * info["cols"] <= 48:
+        return ""
+    return f"{info['rows']} rows, and this controller drives {shape['driven']}"
+
+
+def check_sd_card(ctx: Context) -> Result:
+    cid = "sd-card"
+    details = []
+    health = _health(ctx)
+    sd = None
+    if (ctx.state.get("fw") or {}).get("sd_fast_path"):
+        r = ctx.ask(wire.encode_get_sd_info(), "SD card info")
+        sd = wire.decode_sd_info(r)
+        if sd is None:
+            if not r["ok"]:  # a refusal is a text, not the record
+                return Result(cid, FAIL, f"The controller did not give the SD card record ({_refused(r)}). The card was not judged. Run again.")
+            ctx.fault("SD card info: the reply does not decode")
+            return Result(cid, FAIL, "The SD card record does not decode.")
+        if sd["mounted"]:
+            details.append(("Card", f"{sd['card_type_name']}, {sd['capacity_gb']:.1f} GB, {sd['fat_type_name']}" + (f", {sd['pnm']}" if sd["pnm"] else "")))
+    if (sd is not None and not sd["mounted"]) or (health is not None and not health["sd_mounted"]):
+        return Result(cid, FAIL, NO_CARD, details)
+    got = _card_patterns(ctx)
+    if got["count"] is not None:
+        details.append(("Pattern files on the card", str(got["count"])))
+    if got["stop"]:
+        return Result(cid, got["stop"].status, got["stop"].text, details)
+    rows, unread, other, old, unjudged = [], [], [], [], []
+    first_refusal = ""
+    for row in got["rows"]:
+        info = row["info"]
+        if info is None:
+            first_refusal = first_refusal or row["refusal"] or "no reason given"
+            unread.append(row["name"])
+            rows.append([str(row["index"]), row["name"], str(row["size"]), "", "", "", "", f"could not be read ({row['refusal']})"])
+            continue
+        why = _fits(ctx, info)
+        if why is None:
+            unjudged.append(row["name"])
+        elif why:
+            other.append(row["name"])
+        if info["old_file"]:
+            old.append(row["name"])
+        levels = {1: "2", 2: "16"}.get(info["gs_val"], f"code {info['gs_val']}")
+        stored = f"duty {info['stored_byte']} (an old file)" if info["old_file"] else f"range {info['stored_byte']}"
+        rows.append([str(row["index"]), row["name"], str(row["size"]), str(info["frame_count"]), levels, f"{info['rows']} x {info['cols']}", stored, "not judged" if why is None else ("fits" if not why else "for another arena: " + why)])
+    table = {"head": ["Number", "File", "Bytes", "Frames", "Levels", "Rows x columns", "Stored", "This arena"], "rows": rows}
+    notes = []
+    if got["cut"]:
+        notes.append(f"The card holds {got['count']} pattern files. The info of the first {CARD_INFO_MAX} was read.")
+    if old:
+        notes.append(f"{len(old)} file{'s store' if len(old) > 1 else ' stores'} a duty in place of a range (see Old pattern files).")
+    if unread:
+        return Result(cid, FAIL, f"The controller could not read {len(unread)} of the pattern files on the card: {', '.join(unread[:6])}. The first answer: {first_refusal}. When a second run says the same, the card or these files are damaged.", details, notes, table)
+    if not rows:
+        return Result(cid, CHECK, "A card is mounted, and it holds no pattern file. Load patterns with Arena Studio.", details, notes)
+    if other:
+        return Result(cid, CHECK, f"A card is mounted. {len(other)} of its {len(rows)} pattern files {'are' if len(other) > 1 else 'is'} made for another arena and cannot be played here: {', '.join(other[:6])}{' ...' if len(other) > 6 else ''}.", details, notes, table)
+    if unjudged:
+        return Result(cid, CHECK, f"A card is mounted with {len(rows)} pattern files. Whether they fit this arena was not judged, because the shape of the arena is not known (see Arena shape).", details, notes, table)
+    if got["cut"]:
+        return Result(cid, CHECK, f"A card is mounted. The first {len(rows)} of its {got['count']} pattern files fit this arena; the others were not read.", details, notes, table)
+    return Result(cid, PASS, f"A card is mounted, and all {len(rows)} pattern files on it fit this arena.", details, notes, table)
+
+
+def check_old_patterns(ctx: Context) -> Result:
+    cid = "old-patterns"
+    health = _health(ctx)
+    if health is not None and not health["sd_mounted"]:
+        return Result(cid, NOT_RUN, "No SD card is mounted (see SD card and pattern list).")
+    got = _card_patterns(ctx)
+    if got["stop"]:
+        return Result(cid, NOT_RUN, f"The card could not be listed (see SD card and pattern list): {got['stop'].text}")
+    read = [row for row in got["rows"] if row["info"]]
+    old = [row for row in read if row["info"]["old_file"]]
+    details = [("Pattern files read", f"{len(read)} of {got['count']}")]
+    if old:
+        table = {"head": ["Number", "File", "Stored byte"], "rows": [[str(r["index"]), r["name"], str(r["info"]["stored_byte"])] for r in old]}
+        return Result(
+            cid,
+            CHECK,
+            f"{len(old)} of the {len(read)} pattern files store a duty in place of a brightness range: {', '.join(r['name'] for r in old[:6])}{' ...' if len(old) > 6 else ''}. "
+            "The firmware refuses such a file unless the trial names a range. Make these files again in Arena Studio.",
+            details,
+            table=table,
+        )
+    if len(read) < (got["count"] or 0):
+        return Result(cid, CHECK, f"No old file among the {len(read)} pattern files that were read. {got['count'] - len(read)} more were not read.", details)
+    if not read:
+        return Result(cid, PASS, "The card holds no pattern file, so no old one.", details)
+    return Result(cid, PASS, f"No old file on the card: all {len(read)} pattern files store a brightness range.", details)
+
+
+def check_sd_readback(ctx: Context) -> Result:
+    cid = "sd-readback"
+    first = check_sd_test_patterns(ctx)  # read once in a run; this check reads one file a second time
+    state = ctx.state.get("test_patterns") or {}
+    equal = state.get("on_card") or {}
+    if not equal:
+        return Result(cid, NOT_RUN, f"No test pattern is on the card byte for byte (see Bring-up test patterns: {STATUS_WORD[first.status]}), so there is no file whose content the script knows.")
+    found = _pattern_set(ctx)
+    files = found[2]
+    name = max(equal, key=lambda n: len(files[n]))
+    card = {"generation": ctx.state.get("card_generation"), "deadline": time.monotonic() + CARD_READ_LIMIT_S, "count": None}
+    t0 = time.monotonic()
+    try:
+        data = _read_card_file(ctx, card, equal[name], len(files[name]), name)
+    except _CardStop as stop:
+        return Result(cid, stop.status, stop.text)
+    seconds = max(time.monotonic() - t0, 1e-6)
+    blocks = -(-len(data) // wire.PATTERN_BLOCK_MAX)
+    details = [("File", f"{name} (number {equal[name]} on the card)"), ("Read", f"{len(data)} bytes in {blocks} blocks, {seconds:.2f} s, {len(data) / 1024 / seconds:.0f} kB per second")]
+    if data != files[name]:
+        at = next(i for i, (x, y) in enumerate(zip(data, files[name])) if x != y)
+        return Result(cid, FAIL, f"{name} read back with other content from byte {at}, and it was equal a moment before. The card or the link gives different bytes for the same file.", details)
+    return Result(cid, PASS, f"{name} read back in {blocks} blocks, byte for byte: {len(data)} bytes at {len(data) / 1024 / seconds:.0f} kB per second.", details)
+
+
 CHECKS = {
     "connect": check_connect,
     "firmware": check_firmware,
@@ -2786,8 +4369,29 @@ CHECKS = {
     "play-pattern": check_play_pattern,
     "sd-demo-patterns": check_sd_test_patterns,
     "qwiic": check_qwiic,
+    "health": check_health,
+    "cabling": check_cabling,
+    "analog-out": check_analog_out,
+    "analog-in": check_analog_in,
+    "analog-cal-check": check_analog_cal,
+    "dio-12-out": check_dio_12_out,
+    "dio-12-in": check_dio_12_in,
+    "dio-34": check_dio_34,
+    "dio-34-pwm": check_dio_34_pwm,
+    "stop": check_stop,
+    "range-refused": check_range_refused,
+    "mode-standard": check_mode_standard,
+    "mode-locks": check_mode_locks,
+    "sd-card": check_sd_card,
+    "old-patterns": check_old_patterns,
+    "sd-readback": check_sd_readback,
     "hardware-record": None,
 }
+
+
+# Checks that run after all the others, wherever the catalog lists them: the health check
+# looks at every up-time the run read.
+RUN_LAST = ("health",)
 
 
 def missing_features(ctx: Context, check: dict) -> list[str]:
@@ -2797,7 +4401,9 @@ def missing_features(ctx: Context, check: dict) -> list[str]:
 def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
     """Run every built check of the catalog in its order. hardware-record is left to the caller."""
     results: dict[str, Result] = {}
-    for check in cat["checks"]:
+    ctx.state["catalog"] = cat
+    order = [c for c in cat["checks"] if c["id"] not in RUN_LAST] + [c for c in cat["checks"] if c["id"] in RUN_LAST]
+    for check in order:
         cid = check["id"]
         if not check["built"] or cid == "hardware-record":
             continue
@@ -2840,6 +4446,20 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
             # given up is not tried again after every later check: each try can take the whole
             # reply time. The command that started the run tries once more at its end.
             ctx.last_stop()
+        if ctx.state.get("own_outputs") and not ctx.state.get("outputs_left_on"):
+            ctx.last_outputs_off()  # the same rule for an output the script set (see Context.last_outputs_off)
+        if ctx.state.get("outputs_left_on") and not ctx.state.get("outputs_left_on_said"):
+            ctx.state["outputs_left_on_said"] = True
+            if OUTPUTS_LEFT_ON not in res.summary:
+                res = Result(cid, FAIL, f"{OUTPUTS_LEFT_ON} ({res.summary})", res.details, res.notes, res.table)
+        if ctx.state.get("own_mode") and not ctx.state.get("mode_left"):
+            _select_standard(ctx)  # a mode check that could not set the mode back itself (once: see the Stop above)
+        if ctx.state.get("pwm_period_found") is not None and cid == "dio-34-pwm":
+            res.notes.append(PWM_PERIOD_LEFT.format(found=ctx.state["pwm_period_found"]))
+        if ctx.state.get("mode_left") and not ctx.state.get("mode_left_said"):
+            ctx.state["mode_left_said"] = True
+            if MODE_LEFT not in res.summary:
+                res = Result(cid, FAIL, f"{MODE_LEFT} ({res.summary})", res.details, res.notes, res.table)
         if ctx.state.get("display_left_on") and not ctx.state.get("display_left_on_said"):
             ctx.state["display_left_on_said"] = True  # the check in which it happened says so, whatever else it found
             if DISPLAY_LEFT_ON not in res.summary:

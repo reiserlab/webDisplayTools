@@ -17,20 +17,29 @@ The script asks what you have, runs every check it can, and writes into the rig'
                                                          only with --save-record, and only by
                                                          a complete run with no failure
 
-WITHOUT --display THIS VERSION ONLY READS FROM THE CONTROLLER. It shows no frame, drives no
-output and changes no setting, calibration or file. (The controller notes every command it
-gets in its own log, in memory.) One check talks to the panels (the panel identity query): on
-a real controller it runs only when you allow it, because a panel with old firmware shows the
-code PE04 when it gets the query.
+WITHOUT --display AND WITHOUT --kit THIS VERSION ONLY READS FROM THE CONTROLLER. It shows no
+frame, drives no output and changes no setting, calibration or file. (The controller notes
+every command it gets in its own log, in memory.) One check talks to the panels (the panel
+identity query): on a real controller it runs only when you allow it, because a panel with old
+firmware shows the code PE04 when it gets the query.
 
 WITH --display (or a yes to the question at the start) the display checks run: the script
 shows all-on at a dim range, its own test frames, and a test pattern from the SD card. It ends
-every display (with Stop or all-off) and clears the panel reply counters. Nothing is stored. A
-display the script started is stopped on every way out, also after Ctrl-C or a failed link.
+every display (with Stop or all-off) and clears the panel reply counters. For the mode checks
+it selects Standard, sets the refresh rate to 200 per second for a moment, and selects
+Standard again. Nothing is stored. A display the script started is stopped on every way out,
+also after Ctrl-C or a failed link, and Standard is selected again.
 An output that is set to follow the display (Analog Out in frame-number mode, a Digital IO
 port that gives a pulse per frame) follows these displays too.
 
-The checks that drive outputs, calibrate or store are in the catalog (checks.toml) as planned.
+WITH --kit plain (or a yes to the question at the start) the checks of the test kit without an
+AD3 run, with or without --display: the script drives Analog Out (0 to 5 V) and the Digital IO
+ports and reads them back over the kit's cables. Before and after each of these checks it
+makes all four Digital IO ports inputs and sets Analog Out to 0 V, and reads that back; it
+does the same on every way out. When it cannot confirm that, the run ends there. `--cabling`
+shows the cables.
+
+The checks that need an AD3, calibrate or store are in the catalog (checks.toml) as planned.
 
 It opens a serial port only when you name one with --port or pick one from the list it
 shows. It never picks a port itself. It tests a real controller only after you say that the
@@ -84,7 +93,7 @@ def script_version() -> str:
         sha = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
         sha = ""
-    return "bring-up, second version" + (f" (webDisplayTools {sha})" if sha else "")
+    return "bring-up, third version" + (f" (webDisplayTools {sha})" if sha else "")
 
 
 def safe_name(text: str) -> str:
@@ -104,7 +113,7 @@ def ask(prompt: str, default: str = "") -> str:
 IDLE_NOTE = (
     "Use an arena that is idle. Stop any experiment or display on it and disconnect G6 Studio first.\n"
     "Nothing else may be going on: no LED scan, no PWM on Digital IO 3 or 4, no upload or download of a pattern.\n"
-    "Without --display this script only reads, but any command to the controller counts as activity: an output that another\n"
+    "Without --display and --kit this script only reads, but any command to the controller counts as activity: an output that another\n"
     "program left on will not time out while the script runs, the first command ends a running LED scan\n"
     "and closes a pattern that is being read, and an upload that is not finished takes the script's bytes\n"
     "for file data. The controller notes every command in its own log (telemetry, in memory), as for any program."
@@ -170,6 +179,7 @@ def gather_answers(args) -> dict:
         raise SystemExit("--rows: give 1 or more.")
     panel_query = bool(args.panel_query or args.sim)
     display = bool(args.display)
+    kit = args.kit
     if interactive:
         print("\n" + IDLE_NOTE)
         if ask("Is the arena idle (y or n)", "n").lower() not in ("y", "yes"):
@@ -203,6 +213,12 @@ def gather_answers(args) -> dict:
             print("\n" + checks.DISPLAY_NOTE.replace("With --display the script", "The display checks need your OK. With it the script"))
             # Only a typed yes allows it. Enter, or no answer at all, means no.
             display = ask("May the script show light on the arena (y or n)", "n").lower() in ("y", "yes")
+        if not kit:
+            print("\n" + checks.KIT_NOTE.replace("With --kit plain the script", "The checks of the test kit need your OK. With it the script"))
+            print("Do not connect the kit yet if it is not connected: the script asks for it after it has made the ports inputs.")
+            # Only a typed yes allows it. Enter, or no answer at all, means no.
+            if ask("May the script drive Analog Out and the Digital IO ports through this kit (y or n)", "n").lower() in ("y", "yes"):
+                kit = "plain"
     board = board or None
     if args.sim:
         rig = rig or "simulated-rig"
@@ -217,6 +233,7 @@ def gather_answers(args) -> dict:
         "have": have,
         "panel_query": panel_query,
         "display": display,
+        "kit": kit,
         "person": interactive,  # someone is at the terminal and can be asked what the arena shows
     }
 
@@ -251,7 +268,8 @@ def write_atomic(path: Path, text: str) -> None:
 def exit_status(failed: int, refused: bool, state: dict) -> int:
     """0 only for a whole run with no failed check. A run that was stopped early (the link
     failed, or the arena was found in use) is 1 also when no check is marked FAIL."""
-    return 1 if failed or refused or state.get("link_failed") else 0
+    left = state.get("outputs_left_on") or state.get("own_outputs") or state.get("mode_left") or state.get("own_mode")
+    return 1 if failed or refused or state.get("link_failed") or left else 0
 
 
 def why_not_promote(results: dict, state: dict, existing: str | None, run_utc: str = "") -> str:
@@ -366,7 +384,7 @@ def list_checks(cat: dict, markdown: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Test a G6 arena and write a report.", epilog="Without --display this version shows no frame. It drives no output and changes no stored setting, calibration or file on the arena.", allow_abbrev=False)
+    ap = argparse.ArgumentParser(description="Test a G6 arena and write a report.", epilog="Without --display this version shows no frame. Without --kit it drives no output. It changes no stored setting, calibration or file on the arena.", allow_abbrev=False)
     ap.add_argument("--sim", action="store_true", help="use a simulated controller (no hardware)")
     ap.add_argument("--port", help="serial port of a real controller, for example /dev/cu.usbmodem1234 or COM5")
     ap.add_argument("--rig", help="name of the rig (the folder the record and the reports go to)")
@@ -378,7 +396,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--yes", action="store_true", help="ask no questions; use the flags and the defaults. With --port this is your statement that the arena is idle: no display, no LED scan, no upload or download, no other program on the port")
     ap.add_argument("--no-open", action="store_true", help="do not open the report in the browser when the run ends")
     ap.add_argument("--panel-query", action="store_true", help="allow the panel identity query (a panel with old firmware shows the code PE04)")
-    ap.add_argument("--display", action="store_true", help="allow the checks that show light: all-on at a dim range, test frames, a test pattern from the card. The script ends each display it starts; the panel reply counters are cleared")
+    ap.add_argument("--display", action="store_true", help="allow the checks that show light: all-on at a dim range, test frames, a test pattern from the card. The script ends each display it starts; the panel reply counters are cleared. Two of these checks also change the operating mode and the refresh rate for a moment (not stored) and select Standard again")
+    ap.add_argument(
+        "--kit",
+        choices=["plain"],
+        help="the test kit that is connected. plain: Analog Out to Analog In 1, Digital IO 1 to 3, Digital IO 2 to 4 (see --cabling). It allows the checks that drive Analog Out (up to 5 V) and the Digital IO ports; the script makes the ports inputs and Analog Out 0 V before and after each. Give it only when nothing but the kit is on these connectors: what is connected to them gets these signals",
+    )
     ap.add_argument("--save-record", action="store_true", help="make this run's hardware record the rig's record (only a complete run with no failure, on a controller whose metronome runs at 8000 ticks per second, does)")
     ap.add_argument("--list", action="store_true", help="list the checks and stop")
     ap.add_argument("--markdown", action="store_true", help="with --list: the check table as Markdown")
@@ -434,6 +457,14 @@ def main(argv: list[str] | None = None) -> int:
     if not isinstance(sim_options, dict):
         print('--sim-options must be a JSON object, for example {"absent":[7]}.', file=sys.stderr)
         return 2
+    if args.sim:
+        # A real controller has been up for seconds when a program talks to it: its 1 ms
+        # samples reach back further than any window a check reads.
+        sim_options.setdefault("upMs", 2000)
+    if args.sim and answers.get("kit") == "plain" and "kit" not in sim_options:
+        # The simulated controller gets the cables the tester says are connected, and a tee.
+        sim_options["kit"] = "plain"
+        sim_options.setdefault("tee", True)
     try:
         link = SimLink(sim_options) if args.sim else SerialLink(args.port)
     except LinkError as e:
@@ -466,6 +497,9 @@ def run(args, cat: dict, answers: dict, link) -> int:
     print(f"\nG6 arena bring-up: {meta['rig']} ({link.name})")
     if answers.get("display"):
         print("You allowed the display checks: the script shows light on the arena, ends every display it starts, and clears the panel reply counters.")
+    if answers.get("kit"):
+        print("You allowed the checks of the test kit: the script drives Analog Out and the Digital IO ports, and makes the ports inputs and Analog Out 0 V after each check.")
+    if answers.get("display") or answers.get("kit"):
         print("It drives no other output and changes no stored setting, calibration or file.")
     else:
         print("This run shows no frame, drives no output and changes no setting, calibration or file on an arena that is idle.")
@@ -484,14 +518,29 @@ def run(args, cat: dict, answers: dict, link) -> int:
         try:
             results = checks.run_checks(ctx, cat, on_result=show)
         finally:
-            # On every way out, Ctrl-C included: a display that the script started is stopped.
+            # On every way out, Ctrl-C included: a display that the script started is stopped,
+            # and outputs that it set are turned off.
+            # and Standard is selected again when the script changed the mode or the refresh rate
+            # (after Stop: the controller refuses a mode change while a display runs).
             try:
-                ctx.last_stop()
+                try:
+                    ctx.last_stop()
+                finally:
+                    try:
+                        ctx.last_outputs_off()
+                    finally:
+                        ctx.last_standard()
             finally:
                 ctx.trace_file = None
                 link.close()
                 if ctx.state.get("display_left_on"):
                     print("\n" + checks.DISPLAY_LEFT_ON, file=sys.stderr)
+                if ctx.state.get("outputs_left_on") or ctx.state.get("own_outputs"):
+                    print("\n" + checks.OUTPUTS_LEFT_ON, file=sys.stderr)
+                if ctx.state.get("mode_left") or ctx.state.get("own_mode"):
+                    print("\n" + checks.MODE_LEFT, file=sys.stderr)
+                if ctx.state.get("pwm_period_found") is not None:
+                    print("\n" + checks.PWM_PERIOD_LEFT.format(found=ctx.state["pwm_period_found"]), file=sys.stderr)
 
     # The hardware record. Every run keeps its own copy in its run folder, written first.
     # The rig's record (<rig>/hardware.yaml) is replaced only when the tester asks
@@ -505,6 +554,7 @@ def run(args, cat: dict, answers: dict, link) -> int:
     meta["failed"] = [r.id for r in results.values() if r.status == checks.FAIL]
     meta["display"] = bool(answers.get("display"))
     meta["display_commands"] = checks.display_commands(ctx.trace)
+    meta["kit"] = answers.get("kit") or ""
     if ctx.state.get("trace_lost"):
         print(f"\nNOTE: the log of this run's commands (trace.jsonl) is not whole: {ctx.state['trace_lost']}")
     if not ctx.state.get("connected"):

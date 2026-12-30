@@ -18,6 +18,18 @@
  *   {"testPatterns":"10-10"} which set of rig/bringup/patterns is on the card (default "10-10")
  *   {"upMs":1000}            the controller has been up this long when the server starts
  *                            (its 1 ms samples then reach back that far; default 0)
+ *   {"kit":"plain"}          the test kit without an AD3 is connected: Analog Out to Analog In 1,
+ *                            Digital IO 1 to 3, Digital IO 2 to 4 (see "THE KIT" below)
+ *   {"tee":true}             with the kit: a tee joins Analog In 2 to Analog Out too
+ *   {"swap":true}            with the kit: the two Digital IO cables are swapped
+ *   {"noCable":"d1"}         with the kit: one cable is missing ("ao", "d1" or "d2")
+ *   {"aoMode":1}             Analog Out follows the frame number when the server starts
+ *   {"cal":"both"}           a calibration of Analog In 1 and 2 is stored ("ch2-repeat": and
+ *                            the one of Analog In 2 must be repeated; default: none stored)
+ *   {"aiScale":[151,1.046]}  with the kit: an input that carries Analog Out reads this offset
+ *                            (mV) plus this slope times the output (default: the output itself)
+ *   {"crash":true}           the firmware gives the crash record ("fault": and it holds one)
+ *   {"sdCard":false}         the firmware does not give the SD card record
  *
  * WHAT THIS SERVER ADDS for the display checks (rig/bringup/checks.py, section C). The page's
  * simulated controller does not model these, and that file belongs to the Studio page, so
@@ -30,12 +42,22 @@
  *   - 0xD5 [02 D5 flags]: bit 1 clears the panel reply counters; the reply is the summary of
  *     0xD4 with 0xD5 as its echo (firmware src/commands.h).
  *
+ * THE KIT, and what else the checks of the kit need (rig/bringup/checks.py, sections E to G):
+ *   - with {"kit":"plain"} an input reads the output at the other end of its cable: Digital IO
+ *     3 and 4 as inputs read Digital IO 1 and 2 as outputs, and the other way round, PWM
+ *     included. An input with no driven output on its cable reads low. Analog In 2 reads
+ *     Analog Out over a tee, or a steady 40 mV (a light sensor in the dark).
+ *   - PWM on Digital IO 3 and 4 counts its periods.
+ *   - 0xA0 is refused while Analog Out follows the frame number, as in the firmware.
+ *   - 0xA7 (calibration record of Analog In), 0xCC (crash record) and 0xCD (SD card record).
+ *
  * The card of a simulated arena holds the page's demo patterns and, after them, the test
  * patterns of the bring-up: a default simulated run shows what a prepared card looks like.
  */
 'use strict';
 
 const path = require('path');
+const { performance } = require('perf_hooks');
 const Sim = require(path.join(__dirname, '..', '..', 'js', 'g6-studio-sim.js'));
 
 let opts = {};
@@ -96,8 +118,159 @@ if (opts.upMs > 0) {
         return Date.now() - opts.upMs;
     };
 }
+const kit = opts.kit === 'plain';
+const tee = kit && !!opts.tee;
+const cal = opts.cal || null;
+const crash = opts.crash || false;
+const sdCard = opts.sdCard !== false;
+const startAoMode = opts.aoMode ? 1 : 0;
+const noCable = opts.noCable || '';
+const swap = !!opts.swap;
+const aiScale = opts.aiScale || [0, 1];
+const join = !!opts.join; // the two Digital IO lines of the kit are joined: each input sees both outputs
+const aoStartMv = opts.aoStartMv || 0; // Analog Out as another program left it
+const pwmStartUs = opts.pwmPeriodUs || 0;
+const aoOn = opts.aoOn || 0; // Analog Out is connected to this Digital IO port (1 to 4) by mistake
+const dioHighMv = opts.dioHighMv || 2000; // a Digital IO input reads high above this (5 V logic is sure from 3500 on)
+for (const k of [
+    'kit',
+    'tee',
+    'swap',
+    'noCable',
+    'aoMode',
+    'cal',
+    'crash',
+    'sdCard',
+    'aiScale',
+    'join',
+    'aoStartMv',
+    'pwmPeriodUs',
+    'aoOn',
+    'dioHighMv'
+])
+    delete opts[k];
 const ctl = Sim.createController(opts);
 const st = ctl.state;
+st.aoMode = startAoMode;
+st.aoMv = aoStartMv;
+if (pwmStartUs) st.pwmPeriodUs = pwmStartUs;
+
+// Analog Out over time. A 1 ms sample of Analog In is of the moment it was taken: a window
+// that is read right after Analog Out changed still holds samples of the level before.
+const aoLog = [{ t: -Infinity, mv: st.aoMv }];
+function aoNote() {
+    if (st.aoMv !== aoLog[aoLog.length - 1].mv) aoLog.push({ t: performance.now(), mv: st.aoMv });
+}
+function aoAt(t) {
+    for (let i = aoLog.length - 1; i > 0; i--) if (aoLog[i].t <= t) return aoLog[i].mv;
+    return aoLog[0].mv;
+}
+
+// PWM on Digital IO 3 and 4: when it started, and the periods counted before that.
+const pwm = { t0: null, periods: 0 };
+function pwmRunning() {
+    return st.d34Mode === 1 && (st.pwmDuty[0] > 0 || st.pwmDuty[1] > 0);
+}
+function pwmSince() {
+    return pwm.t0 === null ? 0 : ((performance.now() - pwm.t0) * 1000) / st.pwmPeriodUs;
+}
+function pwmTrack(before) {
+    // call after a command: `before` = { running, periodUs } as they were
+    const running = pwmRunning();
+    if (before.running && (!running || before.periodUs !== st.pwmPeriodUs)) {
+        pwm.periods += Math.floor(((performance.now() - pwm.t0) * 1000) / before.periodUs);
+        pwm.t0 = running ? performance.now() : null;
+    } else if (!before.running && running) {
+        pwm.t0 = performance.now();
+    }
+}
+function pwmLevel(i) {
+    if (st.pwmDuty[i] >= 1000) return 1;
+    return pwmSince() % 1 < st.pwmDuty[i] / 1000 ? 1 : 0;
+}
+// The level an output puts on its connector, or null when the port does not drive.
+function out12(i) {
+    return st.dioRole[i] === 2
+        ? st.dioLevel[i]
+        : st.dioRole[i] === 3
+          ? st.displayActive
+              ? 1
+              : 0
+          : null;
+}
+function out34(i) {
+    if (st.d34Mode !== 1) return null;
+    return st.pwmDuty[i] > 0 ? pwmLevel(i) : st.d34Level[i];
+}
+// The far end of the cable on Digital IO 1/2 (i = 0|1) is Digital IO 3/4, and the other way.
+// The level on the cable of port i, given the function of the outputs at its other end.
+function lineLevel(out, i) {
+    if (join) {
+        const a = out(0);
+        const b = out(1);
+        return a === null && b === null ? null : (a || 0) | (b || 0);
+    }
+    return far(i) < 0 ? null : out(far(i));
+}
+function far(i) {
+    if (noCable === 'd1' && (swap ? 1 - i : i) === 0) return -1;
+    if (noCable === 'd2' && (swap ? 1 - i : i) === 1) return -1;
+    return swap ? 1 - i : i;
+}
+function le16(v) {
+    return [v & 0xff, (v >> 8) & 0xff];
+}
+function le32(v) {
+    return [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+}
+function frameOf(cmd, status, body) {
+    const text = typeof body === 'string' ? Array.from(Buffer.from(body, 'ascii')) : body;
+    return Uint8Array.from([2 + text.length, status, cmd, ...text]);
+}
+function calRecord() {
+    const p = new Array(34).fill(0);
+    p[0] = 2;
+    p[1] = 12;
+    if (cal) {
+        p[3] = 0x01 | (cal === 'ch2-repeat' ? 0x40 : 0);
+        const zero = (10000 / 19800) * 4095;
+        const perCount = 19800 / 4095;
+        for (let i = 0; i < 2; i++) {
+            const o = 4 + 15 * i;
+            p[o] = 3; // Analog Out, commanded values
+            const a = Math.round(zero * 16);
+            const b = Math.round((zero + 5000 / perCount) * 16);
+            p.splice(o + 1, 2, ...le16(a));
+            p.splice(o + 3, 2, ...le16(0));
+            p.splice(o + 5, 2, ...le16(b));
+            p.splice(o + 7, 2, ...le16(5000));
+            p.splice(o + 11, 4, ...le32(1798675200)); // 2026-12-31
+        }
+    }
+    return p;
+}
+function crashRecord() {
+    const p = new Array(128).fill(0);
+    if (crash === 'fault') {
+        p.splice(0, 4, ...le32(11));
+        p.splice(4, 4, ...le32(3)); // HardFault
+        p.splice(24, 4, ...le32(0x6000abcd));
+    }
+    return p;
+}
+function sdRecord() {
+    const p = new Array(30).fill(0);
+    p[0] = 1;
+    p[1] = 0x07;
+    p[2] = 3;
+    p[3] = 32;
+    p.splice(4, 4, ...le32(62333952)); // 31.9 GB
+    p.splice(8, 4, ...le32(32768));
+    p[12] = 0x03;
+    p.splice(15, 5, ...Buffer.from('SIM32', 'ascii'));
+    p[28] = 0xff;
+    return p;
+}
 let rx = Buffer.alloc(0);
 
 // A trial in progress: {t0, startIndex, rate (frames per second, signed), durationMs, frames}.
@@ -150,7 +323,71 @@ function answer(frame) {
         summary[2] = 0xd5;
         return summary;
     }
+    // what the page's simulated controller does not answer
+    if (cmd === 0xa7) return frameOf(cmd, 0, calRecord());
+    if (cmd === 0xcc && crash) return frameOf(cmd, 0, crashRecord());
+    if (cmd === 0xcd && sdCard) return frameOf(cmd, 0, sdRecord());
+    if (cmd === 0xa0 && st.aoMode === 1) {
+        return frameOf(cmd, 1, 'AO is in frame_number mode - SET_AO_MODE (0xA3) 0 first');
+    }
+    const before = { running: pwmRunning(), periodUs: st.pwmPeriodUs };
     const reply = ctl.handle(frame);
+    pwmTrack(before);
+    aoNote();
+    if (cmd === 0xcb && reply[1] === 0) {
+        // firmware flags: bit 3 = the crash record, bit 5 = the SD card record
+        reply[3 + 3] = (reply[3 + 3] & ~0x28) | (crash ? 0x08 : 0) | (sdCard ? 0x20 : 0);
+    }
+    if ((cmd === 0x93 || cmd === 0x92) && reply[1] === 0) {
+        const n = (pwm.periods + Math.floor(pwmSince())) >>> 0;
+        reply.set(le32(n), 3 + 10);
+    }
+    if (kit && reply[1] === 0) {
+        if (cmd === 0xad) {
+            // Digital IO 1 and 2 as inputs read the far end of their cable
+            for (let i = 0; i < 2; i++) {
+                if (st.dioRole[i] === 2 || st.dioRole[i] === 3) continue;
+                const level = lineLevel(out34, i);
+                reply[3 + 1 + 2 * i] =
+                    level === null ? (aoOn === i + 1 && st.aoMv > dioHighMv ? 1 : 0) : level;
+            }
+        } else if (cmd === 0xaf && st.d34Mode === 0) {
+            for (let i = 0; i < 2; i++) {
+                const level = lineLevel(out12, i);
+                reply[3 + 3 + i] =
+                    level === null ? (aoOn === i + 3 && st.aoMv > dioHighMv ? 1 : 0) : level;
+            }
+        } else if (cmd === 0xaf) {
+            for (let i = 0; i < 2; i++) reply[3 + 3 + i] = out34(i);
+        } else if (cmd === 0x97 || cmd === 0xa4) {
+            // Analog In 1 reads Analog Out over its cable. Analog In 2 does so over a tee, or it
+            // reads a light sensor in the dark; so does Analog In 1 without its cable.
+            const count = cmd === 0x97 ? reply[3 + 10] : 1;
+            const now = performance.now();
+            // a page of samples: the number of the next sample (payload 2..5), of the first of the page (6..9)
+            const p32 = (o) =>
+                (reply[3 + o] |
+                    (reply[4 + o] << 8) |
+                    (reply[5 + o] << 16) |
+                    (reply[6 + o] << 24)) >>>
+                0;
+            const next = cmd === 0x97 ? p32(2) : 0;
+            const first = cmd === 0x97 ? p32(6) : 0;
+            for (let i = 0; i < count; i++) {
+                const at = cmd === 0x97 ? 3 + 11 + 7 * i : 3;
+                const wobble = ((i * 7) % 5) - 2;
+                // one sample a millisecond: sample n was taken (next - 1 - n) ms ago, whichever page gives it
+                const mv = cmd === 0x97 ? aoAt(now - (next - 1 - (first + i))) : st.aoMv;
+                const follow = Math.round(aiScale[0] + aiScale[1] * mv);
+                reply.set(le16(noCable === 'ao' ? 40 + wobble : follow), at);
+                reply.set(le16(tee && noCable !== 'ao' ? follow + wobble : 40 + wobble), at + 2);
+            }
+        }
+    }
+    if (!cal && reply[1] === 0 && (cmd === 0x97 || cmd === 0xa4)) {
+        // no calibration is stored, so none is applied (flag bits 0 and 1)
+        reply[3 + (cmd === 0x97 ? 1 : 4)] &= ~0x03;
+    }
     if (reply[1] !== 0) return reply; // refused: the display is as it was
     if (cmd === 0x08) {
         trial = {

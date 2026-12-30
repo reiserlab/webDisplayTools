@@ -152,14 +152,16 @@ means = "For CHECK: set the controller to drive the rows that have panels (activ
 id = "health"
 group = "connect"
 function = "Controller health"
-script = "Reads uptime, the cause of the last reset and the crash record."
+script = "Reads the up-time, the cause of the last reset and the crash record. Runs after all the other checks, and looks at every up-time the run read."
 user = ""
-proof = "No crash record. The uptime grows through the whole run (no restart)."
+proof = "No crash record. Between every two up-time readings of the run the up-time grew with the clock of this computer (it may fall 2 s behind): the controller did not restart. One reading only: CHECK."
 equipment = "none"
 who = "alone"
 commands = "0xCA, 0xCC"
 firmware = "in the build"
-built = false
+built = true
+what = "The controller counts the time since it started. Its processor keeps a record when the firmware stops on a fault."
+means = "A restart during the run means that the supply or the USB cable dropped out, or that the firmware crashed. A crash record is a firmware fault: send the report to the firmware's authors."
 
 [[check]]
 id = "ethernet"
@@ -178,15 +180,18 @@ built = false
 id = "cabling"
 group = "connect"
 function = "Cabling of the test kit"
-script = "Before anything is connected: makes all four Digital IO ports inputs, sets Analog Out to 0 V, and reads that back (Stop does not change a port's direction, so an earlier program can have left an output on). Then shows the list of connections for the kit you have and waits. Then tries each one: sets a level on the driving end and looks for it on the other end. A driving port is made an input again before the other end drives."
+script = "Needs your OK (--kit plain). Reads the roles of the four Digital IO ports and the level of Analog Out as found. Makes all four Digital IO ports inputs and sets Analog Out to 0 V, and reads that back (Stop does not change a port's direction, so an earlier program can have left an output on). With a person at the terminal: shows the connections of the kit and waits for a yes. Then tries each one. Analog Out 0 V, then 3 V: read on Analog In 1 and 2. Then 4.5 V, with every Digital IO port still an input: a port that goes high has Analog Out on it, and nothing more is driven. Without the cable from Analog Out to Analog In 1 no Digital IO port is driven either. Digital IO 1 high, then low: read on Digital IO 3 and 4. The same for Digital IO 2. A driving port is made an input again before the next one drives. It ends as it started: all ports inputs, Analog Out 0 V."
 user = "Connects the kit when the script says so, not before. Moves the cable that the script names if one is wrong."
-proof = "Every connection of the kit carries its signal. A connection that does not is named, with what was expected."
+proof = "Analog In 1 rises by 80 % or more of the 3 V step. Digital IO 3 follows Digital IO 1, and Digital IO 4 follows Digital IO 2, through high and low. A connection that does not is named; two swapped Digital IO cables are named as swapped. Analog In 2 is reported: it follows Analog Out (a tee), or it does not (the light sensor). A check that needs a cable that was not found does not run. This version tests the kit without an AD3."
 equipment = "the test kit: with an AD3, or without"
 who = "person"
-commands = "0xA0, 0x97, 0xAC, 0xAA, 0xAD, 0xAE, 0xAF"
+commands = "0xA0, 0xA1, 0xA3, 0x97, 0xAC, 0xAA, 0xAD, 0xAE, 0xAF"
 firmware = "in the build"
-drives = [["Analog Out"], ["Digital IO 1", "Digital IO 2"], ["Digital IO 3", "Digital IO 4"]]
-built = false
+needs_bits = [2, 15]
+drives = [["Analog Out"], ["Digital IO 1", "Digital IO 2"]]
+built = true
+what = "The test kit joins each output of the controller to one of its inputs, so the arena can test its own connectors."
+means = "A connection that is not found is a cable on the wrong connector, a bad cable, or a connector of the controller that does not work. Try another cable first."
 
 # ───────────────────────── B. Panels ─────────────────────────
 
@@ -401,29 +406,33 @@ means = "Steps that do not double point at panel firmware that reads the byte as
 id = "range-refused"
 group = "display"
 function = "Range limits"
-script = "Sends all-on with range 7 and a frame whose last byte is 7."
+script = "Shows all-on at range 6. Sends all-on with range 7, then a streamed frame whose range bytes are 7. Reads the mode record and the supply current after each."
 user = ""
-proof = "Both are refused (status 1) and the display does not change."
+proof = "Both are refused. The display still runs at range 6, and the supply current is within 15 mA of the value before."
 equipment = "none"
 who = "alone"
-commands = "0xFF, 0x32"
+commands = "0xFF, 0x32, 0x1E, 0x97, 0x9B, 0xCA, 0x30"
 firmware = "in the build"
-needs_bits = [14]
-built = false
+needs_bits = [14, 15]
+built = true
+what = "The brightness range goes from 0 to 6. A larger value is not a range."
+means = "Firmware that takes a range of 7 would show a brightness nobody chose: a firmware fault. Report it."
 
 [[check]]
 id = "mode-standard"
 group = "display"
 function = "Standard mode"
-script = "Selects Standard. Checks the record. Shows all-on and counts frames."
+script = "Selects Standard and checks the record that the controller answers with. Shows all-on at range 6 and reads the frame counter twice, 2 s apart."
 user = ""
-proof = "Record: one-shot, 400 per second, errors shown. 400 frames per second within 1 %."
+proof = "Record: one-shot, 400 per second, errors shown. Frames per second, against the controller's own tick count: 400 within 1 %."
 equipment = "none"
 who = "alone"
-commands = "0x1D, 0x1E, 0x95"
+commands = "0x1D, 0x1E, 0x95, 0xFF, 0x30, 0x9B, 0xCA"
 firmware = "in the build"
-needs_bits = [15]
-built = false
+needs_bits = [14, 15]
+built = true
+what = "Standard is the mode for experiments without a microscope: every frame is shown once, 400 times a second."
+means = "A frame rate that is off means that the controller's metronome does not keep its time: a firmware or clock fault."
 
 [[check]]
 id = "mode-2p"
@@ -444,15 +453,17 @@ built = false
 id = "mode-locks"
 group = "display"
 function = "Mode rules"
-script = "Tries to change the mode while a display runs. Sets another refresh rate and reads the mode. Selects the mode again. Asks for mode 2."
+script = "Shows all-on at range 6 and tries to select 2P imaging: this must be refused. Stops the display. Sets the refresh rate to 200 per second (a low-level change; nothing is stored) and reads the mode. Selects Standard again. Asks for mode 2, which does not exist. On every way out it selects Standard again and reads that back."
 user = ""
-proof = "The change is refused while a display runs. The mode reads custom after the low-level change and its name after it is selected again. Mode 2 is refused."
+proof = "The change is refused while a display runs. The mode reads custom after the low-level change, and Standard after it is selected again. Mode 2 is refused. If Standard cannot be confirmed at the end, the check fails and nothing more is shown in the run."
 equipment = "none"
 who = "alone"
-commands = "0x1D, 0x1E, 0x16"
+commands = "0x1D, 0x1E, 0x16, 0xFF, 0x30, 0x9B, 0xCA"
 firmware = "in the build"
-needs_bits = [15]
-built = false
+needs_bits = [14, 15]
+built = true
+what = "A mode fixes how frames are shown and how often. It cannot change during a display, so a run keeps its timing."
+means = "A mode that changes during a display, or that keeps its name after a low-level change, would let an experiment run with a timing nobody chose: a firmware fault."
 
 [[check]]
 id = "error-display"
@@ -472,16 +483,18 @@ built = false
 id = "stop"
 group = "display"
 function = "Stop"
-script = "In two steps, because a cable of the kit without an AD3 joins Digital IO 1 and 3. Step 1: Analog Out at 2.5 V, Digital IO 1 and 2 high, all-on; sends Stop. Step 2: PWM on Digital IO 3 and 4, all-on; sends Stop. Each time it reads everything back and measures it through the kit. Repeats step 1 with all-off in place of Stop. Before each step every port of the kit is made an input and read back; a read-back that fails ends the check, and nothing is driven."
+script = "Three steps. Before each, every port of the kit is made an input and read back. Step 1: Analog Out 2.5 V, Digital IO 1 and 2 high, all-on at range 6; then Stop. Step 2 (firmware with PWM, feature bit 9): PWM on Digital IO 3 and 4, all-on; then Stop. Step 3: as step 1, with all-off in place of Stop. Each time it reads everything back and measures it on the inputs of the kit."
 user = ""
-proof = "After Stop: display stopped, Analog Out 0 V, Digital IO low, PWM off. After all-off: the outputs are as they were. Measured on the inputs of the kit, not only read back. Stop leaves the direction of a Digital IO port as it was, so the script sets the directions itself and a kit is connected only after its ports were made inputs."
+proof = "After Stop: display stopped, Analog Out reads back 0 V and Analog In 1 is back at its 0 V reading, Digital IO 1 and 2 low (read on Digital IO 3 and 4), PWM not running with duty 0, and the directions as they were. After all-off: display stopped, Analog Out still 2.5 V, Digital IO still high. A Stop that answers with an error fails the check."
 equipment = "the test kit"
 who = "alone"
 commands = "0x30, 0x00, 0xA0, 0xA1, 0xAA, 0xAC, 0xAD, 0xAE, 0x92, 0x93, 0xAF, 0x1E, 0xFF"
 firmware = "in the build"
-needs_bits = [9, 14, 15]
+needs_bits = [14, 15]
 drives = [["Analog Out", "Digital IO 1", "Digital IO 2"], ["Digital IO 3", "Digital IO 4"]]
-built = false
+built = true
+what = "Stop ends the display and turns every output off. All-off ends the display only."
+means = "An output that stays on after Stop can keep driving equipment after an experiment ended: a firmware fault. Report it."
 
 [[check]]
 id = "play-pattern"
@@ -504,15 +517,17 @@ means = "A wrong rate or a trial that does not end points at the controller firm
 id = "old-patterns"
 group = "display"
 function = "Old pattern files"
-script = "Reads the info of every pattern on the card and lists the files that store a duty in place of a range. The firmware refuses such a file unless the trial names a range."
+script = "Uses the info of every pattern that the card check read, and lists the files that store a duty in place of a range. The firmware refuses such a file unless the trial names a range."
 user = ""
-proof = "No old file on the card."
+proof = "No old file on the card. Old files: CHECK, with their names."
 equipment = "none"
 who = "alone"
-commands = "0x80, 0x88"
+commands = "0x80, 0x82, 0x88, 0x8C"
 firmware = "in the build"
-needs_bits = [14]
-built = false
+needs_bits = [13, 14]
+built = true
+what = "Pattern files made before the brightness range store a duty in the same byte."
+means = "An old file does not play in an experiment that names no range. Make it again in Arena Studio."
 
 # ───────────────────────── D. Timing ─────────────────────────
 
@@ -641,44 +656,52 @@ built = false
 id = "analog-out"
 group = "analog"
 function = "Analog Out"
-script = "Sets 0, 1, 2.5, 4 and 5 V and reads each back. Reads the Analog In that the kit connects it to. With an AD3: measures each level."
+script = "Sets 0, 1, 2.5, 4 and 5 V and reads each back from the output's converter. Reads Analog In 1 at each level as the mean of 100 ms (and Analog In 2 when a tee joins it), and fits a line to the readings. With an AD3 (planned): measures each level."
 user = ""
-proof = "Read-back equals the value set. The input reads the level within the limit. With an AD3: the measured level is within the limit."
+proof = "Each level reads back within 3 mV. No sample of the input is at an end of its range. An input that is not calibrated lies on a line: slope 0.90 to 1.20, reading at 0 V within 500 mV, every reading within 25 mV of the line. A calibrated input reads each level within 100 mV. The limits come from one arena (151 mV + 1.046 x the output, within a few mV)."
 equipment = "the test kit"
 who = "alone"
 commands = "0xA0, 0xA1, 0x97"
 firmware = "in the build"
+needs_bits = [2, 15]
 drives = [["Analog Out"]]
-built = false
+built = true
+what = "Analog Out is a voltage from 0 to 5 V. An experiment sets it, or it follows the frame number."
+means = "A level that does not read back is a fault of the output's converter. An input that does not follow as a line points at the cable, the output stage or the input stage."
 
 [[check]]
 id = "analog-in"
 group = "analog"
 function = "Analog In 1 and 2"
-script = "Reads both inputs. Says whether each is calibrated, and for Analog In 2 whether its calibration must be repeated (taken on the other converter). With an AD3: sets 0, 2.5 and 5 V on Analog In 1 and compares the readings."
+script = "With Analog Out at 0 V and at 2.5 V: reads both inputs with the single-reading command (0xA4, the median of 5 readings) and as the mean of 100 ms of the 1 ms samples. Says whether each input is calibrated. With an AD3 (planned): sets 0, 2.5 and 5 V on Analog In 1 and compares the readings."
 user = ""
-proof = "Both inputs read. With an AD3: each reading is within the limit of the voltage set."
+proof = "The two ways to read an input agree within 80 mV. No input that carries Analog Out is at an end of its range. Analog In 2 is judged only when a tee joins it to Analog Out. Firmware that sends no flags: CHECK."
 equipment = "the test kit"
 who = "alone"
-commands = "0x97, 0xA4, 0xA7"
+commands = "0xA0, 0xA4, 0x97"
 firmware = "in the build"
-firmware_note = "Read with 0xA4, about 10 readings per second."
+needs_bits = [2, 15]
+firmware_note = ""
 drives = [["Analog Out"]]
-built = false
+built = true
+what = "Analog In 1 and 2 take -10 to +10 V. A program reads them once, or as 1 ms samples."
+means = "Readings that disagree mean that one of the two ways to read is wrong: a firmware fault. An input at an end of its range with 2.5 V on it has a fault in its input stage."
 
 [[check]]
 id = "analog-cal-check"
 group = "analog"
 function = "Analog In calibration check"
-script = "Reads the stored calibration of both inputs and compares it with the nominal values of the board."
+script = "Reads the stored calibration of both inputs (two points each) and works out its gain and zero. Compares them with the nominal scale of the board. Stores nothing."
 user = ""
-proof = "A calibration is stored for both inputs and is within the limit of the nominal one. Analog In 2 points taken on the other converter (flags bit 6 of the record) are CHECK: calibrated, repeat the calibration."
+proof = "A calibration is stored for both inputs. Its gain is within the limit the firmware accepts for its method (3 % or 5 % of nominal), and its zero is within 100 counts of nominal: else FAIL. No stored calibration, points of Analog In 2 from the other converter (flags bit 6 of the record), one good copy only, or a point left waiting in memory: CHECK."
 equipment = "none"
 who = "alone"
 commands = "0xA7"
 firmware = "in the build"
 fills_in = true
-built = false
+built = true
+what = "A calibration holds two measured points per input. Without one the controller uses the nominal scale of the board, which is a few percent off."
+means = "CHECK here is the normal state of a new arena: calibrate it once in Arena Studio. A stored calibration far from the nominal scale was made with a wrong voltage: repeat it."
 
 [[check]]
 id = "analog-cal"
@@ -732,58 +755,80 @@ built = false
 id = "dio-12-out"
 group = "digital"
 function = "Digital IO 1 and 2 as outputs"
-script = "Sets each port high and low and reads it back. The other end of its cable reads the level: the AD3, or Digital IO 3 and 4 as inputs."
+script = "Makes Digital IO 1 and 2 outputs and sets low-low, high-low, low-high, high-high, low-low. Reads each level back, and reads Digital IO 3 and 4 (inputs) at the other end of the cables. With an AD3 (planned): measures 0 V and 5 V."
 user = ""
-proof = "Read-back follows, and the other end sees each level. With an AD3: 0 V and 5 V are measured."
+proof = "In all 5 steps the levels read back, and Digital IO 3 and 4 read the same levels."
 equipment = "the test kit"
 who = "person"
-commands = "0xAC, 0xAA, 0xAD"
+commands = "0xAC, 0xAA, 0xAD, 0xAE, 0xAF"
 firmware = "in the build"
 drives = [["Digital IO 1", "Digital IO 2"]]
-built = false
+built = true
+what = "As outputs, Digital IO 1 and 2 give a level that a program sets, or a pulse for every frame."
+means = "A level that reads back and does not reach the other end is a cable or a connector. A level that does not read back is a fault of the port's driver."
 
 [[check]]
 id = "dio-12-in"
 group = "digital"
 function = "Digital IO 1 and 2 as inputs"
-script = "Makes each port an input and drives it from the other end of its cable: the AD3, or Digital IO 3 and 4 as outputs."
+script = "Makes Digital IO 1 and 2 inputs and reads that back. Then makes Digital IO 3 and 4 outputs and drives the same 5 steps. Reads Digital IO 1 and 2. With an AD3 (planned): the AD3 drives."
 user = ""
-proof = "The input follows the level that is driven."
+proof = "In all 5 steps Digital IO 1 and 2 read the level driven, and stay inputs."
 equipment = "the test kit"
 who = "person"
-commands = "0xAC, 0xAA, 0xAD"
+commands = "0xAC, 0xAA, 0xAD, 0xAE, 0xAF"
 firmware = "in the build"
 drives = [["Digital IO 3", "Digital IO 4"]]
-built = false
+built = true
+what = "As inputs, Digital IO 1 and 2 take a trigger. Digital IO 2 is the trigger input for 2P imaging."
+means = "An input that does not follow would miss its trigger. Check the cable, then the connector."
 
 [[check]]
 id = "dio-34"
 group = "digital"
 function = "Digital IO 3 and 4"
-script = "As outputs: sets each high and low; the other end of the cable reads it. As inputs: 100 pulses come in from the other end (the AD3, or Digital IO 1 and 2) and the edges are counted."
+script = "As inputs: sends a level for Digital IO 3, which must be refused. Then Digital IO 1 and 2 drive three steps, and the pair reads them. As outputs: the 5 steps, each read back and read on Digital IO 1 and 2. Counting pulses is a check of its own (Pulses into Digital IO 3 and 4)."
 user = ""
-proof = "The levels follow. Exactly 100 rising edges are counted on each port."
+proof = "The level sent while the pair is inputs is refused, and the pair stays inputs. As inputs the levels follow. As outputs every step reads back and reaches Digital IO 1 and 2."
 equipment = "the test kit"
 who = "person"
-commands = "0xAE, 0xAF, 0xAA, 0xA8, 0xA9"
+commands = "0xAE, 0xAF, 0xAA, 0xAC, 0xAD"
 firmware = "in the build"
-drives = [["Digital IO 3", "Digital IO 4"], ["Digital IO 1", "Digital IO 2"]]
+drives = [["Digital IO 1", "Digital IO 2"], ["Digital IO 3", "Digital IO 4"]]
+built = true
+what = "Digital IO 3 and 4 share one direction line: both are inputs, or both are outputs."
+means = "A pair that changes direction without its own command could drive into another output. A level that does not follow is a cable, a connector or the port's driver."
+
+[[check]]
+id = "dio-34-edges"
+group = "digital"
+function = "Pulses into Digital IO 3 and 4"
+script = "Makes the pair inputs with edge recording on. 100 pulses come in from the other end of each cable (the AD3, or Digital IO 1 and 2), and the edges are counted from the telemetry record."
+user = ""
+proof = "Exactly 100 rising edges are counted on each port."
+equipment = "the test kit"
+who = "alone"
+commands = "0xAE, 0xAF, 0xAA, 0xAC, 0xA8, 0xA9"
+firmware = "in the build"
+drives = [["Digital IO 1", "Digital IO 2"]]
 built = false
 
 [[check]]
 id = "dio-34-pwm"
 group = "digital"
 function = "PWM on Digital IO 3 and 4"
-script = "Sets a duty and a period and reads them back. With an AD3: measures both. Without one: counts the edges on Digital IO 1 and 2 for one second."
+script = "Makes the pair outputs. Port 3: duty 50 % at a period of 100 ms. Port 4: duty 25 %. Reads each back. For 2 s it reads Digital IO 1 and 2 as fast as the link gives, and counts the rising edges and the share of high readings. Then a period of 1 ms on port 3: the controller's count of periods in 1 s, timed by this computer. Then duty 0 on both. With an AD3 (planned): measures duty and period."
 user = ""
-proof = "Read-back equals the values set. With an AD3: duty and period within 1 %. Without one: the edge count fits the period."
+proof = "Duty and period read back. About 20 rising edges in 2 s (within 2), high in 50 % and 25 % of the readings (within 10 points), and the controller's count of periods agrees. At 1 ms: 1000 periods a second within 5 %. After duty 0: not running, both lines low. Too few readings to count the edges: CHECK."
 equipment = "the test kit"
 who = "alone"
 commands = "0x92, 0x93"
 firmware = "in the build"
 needs_bits = [9]
 drives = [["Digital IO 3", "Digital IO 4"]]
-built = false
+built = true
+what = "Digital IO 3 and 4 can give a pulse train with a set period and duty. Without a scanner, it is also the trigger for 2P imaging."
+means = "A wrong edge count or duty is a fault of the PWM timer or of the cable. A PWM that keeps running after duty 0 is a firmware fault."
 
 # ───────────────────────── G. Power and load ─────────────────────────
 
@@ -853,14 +898,17 @@ means = "A load near 100 % leaves no room: frames or samples can be late. Report
 id = "sd-card"
 group = "sd"
 function = "SD card and pattern list"
-script = "Reads the card (type, size) and the list of patterns with the size of each."
+script = "Reads the card (type, size, file system), the list of pattern files with the size of each, and the info of each pattern: frames, levels, rows and columns, stored range."
 user = ""
-proof = "A card is mounted. Every pattern has the columns of this arena and its rows (or more rows, with feature bit 17, up to 48 panels). Files that store a duty in place of a range are listed: the firmware refuses them unless the trial names a range."
+proof = "A card is mounted. Every pattern has the columns of this arena and its rows (or more rows, with feature bit 17, up to 48 panels): else CHECK, with the files named. A file whose info cannot be read: FAIL. No pattern on the card: CHECK. Files that store a duty in place of a range are listed (see Old pattern files)."
 equipment = "none"
 who = "alone"
-commands = "0xCD, 0x80, 0x82, 0x88"
+commands = "0xCD, 0x80, 0x82, 0x88, 0x8C"
 firmware = "in the build"
-built = false
+needs_bits = [13]
+built = true
+what = "Patterns play from the SD card in the controller. A pattern is made for one arena shape."
+means = "A pattern for another arena cannot be played here. A file that cannot be read on a second run also points at a damaged card or file: copy what you need, then format the card in Arena Studio."
 
 [[check]]
 id = "sd-demo-patterns"
@@ -884,15 +932,17 @@ means = "For a missing file: load it with Arena Studio from rig/bringup/patterns
 id = "sd-readback"
 group = "sd"
 function = "Read a pattern back"
-script = "Reads one test pattern from the card in blocks and compares it with the source file."
+script = "Reads the largest test pattern on the card a second time, in blocks of 184 bytes, and compares it with the source file. Times the read."
 user = ""
-proof = "The bytes are the same."
+proof = "The bytes are the same. No test pattern on the card: NOT RUN."
 equipment = "none"
 who = "alone"
 commands = "0x8C"
 firmware = "in the build"
 needs_bits = [13]
-built = false
+built = true
+what = "Arena Studio reads patterns and the card archive back in blocks."
+means = "Bytes that differ between two reads of one file mean that the card or the USB link is not sound."
 
 # ───────────────────────── I. Qwiic ─────────────────────────
 
@@ -994,7 +1044,7 @@ built = false
 id = "hardware-record"
 group = "record"
 function = "Hardware record"
-script = "Writes `hardware.yaml` into the run folder: board, firmware, rows, panels with their chip ids and settings. With `--save-record` it also makes it the rig's own `hardware.yaml`, but only when no check failed, Arena shape, Panels present and Panel reply errors are not CHECK, the link did not fail and the arena was not found in use, the lost-tick counter was not full before the metronome was measured, the controller's metronome runs at 8000 ticks per second (the supported firmware), every panel's firmware fingerprint and identity were read, and the record there is of the same controller and not newer. Calibration is empty until that check is built."
+script = "Writes `hardware.yaml` into the run folder: board, firmware, rows, panels with their chip ids and settings. With `--save-record` it also makes it the rig's own `hardware.yaml`, but only when no check failed, Arena shape, Panels present and Panel reply errors are not CHECK, the link did not fail and the arena was not found in use, the lost-tick counter was not full before the metronome was measured, the controller's metronome runs at 8000 ticks per second (the supported firmware), every panel's firmware fingerprint and identity were read, and the record there is of the same controller and not newer. Calibration is empty until the check that calibrates is built (the calibration check of this version only reads)."
 user = "Names the rig. Gives `--save-record` to make this run's record the rig's record."
 proof = "The file of this run is written. The rig's record is replaced only when asked, by a complete run with no failure on a controller whose metronome runs at 8000 ticks per second."
 equipment = "none"
@@ -1126,7 +1176,8 @@ analog-out-table   = ["quick", 15, 15, "any"]
 analog-closed-loop = ["quick", 20, 20, "any"]
 dio-12-out         = ["quick", 10, 10, "any"]
 dio-12-in          = ["quick", 10, 10, "any"]
-dio-34             = ["quick", 15, 15, "any"]
+dio-34             = ["quick", 10, 10, "any"]
+dio-34-edges       = ["quick", 5, 5, "any"]
 dio-34-pwm         = ["quick", 10, 10, "any"]
 power-input        = ["quick", 1, 1, "none"]
 load-steps         = ["quick", 20, 20, "none"]
