@@ -41,7 +41,7 @@ Key settings:
 | --- | --- |
 | Motion type | Rotation, expansion, or translation. |
 | Pole azimuth/elevation | Where the pattern is centered on the arena. |
-| Spatial frequency | Wavelength in pixels or degrees. |
+| Spatial wavelength (λ) | Length of one full cycle, in pixels or degrees. |
 | Duty | Fraction of each cycle that is bright. |
 | Step size | How much the pattern advances per frame. |
 | Mode | Binary or grayscale output. |
