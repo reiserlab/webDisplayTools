@@ -38,9 +38,7 @@ process.stdin.on('end', () => {
     const patterns = job.defaultPatterns
         ? Sim.defaultPatterns(require(path.join(root, 'js', 'pat-encoder.js')), 2, 10)
         : [];
-    const ctl = Sim.createController(
-        Object.assign({ now: () => clock, patterns }, job.simOptions)
-    );
+    const ctl = Sim.createController(Object.assign({ now: () => clock, patterns }, job.simOptions));
     clock += 5000; // the controller has been up for 5 s
     const replies = [];
     for (const step of job.steps) {
@@ -76,7 +74,45 @@ process.stdin.on('end', () => {
         pattern_info_3: toHex(ArenaWireG6.encodeGetPatternInfo(3)),
         pattern_block: toHex(ArenaWireG6.encodeGetPatternBlock(3, 70000, 100)),
         pattern_block_whole: toHex(ArenaWireG6.encodeGetPatternBlock(3, 0)),
-        i2c_scan: toHex(ArenaWireG6.encodeGetI2cScan())
+        i2c_scan: toHex(ArenaWireG6.encodeGetI2cScan()),
+        // the display commands of the bring-up (rig/bringup/checks.py, section C)
+        all_on_2: toHex(G6StudioWire.encodeAllOnRange(2)),
+        all_off: toHex(ArenaWireG6.encodeAllOff()),
+        stop: toHex(ArenaWireG6.encodeStop()),
+        trial_play: toHex(
+            ArenaWireG6.encodeTrialParams({
+                mode: 2,
+                patternId: 8,
+                frameRate: 20,
+                initPos: 0,
+                gain: 0,
+                duration: 4
+            })
+        ),
+        trial_back: toHex(
+            ArenaWireG6.encodeTrialParams({
+                mode: 2,
+                patternId: 300,
+                frameRate: -100,
+                initPos: 7,
+                gain: -3,
+                duration: 2.5
+            })
+        ),
+        frame_position: toHex(ArenaWireG6.encodeGetFramePosition()),
+        analog_samples_latest: toHex(G6StudioWire.encodeGetAnalogSamples()),
+        analog_samples_1: toHex(G6StudioWire.encodeGetAnalogSamples(null, 1)),
+        analog_samples_at: toHex(G6StudioWire.encodeGetAnalogSamples(70000, 5)),
+        // a frame of 20 positions, 16 levels: byte i of the body is i mod 256
+        stream_frame: toHex(
+            ArenaWireG6.encodeStreamFrame(
+                Uint8Array.from(
+                    { length: ArenaWireG6.streamFrameBytes(20, 16) },
+                    (_, i) => i & 0xff
+                ),
+                { panels: 20 }
+            )
+        )
     };
     const constants = {
         modes: G6StudioWire.MODES,
@@ -87,6 +123,10 @@ process.stdin.on('end', () => {
         activeRowsSourceNames: ArenaWireG6.ACTIVE_ROWS_SOURCE_NAMES,
         patternBlockMax: ArenaWireG6.PATTERN_BLOCK_MAX,
         rangeMax: G6StudioWire.RANGE_MAX,
+        samplesMax: G6StudioWire.SAMPLES_MAX,
+        samplesLatest: G6StudioWire.SAMPLES_LATEST,
+        streamBlockBytes: ArenaWireG6.STREAM_BLOCK_BYTES,
+        modeOpenLoop: ArenaWireG6.MODES.OPEN_LOOP,
         panelDisplayNames: G6StudioWire.PANEL_DISPLAY_NAMES,
         pdStateNames: G6StudioWire.PD_STATE_NAMES
     };

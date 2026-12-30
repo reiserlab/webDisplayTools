@@ -3,11 +3,13 @@
 The bring-up is one script. It asks what you have, runs every check it can, and writes a report.
 You do not need a coding agent to run it.
 
-**State, 2026-12-30: first version.** It reads from the controller. It shows no frame, drives no
-output and changes no setting, calibration or file. One check talks to the panels, and only when you allow it (see "The
-panel identity query"). 17 of 63 checks are built. It has run on one bench arena (a 10-10 v2 with
-2 rows of panels) and against a simulated controller. The other checks are in the catalog as
-planned, with the two test kits and the time each check may take.
+**State, 2026-12-30: second version.** Without your OK it only reads from the controller: it
+shows no frame, drives no output and changes no setting, calibration or file. Two things need
+your OK, each with its own question: the panel identity query (see "The panel identity query")
+and the display checks, which show light on the arena (see "The display checks"). 22 of 63
+checks are built. It has run on one bench arena (a 10-10 v2 with 2 rows of panels) and against a
+simulated controller. The other checks are in the catalog as planned, with the two test kits and
+the time each check may take.
 
 ## What you get
 
@@ -60,7 +62,7 @@ On Windows the port is a name like `COM5`.
 - Disconnect G6 Studio and close every other program that is connected to the arena. Only one
   program can hold the port.
 
-The script only reads in this version. But any command to the controller counts as activity: an
+Without the display checks the script only reads. But any command to the controller counts as activity: an
 output that another program left on does not time out while the script runs, the first command
 ends a running LED scan and closes a pattern that is being read, and an upload that is not
 finished takes the script's bytes for file data. So also make sure that no LED scan runs, no PWM
@@ -79,11 +81,12 @@ arena is idle. Enter alone means no.
 6. What you have at the rig: an AD3 (recommended), BNC cables, a light sensor, Qwiic sensors, a
    2P microscope, FicTrac, and so on.
 7. If it may send the panel identity query.
+8. If it may show light on the arena (the display checks). Enter alone means no.
 
 To skip the questions, give the answers as flags and add `--yes`:
 
 ```
-pixi run bringup -- --port COM5 --rig rig03 --by Ana --board 10-10-v2 --rows 2 --have ad3,light-sensor --panel-query --save-record --yes
+pixi run bringup -- --port COM5 --rig rig03 --by Ana --board 10-10-v2 --rows 2 --have ad3,light-sensor --panel-query --display --save-record --yes
 ```
 
 With `--yes` you state that the arena is idle. The script cannot check that statement before it
@@ -198,6 +201,73 @@ is not known to be the build for the board you named. So name your board (`--boa
 The firmware fingerprints in the record are the ones the controller took when it started. A
 panel that got new firmware since then shows its old fingerprint until the controller restarts.
 
+## The display checks
+
+Five checks show light on the arena, and "Panel reply errors" shows a test frame first. They do
+so only when you allow it: type `y` at the question "May the script show light on the arena", or
+give `--display`. Enter alone means no. A simulated run needs the same OK. Without it the five
+checks are NOT RUN, and "Panel reply errors" judges the counters as they are.
+
+| Check | What the arena shows | What proves it |
+|---|---|---|
+| Panel reply errors | All LEDs on at range 6 (the dimmest) for 4 s. | The controller checks every panel reply in that time. None may be bad. |
+| Panel order | The panel-map frame: each panel shows its own number. | You. With nobody to ask the check is CHECK. |
+| All on, all off | All LEDs on at range 2, then all off. | The supply current rises and comes back. The mode record follows. |
+| Color banks and gray levels | One frame per LED bank, then all banks, then the 16 gray levels. | Each bank adds current. The current does not fall from one level to the next. |
+| Brightness range 6 to 2 | All LEDs on at range 6, 5, 4, 3, 2. | Each step adds about twice the current of the step before. |
+| Play a pattern from the card | The ramp from the SD card, at 20 frames per second for 4 s. | The frame position moves at that rate. The trial ends by itself. |
+
+What the script does around them:
+
+- It shows its frames in Standard mode only. In another mode the checks are NOT RUN.
+- It shows nothing until "Board id" and "Operating mode record" have passed, the firmware lists
+  the brightness range and has a health record, the power input reports a good supply, and the
+  scan has found a panel.
+- All LEDs on is never brighter than range 2. Ranges 1 and 0 are not shown: with a USB-C PD
+  supply, the load that all LEDs release at once when they go off at those ranges can restart
+  the controller. The test frames are streamed at range 3.
+- It ends every display it starts, and then reads that no display runs. "All on, all off" ends
+  its display with all-off. Every other check ends with Stop, which also sets Analog Out to 0 V
+  and the Digital IO outputs low.
+- Stop is sent on every way out: a failed check, a lost reply, Ctrl-C. When the script cannot
+  confirm it, the check fails, the run prints **THE ARENA MAY STILL SHOW LIGHT**, the report shows
+  it in red, and no later check shows anything. The script cannot send Stop when its own
+  process is killed or the USB cable comes off: the controller then keeps the last display on.
+- It sends Stop only after a display command of its own went out. When it finds a display that
+  it did not start, it sends nothing more: that display may be somebody's experiment.
+- When the controller restarts during a display, or its power input reports a fault, the check
+  fails and no later check shows anything.
+- "Panel reply errors" clears the panel reply counters before its test frame. Nothing is stored.
+  The controller keeps the range of the last all-on until it restarts.
+- The script sets no output. But an output that an earlier program set to follow the display
+  follows these displays too: Analog Out in frame-number mode, or a Digital IO port that gives a
+  pulse per frame. Disconnect what must not get such a signal, or set those outputs back first.
+- The frames are the script's own test pattern files (`rig/bringup/patterns`), streamed from the
+  computer. Only "Play a pattern from the card" plays a file from the SD card, and it is NOT RUN
+  when the ramp file is not on the card (see "Test patterns for the SD card").
+
+At a terminal the script asks what you saw: "Is every panel lit?", "Are the numbers in that
+order, upright, with the square at the bottom left?", and so on. A frame that you are asked
+about stays on until you answer. Answer `y` or `n`, or press Enter when you did not look. A `n`
+fails the check. With `--yes`, or with no terminal, nobody is asked: "Panel order" is then CHECK,
+and the other checks pass on the supply current alone, with a note that nobody looked.
+
+The supply current is the controller's own reading (the 10-10 v2 with the PD power input has
+one). On a board without it, a check that needs the current is CHECK or NOT RUN, and your answer
+is the proof.
+
+What the bench arena showed (10-10 v2, 20 panels, 2026-12-30), for comparison:
+
+| Display | Supply current above the dark arena |
+|---|---|
+| All LEDs on, range 6 to 2 | 237, 247, 269, 317, 423 mA |
+| One LED bank, range 3 | 162 to 190 mA (a frame of zeros: 122 mA) |
+| All banks, range 3 | 316 mA |
+
+The current of all LEDs on has a part that does not change with the range, so the current itself
+does not double from range to range. The steps do. Gray levels 5 and 6, 10 and 11, and 14 and 15
+drew the same current on that arena. The check notes such pairs and does not fail them.
+
 ## Read the report
 
 Each check has one of four results.
@@ -251,8 +321,12 @@ empty bus fails. An empty bus with no part listed passes, but it does not prove 
 ## What the script never does (this version)
 
 - It never opens a serial port that you did not name or pick.
-- It never shows a frame, drives an output, or changes a mode.
-- It never talks to the panels unless you allow the panel identity query.
+- It never shows a frame unless you allow the display checks. With them it never shows all LEDs
+  on brighter than range 2, and it never leaves a display on.
+- It never sets Analog Out or a Digital IO port, and it never changes a mode. (Stop, at the end
+  of a display, sets Analog Out to 0 V and the Digital IO outputs low. An output that was set
+  to follow the display follows the script's displays: see "The display checks".)
+- It never talks to the panels unless you allow the panel identity query or the display checks.
 - It never sends a command that the firmware does not list. Old firmware shows an error on the
   arena when it gets a command it does not know.
 - It never changes a setting, a calibration or a file on the controller, the panels or the SD
@@ -260,8 +334,8 @@ empty bus fails. An empty bus with no part listed passes, but it does not prove 
   does for any program, and counts it as activity.
 - It never formats the SD card.
 
-Later versions will show frames, drive outputs, calibrate and store. Each stored change will ask
-first.
+Later versions will drive outputs, show frames in every mode, calibrate and store. Each stored
+change will ask first.
 
 ## If something goes wrong
 
@@ -288,6 +362,18 @@ first.
 | Metronome at rest: "The fault counters were cleared while they were measured" | Another program cleared the counters during the measurement. Close it, then run again. |
 | Panels present fails: "No panel answers in row ..." | Check the power and the cables of that row. See Arena shape for what the script found. |
 | Metronome is CHECK: "could not be timed" | A reply was slow. In the first 12 s after the controller starts, a reply can take more than a second when positions have no panel. Wait and run again. |
+| A display check is NOT RUN: "You did not allow it" | Run again with `--display`, or answer `y` to the question about light. |
+| A display check is NOT RUN: "The controller is in ... mode" | This version shows its frames in Standard mode only. Select Standard in Arena Studio, then run again. |
+| **THE ARENA MAY STILL SHOW LIGHT** | The script could not confirm that its display stopped. Send Stop from Arena Studio, or switch the arena's power off and on. Then check the USB cable and run again. |
+| A display check fails: "answered Stop with an error" | The display is dark, and Analog Out did not answer the controller. Restart the controller and run again. Report it if it stays. |
+| A display check is NOT RUN: "does not report a good supply" | The power input does not answer, or says the supply is not good. Read "Supply power" in the report, fix the supply, run again. |
+| A display check is CHECK: "could not be read at every step" or "for every frame" | A reading of the supply current was missing, so the current proves nothing. Run again. Report it with the `bringup.json` if it stays. |
+| A display check is NOT RUN: "Nothing more is shown in this run" | The controller restarted during an earlier display check, or its power input reported a fault. Read that check first. |
+| All on, all off fails: "raised the supply current by ..." | The LEDs took too little current. Look at the arena during the check. If the panels are lit, report it with the `bringup.json`. If they are dark, check the panel power. |
+| A display check fails: "the controller restarted" | The power supply did not hold the change of load. Use the supply the arena came with. With a USB-C PD supply, report it with the `bringup.json`. |
+| Panel order fails | A panel shows another panel's number. Check the order of the columns and the row cables. |
+| Color banks and gray levels fails and names a bank | That LED bank added no current on the whole arena. Look at the arena during the check, and run the LED scan when it is built. |
+| Play a pattern from the card is NOT RUN: "is not on the card" | Load the test patterns on the SD card (see "Test patterns for the SD card"). |
 | A panel shows PE04 after the run | Its panel firmware is older than the identity query. Update the panel firmware. |
 | Many checks are NOT RUN with "This firmware does not have" | The controller firmware is older than the bring-up expects. Install the current release. |
 
@@ -316,7 +402,20 @@ Rules:
   runs both on the same bytes. Change the JavaScript first, then the port. One exception: the
   list of feature bits is the firmware contract's. The pages name only the bits they use.
 - There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
-  simulated controller does not give gets that reply added there.
+  simulated controller does not give gets that reply added there. For now three things the
+  display checks need are added in `sim_server.js` instead (a trial that plays and ends with
+  time, a supply current that follows the gray levels, the clear of the reply counters): they
+  move into the page's file with the Studio work.
+- A check that shows light runs its body through `_shown` (`checks.py`, section C). `_show` marks
+  the display as the script's own before the command is sent, and the mark is cleared only when
+  the controller says that no display runs. `Context.last_stop` sends the only commands that
+  still go out after the link has failed: Stop, and the mode record that confirms it. `_shown`
+  also reads the up-time and the power input before and after: a restart or a supply fault
+  fails the check and keeps every later check from showing anything. A new display check uses
+  these and nothing else.
+- The dark supply current is read `SETTLE_S` after the display before it ended. The mean reaches
+  back `SUPPLY_WINDOW_MS`; without the wait the dark value held the light of the check before
+  (bench, 2026-12-30). The simulated controller cannot show this fault.
 - A new check is one entry in `checks.toml` and one function in `checks.py`.
 - `SerialLink` first ran on a controller on 2026-12-30 (10-10 v2). The tests run it against a
   stand-in for pyserial.

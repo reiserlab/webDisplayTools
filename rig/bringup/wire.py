@@ -16,7 +16,6 @@ Standard library only. No I/O.
 from __future__ import annotations
 
 import re
-
 import struct
 
 # ── opcodes (firmware src/commands.h) ────────────────────────────────────────────────────
@@ -858,3 +857,142 @@ def decode_i2c_scan(resp) -> list[int] | None:
     if p is None or len(p) != 1 + p[0]:
         return None
     return list(p[1:])
+
+
+# ── display: what the bring-up shows itself (only when the tester allows it) ─────────────
+#
+# All-on always names its range ([02 FF range]). A streamed frame has its own framing:
+# [0x32, length low, length high, "FR", frame number (2 bytes), one block per driven position].
+# The reply is an ordinary frame with 0x32 as its echo. 0xD5 has no encoder in the JavaScript
+# modules: [02 D5 flags], bit 0 = check the panel replies, bit 1 = clear the counters; the
+# reply is the summary of 0xD4 (firmware src/commands.h).
+
+ALL_OFF = 0x00
+TRIAL_PARAMS = 0x08
+STOP = 0x30
+STREAM_FRAME = 0x32
+GET_FRAME_POSITION = 0x72
+GET_ANALOG_SAMPLES = 0x97
+SET_PANEL_REPLY_CHECK = 0xD5
+ALL_ON = 0xFF
+MODE_OPEN_LOOP = 2  # a trial that plays its pattern at a frame rate
+SAMPLES_LATEST = 0xFFFFFFFF
+SAMPLES_MAX = 26  # samples in one reply
+SAMPLE_BYTES = 7
+STREAM_BLOCK_BYTES = {2: 53, 16: 203}  # bytes of one panel block, by the number of levels
+
+
+def encode_stop() -> bytes:
+    return frame(STOP)
+
+
+def encode_all_off() -> bytes:
+    return frame(ALL_OFF)
+
+
+def encode_all_on(brightness_range: int) -> bytes:
+    if not 0 <= brightness_range <= RANGE_MAX:
+        raise ValueError(f"range must be 0 to {RANGE_MAX}")
+    return frame(ALL_ON, [brightness_range])
+
+
+def encode_stream_frame(payload: bytes) -> bytes:
+    body = bytes(payload)
+    if not 4 < len(body) <= 0xFFFF:
+        raise ValueError("a streamed frame holds 5 to 65535 bytes")
+    return bytes([STREAM_FRAME, len(body) & 0xFF, len(body) >> 8]) + body
+
+
+def stream_payload(file_bytes: bytes, frame_index: int, positions: int) -> bytes:
+    """Frame `frame_index` of a G6 pattern file as the payload of a streamed frame: "FR", the
+    frame number, and the blocks of the first `positions` panels (row 1 first). The file must
+    hold that many panels or more. The frame's checksum is not sent."""
+    data = bytes(file_bytes)
+    if len(data) < 18 or data[:4] != b"G6PT":
+        raise ValueError("not a G6 pattern file")
+    frames = data[6] | (data[7] << 8)
+    panels = data[8] * data[9]
+    block = {1: 53, 2: 203}.get(data[10])
+    if block is None:
+        raise ValueError("unknown levels code in the pattern file")
+    frame_len = 4 + panels * block + 2
+    if not 0 <= frame_index < frames or len(data) != 18 + frames * frame_len:
+        raise ValueError("the pattern file does not hold that frame")
+    if not 1 <= positions <= panels:
+        raise ValueError(f"the pattern file holds {panels} panels, {positions} are wanted")
+    start = 18 + frame_index * frame_len
+    return data[start : start + 4 + positions * block]
+
+
+def encode_trial_params(mode: int, pattern: int, frame_rate: int = 0, init_pos: int = 0, gain: int = 0, duration_s: float = 0.0) -> bytes:
+    """[0C 08 mode pattern(2) rate(2, signed) first frame(2) gain(2, signed) duration(2, 10 ms)].
+    The pattern is shown at the range its file stores."""
+    if pattern < 1:
+        raise ValueError("patterns count from 1")
+    ticks = round(duration_s * 100)
+    if not 0 <= ticks <= 0xFFFF:
+        raise ValueError("duration: 0 to 655.35 s")
+    return frame(TRIAL_PARAMS, bytes([mode]) + struct.pack("<HhHhH", pattern, frame_rate, init_pos, gain, ticks))
+
+
+def encode_get_frame_position() -> bytes:
+    return frame(GET_FRAME_POSITION)
+
+
+def decode_frame_position(resp) -> dict | None:
+    p = _ok_payload(resp, 4)
+    if p is None:
+        return None
+    return {"index": _u16(p, 0), "frame_count": _u16(p, 2)}
+
+
+def encode_set_panel_reply_check(check: bool = True, clear: bool = False) -> bytes:
+    return frame(SET_PANEL_REPLY_CHECK, [(1 if check else 0) | (2 if clear else 0)])
+
+
+def encode_get_analog_samples(first: int | None = None, count: int | None = None) -> bytes:
+    """`first`: the number of the first sample wanted; None = the latest `count`."""
+    f = SAMPLES_LATEST if first is None else first
+    if not 0 <= f <= 0xFFFFFFFF:
+        raise ValueError("first must be a sample number (32 bits)")
+    n = SAMPLES_MAX if count is None else count
+    if not 1 <= n <= SAMPLES_MAX:
+        raise ValueError(f"count: 1 to {SAMPLES_MAX}")
+    return frame(GET_ANALOG_SAMPLES, struct.pack("<IB", f, n))
+
+
+def decode_analog_samples(resp) -> dict | None:
+    """The 1 ms samples: Analog In 1 and 2 (mV) and the supply current (mA). A "held" value
+    repeats the one before it (the converter gave none in that millisecond)."""
+    p = _ok_payload(resp, 11)
+    if p is None or p[0] != 1:
+        return None
+    count = p[10]
+    if len(p) < 11 + count * SAMPLE_BYTES:
+        return None
+    samples = []
+    for i in range(count):
+        at = 11 + i * SAMPLE_BYTES
+        f = p[at + 6]
+        samples.append(
+            {
+                "ai1_mv": struct.unpack_from("<h", p, at)[0],
+                "ai2_mv": struct.unpack_from("<h", p, at + 2)[0],
+                "supply_ma": _u16(p, at + 4),
+                "ai1_held": bool(f & 0x01),
+                "ai2_held": bool(f & 0x02),
+                "supply_held": bool(f & 0x04),
+                "ai1_at_end": bool(f & 0x08),
+                "ai2_at_end": bool(f & 0x10),
+            }
+        )
+    return {
+        "version": p[0],
+        "ai1_calibrated": bool(p[1] & 0x01),
+        "ai2_calibrated": bool(p[1] & 0x02),
+        "supply_present": bool(p[1] & 0x04),
+        "next": _u32(p, 2),
+        "first": _u32(p, 6),
+        "count": count,
+        "samples": samples,
+    }

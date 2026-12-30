@@ -4,10 +4,12 @@ The catalog (what each check is, what proves it, what it needs) is data: checks.
 This module holds the code of the checks that are built, keyed by the catalog id, and the
 runner that decides for each catalog row: run it, or mark it NOT RUN with the reason.
 
-Every check that is built today only READS, with one exception that the tester must allow:
-the panel identity check makes the controller scan for panels again and read three pages from
-every panel that answers (see check_panel_identity). No check shows a frame, drives an output,
-or changes a setting, a calibration or a file on the controller, the panels or the SD card.
+Without the tester's OK every check only READS. Two things need an OK each. The panel identity
+check makes the controller scan for panels again and read three pages from every panel that
+answers (see check_panel_identity). The display checks (section C) show light on the arena:
+all-on at a dim range, streamed test frames and one pattern from the card; they end what they
+start, and they clear the panel reply counters. No check sets Analog Out or a Digital IO port,
+or changes a stored setting, a calibration or a file on the controller, the panels or the card.
 Two reads reach beyond the controller's own records: the card check reads pattern files from
 the SD card, and the Qwiic check asks every address of the Qwiic jack for an answer.
 
@@ -231,9 +233,12 @@ class Context:
         self.trace: list[dict] = []
         self.t0 = time.monotonic()
         self.progress = None  # callable(text), set by the caller
+        # callable(question) -> True (yes), False (no) or None (no answer), set by the caller
+        # when a person is at the terminal. None: nobody is asked, and a look is not confirmed.
+        self.person = None
         self.trace_file = None  # an open text file: every exchange is appended as one JSON line
 
-    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S, keep: int = 0, judge=None) -> dict:
+    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S, keep: int = 0, judge=None, opcode: int | None = None, starts_display: bool = False) -> dict:
         """Send one request. Returns the decoded reply. Raises LinkError when there is none.
 
         The request goes into the trace before it is sent, so one that gets no reply is still
@@ -243,12 +248,27 @@ class Context:
         first `keep` bytes of a good reply and the count of the rest, so the report stays
         readable. `judge(reply) -> text` says what is wrong with a reply ("" for a good one). A
         reply that is refused, or that the judge finds wrong, is kept whole with that text.
+
+        `opcode`: the command the reply must echo, for a request whose second byte is not its
+        command (a streamed frame). The trace keeps the first bytes of such a request.
+
+        `starts_display`: the request starts or changes the script's own display. The display
+        is marked as the script's own only when the request is really sent: a request that is
+        refused here, before the port, must not end in a Stop that would stop a display the
+        script never started.
         """
+        op = frame[1] if opcode is None else opcode
         if self.halted:
             # Replies carry no request number. After a lost, wrong or unreadable reply on a real
             # port a late one could be taken for the answer to this request, so nothing is sent.
             raise LinkError(f"not sent ({what}): the link failed earlier in this run ({self.state['link_failed']})")
-        entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": frame.hex(" "), "rx": ""}
+        if starts_display:
+            if self.state.get("link_failed") and not self.state.get("own_display"):
+                # also on a simulated controller: after a fault the display may be somebody's
+                raise LinkError(f"not sent ({what}): the run was stopped earlier ({self.state['link_failed']}), so nothing is shown")
+            self.state["own_display"] = True  # from here on a lost reply still ends in Stop
+        tx = frame.hex(" ") if opcode is None or len(frame) <= 16 else frame[:7].hex(" ") + f" ... and {len(frame) - 7} more bytes"
+        entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": tx, "rx": ""}
         self.trace.append(entry)
         self._log({"n": len(self.trace), "t": entry["t"], "what": what, "tx": entry["tx"]})
         try:
@@ -264,14 +284,14 @@ class Context:
             problem = ""
             if r is None:
                 problem = f"{what}: the reply is not a whole frame"
-            elif r["echo_cmd"] != frame[1]:
-                problem = f"{what}: the reply is for command 0x{r['echo_cmd']:02X}, not 0x{frame[1]:02X}"
+            elif r["echo_cmd"] != op:
+                problem = f"{what}: the reply is for command 0x{r['echo_cmd']:02X}, not 0x{op:02X}"
             if problem:
                 entry["error"] = problem
                 self.state.setdefault("link_failed", problem)
                 self.link.resync()
                 raise LinkError(problem)
-            self._watch(frame[1], r)
+            self._watch(op, r)
             if keep:
                 wrong = judge(r) if judge else ("" if r["ok"] else "refused")
                 if wrong:
@@ -301,13 +321,60 @@ class Context:
 
     def _watch(self, opcode: int, r: dict) -> None:
         """Every reply that says whether a display runs is looked at here, whichever check asked
-        for it. This version of the script starts no display, so a running one is somebody
-        else's: the arena is in use. The run is stopped (see fault) and is no record."""
+        for it. A display that the script did not start itself is somebody else's: the arena is
+        in use. The run is stopped (see fault) and is no record. While the script's own display
+        may be on (state "own_display", set before the command that starts it and cleared only
+        when the controller says that no display runs) a running display is expected."""
         spec = _SAYS_DISPLAY_RUNS.get(opcode)
-        if spec:
+        if spec and not self.state.get("own_display"):
             rec = spec[0](r)
             if rec and rec.get(spec[1]):
                 self.fault("a display is running on this arena")
+
+    def last_stop(self) -> None:
+        """Stop, when the script's own display may still be on: after a check that showed light,
+        and when the run ends for any reason. Stop and the mode record that confirms it are the
+        only commands still sent after the link has failed, because a display that the script
+        started must not be left on. Both replies must echo their command. Only a mode record
+        that says no display runs clears "own_display" and "display_left_on"; otherwise the
+        state keeps "display_left_on", and the caller tells the tester."""
+        if not self.state.get("own_display"):
+            return
+
+        def send(frame: bytes, what: str) -> dict | None:
+            entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": frame.hex(" "), "rx": ""}
+            self.trace.append(entry)
+            n = len(self.trace)
+            self._log({"n": n, "t": entry["t"], "what": what, "tx": entry["tx"]})
+            r = None
+            try:
+                reply = self.link.request(frame, timeout=REQUEST_TIMEOUT_S)
+                entry["rx"] = reply.hex(" ")
+                r = wire.decode_response(reply)
+                if not r or r["echo_cmd"] != frame[1]:
+                    entry["error"], r = "the reply is not for this command", None
+            except Exception as e:  # the link is gone, or the port: nothing more can be sent
+                entry["error"] = f"no reply: {e}"
+            done = {"n": n, "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
+            if "error" in entry:
+                done["error"] = entry["error"]
+            self._log(done)
+            return r
+
+        try:
+            if self.state.get("link_failed"):
+                self.link.resync()
+        except Exception:
+            pass
+        dark = False
+        if send(wire.encode_stop(), "Stop (the script's own display, at the end)") is not None:
+            rec = wire.decode_operating_mode(send(wire.encode_get_operating_mode(), "operating mode (after that Stop)"))
+            dark = rec is not None and not rec["running"]
+        if dark:
+            self.state["own_display"] = False
+            self.state.pop("display_left_on", None)
+        else:
+            self.state["display_left_on"] = True
 
     def fault(self, text: str) -> None:
         """The run cannot go on as a whole run. Either the link can no longer be trusted (a reply
@@ -1149,12 +1216,31 @@ def check_panels_same(ctx: Context) -> Result:
     return Result("panels-same", PASS, f"Firmware and settings are the same on all {len(records)} panels.", table=table)
 
 
+def _test_frame_hint(ctx: Context) -> str:
+    """Why no test frame was shown before the replies were judged; '' when one could be."""
+    if not ctx.answers.get("display"):
+        return "With --display the script shows a test frame first."
+    no = _no_display(ctx, "")
+    return f"The script showed no test frame: {no.summary}" if no else ""
+
+
 def check_panel_replies(ctx: Context) -> Result:
+    since = "since start-up or the last clear"
+    framed = False
+    if ctx.answers.get("display") and _no_display(ctx, "panel-replies") is None:
+        # With the tester's OK the counters are cleared and a test frame is shown, so that the
+        # replies judged are those of this run. It also gives the panels a frame to report
+        # their temperature with (the next check).
+        problem = _reply_test_frame(ctx)
+        if problem:
+            return Result("panel-replies", FAIL, problem)
+        if problem is None:
+            framed = True
+            since = f"in a test frame of {TEST_FRAME_S:.0f} s (all-on at range {TEST_FRAME_RANGE})"
     rec = ctx.read(wire.decode_panel_reply_summary, wire.encode_get_panel_reply_stats(), "panel reply counters")
     if rec is None:
         return Result("panel-replies", FAIL, "The reply counters do not decode.")
     ctx.state["replies"] = rec
-    since = "since start-up or the last clear"
     stored = rec["psram_empty"] + rec["psram_none"] + rec["psram_mismatch"]
     pixel_bad = rec["empty"] + rec["none"] + rec["mismatch"]
     # The firmware counts every checked reply in exactly one of eight counters (32 bits each).
@@ -1172,6 +1258,19 @@ def check_panel_replies(ctx: Context) -> Result:
     ]
     if not rec["check_on"]:
         return Result("panel-replies", CHECK, "The reply check is switched off on this controller.", details)
+    if framed:
+        details.insert(0, ("Test frame", f"all-on at range {TEST_FRAME_RANGE} for {TEST_FRAME_S:.0f} s, after the counters were cleared"))
+        mode = ctx.state.get("mode") or {}
+        # one reply per position and frame; half of that is far below any arena that works
+        expected = (mode.get("refresh_hz") or 0) * TEST_FRAME_S * rec["panels"]
+        if rec["checked"] < 0.5 * expected:
+            return Result(
+                "panel-replies",
+                FAIL,
+                f"The test frame ran for {TEST_FRAME_S:.0f} s, and the controller checked {rec['checked']} replies. "
+                f"{rec['panels']} positions at {mode.get('refresh_hz')} frames per second give about {expected:.0f}. Frames were not sent, or their replies were not checked.",
+                details,
+            )
     inv = ctx.state.get("inventory")
     if len(rec["bad_per_panel"]) < rec["panels"]:
         return Result("panel-replies", FAIL, f"The reply counters name {rec['panels']} positions but hold counts for {len(rec['bad_per_panel'])}. The record does not fit itself.", details)
@@ -1257,7 +1356,7 @@ def check_panel_replies(ctx: Context) -> Result:
         return Result(
             "panel-replies",
             NOT_RUN,
-            "No reply has been checked since start-up or the last clear, so there is none to judge. The full run will show a test frame first.",
+            ("No reply has been checked since start-up or the last clear, so there is none to judge. " + _test_frame_hint(ctx)).strip(),
             details,
         )
     if not adds_up:
@@ -1305,7 +1404,7 @@ def check_panel_temperature(ctx: Context) -> Result:
             "panel-temperature",
             NOT_RUN,
             f"The last temperatures ({min(temps):.1f} to {max(temps):.1f} C) are {TEMP_AGE_UNKNOWN_S} s old or older, so they do not describe the panels now. "
-            "Panels report with their replies to frames. The full run will show a test frame first.",
+            + ("Panels report with their replies to frames. " + _test_frame_hint(ctx)).strip(),
             notes=notes,
             table=table,
         )
@@ -1323,6 +1422,788 @@ def check_panel_temperature(ctx: Context) -> Result:
             table,
         )
     return Result("panel-temperature", PASS, f"All {len(fresh)} panels read {min(temps):.1f} to {max(temps):.1f} C.", details, notes, table)
+
+
+# ── C. display ───────────────────────────────────────────────────────────────────────────
+#
+# These checks show light. They run only when the tester allows it (--display, or the question
+# at the start), on a board that passed the board check, in Standard mode. What the script
+# starts it also ends: every check that shows light ends with Stop and then reads that no
+# display runs (see _shown and Context.last_stop).
+#
+# Where the board has a supply current monitor (the 10-10 v2) the light is judged by the
+# current it draws, so these checks need no person. A person at the terminal is asked what the
+# arena shows; with nobody there, what only eyes can tell is reported as not confirmed.
+#
+# The limits are from one bench arena (2026-12-30: 10-10 v2 controller, 20 panels of two
+# versions, USB-C PD supply at 5 V). Mean current above the dark arena: a frame of zeros
+# +122 mA, one LED bank at level 15 and range 3 +162 to +190 mA, all four banks +316 mA; all-on
+# at ranges 6 to 2 +237, 247, 269, 317, 423 mA; levels 0 to 15 rise from +122 to +316 mA with
+# three pairs of equal neighbors (5/6, 10/11, 14/15).
+
+DISPLAY_NOTE = (
+    "With --display the script shows light on the arena: all LEDs on at a dim brightness range (never brighter than range 2, a quarter of full), "
+    "its own test frames at range 3, and a test pattern from the SD card. It ends every display, with Stop or with all-off, and reads that no display runs. "
+    "Stop also sets Analog Out to 0 V and the Digital IO outputs low. The script clears the panel reply counters. "
+    "An output that is set to follow the display (Analog Out in frame-number mode, a Digital IO port that gives a pulse per frame) follows these displays too. "
+    "No setting is stored. The controller keeps the range of the last all-on until it restarts."
+)
+
+
+def display_commands(trace: list[dict]) -> int:
+    """How many commands of a run started or changed a display (all-on, a streamed frame, a
+    trial). The report says what was shown, not only what was allowed."""
+    n = 0
+    for t in trace:
+        tx = t.get("tx", "").split()
+        if tx[:1] == ["32"] and tx[3:5] == ["46", "52"]:
+            n += 1  # a streamed frame: 32, length, "FR"
+        elif tx[1:2] in (["ff"], ["08"]) and tx[:1] != ["32"]:
+            n += 1
+    return n
+NO_SUPPLY = "The supply current could not be read (this board or firmware has no reading, or too few of its samples were fresh)."
+DISPLAY_LEFT_ON = (
+    "The script could not confirm that its own display stopped. THE ARENA MAY STILL SHOW LIGHT. "
+    "Send Stop from Arena Studio, or switch the arena's power off and on."
+)
+BRIGHTEST_ALL_ON_RANGE = 2  # a brighter all-on releases more load at once than a USB-C PD supply takes (bench, 2026-12-30)
+TEST_FRAME_RANGE = wire.RANGE_MAX  # the dimmest
+TEST_FRAME_S = 4.0  # the test frame of the reply check
+SUPPLY_WINDOW_MS = 210  # the supply current is the mean of this many 1 ms samples
+SETTLE_S = 0.3  # after the display changed, before the supply current is read: longer than the window
+LOOK_S = 3.0  # a frame for a person stays this long when nobody is asked
+BANK_LOOK_S = 1.0  # each LED bank, when a person is asked
+LIGHT_MIN_MA_PER_PANEL = 12.0  # all-on at range 2, above the dark arena (bench: 21 per panel; a display of dark frames alone adds 6)
+SUPPLY_READ_S = 2.0  # one reading of the supply current takes no longer than this
+BANK_MIN_MA_PER_PANEL = 1.0  # one LED bank at range 3, above a frame of zeros (bench: 2.0 to 3.4)
+RETURN_MA = 15.0  # after the display ends the current is back within this of the dark value (or 10 % of the rise)
+STEP_JUDGED_MA = 8.0  # the ratio of two range steps is judged when the smaller is this large
+STEP_RATIO = (1.4, 3.2)  # a range step adds about twice the current of the one before
+LEVEL_FALL_MA = 4.0  # a gray level may read this much below a darker one (or 3 % of the span)
+PLAY_RATE = 20  # frames per second: one period of the ramp per second
+PLAY_S = 4.0  # the trial ends by itself after this
+PLAY_WATCH_S = 3.0  # the frame position is read for this long
+PLAY_RATE_TOLERANCE = 0.10
+STOPPED_TRIAL_S = 2.0  # the trial that is stopped after a quarter of its time
+FILE_BANKS = ["bringup_01_bank0.pat", "bringup_02_bank1.pat", "bringup_03_bank2.pat", "bringup_04_bank3.pat"]
+FILE_ALL_BANKS = "bringup_05_all_banks.pat"
+FILE_LEVELS = "bringup_07_levels_16f.pat"
+FILE_RAMP = "bringup_08_ramp_move_20f.pat"
+FILE_MAP = "bringup_09_panel_map.pat"
+
+
+def _no_display(ctx: Context, cid: str) -> Result | None:
+    """Why a check that shows light does not run now (a NOT RUN result), or None when it may."""
+    if not ctx.answers.get("display"):
+        return Result(cid, NOT_RUN, "This check shows light on the arena. You did not allow it. Run again with --display to allow it.")
+    if ctx.state.get("display_left_on"):
+        return Result(cid, NOT_RUN, DISPLAY_LEFT_ON)
+    if ctx.state.get("link_failed"):
+        return Result(cid, NOT_RUN, f"The run was stopped earlier ({ctx.state['link_failed']}). Nothing more is shown.")
+    if ctx.state.get("no_more_display"):
+        return Result(cid, NOT_RUN, ctx.state["no_more_display"])
+    if not ctx.has(wire.FEATURE["range"]):
+        return Result(cid, NOT_RUN, "This firmware does not list the brightness range (feature bit 14). Every display command of this script ends with a range, so nothing is shown.")
+    if not (ctx.state.get("info") or {}).get("capability", 0) & wire.CAP_HEALTH:
+        return Result(cid, NOT_RUN, "This firmware has no health record, so a restart of the controller during a display could not be seen. Nothing is shown.")
+    if not ctx.state.get("board_verified"):
+        return Result(cid, NOT_RUN, "The board check did not pass (see Board id). Nothing is shown until the firmware is known to be the build for the board you named.")
+    rec = ctx.state.get("mode")
+    if rec is None:
+        return Result(cid, NOT_RUN, "The operating mode was not read, so the script does not know how the arena would show a frame.")
+    if rec["custom"] or rec["mode"] != wire.MODES[0]["value"]:
+        return Result(cid, NOT_RUN, f"The controller is in {rec['label']} mode. This version shows its frames in Standard mode only. Select Standard in Arena Studio, then run again.")
+    if not ctx.state.get("mode_ok"):
+        return Result(cid, NOT_RUN, "The operating mode record did not pass (see Operating mode record). Nothing is shown until the controller's mode is one the script knows.")
+    if not _present(ctx):
+        return Result(cid, NOT_RUN, "The scan found no panel, so there is nothing to light.")
+    return None
+
+
+def _no_more_display(ctx: Context, why: str) -> None:
+    """After a restart of the controller or a fault of its supply during a display: what the
+    run read before (board, panels, mode) is of another start, and the load must not be
+    repeated. No later check shows anything."""
+    ctx.state.setdefault("no_more_display", f"{why} Nothing more is shown in this run. Find the cause, then run again.")
+
+
+def _supply_ma(ctx: Context, what: str, window_ms: int = SUPPLY_WINDOW_MS) -> float | None:
+    """The mean supply current of the last `window_ms` milliseconds, in mA. None when there is
+    no reading: a board or firmware without one, or too few fresh samples in the window."""
+    if not (ctx.has(wire.FEATURE["ai_sampler"]) and ctx.has(wire.FEATURE["modes"]) and ctx.has(wire.FEATURE["power_input"])):
+        return None  # 0x97 came with the modes (bit 15), on top of the sampler (bit 2); the supply needs bit 16
+    label = f"supply current ({what})"
+
+    def judge(r: dict) -> str:
+        return "" if wire.decode_analog_samples(r) else ("refused" if not r["ok"] else "does not decode")
+
+    def samples(first: int | None, count: int) -> dict | None:
+        r = ctx.ask(wire.encode_get_analog_samples(first, count), label, keep=14, judge=judge)
+        rec = wire.decode_analog_samples(r)
+        if rec is None and r["ok"]:
+            ctx.fault("the 1 ms samples do not decode")
+            raise LinkError("the 1 ms samples do not decode")
+        return rec
+
+    head = samples(None, 1)
+    if head is None or not head["supply_present"]:
+        return None
+    end = head["next"]
+    first = max(0, end - window_ms)
+    values: list[int] = []
+    deadline = time.monotonic() + SUPPLY_READ_S
+    while first < end and time.monotonic() < deadline:
+        want = min(wire.SAMPLES_MAX, end - first)
+        rec = samples(first, want)
+        if rec is None or rec["count"] == 0:
+            break
+        if rec["first"] < first or rec["count"] > want:
+            # every page must start at or after the sample asked for, or this loop never ends
+            ctx.fault("the 1 ms samples came back out of order")
+            raise LinkError(f"the 1 ms samples came back out of order (asked from {first}, got {rec['count']} from {rec['first']})")
+        values += [s["supply_ma"] for s in rec["samples"] if not s["supply_held"]]
+        first = rec["first"] + rec["count"]
+    if len(values) < window_ms // 4:
+        return None  # too few fresh values to call it a mean
+    return sum(values) / len(values)
+
+
+def _dark_ma(ctx: Context) -> float | None:
+    """The supply current of the dark arena, before a check shows anything. The check before
+    may have ended its display a moment ago, and the mean reaches back SUPPLY_WINDOW_MS, so
+    this waits first (bench, 2026-12-30: without the wait the dark value held the light of the
+    check before)."""
+    time.sleep(SETTLE_S)
+    return _supply_ma(ctx, "dark")
+
+
+def _show(ctx: Context, frame: bytes, what: str, opcode: int | None = None) -> dict:
+    """Send a command that starts or changes the script's own display (see Context.ask)."""
+    return ctx.ask(frame, what, opcode=opcode, starts_display=True)
+
+
+def _running_now(ctx: Context, what: str) -> bool:
+    """Whether a display runs, from a fresh mode record (the record of the start of the run is
+    left as it is)."""
+    rec = ctx.read(wire.decode_operating_mode, wire.encode_get_operating_mode(), f"operating mode ({what})")
+    if rec is None:
+        ctx.fault("the operating mode record does not decode, so it is not known whether a display runs")
+        raise LinkError("the operating mode record does not decode")
+    return rec["running"]
+
+
+def _stop_display(ctx: Context) -> bool:
+    """Stop, then the controller must say that no display runs. True when it does."""
+    r = ctx.ask(wire.encode_stop(), "Stop")
+    if _running_now(ctx, "after Stop"):
+        ctx.state["display_left_on"] = True
+        ctx.fault("a display still runs after Stop")
+        return False
+    ctx.state["own_display"] = False
+    if not r["ok"]:
+        # the firmware answers Stop with an error when Analog Out did not answer; the display is dark
+        ctx.state["stop_problem"] = _refused(r)
+        return False
+    return True
+
+
+def _end_display(ctx: Context) -> None:
+    """The end of every check that shows light. Never raises."""
+    if not ctx.state.get("own_display"):
+        return
+    try:
+        if not ctx.halted:
+            _stop_display(ctx)
+    except LinkError as e:
+        ctx.fault(f"Stop: {e}")
+    ctx.last_stop()  # sends nothing when the display is known to be off
+
+
+def _guard_start(ctx: Context) -> tuple:
+    """The controller's up-time and its power input, before a display. Raises LinkError when
+    the up-time cannot be read: then nothing is shown."""
+    ctx.state.pop("stop_problem", None)  # of an earlier check
+    return _uptime_ms(ctx), _power_now(ctx, "before the display")
+
+
+def _supply_not_ready(ctx: Context, start: tuple) -> str:
+    """Why nothing is shown now, from the power input before the display; '' when it is good."""
+    if not ctx.has(wire.FEATURE["power_input"]):
+        return ""
+    power = start[1]
+    if not power or not power["chip"] or not power["power_good"]:
+        return "The power input does not report a good supply now (see Supply power), so nothing is shown."
+    return ""
+
+
+def _guard_end(ctx: Context, start: tuple) -> str:
+    """After a display has ended: what happened to the controller or its supply while it was
+    shown, or ''. A restart or a supply fault also keeps every later check from showing
+    anything (see _no_more_display). Every check that shows light goes through this."""
+    if ctx.state.get("link_failed"):
+        return ""  # nothing more can be asked; the check has failed for that reason
+    try:
+        up1, power1 = _uptime_ms(ctx), _power_now(ctx, "after the display")
+    except LinkError as e:
+        ctx.fault(f"after a display: {e}")
+        _no_more_display(ctx, "The controller could not be read after a display.")
+        return f"The controller could not be read after the display ({e}), so a restart is not ruled out."
+    if _restarted(start[0], up1):
+        _no_more_display(ctx, "The controller restarted during a display.")
+        return "The controller restarted during this check (its up-time went back). The supply did not hold the display, or the release of its load."
+    problem = _power_problem(ctx, start[1], power1)
+    if problem:
+        _no_more_display(ctx, "The power input reported a fault, or could not be read, during a display.")
+    return problem
+
+
+def _shown(ctx: Context, cid: str, body) -> Result:
+    """Run the part of a check that shows light. Whatever happens in it, the display is
+    stopped after it; a display that could not be stopped fails the check. So does a restart
+    of the controller or a fault of its supply while the display was shown."""
+    start = _guard_start(ctx)
+    not_ready = _supply_not_ready(ctx, start)
+    if not_ready:
+        return Result(cid, NOT_RUN, not_ready)
+    fault_before = ctx.state.get("link_failed")
+    try:
+        res = body()
+    finally:
+        _end_display(ctx)
+    if ctx.state.get("display_left_on") or ctx.state.get("own_display"):
+        return Result(cid, FAIL, DISPLAY_LEFT_ON, res.details, res.notes, res.table)
+    stop_problem = ctx.state.pop("stop_problem", None)
+    if ctx.state.get("link_failed") and not fault_before and res.status != FAIL:
+        # for one, a Stop that left the display on and a second Stop that ended it
+        return Result(cid, FAIL, f"The run was stopped during this check ({ctx.state['link_failed']}). The display is dark now.", res.details, res.notes, res.table)
+    problem = _guard_end(ctx, start)
+    if problem:
+        return Result(cid, FAIL, problem, res.details, res.notes, res.table)
+    if stop_problem and res.status != FAIL:
+        return Result(cid, FAIL, f"The controller answered Stop with an error ({stop_problem}). The display is dark.", res.details, res.notes, res.table)
+    return res
+
+
+def _look(ctx: Context, question: str) -> bool | None:
+    """Ask the person at the terminal. None when nobody is there or no answer was given."""
+    return ctx.person(question) if ctx.person else None
+
+
+def _restarted(up_before: int | None, up_after: int | None) -> bool:
+    return up_before is not None and up_after is not None and up_after < up_before
+
+
+def _power_now(ctx: Context, what: str) -> dict | None:
+    if not ctx.has(wire.FEATURE["power_input"]):
+        return None
+    return ctx.read(wire.decode_power_input, wire.encode_get_power_input(), f"power input ({what})")
+
+
+def _power_problem(ctx: Context, before: dict | None, after: dict | None) -> str:
+    """What the power input says went wrong between two readings; '' when nothing did. On a
+    board with a power input both readings are needed: a missing one is not a pass."""
+    if not ctx.has(wire.FEATURE["power_input"]):
+        return ""
+    if not before or not after:
+        return "The power input could not be read before and after the display, so a drop of the supply is not ruled out."
+    if not after["chip"]:
+        return "The power input chip did not answer after the display, so a drop of the supply is not ruled out."
+    if not after["power_good"]:
+        return "The power input reports that the supply is not good after the display ended."
+    if after["power_good_drops"] != before["power_good_drops"]:
+        return "The supply dropped out during this check (the power input counted a power-good drop)."
+    if after["hard_resets"] != before["hard_resets"]:
+        return "The USB-C supply was reset during this check (the power input counted a hard reset)."
+    return ""
+
+
+def _ma(value: float | None) -> str:
+    return "not measured" if value is None else f"{value:.0f} mA"
+
+
+def _test_frames(ctx: Context, cid: str):
+    """(files, positions) for the frames the script streams: the test pattern files of the
+    repository, cut to the positions this controller drives. A NOT RUN result when they do not
+    fit this controller."""
+    try:
+        found = _pattern_set(ctx)
+    except (OSError, ValueError, KeyError) as e:
+        return Result(cid, FAIL, f"The script's own test patterns cannot be used ({e}). This is a fault of the script's files, not of the arena.")
+    if found is None:
+        return Result(cid, NOT_RUN, "There are no test frames for this board yet.")
+    _name, man, files = found
+    shape = _shape(ctx)
+    if not shape:
+        return Result(cid, NOT_RUN, "The rows and columns this controller drives are not known (see Arena shape), so a frame of the right size cannot be made.")
+    if shape["cols"] != man.get("cols") or shape["driven"] > man.get("rows", 0) or man.get("levels") != 16:
+        return Result(
+            cid,
+            NOT_RUN,
+            f"The test frames are made for {man.get('rows')} rows of {man.get('cols')} panels, and this controller drives {shape['driven']} rows of {shape['cols']}.",
+        )
+    return files, shape["driven"] * shape["cols"]
+
+
+def _stream(ctx: Context, files: dict, name: str, frame_index: int, positions: int, what: str) -> dict:
+    payload = wire.stream_payload(files[name], frame_index, positions)
+    return _show(ctx, wire.encode_stream_frame(payload), what, opcode=wire.STREAM_FRAME)
+
+
+def check_panel_map(ctx: Context) -> Result:
+    cid = "panel-map"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    frames = _test_frames(ctx, cid)
+    if isinstance(frames, Result):
+        return frames
+    files, positions = frames
+
+    def body() -> Result:
+        dark = _dark_ma(ctx)
+        r = _stream(ctx, files, FILE_MAP, 0, positions, "frame with the panel numbers")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused the frame with the panel numbers ({_refused(r)}).")
+        time.sleep(SETTLE_S)
+        lit = _supply_ma(ctx, "panel numbers")
+        running = _running_now(ctx, "panel numbers")
+        details = [("Frame", f"{FILE_MAP}, streamed at range {_frame_range(files[FILE_MAP])} to {positions} positions")]
+        if dark is not None and lit is not None:
+            details.append(("Supply current", f"{lit:.0f} mA, {lit - dark:+.0f} mA against the dark arena"))
+        if not running:
+            return Result(cid, FAIL, "The controller took the frame, and its mode record says that no display runs.", details)
+        seen = _look(
+            ctx,
+            "Look at the arena. Every panel shows its position number, and a square in its bottom left corner. "
+            "Panel 1 is the first panel of row 1 (the bottom row), and the numbers count along each row. "
+            "Are the numbers in that order, upright, with the square at the bottom left?",
+        )
+        if seen is None and not ctx.person:
+            time.sleep(LOOK_S)
+        if seen is False:
+            return Result(
+                cid,
+                FAIL,
+                "You saw the panel numbers in another order, or not upright. Check that each column cable goes to its own column connector, and that every panel sits the right way up.",
+                details,
+            )
+        if seen is None:
+            return Result(cid, CHECK, "The frame with the panel numbers was shown, and nobody confirmed the order. Only a look at the arena can tell it: run again at the arena and answer the question.", details)
+        return Result(cid, PASS, "You confirmed it: the panel numbers are in order and upright.", details)
+
+    return _shown(ctx, cid, body)
+
+
+def _frame_range(file_bytes: bytes) -> int:
+    """The brightness range a 16-level pattern file stores (the last byte of its first block)."""
+    return file_bytes[18 + 4 + 202]
+
+
+def check_all_on_off(ctx: Context) -> Result:
+    cid = "all-on-off"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    rng = BRIGHTEST_ALL_ON_RANGE
+    panels = len(_present(ctx))
+
+    def body() -> Result:
+        dark = _dark_ma(ctx)
+        r = _show(ctx, wire.encode_all_on(rng), f"all-on at range {rng}")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused all-on at range {rng} ({_refused(r)}).")
+        time.sleep(SETTLE_S)
+        lit = _supply_ma(ctx, "all-on")
+        running = _running_now(ctx, "all-on")
+        seen = _look(ctx, "Look at the arena. Is every panel lit? (A single dark LED is for the LED scan, not for this question.)") if running else None
+        r = ctx.ask(wire.encode_all_off(), "all-off")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused all-off ({_refused(r)}).")
+        time.sleep(SETTLE_S)
+        after = _supply_ma(ctx, "after all-off")
+        still = _running_now(ctx, "after all-off")
+        if not still:
+            ctx.state["own_display"] = False
+        details = [
+            ("All-on", f"range {rng} (a quarter of full brightness)"),
+            ("Supply current, dark", _ma(dark)),
+            ("Supply current, all-on", _ma(lit)),
+            ("Supply current, after all-off", _ma(after)),
+        ]
+        if not running:
+            return Result(cid, FAIL, "The controller took all-on, and its mode record says that no display runs.", details)
+        if still:
+            return Result(cid, FAIL, "A display still runs after all-off.", details)
+        measured = dark is not None and lit is not None and after is not None
+        if dark is not None and lit is not None:  # the rise is judged also when the current after all-off is missing
+            rise, need = lit - dark, LIGHT_MIN_MA_PER_PANEL * panels
+            if rise < need:
+                return Result(
+                    cid,
+                    FAIL,
+                    f"All-on at range {rng} raised the supply current by {rise:.0f} mA. {panels} panels should add {need:.0f} mA or more. The panels get no LED power, or they do not light.",
+                    details,
+                )
+        if dark is not None and after is not None:
+            limit = max(RETURN_MA, 0.1 * (lit - dark)) if lit is not None else RETURN_MA
+            if abs(after - dark) > limit:
+                return Result(cid, FAIL, f"After all-off the supply current is {after:.0f} mA, and it was {dark:.0f} mA before. The arena did not go dark.", details)
+        if seen is False:
+            return Result(cid, FAIL, "You saw a panel that stayed dark while every LED was on. Check that panel's seat and its column's power.", details)
+        if not measured and any(v is not None for v in (dark, lit, after)):
+            return Result(cid, CHECK, "All-on and all-off were taken, and the mode record followed. The supply current could not be read at every step, so it does not confirm that the LEDs lit and went dark.", details)
+        if not measured and seen is None:
+            return Result(
+                cid,
+                CHECK,
+                "All-on and all-off were taken, and the mode record followed. " + NO_SUPPLY + " Nobody looked at the arena, so the light itself is not confirmed.",
+                details,
+            )
+        notes = []
+        if seen is None:
+            notes.append("Nobody was asked to look. The supply current shows that LEDs lit and went dark. It does not show that every panel did: Dead and weak LEDs does that.")
+        if measured:
+            text = f"All-on at range {rng} raised the supply current by {lit - dark:.0f} mA ({panels} panels). All-off brought it back to the dark value."
+        else:
+            text = "You confirmed that every panel lit. All-on and all-off were taken, and the mode record followed."
+        return Result(cid, PASS, text, details, notes)
+
+    return _shown(ctx, cid, body)
+
+
+def check_colors_gray(ctx: Context) -> Result:
+    cid = "colors-gray"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    frames = _test_frames(ctx, cid)
+    if isinstance(frames, Result):
+        return frames
+    files, positions = frames
+    panels = len(_present(ctx))
+
+    def body() -> Result:
+        hold = BANK_LOOK_S if ctx.person else 0.0
+        if ctx.person:
+            ctx.say("Look at the arena now: one LED color at a time (4 frames), then all LEDs in 16 steps from dark to bright.")
+
+        def shown(name: str, index: int, what: str, extra: float = 0.0) -> float | None:
+            r = _stream(ctx, files, name, index, positions, what)
+            if not r["ok"]:
+                raise _Refused(f"The controller refused the frame '{what}' ({_refused(r)}).")
+            time.sleep(SETTLE_S)
+            value = _supply_ma(ctx, what)
+            if extra:
+                time.sleep(extra)
+            return value
+
+        try:
+            zero = shown(FILE_LEVELS, 0, "level 0 (a dark frame)")
+            banks = [shown(name, 0, f"LED bank {i}", hold) for i, name in enumerate(FILE_BANKS)]
+            all_banks = shown(FILE_ALL_BANKS, 0, "all four LED banks", hold)
+            levels = [zero] + [shown(FILE_LEVELS, n, f"level {n}") for n in range(1, 16)]
+        except _Refused as e:
+            return Result(cid, FAIL, str(e))
+        running = _running_now(ctx, "gray levels")
+        seen = _look(ctx, "Did you see four frames, each with one LED color on every panel, and then all LEDs in steps from dark to bright?") if running else None
+        details = [("Frames", f"streamed at range {_frame_range(files[FILE_LEVELS])} to {positions} positions: 4 LED banks, all banks, 16 levels")]
+        if not running:
+            return Result(cid, FAIL, "The controller took the frames, and its mode record says that no display runs.", details)
+        values = banks + [all_banks] + levels
+        measured = all(v is not None for v in values)
+        table = None
+        if measured:
+            rows = [[f"LED bank {i}", f"{b - zero:.0f}"] for i, b in enumerate(banks)]
+            rows.append(["All four LED banks", f"{all_banks - zero:.0f}"])
+            rows += [[f"Level {n}", f"{v - zero:.0f}"] for n, v in enumerate(levels)]
+            table = {"head": ["Frame", "Supply current above a dark frame (mA)"], "rows": rows}
+            need = BANK_MIN_MA_PER_PANEL * panels
+            weak = [i for i, b in enumerate(banks) if b - zero < need]
+            if weak:
+                return Result(
+                    cid,
+                    FAIL,
+                    f"LED bank {_panels(weak)} adds less than {need:.0f} mA to a dark frame ({panels} panels). The LEDs of that bank do not light. "
+                    "(The bank's color depends on the panel version: see the panel's LED map.)",
+                    details,
+                    table=table,
+                )
+            total, parts = all_banks - zero, sum(b - zero for b in banks)
+            if not 0.6 * parts <= total <= 1.4 * parts:
+                return Result(cid, FAIL, f"All four banks together add {total:.0f} mA, and the four one by one add {parts:.0f} mA. The two should be about equal.", details, table=table)
+            span = levels[15] - zero
+            if span < 0.6 * total:
+                return Result(cid, FAIL, f"Level 15 adds {span:.0f} mA to a dark frame, and the frame of all banks at level 15 adds {total:.0f} mA. The two frames are the same picture.", details, table=table)
+            tolerance = max(LEVEL_FALL_MA, 0.03 * span)
+            fell = [n for n in range(1, 16) if levels[n] < max(levels[:n]) - tolerance]
+            if fell:
+                return Result(cid, FAIL, f"Gray level {_panels(fell)} draws less current than a darker level. The levels must not get darker as they rise.", details, table=table)
+            middle = (levels[8] - zero) / span
+            if not 0.2 <= middle <= 0.9:
+                return Result(
+                    cid,
+                    FAIL,
+                    f"Level 8 draws {100 * middle:.0f} % of what level 15 draws above a dark frame. It should be between the two: the panels do not show gray levels.",
+                    details,
+                    table=table,
+                )
+        if seen is False:
+            return Result(cid, FAIL, "You did not see four colors one at a time and then steps from dark to bright. Run the check again and watch; if it shows the same, see the table for what the current says.", details, table=table)
+        if not measured and any(v is not None for v in values):
+            return Result(cid, CHECK, "The frames were shown. The supply current could not be read for every frame, so the LED banks and the levels were not judged.", details)
+        if not measured and seen is None:
+            return Result(cid, CHECK, "The frames were shown. " + NO_SUPPLY + " Nobody looked at the arena, so the light itself is not confirmed.", details)
+        notes = []
+        if seen is None:
+            notes.append("Nobody was asked to look. The supply current shows that every bank lights and that the levels rise. It does not show the colors.")
+        if measured:
+            equal = [f"{n - 1}/{n}" for n in range(1, 16) if abs(levels[n] - levels[n - 1]) <= 2.0]
+            if equal:
+                notes.append(f"Neighbor levels that draw the same current (within 2 mA): {', '.join(equal)}. The panel's table of on-times decides how far apart two levels are.")
+            text = (
+                f"Each LED bank lights ({min(b - zero for b in banks):.0f} to {max(b - zero for b in banks):.0f} mA above a dark frame), "
+                f"and the 16 levels rise to {levels[15] - zero:.0f} mA without falling."
+            )
+        else:
+            text = "You confirmed the four colors and the steps from dark to bright."
+        return Result(cid, PASS, text, details, notes, table)
+
+    return _shown(ctx, cid, body)
+
+
+class _Refused(Exception):
+    """A frame of a sequence was refused: the check ends with this text."""
+
+
+def check_range(ctx: Context) -> Result:
+    cid = "range"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    steps = list(range(wire.RANGE_MAX, BRIGHTEST_ALL_ON_RANGE - 1, -1))  # 6, 5, 4, 3, 2
+
+    def body() -> Result:
+        dark = _dark_ma(ctx)
+        if dark is None:
+            return Result(cid, NOT_RUN, NO_SUPPLY + " The light sensor part of this check is not built yet, so there is nothing to judge.")
+        values: list[float] = []
+        for rng in steps:
+            r = _show(ctx, wire.encode_all_on(rng), f"all-on at range {rng}")
+            if not r["ok"]:
+                return Result(cid, FAIL, f"The controller refused all-on at range {rng} ({_refused(r)}).")
+            time.sleep(SETTLE_S)
+            value = _supply_ma(ctx, f"range {rng}")
+            if value is None:
+                return Result(cid, FAIL, f"The supply current could not be read at range {rng}.")
+            values.append(value)
+        rec = ctx.read(wire.decode_operating_mode, wire.encode_get_operating_mode(), "operating mode (all-on)")
+        stopped = _stop_display(ctx)  # the largest release of load in this run
+        time.sleep(SETTLE_S)
+        after = _supply_ma(ctx, "after Stop") if stopped else None
+        added = [b - a for a, b in zip(values, values[1:])]
+        table = {
+            "head": ["Range", "Supply current (mA)", "Above the dark arena (mA)", "Added by this step (mA)"],
+            "rows": [[str(rng), f"{v:.0f}", f"{v - dark:.0f}", "" if i == 0 else f"{added[i - 1]:.0f}"] for i, (rng, v) in enumerate(zip(steps, values))],
+        }
+        details = [("Supply current, dark", _ma(dark)), ("Supply current, after Stop", _ma(after)), ("Brightest range shown", f"{steps[-1]} (ranges 1 and 0 are not shown: see the guide)")]
+        if not stopped:
+            stop_problem = ctx.state.pop("stop_problem", None)
+            text = f"The controller answered Stop with an error ({stop_problem}). The display is dark." if stop_problem else "The display did not stop when the script sent Stop."
+            return Result(cid, FAIL, text, details, table=table)
+        if rec is None or not rec["running"] or rec["all_on_range"] != steps[-1]:
+            return Result(cid, FAIL, f"After all-on at range {steps[-1]} the mode record does not say that a display runs with all-on range {steps[-1]}.", details, table=table)
+        if values[0] - dark <= 0:
+            return Result(cid, FAIL, f"All-on at range {steps[0]} draws no more current than the dark arena.", details, table=table)
+        flat = [steps[i + 1] for i, d in enumerate(added) if d <= 0]
+        if flat:
+            return Result(cid, FAIL, f"Range {_panels(flat)} draws no more current than the range one step dimmer. Each step to a smaller range number must be brighter.", details, table=table)
+        ratios = [(steps[i + 2], added[i + 1] / added[i]) for i in range(len(added) - 1) if added[i] >= STEP_JUDGED_MA]
+        wrong = [(rng, x) for rng, x in ratios if not STEP_RATIO[0] <= x <= STEP_RATIO[1]]
+        if wrong:
+            text = ", ".join(f"the step to range {rng} adds {x:.1f} times the step before it" for rng, x in wrong)
+            return Result(cid, FAIL, f"A step of one range should add about twice the current of the step before it: {text}.", details, table=table)
+        if after is not None and abs(after - dark) > max(RETURN_MA, 0.1 * (values[-1] - dark)):
+            return Result(cid, FAIL, f"After Stop the supply current is {after:.0f} mA, and it was {dark:.0f} mA before. The arena did not go dark.", details, table=table)
+        notes = ["The light sensor part of this check is not built yet: the brightness is judged by the supply current alone."]
+        if after is None:
+            return Result(
+                cid,
+                CHECK,
+                f"Each range from {steps[0]} to {steps[-1]} draws more current than the one before. The supply current could not be read after Stop, so the current does not show that the arena went dark.",
+                details,
+                notes,
+                table,
+            )
+        if not ratios:
+            return Result(cid, CHECK, f"Each range from {steps[0]} to {steps[-1]} draws more current than the one before. The steps are too small on this arena to judge that each doubles.", details, notes, table)
+        said = ", ".join(f"{x:.1f}" for _, x in ratios)
+        return Result(
+            cid,
+            PASS,
+            f"Each range from {steps[0]} to {steps[-1]} is brighter than the one before, and each step adds about twice the current of the step before it ({said} times). "
+            "The supply held, and the controller did not restart.",
+            details,
+            notes,
+            table,
+        )
+
+    return _shown(ctx, cid, body)
+
+
+def check_play_pattern(ctx: Context) -> Result:
+    cid = "play-pattern"
+    no = _no_display(ctx, cid)
+    if no:
+        return no
+    check_sd_test_patterns(ctx)  # reads the card when this run has not yet (the display is stopped now)
+    index = ((ctx.state.get("test_patterns") or {}).get("on_card") or {}).get(FILE_RAMP)
+    if not index:
+        return Result(cid, NOT_RUN, f"The test pattern {FILE_RAMP} is not on the card, byte for byte (see Test patterns on the card). This version plays that file only.")
+    try:
+        found = _pattern_set(ctx)
+    except (OSError, ValueError, KeyError) as e:
+        return Result(cid, FAIL, f"The script's own test patterns cannot be used ({e}). This is a fault of the script's files, not of the arena.")
+    n_frames = next(f["frames"] for f in found[1]["files"] if f["name"] == FILE_RAMP)
+    rows, driven = found[1].get("rows"), (_shape(ctx) or {}).get("driven")
+    if not rows or not driven:
+        return Result(cid, NOT_RUN, "The rows this controller drives are not known (see Arena shape), so it is not known whether it can play the test pattern.")
+    if rows < driven or (rows > driven and not ctx.has(wire.FEATURE["larger_pattern"])):
+        return Result(cid, NOT_RUN, f"The test pattern is made for {rows} rows, and this controller drives {driven}. This firmware plays a pattern only when its rows are the rows the controller drives" + (", or more." if ctx.has(wire.FEATURE["larger_pattern"]) else "."))
+
+    def body() -> Result:
+        r = _show(ctx, wire.encode_trial_params(wire.MODE_OPEN_LOOP, index, PLAY_RATE, 0, 0, PLAY_S), f"play pattern {index} at {PLAY_RATE} frames per second for {PLAY_S:.0f} s")
+        t0 = time.monotonic()
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused to play {FILE_RAMP} ({_refused(r)}).")
+        if ctx.person:
+            ctx.say(f"Look at the arena now: a ramp of gray levels moves for {PLAY_S:.0f} s.")
+        reads: list[tuple[float, int]] = []
+        counts: set[int] = set()
+        while time.monotonic() - t0 < PLAY_WATCH_S:
+            reply = ctx.ask(wire.encode_get_frame_position(), "frame position", keep=7)
+            pos = wire.decode_frame_position(reply)
+            if pos is None:
+                if reply["ok"]:
+                    ctx.fault("frame position: the reply does not decode")  # as Context.read does
+                return Result(cid, FAIL, f"The frame position could not be read while the pattern played ({_refused(reply) if not reply['ok'] else 'the reply does not decode'}).")
+            reads.append((time.monotonic() - t0, pos["index"]))
+            counts.add(pos["frame_count"])
+            time.sleep(0.04)
+        running_mid = _running_now(ctx, "while the pattern plays")
+        time.sleep(max(0.0, PLAY_S + 0.6 - (time.monotonic() - t0)))
+        running_end = _running_now(ctx, "after the end of the trial")
+        if not running_end:
+            ctx.state["own_display"] = False
+        seen = _look(ctx, "Did the ramp move from panel 1 toward panel 2 (toward higher panel numbers), with its bright edge in front?")
+        jumps = [(b - a) % n_frames for (_, a), (_, b) in zip(reads, reads[1:])]
+        elapsed = reads[-1][0] - reads[0][0] if len(reads) > 1 else 0.0
+        rate = sum(jumps) / elapsed if elapsed > 0 else 0.0
+        details = [
+            ("Pattern", f"{FILE_RAMP} (number {index} on the card, {n_frames} frames)"),
+            ("Asked for", f"{PLAY_RATE} frames per second for {PLAY_S:.0f} s"),
+            ("Frame position", f"{sum(jumps)} steps in {elapsed:.2f} s: {rate:.1f} frames per second ({len(reads)} reads)"),
+        ]
+        if counts != {n_frames}:
+            return Result(cid, FAIL, f"The controller says the pattern has {_panels(sorted(counts))} frames. The file has {n_frames}.", details)
+        if not running_mid:
+            return Result(cid, FAIL, f"The trial of {PLAY_S:.0f} s ended before {PLAY_WATCH_S:.0f} s had passed.", details)
+        # What is certain comes before what could not be judged.
+        if running_end:
+            return Result(cid, FAIL, f"The trial of {PLAY_S:.0f} s did not end by itself: a display still runs {PLAY_S + 0.6:.1f} s after its start.", details)
+        if seen is False:
+            return Result(cid, FAIL, "You saw the ramp move the other way, or not at all. The columns of the arena are in another order than the pattern expects: see Panel order.", details)
+        beyond = sorted({i for _, i in reads if i >= n_frames})
+        if beyond:
+            return Result(cid, FAIL, f"The controller gave frame position {_panels(beyond)}. The pattern has {n_frames} frames, numbered from 0.", details)
+        # A step of half the pattern or more is a step backward when the two reads were too
+        # close together for the pattern to get that many frames on, even at twice the rate.
+        gaps = [t1 - t0 for (t0, _), (t1, _) in zip(reads, reads[1:])]
+        far = [(j, gap) for j, gap in zip(jumps, gaps) if j >= n_frames // 2]
+        back = [j for j, gap in far if gap * 2 * PLAY_RATE < j]
+        if back:
+            return Result(
+                cid,
+                FAIL,
+                f"The frame position went backward {len(back)} times in {len(jumps)} steps (a pattern of {n_frames} frames, read about every {1000 * elapsed / max(1, len(jumps)):.0f} ms). The trial asked for {PLAY_RATE} frames per second forward.",
+                details,
+            )
+        if far:
+            return Result(cid, CHECK, "The frame position was read too slowly to follow the pattern, so its rate was not judged.", details)
+        if abs(rate - PLAY_RATE) > PLAY_RATE_TOLERANCE * PLAY_RATE:
+            return Result(cid, FAIL, f"The pattern moved at {rate:.1f} frames per second. The trial asked for {PLAY_RATE}.", details)
+
+        # A trial that is stopped early must not end the display that comes after it.
+        r = _show(ctx, wire.encode_trial_params(wire.MODE_OPEN_LOOP, index, PLAY_RATE, 0, 0, STOPPED_TRIAL_S), f"play the pattern for {STOPPED_TRIAL_S:g} s (stopped after {STOPPED_TRIAL_S / 4:g} s)")
+        t1 = time.monotonic()
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused the second trial ({_refused(r)}).", details)
+        time.sleep(STOPPED_TRIAL_S / 4)
+        r = ctx.ask(wire.encode_stop(), "Stop (during the trial)")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused Stop during a trial ({_refused(r)}).", details)
+        r = _show(ctx, wire.encode_all_on(TEST_FRAME_RANGE), f"all-on at range {TEST_FRAME_RANGE}")
+        if not r["ok"]:
+            return Result(cid, FAIL, f"The controller refused all-on after a stopped trial ({_refused(r)}).", details)
+        time.sleep(max(0.0, 1.5 * STOPPED_TRIAL_S - (time.monotonic() - t1)))
+        survives = _running_now(ctx, "all-on, after the end time of the stopped trial")
+        details.append(("All-on after a stopped trial", f"still on {STOPPED_TRIAL_S / 2:g} s after the trial's end time" if survives else "went dark"))
+        if not survives:
+            return Result(cid, FAIL, "All-on went dark at the end time of a trial that had been stopped before. A stopped trial must not end a later display.", details)
+        notes = ["This version plays the pattern in Standard mode only."]
+        if seen is None:
+            notes.append("Nobody was asked to look, so the direction on the arena is not confirmed. The frame position is the controller's own count.")
+        return Result(
+            cid,
+            PASS,
+            f"The pattern played at {rate:.1f} frames per second ({PLAY_RATE} asked), and the trial ended by itself after {PLAY_S:.0f} s. All-on after a stopped trial stayed on.",
+            details,
+            notes,
+        )
+
+    return _shown(ctx, cid, body)
+
+
+def _reply_test_frame(ctx: Context) -> str | None:
+    """For Panel reply errors: clear the counters and show all-on at the dimmest range for
+    TEST_FRAME_S. Returns None when the frame was shown, '' when it was not (the counters are
+    then judged as they are), or what went wrong."""
+    rec = ctx.read(wire.decode_panel_reply_summary, wire.encode_get_panel_reply_stats(), "panel reply counters, before the test frame")
+    if rec is None or not rec["check_on"]:
+        return ""  # the caller reads again and says why
+    start = _guard_start(ctx)
+    if _supply_not_ready(ctx, start):
+        return ""
+    problem = None
+    try:
+        r = ctx.ask(wire.encode_set_panel_reply_check(True, True), "clear the panel reply counters")
+        cleared = wire.decode_panel_reply_summary(r)  # the reply to the clear is the summary after it
+        if not r["ok"]:
+            problem = f"The controller refused to clear the reply counters ({_refused(r)})."
+        elif cleared is None:
+            ctx.fault("clear of the panel reply counters: the reply does not decode")  # as Context.read does
+            problem = "The controller took the clear of the reply counters, and its reply does not decode."
+        elif cleared["checked"]:
+            # counters that were not cleared would be judged as the replies of the test frame
+            problem = f"The controller took the clear of the reply counters, and its counters still read {cleared['checked']} checked replies."
+        else:
+            r = _show(ctx, wire.encode_all_on(TEST_FRAME_RANGE), f"test frame: all-on at range {TEST_FRAME_RANGE}")
+            if r["ok"]:
+                time.sleep(TEST_FRAME_S)
+            else:
+                problem = f"The controller refused the test frame, all-on at range {TEST_FRAME_RANGE} ({_refused(r)})."
+    finally:
+        _end_display(ctx)
+    stop_problem = ctx.state.pop("stop_problem", None)
+    if ctx.state.get("display_left_on") or ctx.state.get("own_display"):
+        return DISPLAY_LEFT_ON
+    guard = _guard_end(ctx, start)
+    if guard:
+        return guard
+    if problem:
+        return problem
+    if stop_problem:
+        return f"The controller answered Stop with an error ({stop_problem}). The display is dark."
+    return None
 
 
 # ── D. timing ────────────────────────────────────────────────────────────────────────────
@@ -1775,6 +2656,14 @@ NO_CARD = "The controller has no SD card that it can read. Put a card in the con
 
 
 def check_sd_test_patterns(ctx: Context) -> Result:
+    """The card is read once in a run. Play a pattern from the card comes earlier in the order
+    and needs the result, so it asks for it here first; this check then reports the same read."""
+    if "test_patterns_result" not in ctx.state:
+        ctx.state["test_patterns_result"] = _sd_test_patterns(ctx)
+    return ctx.state["test_patterns_result"]
+
+
+def _sd_test_patterns(ctx: Context) -> Result:
     cid = "sd-demo-patterns"
     try:
         found = _pattern_set(ctx)
@@ -1890,6 +2779,11 @@ CHECKS = {
     "metronome-rest": check_metronome_rest,
     "power-input": check_power_input,
     "controller-load": check_controller_load,
+    "panel-map": check_panel_map,
+    "all-on-off": check_all_on_off,
+    "colors-gray": check_colors_gray,
+    "range": check_range,
+    "play-pattern": check_play_pattern,
     "sd-demo-patterns": check_sd_test_patterns,
     "qwiic": check_qwiic,
     "hardware-record": None,
@@ -1938,6 +2832,18 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
                 except Exception as e:  # a fault of this script: say so, keep going
                     res = Result(cid, FAIL, f"The script failed in this check ({type(e).__name__}: {e}). This is a fault of the script, not of the arena.")
                     res.notes.append(traceback.format_exc())
+        if cid == "mode-after-boot":
+            ctx.state["mode_ok"] = res.status == PASS  # the display checks show nothing without it
+        if ctx.state.get("own_display") and not ctx.state.get("display_left_on"):
+            # A check that showed light ends it itself. This is for the check that could not
+            # (the link failed in the middle, or the script failed). A Stop that was already
+            # given up is not tried again after every later check: each try can take the whole
+            # reply time. The command that started the run tries once more at its end.
+            ctx.last_stop()
+        if ctx.state.get("display_left_on") and not ctx.state.get("display_left_on_said"):
+            ctx.state["display_left_on_said"] = True  # the check in which it happened says so, whatever else it found
+            if DISPLAY_LEFT_ON not in res.summary:
+                res = Result(cid, FAIL, f"{DISPLAY_LEFT_ON} ({res.summary})", res.details, res.notes, res.table)
         results[cid] = res
         if on_result:
             on_result(check, res)

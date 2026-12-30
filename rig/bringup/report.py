@@ -168,7 +168,7 @@ def _tiles(meta: dict, cat: dict, results: dict, state: dict) -> list[str]:
     n_all = len(cat["checks"])
     tiles.append(
         f'<div class="tile"><div class="k">Checks in this version</div><div class="v">{len(results)} of {n_all}</div>'
-        f'<div class="s">{n_all - len(results)} planned</div><div>{st("na", "first version")}</div></div>'
+        f'<div class="s">{n_all - len(results)} planned</div><div>{st("na", "second version")}</div></div>'
     )
     return tiles
 
@@ -294,6 +294,18 @@ def fitted_positions(state: dict, inv: dict) -> int | None:
     return n if n <= inv["panel_count"] else None
 
 
+def _display_said(meta: dict, state: dict) -> str:
+    """Three separate facts: what was allowed, what was sent, and whether its end was confirmed."""
+    if not meta.get("display"):
+        return "not allowed (--display): the script showed no frame"
+    n = meta.get("display_commands", 0)
+    if not n:
+        return "allowed, and the script sent no display command (the display checks say why)"
+    left_on = state.get("display_left_on") or state.get("own_display")
+    end = "THE END OF THE LAST DISPLAY WAS NOT CONFIRMED" if left_on else "the controller confirmed that the last display ended"
+    return f"allowed: the script sent {n} display commands, and {end}"
+
+
 def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | None = None) -> str:
     """meta: rig, by, when, link, simulated, board, rows, have (list), script (version text).
     state: what the checks read (checks.Context.state); the tiles and the cards come from it."""
@@ -310,11 +322,17 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
     board = (state.get("mode") or {}).get("board_name")
     what = f"Arena {board}" if board else "G6 arena"
     w("<h1>Arena bring-up report</h1>")
-    w(f'<p class="sub">{esc(what)}, rig "{esc(meta["rig"])}", on {esc(meta["link"])}, measured {esc(meta["when"])} by {esc(meta["by"])}. First version of the bring-up.</p>')
+    w(f'<p class="sub">{esc(what)}, rig "{esc(meta["rig"])}", on {esc(meta["link"])}, measured {esc(meta["when"])} by {esc(meta["by"])}. Second version of the bring-up.</p>')
     if meta["simulated"]:
         w(
             '<div class="card sim"><strong>Simulated controller.</strong> This run did not touch an arena. '
             "It shows what the bring-up does and what the report looks like. It says nothing about real hardware.</div>"
+        )
+
+    if state.get("display_left_on"):
+        w(
+            f'<div class="card">{badge(FAIL)} &nbsp;<strong>The arena may still show light.</strong> The script could not confirm that its own display stopped. '
+            "Send Stop from Arena Studio, or switch the arena's power off and on.</div>"
         )
 
     # ── 1. the summary: tiles, then the checklist ──
@@ -343,7 +361,7 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
         if meta.get("simulated"):
             head, tail = "A fault that stops a run on a real controller.", "The simulated controller went on, so the checks after it are shown."
         else:
-            head, tail = "The run was stopped early.", "The script sent no more commands after that, so this is not a whole run."
+            head, tail = "The run was stopped early.", "The script sent no more commands after that (Stop only, when its own display was on), so this is not a whole run."
         w(
             f'<div class="card">{badge(FAIL)} &nbsp;<strong>{head}</strong> {esc(stopped[:1].upper() + stopped[1:])}. {tail} '
             "Check the cable, close every other program that uses the arena, stop any display, then run again.</div>"
@@ -431,6 +449,7 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
                 ("Board named by the tester", meta.get("board") or "not named"),
                 ("Panel rows named by the tester", meta.get("rows") or "not named"),
                 ("Equipment the tester has", ", ".join(meta.get("have") or []) or "none named"),
+                ("Display checks", _display_said(meta, state)),
                 ("Script", meta.get("script") or ""),
             ]
         )

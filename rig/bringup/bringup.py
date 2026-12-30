@@ -17,12 +17,20 @@ The script asks what you have, runs every check it can, and writes into the rig'
                                                          only with --save-record, and only by
                                                          a complete run with no failure
 
-THIS VERSION ONLY READS FROM THE CONTROLLER. It shows no frame, drives no output and changes
-no setting, calibration or file. (The controller notes every command it gets in its own log,
-in memory.) One check talks to the panels (the panel identity query): on a real controller it
-runs only when you allow it, because a panel with old firmware shows the code PE04 when it
-gets the query. The checks that show frames, drive outputs, calibrate or store are in the
-catalog (checks.toml) as planned.
+WITHOUT --display THIS VERSION ONLY READS FROM THE CONTROLLER. It shows no frame, drives no
+output and changes no setting, calibration or file. (The controller notes every command it
+gets in its own log, in memory.) One check talks to the panels (the panel identity query): on
+a real controller it runs only when you allow it, because a panel with old firmware shows the
+code PE04 when it gets the query.
+
+WITH --display (or a yes to the question at the start) the display checks run: the script
+shows all-on at a dim range, its own test frames, and a test pattern from the SD card. It ends
+every display (with Stop or all-off) and clears the panel reply counters. Nothing is stored. A
+display the script started is stopped on every way out, also after Ctrl-C or a failed link.
+An output that is set to follow the display (Analog Out in frame-number mode, a Digital IO
+port that gives a pulse per frame) follows these displays too.
+
+The checks that drive outputs, calibrate or store are in the catalog (checks.toml) as planned.
 
 It opens a serial port only when you name one with --port or pick one from the list it
 shows. It never picks a port itself. It tests a real controller only after you say that the
@@ -76,7 +84,7 @@ def script_version() -> str:
         sha = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--short", "HEAD"], capture_output=True, text=True, timeout=5).stdout.strip()
     except Exception:
         sha = ""
-    return "bring-up, first version" + (f" (webDisplayTools {sha})" if sha else "")
+    return "bring-up, second version" + (f" (webDisplayTools {sha})" if sha else "")
 
 
 def safe_name(text: str) -> str:
@@ -96,11 +104,22 @@ def ask(prompt: str, default: str = "") -> str:
 IDLE_NOTE = (
     "Use an arena that is idle. Stop any experiment or display on it and disconnect G6 Studio first.\n"
     "Nothing else may be going on: no LED scan, no PWM on Digital IO 3 or 4, no upload or download of a pattern.\n"
-    "This script only reads, but any command to the controller counts as activity: an output that another\n"
+    "Without --display this script only reads, but any command to the controller counts as activity: an output that another\n"
     "program left on will not time out while the script runs, the first command ends a running LED scan\n"
     "and closes a pattern that is being read, and an upload that is not finished takes the script's bytes\n"
     "for file data. The controller notes every command in its own log (telemetry, in memory), as for any program."
 )
+
+
+def ask_look(question: str) -> bool | None:
+    """A question about what the arena shows. True = yes, False = no, None = no answer
+    (Enter, or the end of the input): the look is then not confirmed."""
+    answer = ask(f"\n  {question}\n  y = yes, n = no, Enter = I did not look").lower()
+    if answer in ("y", "yes"):
+        return True
+    if answer in ("n", "no"):
+        return False
+    return None
 
 
 def choose_target(ports=None) -> tuple[str, str | None] | None:
@@ -150,6 +169,7 @@ def gather_answers(args) -> dict:
     if rows is not None and rows < 1:
         raise SystemExit("--rows: give 1 or more.")
     panel_query = bool(args.panel_query or args.sim)
+    display = bool(args.display)
     if interactive:
         print("\n" + IDLE_NOTE)
         if ask("Is the arena idle (y or n)", "n").lower() not in ("y", "yes"):
@@ -179,6 +199,10 @@ def gather_answers(args) -> dict:
             print("\n" + checks.PANEL_QUERY_NOTE)
             # Only a typed yes allows it. Enter, or no answer at all, means no.
             panel_query = ask("Send the panel identity query (y or n)", "n").lower() in ("y", "yes")
+        if not display:
+            print("\n" + checks.DISPLAY_NOTE.replace("With --display the script", "The display checks need your OK. With it the script"))
+            # Only a typed yes allows it. Enter, or no answer at all, means no.
+            display = ask("May the script show light on the arena (y or n)", "n").lower() in ("y", "yes")
     board = board or None
     if args.sim:
         rig = rig or "simulated-rig"
@@ -192,6 +216,8 @@ def gather_answers(args) -> dict:
         "rows": rows,
         "have": have,
         "panel_query": panel_query,
+        "display": display,
+        "person": interactive,  # someone is at the terminal and can be asked what the arena shows
     }
 
 
@@ -340,7 +366,7 @@ def list_checks(cat: dict, markdown: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Test a G6 arena and write a report.", epilog="This version shows no frame, drives no output and changes no setting, calibration or file on the arena.", allow_abbrev=False)
+    ap = argparse.ArgumentParser(description="Test a G6 arena and write a report.", epilog="Without --display this version shows no frame. It drives no output and changes no stored setting, calibration or file on the arena.", allow_abbrev=False)
     ap.add_argument("--sim", action="store_true", help="use a simulated controller (no hardware)")
     ap.add_argument("--port", help="serial port of a real controller, for example /dev/cu.usbmodem1234 or COM5")
     ap.add_argument("--rig", help="name of the rig (the folder the record and the reports go to)")
@@ -352,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--yes", action="store_true", help="ask no questions; use the flags and the defaults. With --port this is your statement that the arena is idle: no display, no LED scan, no upload or download, no other program on the port")
     ap.add_argument("--no-open", action="store_true", help="do not open the report in the browser when the run ends")
     ap.add_argument("--panel-query", action="store_true", help="allow the panel identity query (a panel with old firmware shows the code PE04)")
+    ap.add_argument("--display", action="store_true", help="allow the checks that show light: all-on at a dim range, test frames, a test pattern from the card. The script ends each display it starts; the panel reply counters are cleared")
     ap.add_argument("--save-record", action="store_true", help="make this run's hardware record the rig's record (only a complete run with no failure, on a controller whose metronome runs at 8000 ticks per second, does)")
     ap.add_argument("--list", action="store_true", help="list the checks and stop")
     ap.add_argument("--markdown", action="store_true", help="with --list: the check table as Markdown")
@@ -437,7 +464,11 @@ def run(args, cat: dict, answers: dict, link) -> int:
     meta["run_utc"] = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     print(f"\nG6 arena bring-up: {meta['rig']} ({link.name})")
-    print("This version shows no frame, drives no output and changes no setting, calibration or file on an arena that is idle.")
+    if answers.get("display"):
+        print("You allowed the display checks: the script shows light on the arena, ends every display it starts, and clears the panel reply counters.")
+        print("It drives no other output and changes no stored setting, calibration or file.")
+    else:
+        print("This run shows no frame, drives no output and changes no setting, calibration or file on an arena that is idle.")
     print()
 
     def show(check: dict, res: checks.Result) -> None:
@@ -445,14 +476,22 @@ def run(args, cat: dict, answers: dict, link) -> int:
 
     ctx = checks.Context(link, answers)
     ctx.progress = lambda text: print(f"           {text}")
+    if answers.get("person"):
+        ctx.person = ask_look
     # Every command goes to trace.jsonl as it is sent: a run that is stopped still leaves it.
     with open(run_dir / "trace.jsonl", "w", encoding="utf-8") as trace_file:
         ctx.trace_file = trace_file
         try:
             results = checks.run_checks(ctx, cat, on_result=show)
         finally:
-            ctx.trace_file = None
-            link.close()
+            # On every way out, Ctrl-C included: a display that the script started is stopped.
+            try:
+                ctx.last_stop()
+            finally:
+                ctx.trace_file = None
+                link.close()
+                if ctx.state.get("display_left_on"):
+                    print("\n" + checks.DISPLAY_LEFT_ON, file=sys.stderr)
 
     # The hardware record. Every run keeps its own copy in its run folder, written first.
     # The rig's record (<rig>/hardware.yaml) is replaced only when the tester asks
@@ -464,6 +503,8 @@ def run(args, cat: dict, answers: dict, link) -> int:
     promoted = False
     refused = False
     meta["failed"] = [r.id for r in results.values() if r.status == checks.FAIL]
+    meta["display"] = bool(answers.get("display"))
+    meta["display_commands"] = checks.display_commands(ctx.trace)
     if ctx.state.get("trace_lost"):
         print(f"\nNOTE: the log of this run's commands (trace.jsonl) is not whole: {ctx.state['trace_lost']}")
     if not ctx.state.get("connected"):

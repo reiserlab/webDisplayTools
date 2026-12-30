@@ -372,6 +372,9 @@ def main() -> int:
         (wire.encode_get_panel_identity(1), "G6StudioWire.decodePanelIdentity", wire.decode_panel_identity),
         (wire.encode_get_panel_identity(8), "G6StudioWire.decodePanelIdentity", wire.decode_panel_identity),
         (wire.encode_get_panel_identity(20), "G6StudioWire.decodePanelIdentity", wire.decode_panel_identity),
+        (wire.encode_get_analog_samples(count=5), "G6StudioWire.decodeAnalogSamples", wire.decode_analog_samples),
+        (wire.encode_get_analog_samples(5100, 26), "G6StudioWire.decodeAnalogSamples", wire.decode_analog_samples),
+        (wire.encode_get_frame_position(), "ArenaWireG6.decodeFramePosition", wire.decode_frame_position),
     ]
     job = [{"hex": f.hex(" "), "decoder": d, "advanceMs": 400} for f, d, _ in steps]
     helper = run_helper(node, {"absent": [8]}, job)
@@ -461,6 +464,16 @@ def main() -> int:
         "pattern_block": wire.encode_get_pattern_block(3, 70000, 100),
         "pattern_block_whole": wire.encode_get_pattern_block(3, 0),
         "i2c_scan": wire.encode_get_i2c_scan(),
+        "all_on_2": wire.encode_all_on(2),
+        "all_off": wire.encode_all_off(),
+        "stop": wire.encode_stop(),
+        "trial_play": wire.encode_trial_params(wire.MODE_OPEN_LOOP, 8, 20, 0, 0, 4.0),
+        "trial_back": wire.encode_trial_params(wire.MODE_OPEN_LOOP, 300, -100, 7, -3, 2.5),
+        "frame_position": wire.encode_get_frame_position(),
+        "analog_samples_latest": wire.encode_get_analog_samples(),
+        "analog_samples_1": wire.encode_get_analog_samples(None, 1),
+        "analog_samples_at": wire.encode_get_analog_samples(70000, 5),
+        "stream_frame": wire.encode_stream_frame(bytes(i & 0xFF for i in range(4 + 20 * 203))),
     }
     wrong = [k for k, v in pairs.items() if v.hex(" ") != enc[k]]
     check("every request is the same bytes as the JavaScript encoder", not wrong and set(pairs) == set(enc), str(wrong))
@@ -474,6 +487,40 @@ def main() -> int:
         wire.ACTIVE_ROWS_SOURCE_NAMES == const["activeRowsSourceNames"] and wire.PATTERN_BLOCK_MAX == const["patternBlockMax"] and wire.RANGE_MAX == const["rangeMax"],
         f"{const['activeRowsSourceNames']} {const['patternBlockMax']} {const['rangeMax']}",
     )
+    check(
+        "the sample request limits, the block sizes of a streamed frame and the playing mode equal the page's",
+        (wire.SAMPLES_MAX, wire.SAMPLES_LATEST, wire.STREAM_BLOCK_BYTES, wire.MODE_OPEN_LOOP) == (const["samplesMax"], const["samplesLatest"], {2: const["streamBlockBytes"]["GS2"], 16: const["streamBlockBytes"]["GS16"]}, const["modeOpenLoop"]),
+        f"{const['samplesMax']} {const['samplesLatest']} {const['streamBlockBytes']} {const['modeOpenLoop']}",
+    )
+    samples = wire.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"]))
+    check(
+        "0x97: 5 samples asked give 5, each with the supply current, and the record says the board measures it",
+        samples is not None and samples["count"] == 5 and len(samples["samples"]) == 5 and samples["supply_present"] and all(x["supply_ma"] > 0 for x in samples["samples"]),
+        str(samples)[:200],
+    )
+    check("0x97: a reply cut inside a sample decodes to nothing", wire.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"])[:-3]) is None)
+    check("0xD5 (no JavaScript encoder): [02 D5 flags], bit 0 the check, bit 1 the clear", [wire.encode_set_panel_reply_check(c, k).hex(" ") for c, k in ((True, True), (True, False), (False, True))] == ["02 d5 03", "02 d5 01", "02 d5 02"])
+    for bad_range in (-1, 7):
+        try:
+            wire.encode_all_on(bad_range)
+            ok = False
+        except ValueError:
+            ok = True
+        check(f"all-on with range {bad_range} is refused before it is sent", ok)
+    levels_file = (BRINGUP / "patterns" / "10-10" / "card" / "bringup_07_levels_16f.pat").read_bytes()
+    body = wire.stream_payload(levels_file, 3, 20)
+    check(
+        "a streamed frame cut from a pattern file: FR, the frame number, the first 20 blocks as in the file, each ending in the file's range",
+        body[:4] == b"FR\x03\x00" and len(body) == 4 + 20 * 203 and body == levels_file[18 + 3 * (4 + 40 * 203 + 2) :][: 4 + 20 * 203] and all(body[4 + 203 * i + 202] == 3 for i in range(20)) and body[4 + 2] == 0x33,
+        body[:8].hex(" "),
+    )
+    for bad_args, what in (((levels_file, 16, 20), "a frame past the end"), ((levels_file, 0, 41), "more positions than the file holds"), ((levels_file, 0, 0), "no position"), ((b"G6PX" + levels_file[4:], 0, 20), "a file that is no pattern"), ((levels_file[:-1], 0, 20), "a cut file")):
+        try:
+            wire.stream_payload(*bad_args)
+            ok = False
+        except ValueError:
+            ok = True
+        check(f"a streamed frame from {what} is refused before it is sent", ok)
     check("the board table equals the page's", {str(k): v for k, v in wire.BOARDS.items()} == const["boards"], str(const["boards"]))
     js_feature = {k.lower(): v for k, v in const["feature"].items()}
     off = {k: v for k, v in js_feature.items() if wire.FEATURE.get(k) != v}
@@ -503,6 +550,7 @@ def main() -> int:
             "panels-present": "pass", "panel-identity": "pass", "panels-same": "check", "panel-replies": "not_run",
             "panel-temperature": "pass", "metronome-rest": "pass", "power-input": "pass", "controller-load": "pass",
             "hardware-record": "pass", "active-rows": "pass", "sd-demo-patterns": "pass", "qwiic": "pass",
+            "panel-map": "not_run", "all-on-off": "not_run", "colors-gray": "not_run", "range": "not_run", "play-pattern": "not_run",
         }  # fmt: skip
         check("every built check has the expected result (the simulated arena has two panel versions, and its card holds the test patterns)", st == want, str({k: v for k, v in st.items() if want.get(k) != v}))
         if run_dir:
@@ -525,6 +573,11 @@ def main() -> int:
             sent = [t["tx"].split() for t in data["trace"]]
             bad = [" ".join(s) for s in sent if s[1] not in READ_ONLY and s != ["02", "d0", "02"]]
             check("the run sent only read requests", not bad and len(sent) > 20, str(bad))
+            check(
+                "without --display the run says that it shows no frame, and each display check says how to allow it",
+                "This run shows no frame" in out and all("--display" in r["summary"] for r in data["results"] if r["id"] in ("panel-map", "all-on-off", "colors-gray", "range", "play-pattern")) and "not allowed (--display)" in html_text,
+                out[:300],
+            )
             blocks = [t for t in data["trace"] if t["what"] == "pattern block"]
             check(
                 "the blocks of the card read are in the trace, each with its header and the count of its bytes, not the bytes",
@@ -1048,7 +1101,7 @@ def main() -> int:
             builtins.input, sys.stdin = old_input, real_tty
 
     def namespace(**kw):
-        base = dict(have="cable", rig="r", by="b", board="10-10-v2", rows=2, yes=False, sim=False, panel_query=False)
+        base = dict(have="cable", rig="r", by="b", board="10-10-v2", rows=2, yes=False, sim=False, panel_query=False, display=False)
         base.update(kw)
         return bringup.argparse.Namespace(**base)
 
@@ -2535,6 +2588,761 @@ def main() -> int:
     check("an inventory of 40 positions is read in two pages", inv is not None and len(inv["entries"]) == 40 and [e["panel"] for e in inv["entries"]] == list(range(1, 41)))
     check("an inventory whose second page repeats the first is refused", read_inv(lambda f: inventory_page(40, 0, 32)) is None)
     check("an inventory whose pages disagree on the count is refused", read_inv(lambda f: inventory_page(40 if len(f) == 2 else 39, f[2] if len(f) > 2 else 0, 32 if len(f) == 2 else 7)) is None)
+
+    # ── 4b. the display checks (section C of checks.py) ──
+    print("== display checks")
+    check("the supply current is read only after the display has been as it is for longer than the mean reaches back", checks.SETTLE_S * 1000 > checks.SUPPLY_WINDOW_MS)
+    tmp = Path(tempfile.mkdtemp(prefix="bringup-display-"))
+    try:
+        rc, out, run_dir = run_bringup(["--sim", "--display", "--by", "tester", "--sim-options", '{"uniform": true}'], tmp / "a")
+        st = statuses(run_dir) if run_dir else {}
+        want = {"panel-replies": "pass", "panel-temperature": "pass", "panel-map": "check", "all-on-off": "pass", "colors-gray": "pass", "range": "pass", "play-pattern": "pass", "metronome-rest": "pass", "sd-demo-patterns": "pass"}
+        check("a simulated run with --display exits 0: the measured display checks pass, and Panel order waits for a look", rc == 0 and {k: st.get(k) for k in want} == want, f"{rc} {({k: st.get(k) for k in want})} {out[-300:]}")
+        check("the run says at its start that it shows light and ends every display it starts", "You allowed the display checks" in out and "ends every display it starts" in out, out[:400])
+        data = json.loads((run_dir / "bringup.json").read_text(encoding="utf-8")) if run_dir else {"trace": [], "results": [], "meta": {}}
+        trace = data["trace"]
+        all_on = [t["tx"] for t in trace if t["tx"].split()[1:2] == ["ff"] and not t["tx"].startswith("32")]
+        check("every all-on names its range, and none is brighter than range 2", len(all_on) >= 8 and all(re.fullmatch(r"02 ff 0[2-6]", tx) for tx in all_on), str(all_on))
+        streamed = [t for t in trace if t["tx"].startswith("32 e0 0f 46 52")]
+        check("22 frames were streamed (the panel numbers, a dark frame, 4 banks, all banks, 15 levels), and the trace keeps their first bytes only", len(streamed) == 22 and all("and 4060 more bytes" in t["tx"] and not t.get("error") for t in streamed), f"{len(streamed)}")
+        shows = [i for i, t in enumerate(trace) if t["tx"].startswith("32 ") or t["tx"].split()[1] in ("ff", "08")]
+        ends = [i for i, t in enumerate(trace) if t["tx"] == "01 30"]  # Stop; all-off leaves the outputs as they are
+        modes = [t for t in trace if t["tx"] == "01 1e" and t["rx"]]
+        check(
+            "after the last frame the script sent Stop, and the last mode record says that no display runs",
+            shows and ends and ends[-1] > shows[-1] and modes and int(modes[-1]["rx"].split()[10], 16) & 1 == 0 and trace.index(modes[-1]) > ends[-1],
+            f"{shows[-1:]} {ends[-1:]}",
+        )
+        dark = [i for i, t in enumerate(trace) if t["what"] == "supply current (dark)" and trace[i - 1]["what"] != t["what"]]
+        check(
+            "the dark current is read 0.3 s or more after the command before it (the display of the check before has ended by then)",
+            len(dark) == 3 and all(trace[i]["t"] - trace[i - 1]["t"] >= 0.29 for i in dark),
+            str([(trace[i - 1]["what"], round(trace[i]["t"] - trace[i - 1]["t"], 3)) for i in dark]),
+        )
+        html_text = (run_dir / "report.html").read_text(encoding="utf-8") if run_dir else ""
+        check("the report says that the display checks were allowed, and stays small", re.search(r"allowed: the script sent \d+ display commands, and the controller confirmed that the last display ended", html_text) and len(html_text) < 400_000, str(len(html_text)))
+        check("the report shows the table of the range steps and of the gray levels", "Added by this step (mA)" in html_text and "Supply current above a dark frame (mA)" in html_text and "Level 15" in html_text)
+        by_result = {r["id"]: r for r in data["results"]}
+        check("with nobody at the terminal the results say what a look would add", all(any("Nobody was asked to look" in n for n in by_result[k]["notes"]) for k in ("all-on-off", "colors-gray", "play-pattern")) and "nobody confirmed" in by_result["panel-map"]["summary"])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # The verdicts, on the simulated controller with short waits (its current follows the display at once).
+    slow = {k: getattr(checks, k) for k in ("SETTLE_S", "TEST_FRAME_S", "LOOK_S", "BANK_LOOK_S", "PLAY_S", "PLAY_WATCH_S", "STOPPED_TRIAL_S")}
+    checks.SETTLE_S, checks.TEST_FRAME_S, checks.LOOK_S, checks.BANK_LOOK_S, checks.PLAY_S, checks.PLAY_WATCH_S, checks.STOPPED_TRIAL_S = 0.0, 0.3, 0.0, 0.0, 2.0, 1.5, 0.4
+    SHOWN = {"connect", "firmware", "features", "board", "mode-after-boot", "active-rows", "panels-present"}
+    DISPLAY_ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": False, "display": True}
+
+    def ops(link) -> list[int]:
+        """The commands sent so far; a streamed frame counts as 0x32."""
+        return [0x32 if f[0] == 0x32 and len(f) > 1000 else f[1] for f in link.sent]
+
+    def display_run(only, patches=None, dead=None, raw=None, sim_options=None, answers=None, simulated=True, person=None):
+        """The checks that fill the state, then the checks named in `only`."""
+        sub = copy.deepcopy(cat)
+        for c in sub["checks"]:
+            c["built"] = c["built"] and c["id"] in SHOWN | set(only)
+        # A controller that has been up for a second: its 1 ms samples reach back past the window of the supply current.
+        link = PatchLink(SimLink({"upMs": 1000, **(sim_options or {"uniform": True})}), patches, dead, None, simulated=simulated, raw=raw)
+        try:
+            ctx = checks.Context(link, answers or dict(DISPLAY_ANSWERS))
+            ctx.person = person
+            res = checks.run_checks(ctx, sub)
+        finally:
+            link.close()
+        return res, link, ctx
+
+    def set_supply(payload, ma) -> None:
+        for i in range(payload[10]):
+            payload[11 + 7 * i + 4 : 11 + 7 * i + 6] = int(ma).to_bytes(2, "little")
+
+    def refuse(text: str):
+        return lambda reply: bytes([2 + len(text), 1, reply[2]]) + text.encode()
+
+    def stop_then_mode(link) -> bool:
+        """The run's last display command is followed by Stop and the mode record that confirms it."""
+        seq = ops(link)
+        last = max(i for i, o in enumerate(seq) if o in (0xFF, 0x08, 0x32))
+        return seq[last + 1 : last + 3] == [0x30, 0x1E]
+
+    DISPLAY_IDS = ["panel-map", "all-on-off", "colors-gray", "range", "play-pattern"]
+    DISPLAY_OPS = {0x32, 0xFF, 0x08, 0x00, 0x30, 0xD5}
+
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies"], answers={"board": "10-10-v2", "rows": None, "panel_query": False, "display": False})
+    check("without the tester's OK no display check runs and no display command is sent", all(res[k].status == "not_run" for k in DISPLAY_IDS) and not DISPLAY_OPS & set(ops(link)), str(sorted(DISPLAY_OPS & set(ops(link)))))
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies"], answers={"board": None, "rows": None, "panel_query": False, "display": True})
+    check(
+        "with the OK and no board named nothing is shown: the board check comes first",
+        all(res[k].status == "not_run" and "board check" in res[k].summary for k in DISPLAY_IDS) and not DISPLAY_OPS & set(ops(link)) and res["panel-replies"].status != "fail",
+        str({k: res[k].summary[:60] for k in DISPLAY_IDS}),
+    )
+
+    def two_p(p):  # the mode record of 2P imaging
+        p[1], p[2], p[3], p[7] = 1, 1, 2, p[7] | 2
+
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies"], patches={0x1E: two_p})
+    check(
+        "in 2P imaging mode nothing is shown: this version shows its frames in Standard mode only",
+        all(res[k].status == "not_run" and "2P imaging" in res[k].summary for k in DISPLAY_IDS) and not DISPLAY_OPS & set(ops(link)),
+        str({k: res[k].summary[:70] for k in DISPLAY_IDS}),
+    )
+    res, link, ctx = display_run(["all-on-off"], sim_options={"uniform": True, "absent": list(range(1, 21))})
+    check("with no panel found nothing is shown", res["all-on-off"].status == "not_run" and 0xFF not in ops(link), res["all-on-off"].summary)
+
+    # all-on, all-off
+    res, link, ctx = display_run(["all-on-off"])
+    seq = [o for o in ops(link) if o in DISPLAY_OPS]
+    check("all-on, all-off: passes on the supply current, sends all-on at range 2 and all-off, and leaves no display", res["all-on-off"].status == "pass" and bytes([2, 0xFF, 2]) in link.sent and seq == [0xFF, 0x00] and not ctx.state.get("own_display") and not ctx.state.get("link_failed"), f"{res['all-on-off'].summary} {seq}")
+    res, link, ctx = display_run(["all-on-off"], patches={0x97: lambda p: set_supply(p, 900)})
+    check("all-on that adds no supply current fails", res["all-on-off"].status == "fail" and "raised the supply current by 0 mA" in res["all-on-off"].summary, res["all-on-off"].summary)
+    res, link, ctx = display_run(["all-on-off"], patches={0x97: lambda p, link: set_supply(p, 900 if 0xFF not in ops(link) else 1300)})
+    check("a current that stays up after all-off fails: the arena did not go dark", res["all-on-off"].status == "fail" and "did not go dark" in res["all-on-off"].summary, res["all-on-off"].summary)
+
+    def not_running_after_all_on(p, link):
+        if 0xFF in ops(link) and 0x00 not in ops(link):
+            p[7] &= 0xFE
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x1E: not_running_after_all_on})
+    check("all-on that the mode record does not show as a running display fails", res["all-on-off"].status == "fail" and "no display runs" in res["all-on-off"].summary, res["all-on-off"].summary)
+
+    def running_after_all_off(p, link):
+        if 0x00 in ops(link):
+            p[7] |= 1
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x1E: running_after_all_off})
+    check(
+        "a display that still runs after all-off fails, the script sends Stop, and the arena is reported as maybe still lit",
+        res["all-on-off"].status == "fail" and ops(link).count(0x30) >= 1 and ctx.state.get("display_left_on") and "MAY STILL SHOW LIGHT" in res["all-on-off"].summary,
+        res["all-on-off"].summary,
+    )
+    res, link, ctx = display_run(["all-on-off"], raw={0xFF: refuse("range must be 0 to 6")})
+    check(
+        "a refused all-on fails with the controller's reason, and Stop is still sent (a refusal can show the error sign)",
+        res["all-on-off"].status == "fail" and "range must be 0 to 6" in res["all-on-off"].summary and stop_then_mode(link) and not ctx.state.get("own_display"),
+        f"{res['all-on-off'].summary} {ops(link)[-3:]}",
+    )
+
+    def restarted_after_all_on(p, link):
+        if 0xFF in ops(link):
+            p[2:6] = (50).to_bytes(4, "little")
+
+    res, link, ctx = display_run(["all-on-off"], patches={0xCA: restarted_after_all_on})
+    check("a controller whose up-time goes back during all-on restarted: the check fails", res["all-on-off"].status == "fail" and "restarted" in res["all-on-off"].summary, res["all-on-off"].summary)
+    asked: list[str] = []
+
+    def says(answer):
+        def person(question: str):
+            asked.append(question)
+            return answer
+
+        return person
+
+    res, link, ctx = display_run(["all-on-off"], person=says(True))
+    check("a person who says yes is asked once, while all-on is shown, and the note about nobody looking is gone", res["all-on-off"].status == "pass" and len(asked) == 1 and "every panel lit" in asked[0] and not res["all-on-off"].notes, str(res["all-on-off"].notes))
+    res, link, ctx = display_run(["all-on-off"], person=says(False))
+    check("a person who saw a dark panel fails the check, whatever the current says", res["all-on-off"].status == "fail" and "stayed dark" in res["all-on-off"].summary, res["all-on-off"].summary)
+    no_current = {"uniform": True, "features": 0x3FFFF & ~(1 << 5) & ~(1 << 16)}
+    res, link, ctx = display_run(["all-on-off", "range"], sim_options=no_current)
+    check(
+        "a board without a supply current reading, and nobody to look: all-on, all-off is for a person to check, and the range check shows nothing",
+        res["all-on-off"].status == "check" and "not confirmed" in res["all-on-off"].summary and res["range"].status == "not_run" and 0x97 not in ops(link) and ops(link).count(0xFF) == 1,
+        f"{res['all-on-off'].summary} / {res['range'].summary}",
+    )
+    res, link, ctx = display_run(["all-on-off"], sim_options=no_current, person=says(True))
+    check("on that board a person's yes is the proof", res["all-on-off"].status == "pass" and "You confirmed" in res["all-on-off"].summary, res["all-on-off"].summary)
+
+    # the brightness ranges
+    res, link, ctx = display_run(["range"])
+    sent_ranges = [f[2] for f in link.sent if f[1] == 0xFF and f[0] == 2]
+    check("range: all-on at 6, 5, 4, 3, 2 in that order, never 1 or 0, then Stop; passes with each step about twice the one before", res["range"].status == "pass" and sent_ranges == [6, 5, 4, 3, 2] and "2.0, 2.0, 2.0 times" in res["range"].summary and not ctx.state.get("own_display"), f"{sent_ranges} {res['range'].summary}")
+
+    def by_range(values: dict, dark: int = 900):
+        def patch(p, link):
+            shown = [f[2] for f in link.sent if f[1] == 0xFF and f[0] == 2]
+            set_supply(p, dark if not shown or 0x30 in ops(link) else values[shown[-1]])
+
+        return patch
+
+    res, link, ctx = display_run(["range"], patches={0x97: by_range({6: 1000, 5: 1010, 4: 1010, 3: 1050, 2: 1130})})
+    check("a range that draws no more than the one before fails and is named", res["range"].status == "fail" and "Range 4 draws no more" in res["range"].summary, res["range"].summary)
+    res, link, ctx = display_run(["range"], patches={0x97: by_range({6: 1000, 5: 1050, 4: 1100, 3: 1150, 2: 1200})})
+    check("ranges whose steps are all the same size (not doubling) fail", res["range"].status == "fail" and "about twice" in res["range"].summary and "1.0 times" in res["range"].summary, res["range"].summary)
+    res, link, ctx = display_run(["range"], patches={0x97: by_range({6: 1000, 5: 1002, 4: 1006, 3: 1013, 2: 1027})})
+    check("steps too small to judge (a small arena) are for a person to check, not a pass", res["range"].status == "check" and "too small" in res["range"].summary, res["range"].summary)
+    res, link, ctx = display_run(["range"], patches={0x97: by_range({6: 900, 5: 1010, 4: 1030, 3: 1070, 2: 1150})})
+    check("all-on at range 6 that draws no more than the dark arena fails", res["range"].status == "fail" and "range 6 draws no more current than the dark arena" in res["range"].summary, res["range"].summary)
+
+    def drop_after_stop(p, link):
+        if 0x30 in ops(link):
+            p[22] = (p[22] + 1) & 0xFF
+
+    res, link, ctx = display_run(["range"], patches={0x9B: drop_after_stop})
+    check("a power-good drop counted while the ranges were shown fails the check", res["range"].status == "fail" and "power-good drop" in res["range"].summary, res["range"].summary)
+
+    def all_on_range_wrong(p, link):
+        if 0xFF in ops(link):
+            p[13] = 0
+
+    res, link, ctx = display_run(["range"], patches={0x1E: all_on_range_wrong})
+    check("a mode record that does not hold the all-on range fails the check", res["range"].status == "fail" and "all-on range 2" in res["range"].summary, res["range"].summary)
+
+    # color banks and gray levels: frame 0 is the dark frame, 1 to 4 the banks, 5 all banks, 6 to 20 levels 1 to 15
+    def by_frame(fn):
+        def patch(p, link):
+            n = ops(link).count(0x32)
+            if n:
+                set_supply(p, fn(n - 1))
+
+        return patch
+
+    good = [1000, 1040, 1040, 1050, 1060, 1190] + [1000 + round(190 * n / 15) for n in range(1, 16)]
+    res, link, ctx = display_run(["colors-gray"])
+    check("color banks and gray levels: 21 frames are streamed, the check passes, and Stop ends it", res["colors-gray"].status == "pass" and ops(link).count(0x32) == 21 and [o for o in ops(link) if o in DISPLAY_OPS][-1] == 0x30 and len(res["colors-gray"].table["rows"]) == 21, res["colors-gray"].summary)
+    res, link, ctx = display_run(["colors-gray"], patches={0x97: by_frame(lambda i: good[i])})
+    check("the bench shape of the currents passes", res["colors-gray"].status == "pass", res["colors-gray"].summary)
+    res, link, ctx = display_run(["colors-gray"], patches={0x97: by_frame(lambda i: 1000 if i == 3 else good[i])})
+    check("an LED bank that adds no current to a dark frame fails and is named", res["colors-gray"].status == "fail" and "LED bank 2 adds less" in res["colors-gray"].summary, res["colors-gray"].summary)
+    res, link, ctx = display_run(["colors-gray"], patches={0x97: by_frame(lambda i: 1190 if i >= 6 else good[i])})
+    check("panels that show two levels only (every level as bright as level 15) fail", res["colors-gray"].status == "fail" and "do not show gray levels" in res["colors-gray"].summary, res["colors-gray"].summary)
+    res, link, ctx = display_run(["colors-gray"], patches={0x97: by_frame(lambda i: good[i] - 40 if i == 6 + 9 else good[i])})
+    check("a gray level that draws less than a darker one fails and is named", res["colors-gray"].status == "fail" and "Gray level 10 draws less" in res["colors-gray"].summary, res["colors-gray"].summary)
+    res, link, ctx = display_run(["colors-gray"], patches={0x97: by_frame(lambda i: 1500 if i == 5 else good[i])})
+    check("all banks together that draw far more than the four one by one fail", res["colors-gray"].status == "fail" and "should be about equal" in res["colors-gray"].summary, res["colors-gray"].summary)
+    plateau = list(good)
+    plateau[6 + 5] = plateau[6 + 4]  # level 6 as level 5: the bench panels do this
+    res, link, ctx = display_run(["colors-gray"], patches={0x97: by_frame(lambda i: plateau[i])})
+    check("two neighbor levels that draw the same current pass, with a note that names them", res["colors-gray"].status == "pass" and any("5/6" in n for n in res["colors-gray"].notes), str(res["colors-gray"].notes))
+    res, link, ctx = display_run(["colors-gray"], raw={0xE0: refuse("frame size")})  # 0xE0: the low length byte of a frame of 20 positions
+    check("a refused frame fails with the controller's reason, and Stop is sent", res["colors-gray"].status == "fail" and "frame size" in res["colors-gray"].summary and 0x30 in ops(link) and ops(link).count(0x32) == 1, res["colors-gray"].summary)
+    res, link, ctx = display_run(["colors-gray"], sim_options={"uniform": True, "boardId": 3}, answers={"board": "10-14", "rows": None, "panel_query": False, "display": True})
+    check("a board with no test frames yet: the check is not run and shows nothing", res["colors-gray"].status == "not_run" and "no test frames" in res["colors-gray"].summary and 0x32 not in ops(link), res["colors-gray"].summary)
+    res, link, ctx = display_run(["colors-gray", "panel-map"], sim_options={"uniform": True, "rows": 4})
+    check("a controller that drives 4 rows gets frames of 40 positions", res["colors-gray"].status == "pass" and all(len(f) == 3 + 4 + 40 * 203 for f in link.sent if f[0] == 0x32 and len(f) > 1000), res["colors-gray"].summary)
+
+    # the panel numbers
+    res, link, ctx = display_run(["panel-map"])
+    check("panel order with nobody to ask: shown, stopped, and left for a person (CHECK)", res["panel-map"].status == "check" and [o for o in ops(link) if o in DISPLAY_OPS] == [0x32, 0x30], res["panel-map"].summary)
+    asked.clear()
+    res, link, ctx = display_run(["panel-map"], person=says(True))
+    check("a yes confirms the panel order; the question says what to look for", res["panel-map"].status == "pass" and len(asked) == 1 and "bottom left" in asked[0] and "row 1" in asked[0], str(asked))
+    res, link, ctx = display_run(["panel-map"], person=says(False))
+    check("a no fails the panel order and says what to check", res["panel-map"].status == "fail" and "column cable" in res["panel-map"].summary, res["panel-map"].summary)
+    res, link, ctx = display_run(["panel-map"], person=says(None))
+    check("Enter (did not look) leaves the panel order for a person", res["panel-map"].status == "check")
+
+    # play a pattern
+    res, link, ctx = display_run(["play-pattern", "sd-demo-patterns"])
+    trials = [f for f in link.sent if f[1] == 0x08]
+    check(
+        "play a pattern: the ramp plays at 20 frames per second, the trial ends by itself, all-on after a stopped trial stays on",
+        res["play-pattern"].status == "pass" and len(trials) == 2 and trials[0][5:7] == bytes([20, 0]) and trials[0][2] == wire.MODE_OPEN_LOOP and bytes([2, 0xFF, 6]) in link.sent and not ctx.state.get("own_display"),
+        res["play-pattern"].summary,
+    )
+    check("the card is read once in the run: the play check reads it, and Test patterns on the card reports that read", res["sd-demo-patterns"].status == "pass" and ops(link).count(0x80) == 2, str(ops(link).count(0x80)))
+    res, link, ctx = display_run(["play-pattern"], sim_options={"uniform": True, "testPatterns": False})
+    check("without the test pattern on the card the play check is not run and starts no trial", res["play-pattern"].status == "not_run" and 0x08 not in ops(link), res["play-pattern"].summary)
+
+    def frozen(p):
+        p[0:2] = bytes([3, 0])
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x72: frozen})
+    check(
+        "a frame position that does not move fails; the trial ended by itself, so the script has no display left to stop",
+        res["play-pattern"].status == "fail" and "moved at 0.0 frames per second" in res["play-pattern"].summary and not ctx.state.get("own_display") and 0x30 not in ops(link),
+        f"{res['play-pattern'].summary} {[hex(o) for o in ops(link)[-4:]]}",
+    )
+
+    def sixteen(p):
+        p[2:4] = bytes([16, 0])
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x72: sixteen})
+    check("a frame count that is not the file's fails", res["play-pattern"].status == "fail" and "16 frames" in res["play-pattern"].summary, res["play-pattern"].summary)
+
+    def never_ends(p, link):
+        if 0x08 in ops(link) and 0x30 not in ops(link):
+            p[7] |= 1
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x1E: never_ends})
+    check("a trial that does not end by itself fails, and the script stops it", res["play-pattern"].status == "fail" and "did not end by itself" in res["play-pattern"].summary and 0x30 in ops(link) and not ctx.state.get("own_display"), res["play-pattern"].summary)
+    res, link, ctx = display_run(["play-pattern"], raw={0x08: refuse("TRIAL_PARAMS: load failed")})
+    check("a refused trial fails with the controller's reason, and Stop is sent", res["play-pattern"].status == "fail" and "load failed" in res["play-pattern"].summary and stop_then_mode(link), res["play-pattern"].summary)
+
+    def dark_after_stopped_trial(p, link):
+        if bytes([2, 0xFF, 6]) in link.sent:
+            p[7] &= 0xFE
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x1E: dark_after_stopped_trial})
+    check("all-on that goes dark at the end time of a stopped trial fails", res["play-pattern"].status == "fail" and "went dark at the end time" in res["play-pattern"].summary, res["play-pattern"].summary)
+    res, link, ctx = display_run(["play-pattern"], person=says(False))
+    check("a person who saw the ramp move the other way fails the check", res["play-pattern"].status == "fail" and "other way" in res["play-pattern"].summary, res["play-pattern"].summary)
+
+    # the test frame of the reply check
+    res, link, ctx = display_run(["panel-replies", "panel-temperature"])
+    seq = [o for o in ops(link) if o in DISPLAY_OPS]
+    check(
+        "panel reply errors with the OK: counters cleared, all-on at range 6, Stop, then the counters of the test frame are judged",
+        res["panel-replies"].status == "pass" and seq == [0xD5, 0xFF, 0x30] and bytes([2, 0xD5, 3]) in link.sent and bytes([2, 0xFF, 6]) in link.sent and "in a test frame" in res["panel-replies"].summary,
+        f"{seq} {res['panel-replies'].summary}",
+    )
+
+    def few(p):
+        p[4:8] = (40).to_bytes(4, "little")
+        p[8:12] = (40).to_bytes(4, "little")
+
+    res, link, ctx = display_run(["panel-replies"], patches={0xD4: few})
+    check("a test frame after which far too few replies were checked fails", res["panel-replies"].status == "fail" and "checked 40 replies" in res["panel-replies"].summary, res["panel-replies"].summary)
+
+    def check_off(p):
+        p[1] &= 0xFE
+
+    res, link, ctx = display_run(["panel-replies"], patches={0xD4: check_off})
+    check("a reply check that is switched off is not switched on: no clear, no test frame", res["panel-replies"].status == "check" and "switched off" in res["panel-replies"].summary and not DISPLAY_OPS & set(ops(link)), res["panel-replies"].summary)
+    res, link, ctx = display_run(["panel-replies"], raw={0xD5: refuse("busy")})
+    check("a refused clear fails the check, and no test frame is shown", res["panel-replies"].status == "fail" and "refused to clear" in res["panel-replies"].summary and 0xFF not in ops(link), res["panel-replies"].summary)
+
+    # ── the cases the review of 2026-12-30 found ──
+    full = 0xFFFFF
+
+    # A display command that is refused before the port must not end in Stop: the display that
+    # was seen is somebody else's.
+    res, link, ctx = display_run(["all-on-off"], sim_options=no_current, simulated=False)
+    health_reads = ops(link)[: ops(link).index(0xFF)].count(0xCA)
+
+    def display_at(n: int):  # the n-th health record says that a display runs
+        seen = []
+
+        def patch(p):
+            seen.append(1)
+            if len(seen) == n:
+                p[1] |= 0x04
+
+        return patch
+
+    for real in (True, False):
+        res, link, ctx = display_run(["all-on-off", "range"], sim_options=no_current, patches={0xCA: display_at(health_reads)}, simulated=not real)
+        check(
+            f"somebody's display seen just before the script's first display command ({'a real port' if real else 'the simulated controller'}): nothing is shown and no Stop is sent",
+            "a display is running" in ctx.state.get("link_failed", "") and not DISPLAY_OPS & set(ops(link)) and not ctx.state.get("own_display") and not ctx.state.get("display_left_on") and res["all-on-off"].status == "fail" and res["range"].status == "not_run",
+            f"{ctx.state.get('link_failed')} {sorted(DISPLAY_OPS & set(ops(link)))} {res['all-on-off'].summary[:120]} / {res['range'].summary[:80]}",
+        )
+
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies"], sim_options={"uniform": True, "features": full & ~(1 << 14)})
+    check(
+        "firmware that does not list the brightness range: nothing is shown, the counters are not cleared, and Panel reply errors judges them as they are",
+        not DISPLAY_OPS & set(ops(link)) and all(res[k].status == "not_run" for k in DISPLAY_IDS) and res["panel-replies"].status != "fail" and "in a test frame" not in res["panel-replies"].summary and "brightness range" in res["panel-replies"].summary,
+        f"{sorted(DISPLAY_OPS & set(ops(link)))} {res['panel-replies'].summary[:120]}",
+    )
+
+    def triggered_panels(p):  # Standard mode with the panels in another display mode: the record does not fit itself
+        p[3] = 2
+
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies"], patches={0x1E: triggered_panels})
+    check(
+        "a mode record that fails its check: nothing is shown",
+        res["mode-after-boot"].status == "fail" and not DISPLAY_OPS & set(ops(link)) and all(res[k].status == "not_run" and "Operating mode record" in res[k].summary for k in DISPLAY_IDS),
+        f"{res['mode-after-boot'].status} {sorted(DISPLAY_OPS & set(ops(link)))} {res['all-on-off'].summary[:100]}",
+    )
+
+    def held_after_stop(p, link):  # after Stop every sample repeats the one before: no fresh value
+        if 0x30 in ops(link):
+            for i in range(p[10]):
+                p[11 + 7 * i + 6] |= 0x04
+
+    res, link, ctx = display_run(["range"], patches={0x97: held_after_stop})
+    check("range: a supply current that cannot be read after Stop is not a pass", res["range"].status == "check" and "could not be read after Stop" in res["range"].summary, res["range"].summary)
+    res, link, ctx = display_run(["range", "all-on-off"], raw={0x9B: refuse("busy")})
+    check(
+        "a power input that cannot be read before a display: nothing is shown",
+        res["all-on-off"].status == "not_run" and res["range"].status == "not_run" and "good supply" in res["range"].summary and not DISPLAY_OPS & set(ops(link)),
+        f"{res['all-on-off'].summary[:100]} / {res['range'].summary[:100]}",
+    )
+    power_reads = {"n": 0}
+
+    def refused_after_the_first(reply):
+        power_reads["n"] += 1
+        return reply if power_reads["n"] == 1 else refuse("busy")(reply)
+
+    res, link, ctx = display_run(["range", "all-on-off"], raw={0x9B: refused_after_the_first})
+    check(
+        "a power input that cannot be read after a display is not a pass: the check fails, and nothing more is shown",
+        res["all-on-off"].status == "fail" and "not ruled out" in res["all-on-off"].summary and res["range"].status == "not_run" and "power input" in res["range"].summary and ops(link).count(0xFF) == 1,
+        f"{res['all-on-off'].summary[:100]} / {res['range'].summary[:100]}",
+    )
+
+    def page_repeats(p, link):  # while all-on is shown, every page of samples starts before the sample asked for
+        if 0xFF in ops(link) and p[10] > 1:
+            p[6:10] = (int.from_bytes(p[6:10], "little") - 5).to_bytes(4, "little")
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x97: page_repeats}, simulated=False)
+    after = ops(link)[ops(link).index(0xFF) + 1 :]
+    check(
+        "a page of samples that starts before the sample asked for ends the reading at once: the check fails, and Stop is sent",
+        res["all-on-off"].status == "fail" and after.count(0x97) == 2 and after[-2:] == [0x30, 0x1E] and "out of order" in ctx.state.get("link_failed", "") and not ctx.state.get("own_display"),
+        f"{[hex(o) for o in after]} {ctx.state.get('link_failed')}",
+    )
+
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies", "sd-demo-patterns"], dead={0x30}, simulated=False)
+    check(
+        "Stop that gets no answer is tried twice by the check that showed light, and not again after every later check",
+        ops(link).count(0x30) == 2 and ctx.state.get("display_left_on") and ops(link).count(0xFF) == 1,
+        f"{ops(link).count(0x30)} Stops, {ops(link).count(0xFF)} all-on",
+    )
+
+    res, link, ctx = display_run(["all-on-off", "range", "play-pattern"], patches={0xCA: restarted_after_all_on})
+    check(
+        "after a restart of the controller during a display no later check shows anything",
+        res["all-on-off"].status == "fail" and all(res[k].status == "not_run" and "restarted" in res[k].summary for k in ("range", "play-pattern")) and ops(link).count(0xFF) == 1 and 0x08 not in ops(link),
+        f"{res['range'].summary[:100]} {ops(link).count(0xFF)}",
+    )
+
+    def backward(p):
+        n = int.from_bytes(p[2:4], "little")
+        p[0:2] = ((n - int.from_bytes(p[0:2], "little")) % n).to_bytes(2, "little")
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x72: backward})
+    check("a frame position that goes backward fails; it is not taken for a slow reading", res["play-pattern"].status == "fail" and "went backward" in res["play-pattern"].summary, res["play-pattern"].summary)
+    res, link, ctx = display_run(["play-pattern"], patches={0x72: backward}, person=says(False))
+    check("with that, a person's no is the verdict", res["play-pattern"].status == "fail" and "other way" in res["play-pattern"].summary, res["play-pattern"].summary)
+    res, link, ctx = display_run(["play-pattern"], sim_options={"uniform": True, "features": full & ~(1 << 17)})
+    check(
+        "firmware that plays a pattern of its own rows only: the 4-row test pattern is not played on a controller that drives 2",
+        res["play-pattern"].status == "not_run" and "made for 4 rows" in res["play-pattern"].summary and 0x08 not in ops(link),
+        res["play-pattern"].summary,
+    )
+
+    def not_decodable(reply):  # accepted, and too short to be a frame position
+        return bytes([3, 0, reply[2], 1])
+
+    res, link, ctx = display_run(["play-pattern", "sd-demo-patterns"], raw={0x72: not_decodable}, simulated=False)
+    check(
+        "a frame position that is accepted and does not decode stops the run on a real port, after Stop",
+        res["play-pattern"].status == "fail" and "does not decode" in ctx.state.get("link_failed", "") and ops(link)[-2:] == [0x30, 0x1E] and not ctx.state.get("own_display"),
+        f"{ctx.state.get('link_failed')} {[hex(o) for o in ops(link)[-3:]]}",
+    )
+
+    def not_cleared(p):
+        p[4:8] = (100_000).to_bytes(4, "little")
+
+    res, link, ctx = display_run(["panel-replies"], patches={0xD5: not_cleared})
+    check("a clear after which the counters still count fails, and no test frame is shown", res["panel-replies"].status == "fail" and "still read 100000 checked replies" in res["panel-replies"].summary and 0xFF not in ops(link), res["panel-replies"].summary)
+
+    res, link, ctx = display_run(["range", "play-pattern"], raw={0x30: refuse("Display stopped; Analog Out did not answer (I2C)")})
+    check(
+        "Stop answered with an error while the display is dark: the check fails with the controller's words, and the arena is not reported as lit",
+        res["range"].status == "fail" and "answered Stop with an error" in res["range"].summary and "Analog Out did not answer" in res["range"].summary and not ctx.state.get("display_left_on") and not ctx.state.get("own_display"),
+        res["range"].summary,
+    )
+
+    said = [report._display_said({"display": False}, {}), report._display_said({"display": True, "display_commands": 0}, {}), report._display_said({"display": True, "display_commands": 31}, {}), report._display_said({"display": True, "display_commands": 3}, {"display_left_on": True})]
+    check(
+        "the report keeps apart what was allowed, what was sent, and whether its end was confirmed",
+        "not allowed" in said[0] and "no display command" in said[1] and "sent 31 display commands" in said[2] and "confirmed that the last display ended" in said[2] and "NOT CONFIRMED" in said[3],
+        str(said),
+    )
+    counted = checks.display_commands([{"tx": "02 ff 06"}, {"tx": "32 e0 0f 46 52 00 00 ... and 4060 more bytes"}, {"tx": "0c 08 02 01 00 14 00 00 00 00 00 90 01"}, {"tx": "01 30"}, {"tx": "01 00"}, {"tx": "01 ff"}, {"tx": "06 97 ff ff ff ff 01"}])
+    check("display commands are counted from the trace: all-on, streamed frames and trials, not Stop or all-off", counted == 4, str(counted))
+
+    # ── the cases the second review found ──
+    def dark_and_restarted(p, link):  # the restart also ended the display
+        if 0xFF in ops(link):
+            p[7] &= 0xFE
+
+    res, link, ctx = display_run(["all-on-off", "range"], patches={0xCA: restarted_after_all_on, 0x1E: dark_and_restarted})
+    check(
+        "a restart that also ends the display is reported as a restart, and no later check shows anything",
+        res["all-on-off"].status == "fail" and "restarted" in res["all-on-off"].summary and res["range"].status == "not_run" and ops(link).count(0xFF) == 1,
+        f"{res['all-on-off'].summary[:100]} / {res['range'].status}",
+    )
+
+    def drop_while_streaming(p, link):
+        if 0x32 in ops(link):
+            p[22] = (p[22] + 1) & 0xFF
+
+    res, link, ctx = display_run(["colors-gray", "range", "play-pattern"], patches={0x9B: drop_while_streaming})
+    check(
+        "a power-good drop while the test frames are streamed fails that check, and no later check shows anything",
+        res["colors-gray"].status == "fail" and "power-good drop" in res["colors-gray"].summary and res["range"].status == "not_run" and res["play-pattern"].status == "not_run" and 0xFF not in ops(link) and 0x08 not in ops(link),
+        f"{res['colors-gray'].summary[:100]} / {res['range'].status}",
+    )
+    def restarted_after(mark: int):
+        def patch(p, link):
+            if mark in ops(link):
+                p[2:6] = (50).to_bytes(4, "little")
+
+        return patch
+
+    for cid, mark in (("panel-map", 0x32), ("play-pattern", 0x08), ("panel-replies", 0xFF)):
+        res, link, ctx = display_run([cid], patches={0xCA: restarted_after(mark)})
+        check(f"a restart during {cid} fails it: every check that shows light watches the up-time", res[cid].status == "fail" and "restarted" in res[cid].summary and ctx.state.get("no_more_display"), res[cid].summary[:120])
+
+    def supply_not_good(p, link):  # flags: no chip, power not good (after the display)
+        if 0xFF in ops(link):
+            p[1] = 0
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x9B: supply_not_good})
+    check("a power input that does not report a good supply after the display is not a pass", res["all-on-off"].status == "fail" and "supply" in res["all-on-off"].summary, res["all-on-off"].summary)
+
+    def weak_and_no_after(p, link):  # all-on adds 6 mA per panel; after all-off no sample is fresh
+        if 0x00 in ops(link):
+            for i in range(p[10]):
+                p[11 + 7 * i + 6] |= 0x04
+        else:
+            set_supply(p, 900 if 0xFF not in ops(link) else 1020)
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x97: weak_and_no_after}, person=says(True))
+    check("all-on that adds too little current fails also when the current after all-off is missing and a person says yes", res["all-on-off"].status == "fail" and "raised the supply current by 120 mA" in res["all-on-off"].summary, res["all-on-off"].summary)
+
+    def beyond(p):
+        p[0:2] = (int.from_bytes(p[0:2], "little") + 20).to_bytes(2, "little")
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x72: beyond})
+    check("a frame position beyond the pattern's frames fails", res["play-pattern"].status == "fail" and "The pattern has 20 frames" in res["play-pattern"].summary, res["play-pattern"].summary)
+    reads_seen = {"n": 0}
+
+    def one_step_back(p):
+        reads_seen["n"] += 1
+        if reads_seen["n"] == 10:
+            p[0:2] = ((int.from_bytes(p[0:2], "little") + 10) % 20).to_bytes(2, "little")
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x72: one_step_back})
+    check("one frame position far from its neighbors, read 40 ms apart, is a step backward: FAIL, not CHECK", res["play-pattern"].status == "fail" and "went backward" in res["play-pattern"].summary, res["play-pattern"].summary)
+
+    def clear_too_short(reply):
+        return bytes([3, 0, reply[2], 1])
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], raw={0xD5: clear_too_short}, simulated=False)
+    check(
+        "a clear that is accepted and does not decode stops the run on a real port: nothing is shown after it",
+        res["panel-replies"].status == "fail" and "does not decode" in ctx.state.get("link_failed", "") and not DISPLAY_OPS - {0xD5} & set(ops(link)) and res["all-on-off"].status == "not_run",
+        f"{ctx.state.get('link_failed')} {sorted(set(ops(link)) & DISPLAY_OPS)}",
+    )
+    stops_seen = {"n": 0}
+
+    def first_stop_in_error(reply):
+        stops_seen["n"] += 1
+        return refuse("Display stopped; Analog Out did not answer (I2C)")(reply) if stops_seen["n"] == 1 else reply
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], raw={0xFF: lambda reply: refuse("busy")(reply) if reply[2] == 0xFF and stops_seen["n"] == 0 else reply, 0x30: first_stop_in_error})
+    check(
+        "a refused test frame whose Stop was answered with an error: that check fails, and the next check is judged on its own",
+        res["panel-replies"].status == "fail" and "refused the test frame" not in res["all-on-off"].summary and "Analog Out" not in res["all-on-off"].summary and res["all-on-off"].status == "pass",
+        f"{res['panel-replies'].summary[:100]} / {res['all-on-off'].summary[:100]}",
+    )
+
+    # Stop that fails twice and then works: the last Stop of the run is confirmed, and the alarm is taken back.
+    fails = {"n": 0}
+
+    def no_answer_twice(reply):
+        fails["n"] += 1
+        if fails["n"] <= 2:
+            raise LinkError("no answer (test)")
+        return reply
+
+    sub = copy.deepcopy(cat)
+    for c in sub["checks"]:
+        c["built"] = c["built"] and c["id"] in SHOWN | {"range"}
+    link = PatchLink(SimLink({"uniform": True, "upMs": 1000}), raw={0x30: no_answer_twice}, simulated=False)
+    try:
+        ctx = checks.Context(link, dict(DISPLAY_ANSWERS))
+        res = checks.run_checks(ctx, sub)
+        left = ctx.state.get("display_left_on") and ctx.state.get("own_display")
+        ctx.last_stop()  # what the command does at the end of every run
+    finally:
+        link.close()
+    check(
+        "Stop that works at the end of the run, after two tries without an answer: the mode record confirms it, and the arena is no longer reported as lit",
+        bool(left) and res["range"].status == "fail" and not ctx.state.get("display_left_on") and not ctx.state.get("own_display") and ops(link)[-2:] == [0x30, 0x1E] and ops(link).count(0x30) == 3,
+        f"{left} {[hex(o) for o in ops(link)[-3:]]} {ctx.state.get('display_left_on')}",
+    )
+
+    # ── the cases the third review found ──
+    def supply_bad_before(p, link):  # not good before the display, good after it, counters unchanged
+        if not DISPLAY_OPS & set(ops(link)):
+            p[1] = 0
+
+    res, link, ctx = display_run(["all-on-off", "panel-replies"], patches={0x9B: supply_bad_before})
+    check(
+        "a power input that does not report a good supply before a display: nothing is shown",
+        res["all-on-off"].status == "not_run" and "good supply" in res["all-on-off"].summary and not DISPLAY_OPS & set(ops(link)) and res["panel-replies"].status != "fail",
+        f"{res['all-on-off'].summary[:100]} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
+
+    def running_after_first_stop(p, link):  # the first Stop leaves the display on, the second ends it
+        if ops(link).count(0x30) == 1:
+            p[7] |= 1
+
+    res, link, ctx = display_run(["colors-gray"], patches={0x1E: running_after_first_stop})
+    check(
+        "a display that only the second Stop ended: the check fails, and the arena is not reported as lit",
+        res["colors-gray"].status == "fail" and "still runs after Stop" in res["colors-gray"].summary and not ctx.state.get("display_left_on") and not ctx.state.get("own_display") and ops(link).count(0x30) == 2,
+        f"{res['colors-gray'].summary[:140]} {ops(link).count(0x30)}",
+    )
+
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies"])
+    ctx_caps = (ctx.state.get("info") or {}).get("capability", 0)
+    sub = copy.deepcopy(cat)
+    for c in sub["checks"]:
+        c["built"] = c["built"] and c["id"] in SHOWN | set(DISPLAY_IDS)
+    link = PatchLink(SimLink({"uniform": True, "upMs": 1000}))
+    try:
+        ctx = checks.Context(link, dict(DISPLAY_ANSWERS))
+        real_has = ctx.has
+
+        class NoHealth(dict):  # the state as it is, with the health capability taken away once it is read
+            def __setitem__(self, k, v):
+                if k == "info" and isinstance(v, dict):
+                    v = dict(v, capability=v.get("capability", 0) & ~wire.CAP_HEALTH)
+                super().__setitem__(k, v)
+
+        ctx.state = NoHealth(ctx.state)
+        res = checks.run_checks(ctx, sub)
+    finally:
+        link.close()
+    check(
+        "firmware without a health record (the test ran with it first): nothing is shown, because a restart could not be seen",
+        bool(ctx_caps & wire.CAP_HEALTH) and all(res[k].status == "not_run" for k in DISPLAY_IDS) and "health record" in res["range"].summary and not DISPLAY_OPS & set(ops(link)),
+        f"{ctx_caps:#x} {res['range'].summary[:100]} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
+    reads_seen["n"] = 0
+
+    def far_and_slow(p, link):  # the 10th read comes 0.31 s after the 9th and is 19 frames on: not possible at 40 frames per second
+        reads_seen["n"] += 1
+        if reads_seen["n"] == 10:
+            time.sleep(0.27)
+            p[0:2] = ((int.from_bytes(link.last_pos, "little") + 19) % 20).to_bytes(2, "little")
+        link.last_pos = bytes(p[0:2])
+
+    res, link, ctx = display_run(["play-pattern"], patches={0x72: far_and_slow})
+    check("a step of 19 frames between two reads 0.3 s apart is a step backward: FAIL, not CHECK", res["play-pattern"].status == "fail" and "went backward" in res["play-pattern"].summary, res["play-pattern"].summary)
+
+    def lit_missing_and_stays(p, link):  # no fresh sample while all-on is shown; 1320 mA after all-off
+        if 0x00 in ops(link):
+            set_supply(p, 1320)
+        elif 0xFF in ops(link):
+            for i in range(p[10]):
+                p[11 + 7 * i + 6] |= 0x04
+        else:
+            set_supply(p, 900)
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x97: lit_missing_and_stays}, person=says(True))
+    check("a current that stays up after all-off fails also when the all-on reading is missing and a person says yes", res["all-on-off"].status == "fail" and "did not go dark" in res["all-on-off"].summary, res["all-on-off"].summary)
+
+    def lit_missing(p, link):
+        if 0xFF in ops(link) and 0x00 not in ops(link):
+            for i in range(p[10]):
+                p[11 + 7 * i + 6] |= 0x04
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x97: lit_missing}, person=says(True))
+    check("all-on, all-off with one reading missing is for a person to check, also after a yes", res["all-on-off"].status == "check" and "at every step" in res["all-on-off"].summary, res["all-on-off"].summary)
+
+    def one_level_missing(p, link):  # the frame of bank 2 gives no fresh sample
+        if ops(link).count(0x32) == 4:
+            for i in range(p[10]):
+                p[11 + 7 * i + 6] |= 0x04
+
+    res, link, ctx = display_run(["colors-gray"], patches={0x97: one_level_missing}, person=says(True))
+    check("color banks with one reading missing are not judged by the rest: CHECK, also after a yes", res["colors-gray"].status == "check" and "for every frame" in res["colors-gray"].summary, res["colors-gray"].summary)
+
+    # what the script starts it also ends
+    def link_dies_after_all_on(p, link):
+        link.dead.add(0x97)
+
+    for real in (False, True):
+        res, link, ctx = display_run(["all-on-off", "range"], patches={0xFF: link_dies_after_all_on}, dead=set(), simulated=not real)
+        after = ops(link)[ops(link).index(0xFF) + 1 :]
+        check(
+            f"a link that fails while all-on is shown ({'a real port: after it only Stop and the mode record that confirms it are sent' if real else 'the simulated controller goes on'}): the check fails and Stop is sent",
+            res["all-on-off"].status == "fail" and 0x30 in after and not ctx.state.get("own_display") and not ctx.state.get("display_left_on") and (after == [0x97, 0x30, 0x1E] and res["range"].status == "not_run" if real else True),
+            f"{[hex(o) for o in after[:6]]} {res['all-on-off'].summary}",
+        )
+    res, link, ctx = display_run(["range", "play-pattern"], dead={0x30}, simulated=False)
+    check(
+        "Stop that gets no answer on a real port: the check fails, says that the arena may still show light, and the next display check is not run",
+        res["range"].status == "fail" and "MAY STILL SHOW LIGHT" in res["range"].summary and ctx.state.get("display_left_on") and res["play-pattern"].status == "not_run" and 0x08 not in ops(link) and ops(link).count(0x30) >= 2,
+        f"{res['range'].summary[:160]} {ops(link).count(0x30)}",
+    )
+
+    def still_running_after_stop(p, link):
+        if 0x30 in ops(link):
+            p[7] |= 1
+
+    res, link, ctx = display_run(["range", "play-pattern"], patches={0x1E: still_running_after_stop})
+    check(
+        "Stop that is taken while the mode record still shows a display: the check fails and says that the arena may still show light",
+        res["range"].status == "fail" and "MAY STILL SHOW LIGHT" in res["range"].summary and ctx.state.get("display_left_on") and "a display still runs after Stop" in (ctx.state.get("link_failed") or ""),
+        f"{res['range'].summary[:160]} {ctx.state.get('link_failed')}",
+    )
+    res, link, ctx = display_run(["range", "play-pattern"], patches={0x1E: still_running_after_stop}, simulated=False)
+    check("after that, on a real port, no other display check shows anything", res["play-pattern"].status == "not_run" and 0x08 not in ops(link), res["play-pattern"].summary)
+
+    # Ctrl-C while the script stops its display. Once: the end of the check stops it. Twice: that
+    # Stop is interrupted too, and the runner's own last step sends Stop.
+    for times in (1, 2):
+        interrupted = {"n": 0}
+
+        def ctrl_c_at_stop(reply, times=times, interrupted=interrupted):
+            interrupted["n"] += 1
+            if interrupted["n"] <= times:
+                raise KeyboardInterrupt
+            return reply
+
+        tmp = Path(tempfile.mkdtemp(prefix="bringup-display-"))
+        try:
+            sub = copy.deepcopy(cat)
+            for c in sub["checks"]:
+                c["built"] = c["built"] and c["id"] in SHOWN | {"range", "hardware-record"}
+            link = PatchLink(SimLink({"uniform": True, "upMs": 1000}), raw={0x30: ctrl_c_at_stop})
+            args = bringup.argparse.Namespace(rigs_dir=tmp, save_record=False, yes=True, no_open=True)
+            answers = dict(DISPLAY_ANSWERS, rig="r", by="b", have=[], person=False)
+            stopped_by = None
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    bringup.run(args, sub, answers, link)
+                except KeyboardInterrupt:
+                    stopped_by = "ctrl-c"
+            tail = ops(link)[-2:]
+            trace_lines = [json.loads(ln) for run in (tmp / "r" / "reports").iterdir() for ln in (run / "trace.jsonl").read_text(encoding="utf-8").splitlines()]
+            stops = sum(1 for ln in trace_lines if ln.get("tx") == "01 30")
+            if times == 1:
+                check(
+                    "Ctrl-C while the check sends Stop: the run ends, and before it does the check sends Stop again and reads that no display runs",
+                    stopped_by == "ctrl-c" and ops(link).count(0x30) == 2 and tail == [0x30, 0x1E] and stops == 2,
+                    f"{stopped_by} {[hex(o) for o in ops(link)[-4:]]} {stops}",
+                )
+            else:
+                check(
+                    "Ctrl-C again at that Stop: on its way out the script sends Stop once more and reads that no display runs, and the trace file has both",
+                    stopped_by == "ctrl-c" and ops(link).count(0x30) == 3 and tail == [0x30, 0x1E] and stops == 3 and "at the end" in trace_lines[-4].get("what", "") and "after that Stop" in trace_lines[-2].get("what", ""),
+                    f"{stopped_by} {[hex(o) for o in ops(link)[-4:]]} {stops} {trace_lines[-4:]}",
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    # the request of a streamed frame: its echo is 0x32, and its second byte is not its command
+    stream_ctx = checks.Context(ScriptLink(lambda f: b""), {})
+    try:
+        stream_ctx.ask(wire.encode_stream_frame(bytes(4 + 20 * 203)), "frame", opcode=wire.STREAM_FRAME)
+        echo_ok = False
+    except LinkError as e:
+        echo_ok = "not 0x32" in str(e)
+    check("a reply to a streamed frame that echoes another command is refused", echo_ok and stream_ctx.trace[0]["tx"].endswith("and 4060 more bytes"), str(stream_ctx.trace[0])[:200])
+
+    # the questions at the start
+    def display_answer(reply, **kw) -> dict:
+        return typed({"arena idle": "y", "show light": reply}, lambda: bringup.gather_answers(namespace(**kw)))
+
+    check("Enter alone at the display question means no", display_answer("")["display"] is False and display_answer(EOFError())["display"] is False)
+    check("a typed y allows the display checks, and a person at the terminal can be asked what the arena shows", display_answer("y")["display"] is True and display_answer("y")["person"] is True)
+    check("--display allows them without the question", display_answer(EOFError(), display=True)["display"] is True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        not_asked = bringup.gather_answers(namespace(yes=True, display=True))
+    check("with --yes nobody is asked what the arena shows", not_asked["display"] is True and not_asked["person"] is False)
+    looks = [typed({"did not look": reply}, lambda: bringup.ask_look("Is every panel lit?")) for reply in ("y", "n", "", EOFError())]
+    check("a look question: y is yes, n is no, Enter or no answer is 'did not look'", looks == [True, False, None, None], str(looks))
+    rc, out, _ = run_bringup(["--help"], Path(tempfile.gettempdir()) / "bringup-help-unused")
+    check("--help names --display and says what it allows", rc == 0 and "--display" in out and "ends each display it starts" in out, out[-500:])
+    for k, v in slow.items():
+        setattr(checks, k, v)
 
     # ── 4c. SerialLink against a stand-in for pyserial (no port is opened) ──
     print("== SerialLink (stand-in for pyserial)")
