@@ -6,8 +6,9 @@ pass: 111 checks passed, 0 failed (see "Bench runs of 2026-12-30"). What was che
 "Built and checked". Revision 3 was reviewed by Michael on 2026-12-21 (see "Review").**
 
 Revision 11 is the hardware pass run on the bench (three runs), what it found, and a stricter guard on the
-wire after a fourth Codex review. One page fault was found and fixed: every Qwiic transfer wrote a line to
-the log.
+wire after a fourth and a fifth Codex review. One page fault was found and fixed: every Qwiic transfer wrote
+a line to the log. **The changes after the fifth review (commit after `0456218`) are checked against the
+simulated controller only:** the bench controller was no longer connected when they were ready.
 
 Revision 10 follows the one-build-per-board firmware (`arena-10-10-v2` of `4e66698`, feature bits 18 and
 19) and makes the hardware pass safe to run with nobody at the arena, with checks that measure (supply
@@ -139,9 +140,9 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 
 | Check | Result |
 |---|---|
-| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 473 checks pass |
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 478 checks pass |
 | `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors; no command the simulated controller does not know | 146 checks pass |
-| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running", what is put back, a dead terminal, a lost device, a write error. The watchdog thread. No page write after the script took the port, the acknowledgment as a reply frame, the token of the run | 285 checks pass |
+| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request; arming and output grants only on replies the bridge read itself; a refused request ends the trial. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running" and nothing put back then, a dead terminal, a terminal that blocks, a lost device, a write error. The watchdog thread (time limit, and an event loop that gives no sign of life). No page write after the script took the port, the acknowledgment as a reply frame, the token of the run | 319 checks pass |
 | `pixi run test` | 87 of 87 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -332,12 +333,21 @@ The hardware pass (`scripts/studio-smoke/g6_studio_hw.py`), for a run with nobod
   nothing on such a controller. (Connecting itself is not nothing on a bench build: the first request,
   `0xC2`, ends an LED scan another tool runs. See point 10 above.) A controller found with Digital IO 1 / 2
   and 3 / 4 both as outputs is turned away from too.
+- **What the controller said is read by the script, not taken from the page** (after the fifth review). The
+  guard arms only on a mode record that the bridge itself read on the wire in the last 3 s and that says
+  "no display is running"; a record that said "running" at any time before (a display that ended by itself
+  during Connect), the session's start-up result `display_active`, or replies that did not read as frames
+  keep the pass from arming. A digital output is granted only on the controller's own reply about the other
+  side of the cable, read the same way. Pattern files are read in blocks (`0x8C`) on every host; a raw file
+  stream (`0x84`) is held back, because its answer is not reply frames.
 - **After that:** Stop, All off, all on / a pattern / a streamed frame with a range named in the request and
   no brighter than `--range` (each panel block of a streamed frame is read), the two modes, the panel
-  identity read, and what was asked for. **A frame position** goes through only inside a held pattern of
-  this pass that the controller accepted (the guard reads the replies): after All off, Stop or all on the
-  firmware shows a frame of the still-open pattern at the byte stored in its file, which this pass did not
-  name. The simulated controller does the same since this revision.
+  identity read, and what was asked for. On firmware without ranges no display request goes through at
+  all. **A frame position** goes through only inside a held pattern of this pass that the controller
+  accepted (the guard reads the replies): after All off, Stop, all on or a streamed frame the firmware
+  shows a frame of the still-open pattern at the byte stored in its file, which this pass did not name. A
+  request the controller refuses ends the trial too (it shows the error on the arena). The simulated
+  controller does the same since this revision.
 - **Light:** every display is at `--range` (default 3) or dimmer; the script refuses a range brighter than 2.
   **On firmware without ranges the pass shows nothing.** The report names the brightest range that reached
   the controller, counted on the wire.
@@ -355,16 +365,22 @@ The hardware pass (`scripts/studio-smoke/g6_studio_hw.py`), for a run with nobod
   script reads the mode record: no display is running. A record that says a display still runs gets
   another Stop (three in all) before anything is put back. Without an acknowledgment Stop is sent again (3
   times), and then the report says that the state of the arena is not known. Stop is tried also when the
-  serial device looked lost. Stop comes before any word is printed or written, has a time limit of its own,
-  and a second signal does not interrupt it. An All off that is refused, or not available on the page, ends
-  the pass. **A watchdog thread** outside the event loop writes Stop to the serial device itself and ends
-  the process (exit code 3, `WATCHDOG.txt` in `--out`) when the pass is not over 90 s after `--max-seconds`:
-  for a terminal or a disk that blocks. Not covered: the script killed with SIGKILL, or the Mac losing power.
+  serial device looked lost, and again after a write that failed. Stop comes before any word is printed or
+  written, has a time limit of its own, and a second signal does not interrupt it. The words themselves
+  (terminal, wire trace) are written on a thread of their own, so a terminal or a disk that blocks does not
+  hold up the Stop. An All off that is refused, or not available on the page, ends the pass. **A watchdog
+  thread** outside the event loop writes Stop to the serial device itself and ends the process (exit code 3,
+  `WATCHDOG.txt` in `--out`) when the pass is not over 90 s after `--max-seconds`, or when the event loop
+  gives no sign of life for 30 s. Not covered: the script killed with SIGKILL, the Mac losing power, and a
+  host that dies with a display running (the controller has no time limit of its own for a display: a
+  point for the firmware).
 - **Put back:** the mode, the roles of Digital IO 1 / 2, the direction and edge recording of 3 / 4 (through
   the page, and by the script itself after its Stop when the page did not get to it), and the all-on range
   the controller remembers when the one found is not brighter than `--range`. **Not put back, and said so
   in the report:** a brighter all-on range (it would need all on at that range), and Analog Out (Stop
-  leaves 0 V). The end state is read from the controller at that moment and compared with the one found.
+  leaves 0 V). While a display still runs after three Stops nothing is put back, and without a mode record
+  no port is made an output again; the report names each. The end state is read from the controller at
+  that moment and compared with the one found.
 - **Outputs:** opt-in as before. Digital IO 1 / 2 are driven only when a read made at that moment says that
   3 / 4 are inputs, or when the firmware record of this connection says the build has no such ports, and
   the other way round (on the bench 1 is cabled to 3 and 2 to 4). A read that fails counts as "do not
@@ -395,16 +411,20 @@ The hardware pass (`scripts/studio-smoke/g6_studio_hw.py`), for a run with nobod
 | `--expect-qwiic NAME` | the Qwiic bus and the sensor on it (a scan that is not available fails the check) | a sensor on the jack |
 
 Tried against the simulated controller (set up as the bench: 4 rows driven, 2 fitted, the tee, the cables
-1 to 3 and 2 to 4), with the options of the bench run and `--strict`: a clean run (103 pass, 0 failed, the
-three opt-ins skipped); every option (99 pass); wrong firmware named (ends before any display, no Stop
+1 to 3 and 2 to 4), with the options of the bench run and `--strict`: a clean run (107 pass, 0 failed, the
+three opt-ins skipped); every option (103 pass); wrong firmware named (ends before any display, no Stop
 sent, 172 reads and nothing else on the wire); a request the guard holds back (a copy of the script with
 the floor one range dimmer: the all on is not forwarded, the pass ends, own Stop acknowledged, the mode
 record says stopped); SIGINT sent twice while Digital IO 1 was an output (own Stop acknowledged, the role
 set again by the script); `--max-seconds 34` (own Stop acknowledged); the simulated controller killed
 during a pattern ("the state of the arena is not known"); range 1 (refused).
 
-Codex reviewed the pass four times (`.codex-review/report-20261230-hwpass.md`): three times before the
-first bench run, once between the runs. The fourth review's blocking points are closed in this revision.
+Codex reviewed the pass five times (`.codex-review/report-20261230-hwpass.md`): three times before the
+first bench run, once between the runs, once on the commit after run 3. The blocking points of the fourth
+and fifth review are closed. Left open from the fifth, both in opt-ins that were not run on the bench: the
+window-table test applies a table also when the panel's first table could not be read (it cannot be put
+back then), and the PWM check sets a period that the end of the pass does not compare. The pass is one
+script of about 2,400 lines; the guard and the bridge should become a module of their own.
 
 ### Bench runs of 2026-12-30
 
@@ -445,6 +465,11 @@ Run 3, measured:
 Not run on the bench: `--d34` (Digital IO 1 was found as an output and is cabled to 3: the pass would skip
 it; it needs 1 and 2 as inputs or the cables off) and `--windows` (the bench hand-over note forbids panel
 table requests). Both pass against the simulated controller. No firmware fault was found.
+
+**Not yet run on the bench: the script as it is after the fifth review.** Run 3 used the script of commit
+`0456218`. The later changes (arming and grants on replies read by the script, block reads forced, the
+writer thread, the stricter checks) pass every simulated run and failure case; the next bench run is the
+check that the real controller's replies arm the guard in time.
 
 **What a pass cannot show, and a person must:** Chrome's own Web Serial path (the port chooser, and on macOS
 the block reads the page makes because of Chrome's serial input queue), and how the display looks (which

@@ -1392,6 +1392,26 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         [true, pats[0].storedByte || 0]
     );
     checkBool('Stop', ok(Wire.encodeStop()));
+    // A streamed frame replaces the trial too.
+    checkBool(
+        'a trial at range 5 again',
+        ok(Wire.encodeTrialParams({ mode: 3, patternId: 1, duty: GW.trialRangeParam(5) }))
+    );
+    {
+        const blank = new Uint8Array(Wire.streamFrameBytes(ctl.panels.length, 16));
+        for (let k = 0; k < ctl.panels.length; k++) blank[4 + (k + 1) * 203 - 1] = 4;
+        checkBool(
+            'a streamed frame at range 4',
+            ok(Wire.encodeStreamFrame(blank, { panels: ctl.panels.length }))
+        );
+    }
+    checkBool('a frame position after the streamed frame', ok(Wire.encodeSetFramePosition(1)));
+    check(
+        'shows the frame at the range stored in the file: the streamed frame ended the trial',
+        ctl.state.range,
+        pats[0].storedByte || 0
+    );
+    checkBool('Stop again', ok(Wire.encodeStop()));
     check(
         'a command the model does not know is an error, as on the firmware',
         Wire.decodeResponse(ask(Uint8Array.from([1, 0x77]))).ok,
@@ -2274,20 +2294,22 @@ console.log('\n=== one firmware build per board ===');
             hw
         ) &&
             hw.indexOf('io_pre = await dio_fresh()') > 0 &&
-            hw.indexOf('io_pre = await dio_fresh()') < hw.indexOf('guard.arm()') &&
-            (hw.match(/guard\.arm\(\)/g) || []).length === 1 &&
+            hw.indexOf('io_pre = await dio_fresh()') < hw.indexOf('guard.arm(displays=show_ok)') &&
+            (hw.match(/guard\.arm\(/g) || []).length === 1 &&
             hw.indexOf("raise RuntimeError('a display is running on the controller") <
-                hw.indexOf('guard.arm()') &&
+                hw.indexOf('guard.arm(displays=show_ok)') &&
             !/allon[-_]sha/.test(hw) &&
             !/NEVER = \{/.test(hw)
     );
     checkBool(
         'the hardware pass grants a digital output on the wire only for its own check, and has a watchdog outside the event loop',
-        /why = guard\.grant_dio\(n\)/.test(hw) &&
+        /why = guard\.grant_dio\(n, d34_absent=/.test(hw) &&
             /guard\.revoke_dio\(n\)/.test(hw) &&
             /why34 = guard\.grant_d34\(\)/.test(hw) &&
             /guard\.revoke_d34\(\)/.test(hw) &&
             /dog = Watchdog\(args\.max_seconds \+ 90,/.test(hw) &&
+            /stall=30\.0\)/.test(hw) &&
+            /window\.localStorage\.setItem\('arena\.blockReads', 'on'\)/.test(hw) &&
             /dog\.start\(\)/.test(hw)
     );
     checkBool(

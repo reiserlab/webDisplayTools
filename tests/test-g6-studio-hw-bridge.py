@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
@@ -94,7 +95,7 @@ out.reads = {
     'file count': Wire.encodeGetFileCount(), 'pattern file name': Wire.encodeGetPatternFilename(1),
     'analog samples': GW.encodeGetAnalogSamples(0xffffffff, 26), 'panel reply counts': Wire.encodeGetPanelReplyStats(),
     'pattern info': Wire.encodeGetPatternInfo(1), 'pattern block': Wire.encodeGetPatternBlock(1, 0, 184),
-    'pattern file (stream)': Wire.encodeGetPatternFile(1), 'frame position': Wire.encodeGetFramePosition(),
+    'frame position': Wire.encodeGetFramePosition(),
     'identity read, state': GW.encodeGetPanelIdentity(), 'identity of a panel': GW.encodeGetPanelIdentity(1),
     'panel tail': Wire.encodeGetPanelTail(), 'panel windows': GW.encodeGetPanelWindows(1), 'Analog In': Wire.encodeGetAnalogIn()
 };
@@ -123,6 +124,7 @@ out.windows = hex(GW.encodeApplyPanelWindows(1, 1, 0, [0, 100, 200, 300]));
 // Never: whatever the options of the pass.
 out.never = {
     'all on that names no range': build(Wire.encodeAllOn),
+    'a pattern file as a raw stream': build(Wire.encodeGetPatternFile, [1]),
     'a controller reset': build(Wire.encodeSystemReset),
     'erase the SD card': build(Wire.encodePurgeMemory),
     'delete a pattern file': build(Wire.encodeDeletePatternFile, [1]),
@@ -275,9 +277,25 @@ class Arena:
         return bytes([0x02, 0x00, op])
 
 
-def armed(floor=3, **kw):
+def mode_record(running=False, selected=0, all_on_range=3):
+    rec = bytearray(16)
+    rec[0], rec[1], rec[2], rec[7], rec[13], rec[14], rec[15] = 2, selected, selected, int(running), all_on_range, 6, 2
+    return bytes(rec)
+
+
+D34_INPUTS = bytes([0x01, 0, 0, 0, 0, 0, 0])   # the ports are there, inputs
+D34_OUTPUTS = bytes([0x01, 1, 0, 0, 0, 0, 0])
+D34_ABSENT = bytes(7)
+ROLES_IN = bytes([1, 0, 0, 0])                 # Digital IO 1 in_trigger, 2 off
+ROLES_OUT1 = bytes([2, 0, 1, 0])               # Digital IO 1 out_programmable
+
+
+def armed(floor=3, displays=True, **kw):
+    """A guard that has read, on the wire, a mode record that says "stopped", and is armed."""
     g = hw.Guard(floor, **kw)
-    g.arm()
+    g.reply(0, 0x1E, mode_record())
+    why = g.arm(displays=displays)
+    assert why is None, why
     return g
 
 
@@ -357,11 +375,62 @@ def guard_tests(fr):
 
     def granted(ports=(), d34=False, **kw):
         g = armed(**kw)
+        g.reply(0, 0xAF, D34_INPUTS)
+        g.reply(0, 0xAD, ROLES_IN)
         for port in ports:
             g.grant_dio(port)
         if d34:
             g.grant_d34()
         return g
+
+    # ── arming: only on a mode record the script itself read on the wire ──
+    g = hw.Guard(3)
+    check(g.arm() is not None and not g.armed, 'a guard that has seen no mode record on the wire does not arm')
+    g.reply(0, 0x1E, mode_record())
+    check(g.arm(now=time.monotonic() + 10) is not None and not g.armed, 'a mode record that is 10 s old does not arm the guard')
+    check(g.arm() is None and g.armed, 'a mode record read just now that says "stopped" arms it')
+    g = hw.Guard(3)
+    g.reply(0, 0x1E, mode_record(running=True))
+    check(g.arm() is not None, 'a mode record that says "a display runs" does not arm the guard')
+    g.reply(0, 0x1E, mode_record())
+    check(g.arm() is not None and not g.armed, 'and a later one that says "stopped" does not either: a display ran when the pass came (it may have ended by itself)')
+    g = hw.Guard(3)
+    g.reply(0, 0x1E, bytes(5))
+    check(g.arm() is not None, 'a reply to the mode request that is not a mode record does not arm the guard')
+    g = hw.Guard(3)
+    g.reply(1, 0x1E, b'')
+    check(g.arm() is not None, 'a refused mode request does not arm the guard')
+    g = hw.Guard(3)
+    g.reply(0, 0x1E, mode_record())
+    g.unsure()
+    check(g.arm() is not None, 'after replies that did not read as frames, the guard does not arm')
+
+    # ── firmware without ranges: armed, and still no display ──
+    g = armed(displays=False)
+    check(all(fed(armed(displays=False), h(x)) is not None for x in (fr['allOn'][3], fr['trial'][3], fr['trialHold'], fr['frame16'][3])),
+          'on firmware without ranges, all on, a pattern and a streamed frame are held back also when the pass is armed')
+    check(fed(g, h(fr['changes']['All off'])) is None and fed(g, h(fr['changes']['Stop'])) is None, 'All off and Stop still go through there')
+
+    # ── digital outputs: granted only on the controller's own reply about the other side ──
+    g = armed(dio=[1])
+    check(g.grant_dio(1) is not None, 'with no reply about Digital IO 3 / 4 on the wire, Digital IO 1 is not granted')
+    check(g.grant_dio(1, d34_absent=True) is None, 'it is when the firmware record says the build has no such ports')
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_OUTPUTS)
+    check(g.grant_dio(1) is not None and g.grant_dio(1, d34_absent=True) is not None, 'a reply that says Digital IO 3 / 4 are outputs: Digital IO 1 is not granted, whatever the page says')
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1, now=time.monotonic() + 10) is not None, 'a reply that is 10 s old does not grant it')
+    check(g.grant_dio(1) is None, 'a reply read just now that says "inputs" grants it')
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_ABSENT)
+    check(g.grant_dio(1) is None, 'so does a reply that says the ports are not there')
+    g = armed(d34=True)
+    check(g.grant_d34() is not None, 'with no reply about the roles of Digital IO 1 / 2 on the wire, Digital IO 3 / 4 are not granted')
+    g.reply(0, 0xAD, ROLES_OUT1)
+    check(g.grant_d34() is not None, 'a reply that says Digital IO 1 is an output: Digital IO 3 / 4 are not granted')
+    g.reply(0, 0xAD, ROLES_IN)
+    check(g.grant_d34() is None, 'a reply read just now that says neither is an output grants them')
 
     # Digital outputs: the option is not enough. The pass grants a port for one check,
     # after it has read that the other side of the cable is an input.
@@ -379,6 +448,7 @@ def guard_tests(fr):
           'with --d34 and no grant: outputs, a level on Digital IO 3 and PWM are held back')
     check(fed(armed(d34=True), h(fr['d34In'])) is None, 'with --d34 and no grant, Digital IO 3 / 4 as inputs go through (the way back)')
     gd = armed(d34=True)
+    gd.reply(0, 0xAD, ROLES_IN)
     check(gd.grant_d34() is None and fed(gd, h(fr['d34'])) is None and fed(gd, h(fr['level'][2])) is None and all(fed(gd, h(x)) is None for x in fr['pwm']),
           'with --d34 and its grant: outputs, a level on Digital IO 3 and PWM go through')
     gd.revoke_d34()
@@ -386,6 +456,8 @@ def guard_tests(fr):
     check(fed(armed(dio=[1, 2]), h(fr['d34'])) is not None and armed(dio=[1, 2]).grant_d34() is not None, 'without --d34, Digital IO 3 / 4 as outputs cannot be granted')
     # Never both sides of one cable as outputs.
     gx = armed(dio=[1, 2], d34=True)
+    gx.reply(0, 0xAF, D34_INPUTS)
+    gx.reply(0, 0xAD, ROLES_IN)
     check(gx.grant_dio(1) is None and gx.grant_d34() is not None, 'while Digital IO 1 is granted, Digital IO 3 / 4 cannot be')
     gx.revoke_dio(1)
     check(gx.grant_d34() is None and gx.grant_dio(2) is not None, 'while Digital IO 3 / 4 are granted, Digital IO 2 cannot be')
@@ -419,6 +491,22 @@ def guard_tests(fr):
     fed(g, h(fr['trialHold']))
     g.reply(0, 0x30)
     check(fed(g, pos) is not None, 'a reply to another command does not make the trial accepted')
+    g = armed()
+    fed(g, h(fr['trialHold']))
+    g.reply(0, 0x08)
+    fed(g, pos)
+    g.reply(1, 0x70)
+    check(fed(g, pos) is not None, 'after a frame position the controller refused, the next one is held back: the error ended the trial and its range')
+    g = armed()
+    fed(g, h(fr['trialHold']))
+    g.reply(0, 0x08)
+    g.reply(1, 0x88)
+    check(fed(g, pos) is not None, 'so does any other request the controller refused meanwhile (it shows the error on the arena)')
+    g = armed()
+    fed(g, h(fr['trialHold']))
+    g.reply(0, 0x08)
+    g.unsure()
+    check(fed(g, pos) is not None, 'and replies that did not read as frames')
 
     # ── Qwiic: only when the pass asked for it ──
     check(fed(armed(), h(fr['qwScan'])) is not None and fed(armed(), h(fr['qwXfer'])) is not None, 'a Qwiic scan and a Qwiic transfer are held back without --qwiic')
@@ -435,7 +523,7 @@ def guard_tests(fr):
     # ── a sweep over every command: the allow list is exactly this ──
     READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,), 0x93: (1,),
              0xA1: (1,), 0xAD: (1,), 0xA7: (1,), 0xCA: (1,), 0x80: (1,), 0x82: (3,), 0x97: (6,), 0xD4: (1,), 0x88: (3,),
-             0x8C: (8,), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,), 0x84: (3,)}
+             0x8C: (8,), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,)}
     CHANGES = {0x30: (1,), 0x00: (1,), 0xFF: (2,), 0x08: (13,), 0x1D: (2,), 0x70: (3,), 0xD0: (2,)}
 
     def swept(g):
@@ -502,9 +590,7 @@ async def end_tests():
 
     def setup(arena, arm=True):
         dev = FakeDevice(arena)
-        g = hw.Guard(3)
-        if arm:
-            g.arm()
+        g = armed() if arm else hw.Guard(3)
         return dev, g, hw.Bridge(dev, FakeTrace(), g)
 
     fl0 = {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}
@@ -531,8 +617,29 @@ async def end_tests():
     try:
         rep.check(False, 'a line before the end')  # as the `except` of the pass prints one
         left = await hw.own_stop(bridge, g, dict(fl0), rep)
+        rep.drain()
     finally:
         sys.stdout = real
+
+    # the terminal blocks (it does not fail): Stop does not wait for it
+    class SlowOut:
+        def write(self, _text):
+            time.sleep(3.0)
+
+        def flush(self):
+            pass
+    dev, g, bridge = setup(Arena())
+    rep = hw.Report()
+    sys.stdout = SlowOut()
+    try:
+        t0 = time.monotonic()
+        rep.check(False, 'a line before the end')
+        left = await hw.own_stop(bridge, g, dict(fl0), rep)
+        took = time.monotonic() - t0
+    finally:
+        sys.stdout = real
+        rep.mute = True
+    check(left['stop'] and left['stopped'] is True and took < 1.5, 'with a terminal that blocks, Stop goes out and is read back without waiting for it (%.1f s)' % took, dev.writes)
     check(dev.writes[:1] == [hw.STOP] and left['stop'] and left['stopped'] is True, 'with a terminal that is gone, Stop still goes out and is read back', dev.writes)
     check(rep.mute and rep.count('ok') == 2, 'and the report still has its rows', report_rows(rep))
 
@@ -575,6 +682,20 @@ async def end_tests():
           'a display that still runs after an acknowledged Stop gets another Stop, and the record is read again', dev.writes)
     check(dev.writes[4:] == [bytes([0x02, 0x1D, 0x00]), hw.GET_MODE], 'nothing is put back before the display is stopped', dev.writes)
 
+    # the display never stops: nothing is put back, and the report names what was not
+    dev, g, bridge = setup(Arena(selected=1, stop_works=False))
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 3, 2: 1}, d34=(1, 0)), rep)
+    check(set(dev.writes) == {hw.STOP, hw.GET_MODE} and len(left['not_put_back']) == 4, 'a display that still runs after three Stops: no mode, no role and no direction is written', dev.writes)
+    check(sum(1 for k, m in report_rows(rep) if k == 'fail' and m.startswith('NOT put back')) == 4, 'and each of them is named in the report as not put back', report_rows(rep))
+
+    # Stop acknowledged, no mode record: an input role is put back, an output is not
+    dev, g, bridge = setup(Arena(record=False))
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 3, 2: 1}, d34=(1, 0)), rep)
+    check(bytes([0x03, 0xAC, 2, 1]) in dev.writes and bytes([0x03, 0xAC, 1, 3]) not in dev.writes and bytes([0x03, 0xAE, 1, 0]) not in dev.writes,
+          'without a mode record after Stop: a port is put back as an input, none is made an output', dev.writes)
+
     # Stop is acknowledged, but the record cannot be read
     dev, g, bridge = setup(Arena(record=False))
     rep = quiet_report()
@@ -604,12 +725,31 @@ async def end_tests():
     # leave_dark raises
     dev, g, bridge = setup(Arena())
 
+    tried = []
+
     async def boom(frame):
+        tried.append(bytes(frame))
         raise OSError(5, 'Input/output error')
     dev.write = boom
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(fl0), rep)
-    check(not left['stop'] and 'error' in left and rep.count('fail') >= 1, 'a write error at the Stop is reported, not raised', report_rows(rep))
+    check(not left['stop'] and rep.count('fail') >= 1 and any('NOT KNOWN' in m for _, m in report_rows(rep)), 'a write error at the Stop is reported, not raised', report_rows(rep))
+    check(tried == [hw.STOP] * 3, 'and Stop is tried three times, as with a missing reply', tried)
+
+    # the first write of Stop fails, the second one goes out
+    arena = Arena()
+    dev, g, bridge = setup(arena)
+    real_write, n_fail = dev.write, [1]
+
+    async def flaky(frame):
+        if n_fail[0]:
+            n_fail[0] -= 1
+            raise OSError(5, 'Input/output error')
+        await real_write(frame)
+    dev.write = flaky
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0), rep)
+    check(left['stop'] and left['stopped'] is True, 'a Stop whose first write fails is sent again, and that one is acknowledged', report_rows(rep))
 
     # a write of the page fails: the page's way is closed and the pass is told
     dev = FakeDevice(Arena())
@@ -651,6 +791,41 @@ async def end_tests():
         dog.done.set()
         dog.join(2)
         check(not dog.is_alive() and codes == [] and not dog.fired, 'a pass that ended in time: the watchdog does nothing')
+        # an event loop that gives no sign of life
+        codes = []
+        dog = hw.Watchdog(60, fd=lambda: None, armed=lambda: True, leave=codes.append, stall=0.4)
+        dog.start()
+        for _ in range(12):  # 1.2 s with a sign of life every 0.1 s
+            dog.beat()
+            await asyncio.sleep(0.1)
+        check(not dog.fired, 'while the event loop gives a sign of life, the watchdog does nothing')
+        time.sleep(1.0)  # the event loop is blocked: no sign of life
+        dog.join(3)
+        check(codes == [3] and 'sign of life' in dog.why, 'an event loop that is blocked for longer than the limit: the watchdog ends the pass', dog.why)
+
+    # ── the guard arms on what the bridge read from the device, not on a word of the page ──
+    dev = FakeDevice(Arena(running=False))
+    g = hw.Guard(3)
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    await asyncio.sleep(0.01)
+    check(g.arm() is not None, 'before the page has read the mode record through the bridge, the guard does not arm')
+    await ws.q.put(bytes([0x01, 0x1E]))
+    await asyncio.sleep(0.05)
+    check(g.arm() is None and g.armed, 'after the controller\'s mode record went through the bridge, it does')
+    await ws.close()
+    await page
+    dev = FakeDevice(Arena(running=True))
+    g = hw.Guard(3)
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    await ws.q.put(bytes([0x01, 0x1E]))
+    await asyncio.sleep(0.05)
+    check(g.arm() is not None and g.found_running, 'a controller whose record says "a display runs": the guard does not arm')
+    await ws.close()
+    await page
 
     # ── the late rest of a reply whose framing was lost ──
     # Half a reply stays unfinished when the script takes the port; the reader starts
@@ -819,9 +994,10 @@ async def main():
     await end_tests()
 
     # ── the trace must not keep Stop from going out ──
-    tr = hw.Trace(os.devnull)
+    tr = hw.Trace(os.devnull, new=False)
     tr.f.close()  # every write now fails
     tr.line('tx', hw.STOP)
+    tr.drain()
     check(tr.failed == 1, 'a trace line that cannot be written is counted, not raised', tr.failed)
     dev = FakeDevice(controller)
     bridge = hw.Bridge(dev, tr)

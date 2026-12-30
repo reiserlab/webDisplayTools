@@ -40,33 +40,45 @@ Safety (the pass is made to run with nobody at the arena):
     (an SD write or delete, panel programming, a stored setting, a reset, a command the
     script does not know). Until the controller's mode record, read at that moment,
     says that no display is running, only reads go through; firmware without that
-    record is read and left alone. After it: Stop, All off, all on / a pattern / a
+    record is read and left alone. That record, and the replies about the digital
+    ports before one is made an output, are read ON THE WIRE BY THIS SCRIPT: what the
+    page makes of them does not count. A record that said "a display runs" at any
+    time before, or replies that did not read as frames, keep the pass from arming.
+    Pattern files are read in blocks (0x8C); a raw file stream (0x84) is held back,
+    because its answer is not reply frames. After arming: Stop, All off, all on / a pattern / a
     streamed frame with a range named in the request and no brighter than `--range`,
     the mode, the panel identity read, and what was asked for (BNC outputs, Qwiic). A
     frame position goes through only inside a held pattern of this pass that the
     controller accepted: after All off, Stop or all on the controller would show the
-    frame at the range stored in the file. The first request that is held back closes
-    the way of the page to the controller for good and ends the pass.
+    frame at the range stored in the file. A request the controller refuses ends the
+    trial too (it shows the error on the arena), so a frame position after it is held
+    back. The first request that is held back closes the way of the page to the
+    controller for good and ends the pass.
   - A pass that got as far as changing anything ends with the script's own Stop (0x30):
     at the end, after a failure, after `--max-seconds` and on SIGINT / SIGTERM. The
     script first takes the port from the page (from then on nothing the page writes
     reaches the controller), sends Stop, reads the framed reply (status 0, echo 0x30)
     and then the controller's mode record: no display is running. This comes before any
     word is printed or written, so a closed terminal or a full disk cannot keep it from
-    going out. A record that says a display still runs gets another Stop (three in
-    all). No acknowledgment, or no mode record = the report says that the state of
-    the arena is not known. A second signal does not interrupt this. A pass that only
+    going out, and the words themselves (terminal, wire trace) are written on a
+    thread of their own, so one that blocks does not hold up the Stop either. A record
+    that says a display still runs gets another Stop (three in all); a write that
+    fails is tried again. No acknowledgment, or no mode record = the report says that
+    the state of the arena is not known. A second signal does not interrupt this. A pass that only
     read (other firmware, a display that already runs) sends no Stop: it leaves that
     controller as it is.
   - All of that runs on one event loop. A thread outside it watches the clock: when the
-    pass is not over 90 s after `--max-seconds`, it writes Stop to the serial device
-    itself (when the pass had changed anything), leaves `WATCHDOG.txt` in --out and
-    ends the process with exit code 3.
+    pass is not over 90 s after `--max-seconds`, or when the event loop has given no
+    sign of life for 30 s, it writes Stop to the serial device itself (when the pass
+    had changed anything), leaves `WATCHDOG.txt` in --out and ends the process with
+    exit code 3.
   - `--out` must be a directory that holds no earlier pass: a record is not overwritten.
   - The pass puts back what it changed: the mode, the roles of Digital IO 1 / 2, the
     direction of 3 / 4 (the script itself after its Stop, when the page did not), and
     the all-on range when the one it found is not brighter than `--range`. It says what
     it does not put back: a brighter all-on range, and Analog Out (Stop leaves 0 V).
+    While a display still runs after three Stops nothing is put back, and without a
+    mode record no port is made an output again: the report names each of them.
 
 Measured, not only "the command was accepted" (each needs what the bench has):
   - supply current (`0x9B` / the 1 ms samples, boards with the power input): all on raises
@@ -85,6 +97,7 @@ import argparse
 import asyncio
 import json
 import os
+import queue
 import secrets
 import shutil
 import signal
@@ -141,6 +154,9 @@ process.stdin.on('end', () => process.exit(0));
 SHIM_JS = r"""
 (() => {
     const URL_ = %s;
+    // Pattern files in blocks (0x8C), on every host: the bridge reads the controller's
+    // replies as frames, and a raw file stream (0x84) is not frames.
+    try { window.localStorage.setItem('arena.blockReads', 'on'); } catch (_) {}
     let ws = null, reader = null, open = false;
     const listeners = {};
     const port = {
@@ -204,6 +220,34 @@ def port_holders(path):
     """Processes that have the device open (lsof); [] when none."""
     r = subprocess.run(['lsof', path], capture_output=True, text=True)
     return [ln for ln in r.stdout.splitlines()[1:] if ln.strip()]
+
+
+class Writer(threading.Thread):
+    """Words for the terminal and lines for the wire trace are written on a thread of
+    their own, in order. A terminal or a disk that blocks (not fails: blocks) then holds
+    up this thread, not the event loop that sends the Stop."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.q = queue.SimpleQueue()
+        self.start()
+
+    def put(self, fn):
+        self.q.put(fn)
+
+    def run(self):
+        while True:
+            fn = self.q.get()
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def drain(self, timeout=5.0):
+        """Wait until everything put so far is written. → False when it is not, in time."""
+        done = threading.Event()
+        self.q.put(done.set)
+        return done.wait(timeout)
 
 
 class Frames:
@@ -275,9 +319,12 @@ class Guard:
     # Reads: command -> the length bytes it may have. They change nothing on the controller.
     READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,),
              0x93: (1,), 0xA1: (1,), 0xAD: (1,), 0xA7: (1,), 0xCA: (1,), 0x80: (1,), 0x82: (3,), 0x97: (6,),
-             0xD4: (1,), 0x88: (3,), 0x8C: (8,), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,),
-             0x84: (3,)}
-    RAW = (0x84,)  # the answer is a raw stream, not reply frames
+             0xD4: (1,), 0x88: (3,), 0x8C: (8,), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,)}
+    # Not a read of this pass: a pattern file as a raw stream (0x84). Its answer is not
+    # reply frames, and the guard reads the replies. The page is told to read pattern
+    # files in blocks (0x8C); on firmware without them the pass ends at the first file.
+    RAW = ()
+    FRESH = 3.0  # seconds for which a reply read on the wire counts as "read at this moment"
     # Changes of an armed pass: command -> the length bytes it may have.
     CHANGES = {0x30: (1,), 0x00: (1,), 0xFF: (2,), 0x08: (13,), 0x1D: (2,), 0x70: (3,), 0xD0: (2,)}
     ENDS_TRIAL = (0x30, 0x00, 0xFF, 0x1D, 0xD0, 0xDD)  # after these a frame position has no trial behind it
@@ -308,6 +355,13 @@ class Guard:
         if windows:
             self.allow.update(self.WINDOWS)
         self.armed = False
+        self.displays = True    # False: this firmware has no ranges, so no display request goes through
+        # What the controller itself said, read on the wire by this script (not by the page):
+        self.mode_seen = None   # (time, mode record or None) of the last 0x1E reply
+        self.roles_seen = None  # (time, (role of Digital IO 1, of 2)) of the last 0xAD reply
+        self.d34_seen = None    # (time, 'inputs' | 'outputs' | 'none' | 'unknown') of the last 0xAF reply
+        self.found_running = False  # a mode record before the pass was armed said "a display runs"
+        self.framing_lost = False   # the replies did not read as frames at some point
         self.closed = None  # the reason the guard closed, once it has
         self.buf = bytearray()
         self.reads = 0
@@ -318,41 +372,102 @@ class Guard:
         self.refused = []   # (reason, first bytes), the first 20
         self.held = 0       # requests and writes of the page that were held back
 
-    def arm(self):
-        """From here the pass changes things on the controller, and it ends with Stop."""
-        self.armed = True
+    def _fresh(self, seen, now):
+        return seen is not None and (time.monotonic() if now is None else now) - seen[0] <= self.FRESH
 
-    def grant_dio(self, port):
-        """The pass has read, just now, that Digital IO 3 / 4 are inputs: `port` (1 or 2)
-        may be an output until `revoke_dio`. → None, or the reason it is not granted."""
+    def arm(self, displays=True, now=None):
+        """From here the pass changes things on the controller, and it ends with Stop.
+        → None, or the reason the pass may not be armed: the script itself must have read
+        on the wire, in the last seconds, a mode record of the controller that says that
+        no display is running, and none before it that said one was."""
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point: what it said is not known'
+        if self.found_running:
+            return 'a mode record of the controller, read on the wire before this point, said that a display was running'
+        if not self._fresh(self.mode_seen, now):
+            return 'no mode record of the controller was read on the wire in the last %.0f s' % self.FRESH
+        rec = self.mode_seen[1]
+        if rec is None:
+            return 'the last mode record on the wire did not read as one'
+        if rec['running']:
+            return 'the last mode record on the wire says that a display is running'
+        self.displays = bool(displays)
+        self.armed = True
+        return None
+
+    def outputs_seen(self, now=None):
+        """→ (roles of Digital IO 1 / 2 or None, direction of 3 / 4 or None): what the
+        controller said in the last seconds, None for what it did not say."""
+        return (self.roles_seen[1] if self._fresh(self.roles_seen, now) else None,
+                self.d34_seen[1] if self._fresh(self.d34_seen, now) else None)
+
+    def grant_dio(self, port, d34_absent=False, now=None):
+        """`port` (1 or 2) may be an output until `revoke_dio`. → None, or the reason it is
+        not granted. Needed: a reply of the controller, read on the wire in the last
+        seconds, that Digital IO 3 / 4 are inputs or not there. `d34_absent`: the firmware
+        record says that this build has no such ports, so the page does not ask for them."""
         if port not in self.dio:
             return 'Digital IO %d was not asked for' % port
         if self.may_d34:
             return 'Digital IO 3 / 4 may be outputs at this moment'
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point'
+        if self._fresh(self.d34_seen, now):
+            if self.d34_seen[1] not in ('inputs', 'none'):
+                return 'the controller\'s last reply says that Digital IO 3 / 4 are %s' % self.d34_seen[1]
+        elif not d34_absent:
+            return 'no reply of the controller about Digital IO 3 / 4 was read on the wire in the last %.0f s' % self.FRESH
         self.may_drive.add(port)
         return None
 
     def revoke_dio(self, port):
         self.may_drive.discard(port)
 
-    def grant_d34(self):
-        """The pass has read, just now, that Digital IO 1 / 2 are not outputs: 3 / 4 may be
-        outputs until `revoke_d34`. → None, or the reason it is not granted."""
+    def grant_d34(self, now=None):
+        """Digital IO 3 / 4 may be outputs until `revoke_d34`. → None, or the reason it is
+        not granted. Needed: a reply of the controller, read on the wire in the last
+        seconds, that Digital IO 1 and 2 are not outputs."""
         if not self.d34:
             return 'Digital IO 3 / 4 were not asked for'
         if self.may_drive:
             return 'Digital IO %s may be an output at this moment' % ' and '.join(map(str, sorted(self.may_drive)))
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point'
+        if not self._fresh(self.roles_seen, now):
+            return 'no reply of the controller about the roles of Digital IO 1 / 2 was read on the wire in the last %.0f s' % self.FRESH
+        if any(code >= 2 for code in self.roles_seen[1]):
+            return 'the controller\'s last reply says that Digital IO 1 / 2 have the roles %s: an output' % (self.roles_seen[1],)
         self.may_d34 = True
         return None
 
     def revoke_d34(self):
         self.may_d34 = False
 
-    def reply(self, status, echo):
-        """A reply frame of the controller, as the bridge reads it. A trial counts only
-        once the controller has accepted it."""
+    def reply(self, status, echo, payload=b'', now=None):
+        """A reply frame of the controller, as the bridge reads it."""
+        now = time.monotonic() if now is None else now
+        if status != 0:
+            # The firmware shows the error on the arena, and that ends a trial: the range
+            # the trial named is no longer in force (a refused frame position, a failed
+            # read of the card, a command it does not know).
+            self.trial = 'none'
+            return
         if echo == 0x08 and self.trial == 'asked':
-            self.trial = 'live' if status == 0 else 'none'
+            self.trial = 'live'  # a trial counts only once the controller has accepted it
+        elif echo == 0x1E:
+            rec = read_mode_record(payload)
+            self.mode_seen = (now, rec)
+            if rec and rec['running'] and not self.armed:
+                self.found_running = True
+        elif echo == 0xAD and len(payload) >= 4:  # [role 1, level 1, role 2, level 2]
+            self.roles_seen = (now, (payload[0], payload[2]))
+        elif echo == 0xAF and len(payload) >= 7:  # [flags (bit 0: the ports are there), direction, edges, …]
+            self.d34_seen = (now, 'none' if not payload[0] & 0x01 else {0: 'inputs', 1: 'outputs'}.get(payload[1], 'unknown'))
+
+    def unsure(self):
+        """The replies did not read as frames: what the controller accepted is not known."""
+        self.trial = 'none'
+        self.framing_lost = True
 
     def _stream_block(self, n):
         """Bytes of one panel block in a streamed frame of `n` payload bytes, or None."""
@@ -381,6 +496,8 @@ class Guard:
         if frame[0] == 0x32:  # STREAM_FRAME: 4 bytes, then one block a panel; its last byte is the range
             if not self.armed:
                 return 'a streamed frame before the pass has found the controller stopped and ready', None
+            if not self.displays:
+                return 'a streamed frame on firmware without ranges: this pass shows nothing on it', None
             block = self._stream_block(len(frame) - 3)
             if block is None:
                 return 'a streamed frame of %d bytes: its panel blocks cannot be told' % (len(frame) - 3), None
@@ -398,7 +515,9 @@ class Guard:
         if op in self.READS:
             return None, ('read', op)
         tag = ('change', op)
-        if op == 0xFF:
+        if not self.displays and op in (0xFF, 0x08, 0x70):
+            why = 'a display request (0x%02X) on firmware without ranges: this pass shows nothing on it' % op
+        elif op == 0xFF:
             tag, why = self._range(frame[2], 'all on')
         elif op == 0x08:  # trial parameters: byte 2 = the mode, 11 and 12 = its end time, 13 = range + 1 (0 = the byte stored in the file)
             if frame[2] not in (2, 3):
@@ -503,13 +622,23 @@ class Guard:
 
 
 class Trace:
-    """The wire trace. Writing it never stops the pass: a line that cannot be written is
-    counted, not raised (the Stop at the end must go out with a full disk too)."""
+    """The wire trace. Writing it never stops the pass and never makes it wait: the lines
+    are written on a thread of their own, and one that cannot be written is counted, not
+    raised (the Stop at the end must go out with a full or a blocked disk too). A trace
+    that exists is not overwritten."""
 
-    def __init__(self, path):
-        self.f = open(path, 'w')
+    def __init__(self, path, new=True):
+        self.f = open(path, 'x' if new else 'w')
         self.t0 = time.monotonic()
         self.tx = self.rx = self.failed = 0
+        self.w = Writer()
+
+    def _write(self, text):
+        try:
+            self.f.write(text)
+            self.f.flush()
+        except Exception:  # noqa: BLE001
+            self.failed += 1
 
     def line(self, kind, data):
         try:
@@ -518,16 +647,25 @@ class Trace:
             elif kind == 'rx':
                 self.rx += len(data)
             text = data.hex(' ') if isinstance(data, (bytes, bytearray, memoryview)) else str(data)
-            self.f.write('%9.3f %s %s\n' % (time.monotonic() - self.t0, kind, text))
-            self.f.flush()
+            self.w.put(lambda t='%9.3f %s %s\n' % (time.monotonic() - self.t0, kind, text): self._write(t))
         except Exception:  # noqa: BLE001
             self.failed += 1
 
+    def drain(self, timeout=5.0):
+        return self.w.drain(timeout)
+
     def close(self):
-        try:
-            self.f.close()
-        except Exception:  # noqa: BLE001
-            self.failed += 1
+        if not self.w.drain(5.0):
+            self.failed += 1  # the disk did not take the lines in time
+            return
+
+        def shut():
+            try:
+                self.f.close()
+            except Exception:  # noqa: BLE001
+                self.failed += 1
+        self.w.put(shut)
+        self.w.drain(3.0)
 
 
 class SerialDevice:
@@ -696,8 +834,10 @@ class Bridge:
         self.trace.line('rx', data)
         got = self.rx.feed(data)
         if self.guard:
-            for status, echo, _ in got:
-                self.guard.reply(status, echo)
+            for status, echo, payload in got:
+                self.guard.reply(status, echo, payload)
+            if self.rx.suspect:
+                self.guard.unsure()
         if self.blocked:
             self.frames += got
         elif self.ws:
@@ -819,9 +959,16 @@ class Bridge:
             await self._boundary()
             self.frames.clear()
             self.trace.line('--', what + (' (try %d)' % (k + 1) if k else ''))
-            async with self.lock:
-                self.trace.line('tx', frame)
-                await self.dev.write(frame)
+            try:
+                async with self.lock:
+                    self.trace.line('tx', frame)
+                    await self.dev.write(frame)
+            except Exception as e:  # noqa: BLE001 — a write that fails is tried again, like a missing reply
+                self.write_failed = e
+                seen = 'the write to the device failed: %r' % (e,)
+                self.trace.line('!!', seen)
+                await asyncio.sleep(0.2)
+                continue
             end = time.monotonic() + wait
             got = None
             while time.monotonic() < end and got is None:
@@ -844,10 +991,9 @@ class Report:
         self.section = ''
         self.strict = strict  # a check that could not be made is a failure, not a skip
         self.mute = False     # the terminal is gone: the report still goes to its file
+        self.w = Writer()
 
-    def say(self, text):
-        """A line for the terminal. It never raises: a closed pipe must not stand between
-        the pass and its Stop."""
+    def _print(self, text):
         if self.mute:
             return
         try:
@@ -855,6 +1001,17 @@ class Report:
             sys.stdout.flush()
         except Exception:  # noqa: BLE001
             self.mute = True
+
+    def say(self, text):
+        """A line for the terminal. It never raises and never waits: a closed or a blocked
+        terminal must not stand between the pass and its Stop. The line is printed on a
+        thread of its own."""
+        if not self.mute:
+            self.w.put(lambda: self._print(text))
+
+    def drain(self, timeout=5.0):
+        """Wait until the lines said so far are on the terminal (at the end of the pass)."""
+        return self.w.drain(timeout)
 
     def head(self, title):
         self.section = title
@@ -920,22 +1077,43 @@ def fit_line(xs, ys):
 
 class Watchdog(threading.Thread):
     """The last resort, outside the event loop. Everything else in this script runs on one
-    event loop, and a terminal or a disk that blocks (not fails: blocks) would stop that
-    loop, with the time limit and the Stop on it. This thread only looks at the clock.
-    When the pass is not over `limit` seconds after its start, it writes Stop to the
-    serial device itself (when the pass was armed) and ends the process with code 3."""
+    event loop, and something that blocks it would stop the time limit and the Stop with
+    it. This thread only looks at the clock. When the pass is not over `limit` seconds
+    after its start, or when the event loop has not given a sign of life (`beat`) for
+    `stall` seconds, it writes Stop to the serial device itself (when the pass was armed)
+    and ends the process with code 3."""
 
-    def __init__(self, limit, fd=lambda: None, armed=lambda: False, leave=os._exit, note=None):
+    def __init__(self, limit, fd=lambda: None, armed=lambda: False, leave=os._exit, note=None, stall=None):
         super().__init__(daemon=True)
         self.deadline = time.monotonic() + limit
+        self.stall = stall
+        self.last = time.monotonic()
         self.fd, self.armed, self.leave, self.note = fd, armed, leave, note
         self.done = threading.Event()
         self.fired = False
+        self.why = ''
         self.sent = 0
+
+    def beat(self):
+        """The event loop is alive."""
+        self.last = time.monotonic()
+
+    def _leave_note(self):
+        try:
+            with open(self.note, 'w') as f:
+                f.write('%s The watchdog thread wrote Stop (0x30) to the serial device %d times and ended the process. '
+                        'No reply was read: LOOK AT THE ARENA.\n' % (self.why, self.sent))
+        except Exception:  # noqa: BLE001
+            pass
 
     def run(self):
         while not self.done.wait(0.25):
-            if time.monotonic() < self.deadline:
+            now = time.monotonic()
+            if now >= self.deadline:
+                self.why = 'The pass did not end in time.'
+            elif self.stall is not None and now - self.last > self.stall:
+                self.why = 'The event loop of the pass gave no sign of life for %.0f s.' % self.stall
+            else:
                 continue
             self.fired = True
             fd = self.fd()
@@ -947,12 +1125,10 @@ class Watchdog(threading.Thread):
                         pass
                     time.sleep(0.3)
             if self.note:
-                try:
-                    with open(self.note, 'w') as f:
-                        f.write('The pass did not end in time and its event loop did not answer. The watchdog thread wrote Stop (0x30) '
-                                'to the serial device %d times and ended the process. No reply was read: LOOK AT THE ARENA.\n' % self.sent)
-                except Exception:  # noqa: BLE001
-                    pass
+                # On a thread of its own: a disk that blocks must not keep the process alive.
+                t = threading.Thread(target=self._leave_note, daemon=True)
+                t.start()
+                t.join(2.0)
             self.leave(3)
             return
 
@@ -1011,10 +1187,18 @@ async def leave_dark(bridge, fl):
     d34 = fl.get('d34')
     if d34 and d34[0] is not None:
         todo.append(('the direction and edge recording of Digital IO 3 / 4 the pass found', bytes([0x03, 0xAE, d34[0], d34[1] or 0])))
+    confirmed = res['stopped'] is True
+    res['not_put_back'] = []
     for what, frame in todo:
+        # While a display still runs, nothing is put back. Without the record, nothing
+        # that makes a port an output (a "frame start" output would pulse with a display).
+        enables = (frame[1] == 0xAC and frame[3] >= 2) or (frame[1] == 0xAE and frame[2] == 1)
+        if res['stopped'] is False or (enables and not confirmed):
+            res['not_put_back'].append(what)
+            continue
         ok, _, seen = await bridge.direct(frame, 'script sets ' + what)
         res['put_back'].append((what, ok, seen))
-    if todo:
+    if res['put_back']:
         ok, rec, seen = await bridge.direct(GET_MODE, 'script reads the mode record again (0x1E)')
         res['record_after'] = read_mode_record(rec) if ok else None
     return res
@@ -1060,6 +1244,8 @@ async def own_stop(bridge, guard, fl, rep, limit=40.0):
                       + ('' if left['stopped'] else '. IT SAYS THAT A DISPLAY RUNS, after %d Stops' % left['stops']), left.get('mode_record'))
     for what, ok, seen in left['put_back']:
         rep.check(ok, 'the script sets again: ' + what, seen)
+    for what in left.get('not_put_back', []):
+        rep.check(False, 'NOT put back, because the display is not known to be stopped: ' + what)
     if left['put_back']:
         after = left.get('record_after')
         before = fl.get('mode_before')
@@ -1088,8 +1274,14 @@ async def run(args, flags=None):
     bridge = Bridge(dev, trace, guard, token=token)
     # Outside the event loop: Stop and exit when the pass is not over well after its limit.
     dog = Watchdog(args.max_seconds + 90, fd=lambda: getattr(dev, 'fd', None), armed=lambda: guard.armed,
-                   note=os.path.join(out, 'WATCHDOG.txt'))
+                   note=os.path.join(out, 'WATCHDOG.txt'), stall=30.0)
     dog.start()
+
+    async def alive_sign():
+        while True:
+            dog.beat()
+            await asyncio.sleep(0.5)
+    beat_task = asyncio.ensure_future(alive_sign())
     ws_port = free_port()
     http_port = free_port()
     base = f'http://127.0.0.1:{http_port}'
@@ -1260,7 +1452,7 @@ async def run(args, flags=None):
             port to be driven. d34 'none' = the firmware record was read on this connection
             and says that this build has no Digital IO 3 / 4 (or the ports are not there)."""
             return await p.js(f"""(async()=>{{const s={ST}; const W=window.ArenaWireG6; const send=(b)=>window.G6Studio.session.send(b, {FRESH});
-                const out={{roles:null, codes:null, d34:null, d34Code:null, edges:null, ao:null}};
+                const out={{roles:null, codes:null, d34:null, d34Code:null, edges:null, ao:null, hasRoles:!!(s.g&&s.g.ioExt), hasD34:!!(s.g&&s.g.dio34)}};
                 if(!s.g) return out;
                 try {{ if(s.g.ioExt) {{ const d=W.decodeDioRole(await send(W.encodeGetDioRole())); if(d) {{ out.roles=d.map(x=>x.role); out.codes=d.map(x=>x.roleCode); }}
                     const a=W.decodeAoVoltage(await send(W.encodeGetAoVoltage())); if(typeof a==='number') out.ao=a; }} }} catch(_) {{}}
@@ -1293,7 +1485,8 @@ async def run(args, flags=None):
             raise RuntimeError('the page did not connect')
         fl['connected'] = True
         t_conn = time.monotonic()
-        await wait_for(p, f'{ST}.g && {ST}.patterns.length > 0', 20, 0.25)
+        if not await wait_for(p, f'{ST}.g && {ST}.patterns.length > 0', 20, 0.25):
+            rep.note('pattern list', 'the page lists no pattern 20 s after Connect (an empty card, or a list that is still being read)')
         await asyncio.sleep(2.5)  # two status polls
         st = await p.js("""(()=>{const s=window.G6Studio.st; return {info:s.info, fw:s.fw, g:s.g, mode:s.mode, power:s.power, rows:s.rows, dio:s.dio, d34:s.d34, ao:s.ao,
             health:s.health && s.health.load ? s.health.load : null, patterns:s.patterns,
@@ -1352,13 +1545,27 @@ async def run(args, flags=None):
         io_pre = await dio_fresh()
         obs['io_found'] = io_pre
         rep.note('outputs as found', 'Digital IO 1 / 2 roles %s, Digital IO 3 / 4 %s, Analog Out %s mV' % (io_pre['roles'], io_pre['d34'], io_pre['ao']))
-        outs = [k + 1 for k, c in enumerate((io_pre['codes'] or [])[:2]) if c >= 2]
-        if not rep.check(not (outs and io_pre['d34'] == 'outputs'), 'Digital IO 1 / 2 and Digital IO 3 / 4 are not both outputs (they may share a cable)',
+        # Decided on what the controller said on the wire (read by this script), not on
+        # what the page made of it. A read that was due and did not come = not known.
+        roles_wire, d34_wire = guard.outputs_seen()
+        known = (roles_wire is not None or not io_pre['hasRoles']) and (d34_wire in ('inputs', 'outputs', 'none') or not io_pre['hasD34'])
+        if not rep.check(known, 'the controller says which of its digital ports are outputs (its replies, read on the wire by the script)',
+                         'roles of Digital IO 1 / 2: %s, direction of 3 / 4: %s' % (roles_wire, d34_wire)):
+            raise RuntimeError('which digital ports are outputs is not known: the pass changes nothing on this controller')
+        outs = [k + 1 for k, c in enumerate(roles_wire or ()) if c >= 2]
+        if not rep.check(not (outs and d34_wire == 'outputs'), 'Digital IO 1 / 2 and Digital IO 3 / 4 are not both outputs (they may share a cable)',
                          'Digital IO %s and 3 / 4 are outputs' % outs):
             raise RuntimeError('outputs on both sides of the digital ports: the pass changes nothing on this controller')
+        gate = await p.js("(()=>{const r=window.G6Studio.session.bootGateResult; return r ? r.outcome : null;})()")
+        if not rep.check(gate != 'display_active', 'no display was running when the page connected (the session\'s start-up check)', gate):
+            raise RuntimeError('a display was running at Connect: the pass leaves the controller as it is')
         # From here the pass changes things on the controller. The guard on the wire lets
         # changes through only from this moment, and the pass ends with the script's Stop.
-        guard.arm()
+        # The guard arms only on a mode record it read on the wire itself, just now.
+        await mode_rec()
+        why_not = guard.arm(displays=show_ok)
+        if not rep.check(why_not is None, 'the script itself has read on the wire that no display is running, and has seen none run since Connect', why_not):
+            raise RuntimeError('the pass is not armed: it changes nothing on this controller')
         trace.line('--', 'the pass is armed: the display is stopped, changes go through from here, and the pass ends with the script\'s Stop')
         if mode0.get('selected') != 0:
             # Found in 2P imaging: the light checks need Standard. It is set again at the end.
@@ -1522,7 +1729,7 @@ async def run(args, flags=None):
         if off and on and i0:
             obs['supply_all_off'] = off
             if light:
-                rep.check(off['ma'] - i0['ma'] <= dark_limit(), 'All off: the supply current is back near the stopped level (no more than %.0f mA above it)' % dark_limit(),
+                rep.check(off['ma'] - i0['ma'] <= args.dark_ma, 'All off: the supply current is back at the stopped level (no more than %d mA above it)' % args.dark_ma,
                           '%s after %s, stopped %s' % (ma(off), ma(on), ma(i0)))
             else:
                 rep.check(on['ma'] - off['ma'] >= 0.3 * (on['ma'] - i0['ma']), 'All off: the supply current falls',
@@ -1634,7 +1841,7 @@ async def run(args, flags=None):
             dt = time.monotonic() - t0
             info = await text('#patInfo')
             has_preview = bool(await p.js(f'!!({ST}.pat && {ST}.pat.frames && {ST}.pat.frames.length)'))
-            if rep.check(got, 'the pattern "%s" is read through the session (%.1f s)' % (pick['name'], dt), info or await log_tail()):
+            if rep.check(bool(got) and (has_preview or 'larger than 1 MiB' in (info or '')), 'the pattern "%s" is read through the session (%.1f s)' % (pick['name'], dt), info or await log_tail()):
                 rep.note('pattern', info)
                 if has_preview:
                     pat = await p.js(f'({{frames: {ST}.pat.frames.length, rows: {ST}.pat.pixelRows || null, cols: {ST}.pat.pixelCols || null}})')
@@ -1733,6 +1940,8 @@ async def run(args, flags=None):
             from_present = [(pn, d) for pn, d in rose if pn in present]
             from_empty = [(pn, d) for pn, d in rose if pn not in present]
             rep.check(r1['checked'] > r0['checked'], 'the controller checked panel replies while the displays ran', '%d replies checked' % (r1['checked'] - r0['checked']))
+            rep.check(len(r0['bad']) == len(r1['bad']) and len(r1['bad']) >= max(present), 'the reply counts cover every panel that is present',
+                      '%d and %d counts for panels up to %d' % (len(r0['bad']), len(r1['bad']), max(present)))
             full = [i + 1 for i in range(len(r1['bad'])) if (i + 1) in present and r1['bad'][i] >= 65535]
             rep.check(not full, 'no reply count of a present panel is at its limit (65535), where a new bad reply cannot be seen', full)
             rep.check(not from_present, 'no bad reply from a panel that is present (%d panels, %d replies matched)' % (len(present), r1['match'] - r0['match']),
@@ -1767,11 +1976,12 @@ async def run(args, flags=None):
             if args.expect_qwiic:
                 # Not the text: the entry of the scan. A sensor is named by its address
                 # alone when it did not identify itself, and that is not "found".
-                found_qw = await p.js("window.G6Studio.st.qw.map(e=>({kind:e.item.kind||'', label:e.K?e.K.label:'', addr:e.item.dev.addr, identified:!!(e.item.ident&&e.item.ident.ok), live:!!e.live, error:e.error||''}))")
+                found_qw = await p.js("window.G6Studio.st.qw.map(e=>({kind:e.item.kind||'', label:e.K?e.K.label:'', addr:e.item.dev.addr, identified:!!(e.item.ident&&e.item.ident.ok), live:!!e.live, read:!!e.reading, error:e.error||''}))")
                 obs['qwiic'] = found_qw
                 want = args.expect_qwiic.lower()
                 hit = [x for x in (found_qw or []) if want in (x['kind'] + ' ' + x['label']).lower()]
-                rep.check(any(x['identified'] and x['live'] for x in hit), 'the Qwiic sensor %s answers, identifies itself and is set up for reading' % args.expect_qwiic, hit or found_qw)
+                rep.check(any(x['identified'] and x['live'] and x['read'] and not x['error'] for x in hit),
+                          'the Qwiic sensor %s answers, identifies itself and gives a reading' % args.expect_qwiic, hit or found_qw)
         elif args.expect_qwiic:
             rep.check(False, 'the Qwiic sensor %s is found' % args.expect_qwiic, 'the Qwiic scan is not available on this controller')
         await shot('hw-04-inputs.jpg')
@@ -1869,7 +2079,10 @@ async def run(args, flags=None):
                 for n in sorted(set(int(c) for c in args.dio if c in '12')):
                     found_role = io0['roles'][n - 1]
                     sel_before = await p.js(f"document.getElementById('d{n}Role').value")
-                    why = guard.grant_dio(n)  # on the wire too: only from now may this port be an output
+                    # On the wire too: only from now may this port be an output. The guard
+                    # grants it on the controller's own reply about 3 / 4, read just now.
+                    at = await dio_fresh()
+                    why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']))
                     if why:
                         rep.skip(f'Digital IO {n}', why)
                         continue
@@ -1908,6 +2121,7 @@ async def run(args, flags=None):
             else:
                 found34 = io1['d34']
                 fl['d34'] = (io1['d34Code'], io1['edges'])  # before the first change: the end puts it back
+                await dio_fresh()  # the guard grants on the controller's own reply about 1 / 2, read just now
                 why34 = guard.grant_d34()  # on the wire too: only from now may 3 / 4 be outputs
                 await p.js('window.confirm = () => true; true')  # the page asks before it makes them outputs
                 try:
@@ -2235,7 +2449,9 @@ async def run(args, flags=None):
             written = False
             rep.say('  FAIL  the report could not be written: %r' % (e,))
     dog.done.set()
+    beat_task.cancel()
     rep.say('\n=== Summary ===\n%d passed, %d failed, %d skipped · files in %s' % (rep.count('ok'), rep.count('fail'), rep.count('skip'), out))
+    rep.drain(10.0)
     return 1 if rep.count('fail') or not written else 0
 
 

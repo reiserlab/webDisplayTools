@@ -356,12 +356,12 @@ footer a { color: var(--dim); }
 <script src="js/studio-qwiic.js"></script>
 <!-- The page and its three own modules are one set: change the ?v= token of all three
      whenever the page uses something new of them (a cached older module would stop the page). -->
-<script src="js/g6-studio-wire.js?v=20261230e"></script>
-<script src="js/g6-studio-core.js?v=20261230e"></script>
+<script src="js/g6-studio-wire.js?v=20261230f"></script>
+<script src="js/g6-studio-core.js?v=20261230f"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js?v=20261230e"><\/script>');
+    document.write('<script src="js/g6-studio-sim.js?v=20261230f"><\/script>');
 }
 </script>
 

@@ -875,6 +875,7 @@
                 }
             }
             setActive(true, Math.min(1, lit / (nBlocks * (block - 3))), range);
+            st.trialRange = false; // a streamed frame replaces the trial
             return reply(0x32, 0, []);
         }
 
