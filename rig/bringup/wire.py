@@ -52,6 +52,7 @@ FEATURE = {
     "range": 14,
     "modes": 15,
     "power_input": 16,
+    "larger_pattern": 17,
 }
 FEATURE_TEXT = {
     0: "panel inventory",
@@ -71,6 +72,7 @@ FEATURE_TEXT = {
     14: "brightness range",
     15: "operating modes and metronome",
     16: "power input",
+    17: "plays a pattern with more rows than it drives",
 }
 CAP_HEALTH = 0x80  # capability bit 7 of 0xC2: never send 0xCA without it
 

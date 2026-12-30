@@ -530,6 +530,36 @@ def _present(ctx: Context) -> list[int]:
     return _present_of(ctx.state.get("inventory"))
 
 
+def _empty_rows(inv: dict, rows: int, cols: int) -> list[int]:
+    """Rows (1-based) in which no panel answered while another row has one that did.
+    Port of emptyRows in js/g6-studio-core.js: by position, not by count."""
+    if not rows or not cols or len(inv["entries"]) != rows * cols:
+        return []
+    by_panel = sorted(inv["entries"], key=lambda e: e["panel"])
+    # status 2 and above = a panel answered, as the page reads it (a status this script does
+    # not know is not taken for an empty position)
+    out = [r + 1 for r in range(rows) if not any(e["status"] >= 2 for e in by_panel[r * cols : (r + 1) * cols])]
+    return out if len(out) < rows else []
+
+
+def _empty_rows_text(inv: dict, rows: int, cols: int, rows_named: int | None = None) -> str:
+    """'' when every driven row has a panel that answers. Port of emptyRowsText.
+
+    The row setting is stored in the controller and hides a row for good, so it is named only as
+    a possibility, only when the empty rows are the last ones, and never against what the tester
+    said is fitted. A row without power looks the same as a row without panels."""
+    empty = _empty_rows(inv, rows, cols)
+    if not empty:
+        return ""
+    names = str(empty[0]) if len(empty) == 1 else ", ".join(str(r) for r in empty[:-1]) + " and " + str(empty[-1])
+    text = f"No panel answers in row {names}, and the controller drives {rows} rows. Check the power and the cables of {'those rows' if len(empty) > 1 else 'that row'} first."
+    last_rows = all(r == rows - len(empty) + 1 + i for i, r in enumerate(empty))
+    answering = rows - len(empty)
+    if last_rows and rows_named in (None, answering):
+        text += f" If the row{'s are' if len(empty) > 1 else ' is'} not fitted, the controller can be set to drive {answering} (active panel rows, in Arena Studio)."
+    return text
+
+
 def check_panels_present(ctx: Context) -> Result:
     inv = ctx.state.get("inventory")
     if inv is None:
@@ -556,17 +586,20 @@ def check_panels_present(ctx: Context) -> Result:
             details,
             table=table,
         )
+    # The rows the controller drives are known only from firmware that reports the setting.
     rows_named = ctx.answers.get("rows")
+    rows_hint = _empty_rows_text(inv, fw["rows"], fw["cols"], rows_named) if fw and fw["rows_setting"] else ""
     if rows_named and fw and rows_named * fw["cols"] != inv["panel_count"]:
         return Result(
             "panels-present",
             FAIL,
-            f"You named {rows_named} rows ({rows_named * fw['cols']} panels), but the controller drives {inv['panel_count']} positions.",
+            f"You named {rows_named} rows ({rows_named * fw['cols']} panels), but the controller drives {inv['panel_count']} positions." + (" " + rows_hint if rows_hint else ""),
             details,
             table=table,
         )
     if absent:
-        return Result("panels-present", FAIL, f"{len(present)} of {inv['panel_count']} panels answered. No panel at position: {_panels(absent)}.", details, table=table)
+        text = f"{len(present)} of {inv['panel_count']} panels answered. No panel at position: {_panels(absent)}."
+        return Result("panels-present", FAIL, text + (" " + rows_hint if rows_hint else ""), details, table=table)
     return Result("panels-present", PASS, f"All {len(present)} panels answered.", details, table=table)
 
 

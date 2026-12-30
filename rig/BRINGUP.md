@@ -61,8 +61,8 @@ On Windows the port is a name like `COM5`.
   program can hold the port.
 
 The script only reads in this version. But any command to the controller counts as activity: an
-output that another program left on does not time out while the script runs, and on older
-firmware the first command stops a running LED scan. The script asks you to confirm that the
+output that another program left on does not time out while the script runs, and on a bench
+build the first command ends a running LED scan. The script asks you to confirm that the
 arena is idle. Enter alone means no.
 
 ### The questions
@@ -214,6 +214,8 @@ first.
 | Hardware record is CHECK | You gave `--save-record`, and the rig's record was not replaced. The report says why. The record of the run is in its run folder. |
 | Panel identity is NOT RUN | Allow the panel query, name your board, and stop a running display. The report says which. |
 | `delete hardware.yaml.lock` | A run stopped while it wrote the rig's record. Check that no other run is going, then delete that file in the rig's folder. |
+| Panels present fails: "No panel answers in row ..." | Check the power and the cables of that row first. Only when the empty rows are the last ones (above the highest row that answers) and have no panels fitted: the controller drives more rows than are fitted. Then set the active panel rows in Arena Studio (Controller, Panel rows). That setting is stored in the controller. For an empty row below a row that answers, do not change the setting: find the fault. |
+| Metronome is CHECK: "could not be timed" | A reply was slow. In the first 12 s after the controller starts, a reply can take more than a second when positions have no panel. Wait and run again. |
 | A panel shows PE04 after the run | Its panel firmware is older than the identity query. Update the panel firmware. |
 | Many checks are NOT RUN with "This firmware does not have" | The controller firmware is older than the bring-up expects. Install the current release. |
 

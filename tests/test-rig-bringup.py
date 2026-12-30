@@ -773,6 +773,82 @@ def main() -> int:
         res["panel-identity"].status == "not_run" and not {0xD0, 0xD1} & {f[1] for f in link.sent},
         str({k: r.status for k, r in res.items()}),
     )
+    # ── the firmware of 2026-12-30: a command the build lacks lights the error sign and ends a display ──
+    read_ops = {int(x, 16) for x in READ_ONLY} | {0xD0}
+    res_all, link, ctx_all = run_patched(cat)
+    sent_ops = {f[1] for f in link.sent}
+    check("a whole run sends only the read commands of the built checks", sent_ops <= read_ops, str(sorted(hex(o) for o in sent_ops - read_ops)))
+    sweeps = [bytes(f) for f in link.sent if f[1] == 0xD0]
+    check("the one panel command of a run is one identity sweep (0xD0, action 2)", sweeps == [bytes([2, 0xD0, 2])], str(sweeps))
+    all_bits = ctx_all.state["info"]["feature_bits"]
+    gated = {
+        0: {0xD0, 0xD1, 0xDE},  # no inventory: no sweep either
+        3: {0xD4, 0xD5},
+        8: {0xD8},
+        11: {0xD0, 0xDE},
+        15: {0x1D, 0x1E, 0x94, 0x95, 0x97},
+        16: {0x9A, 0x9B},
+    }
+    for bit, ops in gated.items():
+        res, link, ctx = run_patched(cat, sim_options={"uniform": True, "features": all_bits & ~(1 << bit)})
+        got = {f[1] for f in link.sent} & ops
+        check(
+            f"feature bit {bit} clear: the run connects, none of that bit's commands is sent, the others still are",
+            res["connect"].status == "pass" and not wire.has_feature(ctx.state["info"], bit) and not got and {0xD4, 0xD8, 0x1E, 0x95, 0x9B} - ops <= {f[1] for f in link.sent},
+            f"connect {res['connect'].status}; sent of the bit: {sorted(hex(o) for o in got)}; all sent: {sorted(hex(o) for o in {f[1] for f in link.sent})}",
+        )
+
+    def bare(p: bytearray) -> None:  # no capability, no feature
+        p[1] = 0
+        p[9:13] = bytes(4)
+
+    res, link, ctx = run_patched(cat, patches={0xC2: bare})
+    check(
+        "firmware with no feature and no health record: the run connects and sends one command, the info request",
+        res["connect"].status == "pass" and ctx.state["info"]["feature_bits"] == 0 and [bytes(f) for f in link.sent] == [wire.encode_get_controller_info()],
+        f"connect {res['connect'].status}: {res['connect'].summary}; sent {[bytes(f).hex() for f in link.sent]}",
+    )
+    check(
+        "feature bit 17 (a larger pattern is played) is known and listed",
+        wire.FEATURE["larger_pattern"] == 17 and any(r[0] == "17" and r[2] == "yes" for r in res_all["features"].table["rows"]) and not any("does not know" in n for n in res_all["features"].notes),
+        str(res_all["features"].notes),
+    )
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "features": all_bits & ~(1 << 17)})
+    check("firmware without bit 17 lists it as not present and still passes the feature check", res["features"].status == "pass" and any(r[0] == "17" and r[2] == "no" for r in res["features"].table["rows"]))
+    # Rows with no panel (rule of the page, js/g6-studio-core.js emptyRowsText): by position.
+    # The bench controller of 2026-12-30: set to drive 4 rows, panels in rows 1 and 2.
+    four = {"uniform": True, "rows": 4}
+    res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))})
+    s_ = res["panels-present"].summary
+    check("rows 3 and 4 empty of 4: fails, names the rows, says to check power first, and names the setting", res["panels-present"].status == "fail" and "20 of 40" in s_ and "row 3 and 4" in s_ and "Check the power and the cables of those rows first" in s_ and "set to drive 2" in s_ and "Arena Studio" in s_, s_)
+    res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))}, answers={**ANSWERS, "rows": 2})
+    s_ = res["panels-present"].summary
+    check("the same when the tester names 2 rows: the mismatch and the hint", res["panels-present"].status == "fail" and "You named 2 rows" in s_ and "set to drive 2" in s_, s_)
+    res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41)) + [5]})
+    s_ = res["panels-present"].summary
+    check("empty last rows and one more missing panel: the rows are still named", "row 3 and 4" in s_ and "set to drive 2" in s_, s_)
+    res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(11, 21))})
+    s_ = res["panels-present"].summary
+    check("an empty row in the middle is named, with no setting advice", res["panels-present"].status == "fail" and "row 2" in s_ and "set to drive" not in s_, s_)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "absent": list(range(1, 11))})
+    s_ = res["panels-present"].summary
+    check("an empty first row of 2 is named, with no setting advice", "row 1" in s_ and "set to drive" not in s_, s_)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "absent": list(range(1, 21, 2))})
+    s_ = res["panels-present"].summary
+    check("ten scattered missing panels of 20 are not a row", res["panels-present"].status == "fail" and "No panel answers in row" not in s_, s_)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "absent": list(range(1, 21))})
+    check("an arena where nothing answers is not a row problem", "No panel answers in row" not in res["panels-present"].summary, res["panels-present"].summary)
+    # The rule itself, without the simulator.
+    inv40 = {"entries": [{"panel": i, "status": 4 if i <= 20 else 1} for i in range(1, 41)]}
+    t_ = checks._empty_rows_text(inv40, 4, 10, 3)
+    check("the tester says 3 rows are fitted and 2 answer: the rows are named, the setting is not", "row 3 and 4" in t_ and "Check the power" in t_ and "set to drive" not in t_, t_)
+    check("the tester says 2 rows are fitted and 2 answer: the setting is named", "set to drive 2" in checks._empty_rows_text(inv40, 4, 10, 2))
+    odd = {"entries": [{"panel": i, "status": 4 if i <= 20 else 7} for i in range(1, 41)]}
+    check("a status this script does not know is not an empty position", checks._empty_rows(odd, 4, 10) == [])
+    check("an inventory of another size is not judged", checks._empty_rows(inv40, 2, 10) == [] and checks._empty_rows(inv40, 0, 10) == [])
+    res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))}, patches={0xCB: set_byte(0, 1)})
+    check("firmware that does not report the rows in use gets no hint about rows", "No panel answers in row" not in res["panels-present"].summary, res["panels-present"].summary)
+
     res, _, _ = run_patched(cat, patches={0xCB: set_byte(1, 4)})
     check("rows in use that do not fit the inventory fail Panels present", res["panels-present"].status == "fail" and "4 rows" in res["panels-present"].summary, res["panels-present"].summary)
 

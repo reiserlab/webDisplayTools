@@ -94,8 +94,8 @@ def ask(prompt: str, default: str = "") -> str:
 IDLE_NOTE = (
     "Use an arena that is idle. Stop any experiment or display on it and disconnect G6 Studio first.\n"
     "This script only reads, but any command to the controller counts as activity: an output that another\n"
-    "program left on will not time out while the script runs, and on older firmware the first command\n"
-    "stops a running LED scan."
+    "program left on will not time out while the script runs, and on a bench build the first command\n"
+    "ends a running LED scan."
 )
 
 
