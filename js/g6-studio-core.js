@@ -41,6 +41,9 @@
             modes: has(F.MODES),
             power: has(F.POWER_INPUT),
             largerPattern: has(F.LARGER_PATTERN),
+            // Named only: the page has no control for either (contract section 11).
+            ledScan: has(F.LED_SCAN),
+            panelRaw: has(F.PANEL_RAW),
             dio34: !!(fw && fw.dio34),
             // GET_ANALOG_CAL 0xA7 (the calibration record): capability `ai_cal`.
             aiCal: cap('ai_cal'),
@@ -101,6 +104,20 @@
         }
         if (name) return shape ? name + ', ' + shape : name;
         return shape ? shape + ', board not reported' : 'board not reported';
+    }
+
+    // The build line of the log and of the board's tooltip. '' when the reply does not say.
+    function buildText(boardId, info) {
+        const name = GW.buildName(boardId, info);
+        if (!name) return '';
+        const scan = GW.hasFeature(info, GW.FEATURE.LED_SCAN);
+        return (
+            'Firmware build ' +
+            name +
+            ' (named from the board and its features). It has ' +
+            (scan ? 'the LED scan and the raw panel message' : 'the raw panel message') +
+            ': this page uses neither.'
+        );
     }
 
     // '' or what is wrong with the controller's stored row setting.
@@ -925,6 +942,56 @@
         };
     }
 
+    /**
+     * The panel reply counts of Read panels (`bad` of each record: empty, missing and wrong
+     * replies since the controller started or the counts were cleared; 65535 = at its limit).
+     * The controller does not count a position its panel list knows as empty, so a count
+     * there is from before it knew, or from a panel that has stopped answering: it is named
+     * apart and is not a warning (the missing panel already is one).
+     * `summary` = { checkOn, checked } of the same read: with the check switched off, or
+     * with no reply checked yet, "no bad reply" would say nothing, so the line says that.
+     * → { text, level: '' | 'warn' }, text '' when no count was read.
+     */
+    function replyLine(panels, summary) {
+        const recs = (panels || []).filter((p) => typeof p.bad === 'number');
+        if (!recs.length) return { text: '', level: '' };
+        if (summary && summary.checkOn === false) {
+            return {
+                text: 'Panel replies: the reply check of this controller is switched off, so nothing is counted.',
+                level: ''
+            };
+        }
+        if (summary && summary.checked === 0 && !recs.some((p) => p.bad > 0)) {
+            return {
+                text: 'Panel replies: no reply has been counted yet (no display has run since the controller started or the counts were cleared).',
+                level: ''
+            };
+        }
+        const bad = recs.filter((p) => p.present && p.bad > 0);
+        const empty = recs.filter((p) => !p.present && p.bad > 0);
+        const count = (p) => (p.bad >= 65535 ? '65535 or more' : String(p.bad));
+        let text;
+        if (bad.length) {
+            text =
+                'Panel replies: bad replies from panel' +
+                (bad.length > 1 ? 's ' : ' ') +
+                rangesText(bad.map((p) => p.panel)) +
+                ' (' +
+                bad.map(count).join(', ') +
+                ').';
+        } else text = 'Panel replies: no bad reply from a panel that is present.';
+        if (empty.length) {
+            text +=
+                ' Position' +
+                (empty.length > 1 ? 's ' : ' ') +
+                rangesText(empty.map((p) => p.panel)) +
+                ', where no panel answers: ' +
+                empty.reduce((a, p) => a + p.bad, 0) +
+                ' bad replies counted.';
+        }
+        return { text, level: bad.length ? 'warn' : '' };
+    }
+
     // One sentence per line of comparePanels().
     function compareText(line) {
         if (line.read === 0) return line.label + ': not read.';
@@ -1187,12 +1254,14 @@
         const now = (opts && opts.now) || (() => new Date());
         const lines = [];
         let dropped = 0;
+        let total = 0; // lines ever added: a mark that stays valid when lines are dropped or cleared
         return {
             lines,
             add(level, text) {
                 const d = now();
                 const line = { t: d.toISOString(), level, text: String(text) };
                 lines.push(line);
+                total++;
                 if (lines.length > max) {
                     lines.shift();
                     dropped++;
@@ -1201,6 +1270,13 @@
             },
             get dropped() {
                 return dropped;
+            },
+            get total() {
+                return total;
+            },
+            /** The lines added after the mark `total` had then (those that are still kept). */
+            since(mark) {
+                return lines.slice(Math.max(0, mark - (total - lines.length)));
             },
             text() {
                 const head = dropped ? ['(' + dropped + ' earlier lines were dropped)'] : [];
@@ -1236,6 +1312,7 @@
         gateReason,
         GATE_REASONS,
         boardText,
+        buildText,
         displayGeom,
         rowsProblem,
         emptyRows,
@@ -1274,6 +1351,7 @@
         rangesText,
         comparePanels,
         compareText,
+        replyLine,
         revertPlan,
         sdLogicalName,
         patternLookup,

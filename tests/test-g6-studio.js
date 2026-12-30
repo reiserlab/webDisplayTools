@@ -959,6 +959,19 @@ console.log('\n=== core: log (row 24) ===');
     check('the log is capped', [log.lines.length, log.dropped], [3, 2]);
     checkBool('the saved text says lines were dropped', /2 earlier lines/.test(log.text()));
     checkBool('and marks warnings', /\[warn\] line 3/.test(log.text()));
+    check('a mark counts every line ever added', log.total, 5);
+    check(
+        'the lines after a mark, also when older lines were dropped',
+        [log.since(4).map((l) => l.text), log.since(0).length, log.since(5)],
+        [['line 4'], 3, []]
+    );
+    log.clear();
+    log.add('info', 'after the clear');
+    check(
+        'a mark stays valid across Clear',
+        [log.total, log.since(5).map((l) => l.text)],
+        [6, ['after the clear']]
+    );
     check('hex', Core.hexBytes(Uint8Array.from([1, 0xff, 0x1e]), 12), '01 FF 1E');
 }
 
@@ -1349,6 +1362,36 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         index: 2,
         frameCount: 4
     });
+    // The range a trial names belongs to the trial (firmware tests/test_trial_range.py).
+    checkBool('all on replaces the trial', ok(GW.encodeAllOnRange(3)));
+    const late = Wire.decodeResponse(ask(Wire.encodeSetFramePosition(1)));
+    check(
+        'after it a frame of the old file is refused: its stored byte is a duty',
+        [late.ok, /no pattern/i.test(late.text || '')],
+        [false, false]
+    );
+    checkBool(
+        'the pattern is still open and plays when a trial names a range again',
+        ok(Wire.encodeTrialParams({ mode: 3, patternId: 3, duty: GW.trialRangeParam(2) })) &&
+            ok(Wire.encodeSetFramePosition(1))
+    );
+    checkBool(
+        'a file that stores a range, at range 5 for the trial',
+        ok(Wire.encodeTrialParams({ mode: 3, patternId: 1, duty: GW.trialRangeParam(5) }))
+    );
+    check(
+        'the display runs at the range of the trial',
+        [ctl.state.displayActive, ctl.state.range],
+        [true, 5]
+    );
+    checkBool('All off ends the trial', ok(Wire.encodeAllOff()));
+    checkBool('a frame position after it is accepted', ok(Wire.encodeSetFramePosition(1)));
+    check(
+        'and shows the frame at the range stored in the file, not at the range of the trial',
+        [ctl.state.displayActive, ctl.state.range],
+        [true, pats[0].storedByte || 0]
+    );
+    checkBool('Stop', ok(Wire.encodeStop()));
     check(
         'a command the model does not know is an error, as on the firmware',
         Wire.decodeResponse(ask(Uint8Array.from([1, 0x77]))).ok,
@@ -1971,6 +2014,333 @@ console.log('\n=== firmware of 2026-12-30 ===');
         'the page sends no timed trial of its own',
         !/encodeTrialParams\(\{[^}]*duration/.test(html)
     );
+}
+
+// ─────────────── one build per board (2026-12-30): bits 18 and 19, the build name ───────────────
+console.log('\n=== one firmware build per board ===');
+{
+    const info = (bits) => ({ featureBits: bits >>> 0, capabilities: [] });
+    check('feature bits 18 and 19', [GW.FEATURE.LED_SCAN, GW.FEATURE.PANEL_RAW], [18, 19]);
+    check(
+        'the build is named from the board id and bits 18 and 19',
+        [
+            GW.buildName(2, info(0x000fffff)), // arena-10-10-v2
+            GW.buildName(3, info(0x000affff)), // arena-10-14: no power input, no LED scan
+            GW.buildName(1, info(0x0002fffd)), // arena-10-10-v1 sets neither bit
+            GW.buildName(2, info(0x0003ffff)), // the bench build before 1fc197b
+            GW.buildName(2, null),
+            GW.buildName(0, info(0x000fffff))
+        ],
+        ['arena-10-10-v2', 'arena-10-14', null, null, null, null]
+    );
+    const g = Core.gates(info(0x000fffff), null);
+    check(
+        'gates name the LED scan and the raw panel message',
+        [g.ledScan, g.panelRaw],
+        [true, true]
+    );
+    const g14 = Core.gates(info(0x000affff), null);
+    check(
+        'the 10-14 build: no power input, no LED scan',
+        [g14.power, g14.ledScan, g14.panelRaw],
+        [false, false, true]
+    );
+    checkBool(
+        'the build line names the build and says the page uses neither command',
+        /arena-10-10-v2/.test(Core.buildText(2, info(0x000fffff))) &&
+            /this page uses neither/.test(Core.buildText(2, info(0x000fffff)))
+    );
+    check('no build line for firmware that does not say', Core.buildText(2, info(0x0003ffff)), '');
+    check(
+        'the page has no command for the LED scan or the raw panel message',
+        Object.values(GW.OPCODES).filter((v) => v === 0xd7 || v === 0xda || v === 0xdb),
+        []
+    );
+
+    // The simulated controller is the bench build: bits 18 and 19 set, their commands unknown.
+    const c = Sim.createController({});
+    const ci = Wire.decodeControllerInfo(c.handle(Wire.encodeGetControllerInfo()));
+    check(
+        'simulated controller: bits 18 and 19 are set',
+        [GW.hasFeature(ci, 18), GW.hasFeature(ci, 19)],
+        [true, true]
+    );
+    check('… and it is named arena-10-10-v2', GW.buildName(2, ci), 'arena-10-10-v2');
+    c.handle(Uint8Array.from([0x01, 0xda]));
+    check('… an LED scan request is counted as a command it does not know', c.state.unknown, 1);
+
+    // 2P imaging lights the panels only on a trigger: all on stays dark in the model.
+    const dark = Sim.createController({});
+    dark.handle(GW.encodeAllOnRange(3));
+    const lit = dark.supplyLevelMa();
+    dark.handle(Wire.encodeAllOff());
+    dark.handle(GW.encodeSetOperatingMode(1));
+    dark.handle(GW.encodeAllOnRange(3));
+    check(
+        'simulated controller: all on in 2P imaging adds no light',
+        [lit, dark.supplyLevelMa()],
+        [180 + 60 + 4200 / 8, 180 + 60]
+    );
+
+    // A streamed frame's light is its levels, not the count of bytes that are not 0.
+    const geom = { rows: 2, cols: 10 };
+    const light = (key) => {
+        const s = Sim.createController({});
+        const grid = Core.testFrame(key, geom);
+        const layout = { rows: 2, cols: 10, gs: 16 };
+        const packed = PatEncoder.encode({
+            generation: 'G6',
+            gs_val: 16,
+            numFrames: 1,
+            rowCount: 2,
+            colCount: 10,
+            pixelRows: 40,
+            pixelCols: 200,
+            frames: [grid],
+            stretchValues: [0]
+        });
+        const info = { rows: 2, cols: 10, gs: 16, frameCount: 1 };
+        const lay = Core.patternLayout(new Uint8Array(packed), info);
+        const payload = Core.streamPayload(new Uint8Array(packed), lay, 0, 20, 3);
+        s.handle(Wire.encodeStreamFrame(payload, { panels: 20 }));
+        void layout;
+        return (s.supplyLevelMa() - 240) / (4200 / 8);
+    };
+    let share = 0;
+    for (const v of Core.testFrame('checker', geom)) share += v;
+    share /= 15 * 40 * 200;
+    checkBool(
+        'simulated controller: a streamed frame adds light by its levels',
+        Math.abs(light('checker') - share) < 0.01 && light('numbers') < light('checker') - 0.15
+    );
+
+    // Analog Out on a tee to both inputs, uncalibrated, as on the bench.
+    let t = 0;
+    const tee = Sim.createController({ tee: true, now: () => t });
+    tee.handle(Wire.encodeSetAoVoltage(2000));
+    t = 100;
+    const smp = GW.decodeAnalogSamples(tee.handle(GW.encodeGetAnalogSamples(0xffffffff, 20)));
+    const mean = (k) => smp.samples.reduce((a, x) => a + x[k], 0) / smp.samples.length;
+    checkBool(
+        'simulated controller: with the tee both inputs follow Analog Out',
+        Math.abs(mean('ai1Mv') - (150 + 1.046 * 2000)) < 5 &&
+            Math.abs(mean('ai2Mv') - mean('ai1Mv') - 5) < 5
+    );
+
+    // The bench cables: Digital IO 1 to 3 and 2 to 4.
+    const loop = Sim.createController({ rows: 2, cols: 10, dioLoop: true });
+    const d34 = () => Wire.decodeDio34(loop.handle(Wire.encodeGetDio34()));
+    loop.handle(Wire.encodeSetDioRole(1, 'out_programmable'));
+    loop.handle(Wire.encodeSetDigitalOut(1, 1));
+    const up = d34();
+    loop.handle(Wire.encodeSetDigitalOut(1, 0));
+    check(
+        'simulated controller: with the cables Digital IO 3 reads what Digital IO 1 drives',
+        [up.mode, up.level3, d34().level3],
+        ['inputs', 1, 0]
+    );
+
+    // Reply counts. The controller does not count a position its panel list knows as empty,
+    // so a count on such a position is named apart and is not a warning.
+    const recs = [
+        { panel: 1, present: true, bad: 0 },
+        { panel: 2, present: true, bad: 0 },
+        { panel: 21, present: false, bad: 80 },
+        { panel: 22, present: false, bad: 80 }
+    ];
+    check(
+        'reply line: nothing bad, a count on an empty position is named apart',
+        Core.replyLine(recs),
+        {
+            text: 'Panel replies: no bad reply from a panel that is present. Positions 21-22, where no panel answers: 160 bad replies counted.',
+            level: ''
+        }
+    );
+    recs[1].bad = 3;
+    const bad = Core.replyLine(recs);
+    checkBool(
+        'reply line: a panel that is present and has bad replies is a warning',
+        bad.level === 'warn' && /bad replies from panel 2 \(3\)/.test(bad.text)
+    );
+    recs[1].bad = 65535;
+    checkBool(
+        'reply line: a count at its limit is said so',
+        /65535 or more/.test(Core.replyLine(recs).text)
+    );
+    check(
+        'reply line: no empty position with a count, no second sentence',
+        Core.replyLine([
+            { panel: 1, present: true, bad: 0 },
+            { panel: 21, present: false, bad: 0 }
+        ]),
+        { text: 'Panel replies: no bad reply from a panel that is present.', level: '' }
+    );
+    check(
+        'reply line: the reply check is off, so the line does not say "no bad reply"',
+        Core.replyLine(recs, { checkOn: false, checked: 0 }),
+        {
+            text: 'Panel replies: the reply check of this controller is switched off, so nothing is counted.',
+            level: ''
+        }
+    );
+    check(
+        'reply line: nothing checked yet, so the line does not say "no bad reply"',
+        Core.replyLine([{ panel: 1, present: true, bad: 0 }], { checkOn: true, checked: 0 }).text,
+        'Panel replies: no reply has been counted yet (no display has run since the controller started or the counts were cleared).'
+    );
+    check(
+        'reply line: replies were checked, the line is as without a summary',
+        Core.replyLine([{ panel: 1, present: true, bad: 0 }], { checkOn: true, checked: 400 }).text,
+        'Panel replies: no bad reply from a panel that is present.'
+    );
+    check(
+        'reply line: no counts read, no line',
+        Core.replyLine([{ panel: 1, present: true, bad: null }]),
+        {
+            text: '',
+            level: ''
+        }
+    );
+    // As the firmware counts (src/PanelReply.cpp): replies of a position known as empty go
+    // to `absent`, not to `none` and not to the per-panel counts.
+    let tt = 0;
+    const half = Sim.createController({ rows: 4, cols: 10, absent: [21, 22], now: () => tt });
+    half.handle(GW.encodeAllOnRange(3));
+    tt = 1000;
+    const sum = Wire.decodePanelReplySummary(half.handle(Wire.encodeGetPanelReplyStats()));
+    checkBool(
+        'simulated controller: empty positions are counted as absent, not as bad replies',
+        sum.checked > 0 &&
+            sum.absent === sum.checked / 20 &&
+            sum.match === sum.checked - sum.absent &&
+            sum.none === 0 &&
+            sum.badPerPanel[20] === 0 &&
+            sum.badPerPanel[21] === 0 &&
+            sum.badPerPanel[0] === 0
+    );
+
+    const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+    checkBool(
+        'the page logs the build at Connect',
+        /Core\.buildText\(st\.mode\.boardId, st\.info\)/.test(html)
+    );
+    checkBool(
+        'the page shows the reply line after Read panels',
+        /Core\.replyLine\(recs, st\.replySum\)/.test(html)
+    );
+    const hw = fs.readFileSync(
+        path.join(__dirname, '..', 'scripts', 'studio-smoke', 'g6_studio_hw.py'),
+        'utf8'
+    );
+    checkBool(
+        'the hardware pass shows nothing brighter than range 2',
+        /RANGE_MIN = 2\b/.test(hw) && /if not RANGE_MIN <= args\.range <= 6:/.test(hw)
+    );
+    // What the pass may send is tested by execution in tests/test-g6-studio-hw-bridge.py
+    // (the bridge and its guard, with requests built by the page's own encoders). Here:
+    // the two lines of the script that the rest hangs on.
+    {
+        // In the `finally` of the pass: the script's own Stop is the first thing that is
+        // awaited, and in own_stop() the device comes before the first word of the report.
+        const fin = hw.indexOf("flags['cleanup'] = True  # from here a signal does not interrupt");
+        const stop = hw.indexOf('left = await own_stop(bridge, guard, fl, rep)');
+        const shot = hw.indexOf(
+            "await asyncio.wait_for(p.shot(os.path.join(out, 'hw-99-at-the-end.jpg')), 5)"
+        );
+        const between = hw.slice(fin, stop);
+        checkBool(
+            'the hardware pass sends its own Stop before its diagnostics, and awaits nothing before it',
+            fin > 0 && stop > fin && shot > stop && !/\bawait\b|rep\.|print\(/.test(between)
+        );
+        const own = hw.slice(hw.indexOf('async def own_stop('), hw.indexOf('async def run('));
+        checkBool(
+            'in own_stop the device comes before the first word of the report',
+            own.indexOf('leave_dark(bridge, fl)') > 0 &&
+                own.indexOf('leave_dark(bridge, fl)') < own.indexOf('rep.') &&
+                own.indexOf('bridge.take()') < own.indexOf('rep.')
+        );
+        const dark = hw.slice(
+            hw.indexOf('async def leave_dark('),
+            hw.indexOf('async def own_stop(')
+        );
+        checkBool(
+            'leave_dark prints nothing and writes no file',
+            dark.length > 500 && !/rep\.|print\(|open\(/.test(dark)
+        );
+    }
+    checkBool(
+        'the hardware pass has a guard on the wire: an allow list with the range of the pass as its floor, armed by the pass',
+        /guard = Guard\(args\.range, ao=bool\(args\.ao or args\.tee\), dio=\[c for c in args\.dio if c in '12'\], d34=args\.d34, windows=args\.windows,\n\s+qwiic=bool\(args\.qwiic or args\.expect_qwiic\)\)/.test(
+            hw
+        ) &&
+            hw.indexOf('io_pre = await dio_fresh()') > 0 &&
+            hw.indexOf('io_pre = await dio_fresh()') < hw.indexOf('guard.arm()') &&
+            (hw.match(/guard\.arm\(\)/g) || []).length === 1 &&
+            hw.indexOf("raise RuntimeError('a display is running on the controller") <
+                hw.indexOf('guard.arm()') &&
+            !/allon[-_]sha/.test(hw) &&
+            !/NEVER = \{/.test(hw)
+    );
+    checkBool(
+        'the hardware pass grants a digital output on the wire only for its own check, and has a watchdog outside the event loop',
+        /why = guard\.grant_dio\(n\)/.test(hw) &&
+            /guard\.revoke_dio\(n\)/.test(hw) &&
+            /why34 = guard\.grant_d34\(\)/.test(hw) &&
+            /guard\.revoke_d34\(\)/.test(hw) &&
+            /dog = Watchdog\(args\.max_seconds \+ 90,/.test(hw) &&
+            /dog\.start\(\)/.test(hw)
+    );
+    checkBool(
+        'the hardware pass reads the page log by counted lines, not by characters on the screen',
+        /window\.G6Studio\.logMark\(\)/.test(hw) &&
+            /window\.G6Studio\.logSince\(%d\)/.test(hw) &&
+            !/getElementById\('log'\)\.innerText\.(length|slice)/.test(hw) &&
+            /window\.G6Studio\.logMark = \(\) => log\.total;/.test(html)
+    );
+    checkBool(
+        'Qwiic transfers write no line each to the page log',
+        /Q\.createBus\(\(b, o\) => session\.send\(b, o\), \{ sendOpts: \{ silent: true, quiet: true \} \}\)/.test(
+            html
+        )
+    );
+    checkBool(
+        'the page forgets what it read from the panels when the connection ends',
+        /st\.panels = \[\];\n    st\.replySum = null;\n    st\.panelSel = null;\n    renderPanels\(\);/.test(
+            html
+        )
+    );
+    checkBool(
+        'the hardware pass answers No to the page unless Digital IO 3 / 4 were asked for',
+        /window\.confirm = \(\) => false; true'\)  # the page's one question/.test(hw) &&
+            (hw.match(/window\.confirm = \(\) => true/g) || []).length === 1
+    );
+}
+
+// ───────────────────────── the panel list comes in parts ─────────────────────────
+console.log('\n=== simulated controller: panel list of 40 in two parts ===');
+{
+    const ctl = Sim.createController({ rows: 4, cols: 10 });
+    const a = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    const b = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory(32)));
+    check(
+        'the first part holds 32 of 40 panels',
+        [a.panelCount, a.first, a.n, a.entries.length],
+        [40, 0, 32, 32]
+    );
+    check(
+        'the second part holds the other 8',
+        [b.panelCount, b.first, b.n, b.entries.length],
+        [40, 32, 8, 8]
+    );
+    check(
+        'and they are panels 33 to 40',
+        b.entries.map((e) => e.panel),
+        [33, 34, 35, 36, 37, 38, 39, 40]
+    );
+    const small = Wire.decodePanelInventory(
+        Sim.createController({ rows: 2, cols: 10 }).handle(Wire.encodeGetPanelInventory())
+    );
+    check('a list of 20 panels is one part', [small.panelCount, small.n], [20, 20]);
 }
 
 // ───────────────────────── page wiring ─────────────────────────

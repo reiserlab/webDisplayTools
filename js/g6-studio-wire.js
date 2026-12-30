@@ -52,7 +52,12 @@
         MODES: 15,
         POWER_INPUT: 16,
         // The controller plays a pattern with more panel rows than it drives (contract section 10).
-        LARGER_PATTERN: 17
+        LARGER_PATTERN: 17,
+        // Contract section 11. This page NAMES the two bits and sends neither command:
+        // LED scan 0xDB / 0xDA (any other command ends a running scan, 0xC2 included) and
+        // the raw panel message 0xD7 (it can write a panel's stored tables).
+        LED_SCAN: 18,
+        PANEL_RAW: 19
     };
 
     // `info` is ArenaWireG6.decodeControllerInfo(); a reply without the list has no feature.
@@ -292,6 +297,18 @@
     function boardName(id) {
         if (!Number.isInteger(id) || id <= 0) return null;
         return BOARDS[id] || 'board ' + id;
+    }
+
+    // The firmware build, from 2026-12-30 one per board (firmware commit 1fc197b). The
+    // controller does not send the name: it follows from the board id and from feature
+    // bits 18 and 19, which only these builds set. → the name, or null when the reply does
+    // not say (older firmware, and the 10-10 v1 build, which sets neither bit).
+    function buildName(boardId, info) {
+        const scan = hasFeature(info, FEATURE.LED_SCAN);
+        const raw = hasFeature(info, FEATURE.PANEL_RAW);
+        if (boardId === 2 && scan && raw) return 'arena-10-10-v2';
+        if (boardId === 3 && raw && !scan) return 'arena-10-14';
+        return null;
     }
 
     // Reply of 0x1E, and of an accepted 0x1D.
@@ -712,6 +729,7 @@
         decodeOperatingMode,
         BOARDS,
         boardName,
+        buildName,
         OPERATING_MODE_BYTES,
         OPERATING_MODE_VERSION,
         RANGE_MAX_EXACT_2P,

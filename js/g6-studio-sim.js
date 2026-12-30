@@ -65,9 +65,18 @@
      * @param {Array} [opts.patterns]   [{name, bytes, frames, gs, storedByte}]
      * @param {number} [opts.features]  override the feature bitmap (uint32)
      * @param {number} [opts.boardId=2] board id in the 0x1E record (2 = arena_10-10 v2)
+     * @param {boolean} [opts.tee]      Analog Out is on a tee to both analog inputs, which are
+     *                                  not calibrated (as on the bench): both read
+     *                                  150 mV + 1.046 x the output, Analog In 2 5 mV more
+     * @param {boolean} [opts.dioLoop]  Digital IO 1 is cabled to 3 and 2 to 4 (as on the
+     *                                  bench): while 3 / 4 are inputs they read the level
+     *                                  that 1 / 2 drive as a programmable output
      */
-    // Feature bits 0 to 4 and 6 to 17.
-    const DEFAULT_FEATURES = (0x3ffff & ~(1 << 5)) >>> 0;
+    // Feature bits 0 to 4 and 6 to 19: the build `arena-10-10-v2` without bit 5 (0x3A, which
+    // this model does not answer). Bits 18 and 19 (LED scan, raw panel message) are set and
+    // their commands are NOT answered: the page must send neither, and one that it sends
+    // is counted in `state.unknown`.
+    const DEFAULT_FEATURES = (0xfffff & ~(1 << 5)) >>> 0;
 
     const SUPPLY_RIPPLE = [1, -0.5, 0.5, -1, 0];
 
@@ -113,6 +122,7 @@
             lit: 0, // share of LEDs lit, 0..1, for the supply model
             range: 0,
             pattern: 0,
+            trialRange: false, // a trial is in force: its range applies to a frame position
             frameIndex: 0,
             frameCount: 0,
             aoMv: 0,
@@ -176,12 +186,15 @@
         // A 1 ms value depends on where in the frame it was taken: with a display on, the
         // values repeat every 5 ms (1 ms samples against a refresh period of 2.5 ms) around
         // their mean. SUPPLY_RIPPLE sums to 0, so a mean over whole 5 ms is the level.
+        // In 2P imaging the panels light only on a trigger, and this model has none: dark.
+        function lightNow() {
+            return st.selected === 1 ? 0 : st.lit / (1 << st.range);
+        }
         function supplyLevelMa() {
-            const light = st.lit / (1 << st.range);
-            return 180 + (st.displayActive ? 60 : 0) + 4200 * light;
+            return 180 + (st.displayActive ? 60 : 0) + 4200 * lightNow();
         }
         function supplyMa(n) {
-            const light = st.lit / (1 << st.range);
+            const light = lightNow();
             const ripple = st.displayActive ? 0.3 * 4200 * light * SUPPLY_RIPPLE[n % 5] : 0;
             return Math.max(0, Math.round(supplyLevelMa() + ripple + 6 * noise(n * 3 + 1)));
         }
@@ -200,6 +213,14 @@
             return Math.round(imon);
         }
         function sampleAt(n) {
+            if (o.tee) {
+                const v = 150 + 1.046 * st.aoMv;
+                return {
+                    ai1: Math.round(v + 3 * noise(n)),
+                    ai2: Math.round(v + 5 + 3 * noise(n + 7)),
+                    ma: supplyMa(n)
+                };
+            }
             // Analog In 1 follows Analog Out (a loopback cable); Analog In 2 is a 1 Hz sine.
             const ai1 = Math.round(st.aoMv + 3 * noise(n));
             const ai2 = Math.round(
@@ -257,10 +278,14 @@
                 ...le16(st.displayActive ? Math.round(1e6 / st.refreshHz) - 250 : 0)
             ];
         }
-        function inventoryRecord() {
-            const out = [1, nPanels, 0x0b, 0, nPanels, ...le32(0x0b0b0005), ...le32(81920)];
+        // One page of the panel list: 32 panels at most, as the firmware sends it. The
+        // rest is asked for with [02 D1 first].
+        function inventoryRecord(first) {
+            const from = Math.min(first || 0, nPanels);
+            const n = Math.min(32, nPanels - from);
+            const out = [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
             out.push(...le32(Math.floor(now() - t0)), 1);
-            for (const p of panels) {
+            for (const p of panels.slice(from, from + n)) {
                 const status = !p.present ? 1 : p.fwCrc === 0x0b0b0005 ? 3 : 4;
                 out.push(status, ...le32(p.present ? p.fwCrc : 0));
             }
@@ -338,9 +363,11 @@
             switch (cmd) {
                 case 0x00: // ALL_OFF: blanks the display only
                     setActive(false, 0);
+                    st.trialRange = false; // the trial is over, and its range with it
                     return reply(cmd, 0, 'All-Off Received');
                 case 0x30: // STOP: display dark and every output off
                     setActive(false, 0);
+                    st.trialRange = false;
                     stopOutputs();
                     return reply(cmd, 0, 'Display has been stopped');
                 case 0xff: {
@@ -349,6 +376,7 @@
                         st.allOnRange = b[2];
                     }
                     setActive(true, 1, st.allOnRange);
+                    st.trialRange = false; // all on replaces the trial
                     return reply(cmd, 0, 'All-On Received');
                 }
                 case 0x08: {
@@ -398,6 +426,7 @@
                         frameRate: ((b[5] | (b[6] << 8)) << 16) >> 16,
                         param11
                     };
+                    st.trialRange = true;
                     setActive(
                         true,
                         pat.lit === undefined ? 0.5 : pat.lit,
@@ -407,6 +436,22 @@
                 }
                 case 0x70: {
                     if (!st.pattern) return reply(cmd, 1, 'No pattern loaded');
+                    if (!st.trialRange) {
+                        // The range a trial named belongs to that trial. After All off,
+                        // Stop or all on, a frame of the pattern that is still open is
+                        // shown at the byte stored in its file, and a duty there is
+                        // refused (firmware tests/test_trial_range.py).
+                        const pat = patterns[st.pattern - 1];
+                        const stored = pat.storedByte || 0;
+                        if (stored > RANGE_MAX) {
+                            return reply(
+                                cmd,
+                                1,
+                                'SET_FRAME_POSITION: the pattern stores a duty, not a range (old file)'
+                            );
+                        }
+                        setActive(true, pat.lit === undefined ? 0.5 : pat.lit, stored);
+                    }
                     st.frameIndex = (b[2] | (b[3] << 8)) % Math.max(1, st.frameCount);
                     return reply(cmd, 0, []);
                 }
@@ -565,7 +610,12 @@
                     st.pwmDuty = [0, 0];
                     return reply(cmd, 0, []);
                 case 0xaf: {
-                    const l = (i) => (st.d34Mode === 1 ? st.d34Level[i] : inputLevel(i + 2));
+                    const l = (i) =>
+                        st.d34Mode === 1
+                            ? st.d34Level[i]
+                            : o.dioLoop && st.dioRole[i] === 2
+                              ? st.dioLevel[i]
+                              : inputLevel(i + 2);
                     return reply(cmd, 0, [0x01, st.d34Mode, st.d34Edges, l(0), l(1), 0, 0]);
                 }
                 case 0x93:
@@ -657,18 +707,27 @@
                     return reply(cmd, 0, inventoryRecord());
                 }
                 case 0xd1:
-                    return reply(cmd, 0, inventoryRecord());
+                    return reply(cmd, 0, inventoryRecord(len >= 2 ? b[2] : 0));
                 case 0xd4: {
+                    // As the firmware counts (src/PanelReply.cpp): a position the panel
+                    // inventory knows as empty is not an error. Its missing replies go to
+                    // `absent` (offset 36), not to `none` and not to the per-panel counts.
                     const out = new Array(69 + 2 * nPanels).fill(0);
                     out[0] = 1;
                     out[1] = 1;
                     out[2] = nPanels;
                     out[3] = nPanels;
-                    const checked = le32(framesNow() * nPanels);
-                    for (let i = 0; i < 4; i++) {
-                        out[4 + i] = checked[i];
-                        out[8 + i] = checked[i];
-                    }
+                    const frames = framesNow();
+                    const empty = panels.filter((q) => !q.present).length;
+                    le32(frames * nPanels).forEach((v, k) => {
+                        out[4 + k] = v;
+                    });
+                    le32(frames * (nPanels - empty)).forEach((v, k) => {
+                        out[8 + k] = v;
+                    });
+                    le32(frames * empty).forEach((v, k) => {
+                        out[36 + k] = v;
+                    });
                     out[56] = 0xff;
                     out[57] = 0xff;
                     return reply(cmd, 0, out);
@@ -807,7 +866,13 @@
                 const last = payload[at + block - 1];
                 if (last > RANGE_MAX) return reply(0x32, 1, 'range must be 0 to 6 in every block');
                 range = last;
-                for (let k = 2; k < block - 1; k++) if (payload[at + k]) lit++;
+                // The light of the block: its levels (two pixels a byte at 16 levels, eight
+                // at 2 levels) as a share of every pixel at its brightest.
+                for (let k = 2; k < block - 1; k++) {
+                    const v = payload[at + k];
+                    if (block === 203) lit += ((v & 15) + (v >> 4)) / 30;
+                    else for (let bit = 0; bit < 8; bit++) lit += ((v >> bit) & 1) / 8;
+                }
             }
             setActive(true, Math.min(1, lit / (nBlocks * (block - 3))), range);
             return reply(0x32, 0, []);

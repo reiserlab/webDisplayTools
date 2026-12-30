@@ -162,6 +162,9 @@ async def run(args):
                   'the Range control starts at the controller\'s all-on range (2 after a start, a quarter of full)',
                   await p.js("document.getElementById('rangeSel').value"))
         c2_at_connect = await p.js(f'{SIM}.log.filter((c) => c === 0xc2).length')
+        rep.check(await p.js("document.getElementById('log').innerText.includes('Firmware build arena-10-10-v2') && document.getElementById('stBoard').title.includes('arena-10-10-v2')"),
+                  'the build is named in the log and in the board\'s tooltip (bits 18 and 19 of the feature list)',
+                  await p.js("document.getElementById('stBoard').title"))
         await asyncio.sleep(1.6)  # one status poll
         status = await text('#status')
         for want in ('connected', '10-10 v2, 10 columns x 2 rows', '51a0c0de', '19 of 20 panels', 'Standard (400 per second)', ' A, about ', 'busy'):
@@ -342,6 +345,9 @@ async def run(args):
         rep.check(await p.js("document.querySelectorAll('#panelGrid .pcell').length === 20"), 'the grid has one cell per panel')
         rep.check(await p.js("document.querySelectorAll('#panelGrid .pcell.absent').length === 1"), 'the absent panel is marked')
         rep.check('Not the same on every panel.' == await text('#panelVerdict'), 'the mixed arena is reported as not the same', await text('#panelVerdict'))
+        rep.check(await p.js("[...document.querySelectorAll('#panelLines > *')].some(e => e.textContent.startsWith('Panel replies: no bad reply from a panel that is present.'))"),
+                  'Read panels shows a line for the panel reply counts',
+                  await p.js("[...document.querySelectorAll('#panelLines > *')].map(e => e.textContent).join(' / ')"))
         lines = await text('#panelLines')
         rep.check('Panel firmware' in lines and 'Standard window table' in lines, 'the lines name what differs', lines)
         await p.js("document.querySelectorAll('#panelGrid .pcell')[2].click(); true")  # the top row is drawn first: its third cell is panel 13
