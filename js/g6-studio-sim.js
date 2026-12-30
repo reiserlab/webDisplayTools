@@ -56,6 +56,8 @@
      * @param {boolean} [opts.uniform]  every panel has the same firmware and tables
      *                                  (default: a mixed arena, as on the bench)
      * @param {number} [opts.calFlags=0]  flags byte of the calibration record (0xA7)
+     * @param {number} [opts.allOnRange=2]  the all-on range after a start (0 on firmware
+     *                                  before 2026-12-30)
      * @param {string} [opts.cal]       'none': firmware without the calibration commands (no
      *                                  `ai_cal` capability, 0xA7 is an unknown command);
      *                                  'refused': 0xA7 answers with an error; 'v3': a record
@@ -104,7 +106,9 @@
             modeVersion: 2,
             panelDisplay: 0,
             refreshHz: 400,
-            allOnRange: 0,
+            // The all-on range after a start: 2 (a quarter of full) on firmware from
+            // 2026-12-30, 0 before. `[01 FF]` shows all-on at this range.
+            allOnRange: o.allOnRange === undefined ? 2 : o.allOnRange,
             displayActive: false,
             lit: 0, // share of LEDs lit, 0..1, for the supply model
             range: 0,

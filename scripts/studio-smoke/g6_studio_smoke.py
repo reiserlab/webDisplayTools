@@ -158,6 +158,9 @@ async def run(args):
         await click(p, '#btnConnect')
         ok = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
         rep.check(ok, 'Connect: connected and the card list is read')
+        rep.check(await p.js(f"{SIM}.allOnRange === 2 && document.getElementById('rangeSel').value === '2' && window.G6Studio.st.range === 2"),
+                  'the Range control starts at the controller\'s all-on range (2 after a start, a quarter of full)',
+                  await p.js("document.getElementById('rangeSel').value"))
         c2_at_connect = await p.js(f'{SIM}.log.filter((c) => c === 0xc2).length')
         await asyncio.sleep(1.6)  # one status poll
         status = await text('#status')

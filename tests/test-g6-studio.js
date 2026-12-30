@@ -1880,7 +1880,41 @@ console.log('\n=== firmware of 2026-12-30 ===');
     );
     checkBool('two frames: the note', Core.rateNote(133, 400, 2) !== '');
 
-    // What the firmware session has not decided stays out of the page and its tests.
+    // The all-on range after a start is the controller's (2 from firmware of 2026-12-30, 0
+    // before): the page takes its Range control from the mode record and has no value of its own.
+    for (const [boot, opts] of [
+        [2, {}],
+        [0, { allOnRange: 0 }]
+    ]) {
+        const c = Sim.createController(opts);
+        const rec = GW.decodeOperatingMode(c.handle(GW.encodeGetOperatingMode()));
+        check(
+            'simulated controller: all-on range ' + boot + ' after a start',
+            rec.allOnRange,
+            boot
+        );
+        c.handle(Wire.encodeAllOn());
+        check(
+            '… and [01 FF] shows all-on at that range',
+            [c.state.displayActive, c.state.range],
+            [true, boot]
+        );
+    }
+    checkBool(
+        'the page takes its range from the mode record at Connect',
+        /if \(st\.mode\) st\.range = st\.mode\.allOnRange <= GW\.RANGE_MAX \? st\.mode\.allOnRange : 0;/.test(
+            fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8')
+        )
+    );
+    checkBool(
+        'with the range the page always names it for all-on ([02 FF range])',
+        /if \(st\.g\.range\) await command\('All on at range ' \+ st\.range, GW\.encodeAllOnRange\(st\.range\)\);/.test(
+            fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8')
+        )
+    );
+
+    // The lead of the frame-number output (a firmware constant that has changed twice) stays
+    // out of the page and its tests.
     const files = [
         'g6_studio.html',
         'js/g6-studio-core.js',
@@ -1888,7 +1922,9 @@ console.log('\n=== firmware of 2026-12-30 ===');
         'js/g6-studio-sim.js'
     ];
     const lead = files.filter((f) =>
-        /1\.2 ?ms|1200 ?(us|µs)/.test(fs.readFileSync(path.join(__dirname, '..', f), 'utf8'))
+        /1\.2 ?ms|1200 ?(us|µs)|0\.45 ?ms|0\.5 ?ms|[45]\d0 ?(us|µs)|playback_lead|\blead\b/i.test(
+            fs.readFileSync(path.join(__dirname, '..', f), 'utf8')
+        )
     );
     check('the lead of the frame-number output is not built into the page', lead, []);
     const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
