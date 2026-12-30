@@ -126,8 +126,9 @@ class PatchLink:
 
     name = "patched simulated controller"
 
-    def __init__(self, inner: SimLink, patches: dict | None = None, dead: set | None = None, late: set | None = None, simulated: bool = True) -> None:
+    def __init__(self, inner: SimLink, patches: dict | None = None, dead: set | None = None, late: set | None = None, simulated: bool = True, raw: dict | None = None) -> None:
         self.inner = inner
+        self.raw = raw or {}  # {opcode: fn(reply frame) -> reply frame}: for a wrong echo or a cut frame
         self.patches = patches or {}
         self.dead = dead or set()
         self.late = late or set()
@@ -153,11 +154,13 @@ class PatchLink:
                 fn(payload)
             reply[3:] = payload
             reply[0] = len(reply) - 1  # a patch may make the payload shorter
+        if frame[1] in self.raw:
+            return bytes(self.raw[frame[1]](bytes(reply)))
         return bytes(reply)
 
-    def resync(self) -> None:
+    def resync(self) -> bool:
         self.resyncs += 1
-        self.inner.resync()
+        return self.inner.resync()
 
     def close(self) -> None:
         self.inner.close()
@@ -195,8 +198,8 @@ class ScriptLink:
         payload = bytes(self.answer(frame))
         return bytes([2 + len(payload), 0, frame[1]]) + payload
 
-    def resync(self) -> None:
-        pass
+    def resync(self) -> bool:
+        return True
 
 
 def inventory_page(count: int, first: int, n: int, scan_id: int = 1) -> bytes:
@@ -436,6 +439,11 @@ def main() -> int:
             lines = (run_dir / "trace.jsonl").read_text(encoding="utf-8").splitlines()
             check("every command is also in trace.jsonl, written as it was sent", len(lines) == 2 * len(data_trace) and json.loads(lines[0])["tx"] == "01 c2", f"{len(lines)} lines")
             data = json.loads((run_dir / "bringup.json").read_text(encoding="utf-8"))
+            check(
+                "bringup.json names its run (the folder, as the hardware record does) and says how the run went",
+                data["meta"]["run"] == run_dir.name and data["meta"]["outcome"] == {"exit_status": rc, "fault": "", "stopped_early": False, "record_asked": False, "record_replaced": False},
+                f"{data['meta'].get('run')} {data['meta'].get('outcome')}",
+            )
             sent = [t["tx"].split() for t in data["trace"]]
             bad = [" ".join(s) for s in sent if s[1] not in READ_ONLY and s != ["02", "d0", "02"]]
             check("the run sent only read requests", not bad and len(sent) > 20, str(bad))
@@ -644,6 +652,7 @@ def main() -> int:
 
     def bad_replies(p: bytearray) -> None:
         p[4] = 100  # checked
+        p[8] = 97  # good
         p[16] = 3  # none
         p[69 + 2 * 4] = 3  # panel 5
 
@@ -737,13 +746,14 @@ def main() -> int:
 
     def one_stale(p: bytearray, link) -> None:
         if len(p) == 62 and link.sent[-1][2] == 7:
-            p[1] ^= 0x01
+            p[0] |= 0x40  # the firmware's stale flag: the panel was written to after the sweep
 
     res, _, ctx = run_patched(cat, patches={0xDE: one_stale})
     check(
-        "one panel without an answer of this sweep: identity fails, and 'same on every panel' does not pass on the other 19",
-        res["panel-identity"].status == "fail" and res["panels-same"].status == "check" and "panel: 7" in res["panels-same"].summary,
-        res["panels-same"].summary,
+        "a panel whose record is marked stale (written to after the sweep): identity fails, names another program, keeps panels 1 to 6, and 'same on every panel' does not pass",
+        res["panel-identity"].status == "fail" and "marked stale" in res["panel-identity"].summary and "Another program" in res["panel-identity"].summary
+        and sorted(ctx.state.get("identity", {})) == [1, 2, 3, 4, 5, 6] and "Not asked: panel 8, 9" in res["panel-identity"].summary and res["panels-same"].status != "pass" and not report.record_complete(ctx.state),
+        f"{res['panel-identity'].summary} / {res['panels-same'].status} {sorted(ctx.state.get('identity', {}))}",
     )
     first_answer = {}
 
@@ -821,9 +831,9 @@ def main() -> int:
     res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))})
     s_ = res["panels-present"].summary
     check("rows 3 and 4 empty of 4: fails, names the rows, says to check power first, and names the setting", res["panels-present"].status == "fail" and "20 of 40" in s_ and "row 3 and 4" in s_ and "Check the power and the cables of those rows first" in s_ and "set to drive 2" in s_ and "Arena Studio" in s_, s_)
-    res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))}, answers={**ANSWERS, "rows": 2})
+    res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))}, answers={**ANSWERS, "rows": 3})
     s_ = res["panels-present"].summary
-    check("the same when the tester names 2 rows: the mismatch and the hint", res["panels-present"].status == "fail" and "You named 2 rows" in s_ and "set to drive 2" in s_, s_)
+    check("the tester names 3 rows and 2 answer: the mismatch fails, the rows are named, the setting is not", res["panels-present"].status == "fail" and "You named 3 rows" in s_ and "row 3 and 4" in s_ and "set to drive" not in s_, s_)
     res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41)) + [5]})
     s_ = res["panels-present"].summary
     check("empty last rows and one more missing panel: the rows are still named", "row 3 and 4" in s_ and "set to drive 2" in s_, s_)
@@ -1091,9 +1101,28 @@ def main() -> int:
     res, _, ctx = run_patched(cat, patches={0xCA: short_health}, answers={"board": "10-10-v2", "rows": None, "panel_query": False})
     check(
         "a health record that the firmware lists but that is cut short fails Controller load (it is not 'not there')",
-        res["controller-load"].status == "fail",
+        res["controller-load"].status == "fail" and "cut short" in res["controller-load"].summary,
         f"{res['controller-load'].status}: {res['controller-load'].summary}",
     )
+    def cut_health_to(n: int):
+        def fn(p: bytearray) -> None:
+            del p[n:]
+
+        return fn
+
+    for cut in (55, 100, 139):
+        link = PatchLink(SimLink({"uniform": True}), {0xCA: cut_health_to(cut)}, simulated=False)
+        try:
+            ctx = checks.Context(link, dict(ANSWERS))
+            res = checks.run_checks(ctx, cat)
+        finally:
+            link.close()
+        check(
+            f"a real port: a health record cut to {cut} bytes (no load section) ends the run at its first reading: no identity sweep, no record, exit status 1",
+            sum(1 for f in link.sent if f[1] == 0xCA) == 1 and bytes([2, 0xD0, 2]) not in link.sent and "health" in ctx.state.get("link_failed", "")
+            and bringup.why_not_promote(res, ctx.state, None, "2026-12-21T00:00:00.000000Z") != "" and bringup.exit_status(len([r for r in res.values() if r.status == "fail"]), False, ctx.state) == 1,
+            f"{ctx.state.get('link_failed')} {[f.hex() for f in link.sent[-3:]]}",
+        )
 
     def summary_other_count(p: bytearray) -> None:
         if len(p) == 10:
@@ -1201,7 +1230,541 @@ def main() -> int:
         p[32:36] = (1).to_bytes(4, "little")
 
     res, _, _ = run_patched(cat, patches={0xD4: psram_only})
-    check("a bad reply that is not counted per panel does not say 'on panel: none'", res["panel-replies"].status == "fail" and "on panel: none" not in res["panel-replies"].summary, res["panel-replies"].summary)
+    check(
+        "a reply that did not match after a PSRAM frame fails (an error count for the block this firmware sends), and does not say 'on panel: none'",
+        res["panel-replies"].status == "fail" and "1 bad replies after a frame from panel memory (PSRAM)" in res["panel-replies"].summary and "on panel: none" not in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
+
+    # The bench of 2026-12-30: 4 rows driven, panels in rows 1 and 2. The dark frames at start-up
+    # go out before the scan, so the empty positions have bad replies.
+    def bad_on(panels, total=None):
+        def fn(p: bytearray) -> None:
+            n = 2 * len(panels) if total is None else total
+            p[4:8] = (int.from_bytes(p[4:8], "little") + n + 100).to_bytes(4, "little")
+            p[8:12] = (int.from_bytes(p[8:12], "little") + 100).to_bytes(4, "little")
+            p[16:20] = n.to_bytes(4, "little")  # class "none": nothing drove the return line
+            for q in panels:
+                p[69 + 2 * (q - 1) : 71 + 2 * (q - 1)] = (2).to_bytes(2, "little")
+
+        return fn
+
+    bench = {"uniform": True, "rows": 4, "absent": list(range(21, 41))}
+    two_rows = {**ANSWERS, "rows": 2}
+
+    def pairs_of_40(p: bytearray) -> None:  # the firmware counts the pairs of the positions it drives; the simulator those of the panels that answer
+        p[12] = 20
+
+    def run_bench(d4=None, more=None, answers=None, sim=None):
+        patches = {0x1E: pairs_of_40, **(more or {})}
+        if d4:
+            patches[0xD4] = d4
+        return run_patched(cat, sim_options=sim or bench, patches=patches, answers=answers or two_rows)
+
+    def failed(res_) -> list:
+        return [r.id for r in res_.values() if r.status == "fail"]
+
+    NO_RECORD_YET = "2026-12-21T00:00:00.000000Z"
+    res, _, ctx = run_bench()
+    check(
+        "the bench set-up with nothing wrong: no failed check, Panels present is CHECK, and that CHECK keeps the run from becoming the rig's record",
+        failed(res) == [] and res["panels-present"].status == "check" and res["panel-replies"].status in ("pass", "not_run") and "panels-present" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET),
+        f"{failed(res)} {res['panel-replies'].summary} / {bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)}",
+    )
+    res, _, ctx = run_bench(bad_on(range(21, 41)))
+    s_ = res["panel-replies"].summary
+    check(
+        "missing replies only from positions beyond the rows the tester named, all accounted for, are CHECK and say what that rests on",
+        res["panel-replies"].status == "check" and "40 missing replies" in s_ and "beyond the 2 rows you named" in s_ and "rests on your statement" in s_ and failed(res) == [],
+        f"{failed(res)} {s_}",
+    )
+    check("that run does not become the rig's record: the two panel checks need a person's look", "panels-present, panel-replies" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET), bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET))
+    res, _, _ = run_bench(bad_on(range(21, 41)), answers=dict(ANSWERS))
+    check("the same with no rows named fails: an empty position and a panel without power look the same", res["panel-replies"].status == "fail" and "say how many rows are fitted" in res["panel-replies"].summary, res["panel-replies"].summary)
+    res, _, _ = run_bench(bad_on([5] + list(range(21, 41))), sim={**bench, "absent": [5] + list(range(21, 41))})
+    s_ = res["panel-replies"].summary
+    check(
+        "a position in a named row where the scan found no panel is not explained away: fail, and it is named",
+        res["panel-replies"].status == "fail" and "where the scan found no panel: 5." in s_ and "no power or a bad connector" in s_ and "Also on positions beyond the rows you named" in s_,
+        s_,
+    )
+
+    def totals(checked: int, match: int, none: int):
+        def fn(p: bytearray) -> None:
+            p[4:8] = checked.to_bytes(4, "little")
+            p[8:12] = match.to_bytes(4, "little")
+            p[16:20] = none.to_bytes(4, "little")
+            p[69 + 2 * 20 : 71 + 2 * 20] = min(none, 65535).to_bytes(2, "little")  # all on position 21
+
+        return fn
+
+    for checked, match, none in ((0, 0, 2), (1, 100, 2), (100, 99, 2)):
+        res, _, _ = run_bench(totals(checked, match, none))
+        check(f"counters that do not add up get no exemption: {checked} checked, {match} good, {none} missing fails", res["panel-replies"].status == "fail" and "do not add up" in res["panel-replies"].summary, res["panel-replies"].summary)
+    res, _, _ = run_bench(totals(101, 99, 2))
+    check("the same counters when they add up are the CHECK", res["panel-replies"].status == "check" and "2 missing replies" in res["panel-replies"].summary, res["panel-replies"].summary)
+
+    def also(fn, more):
+        def patch(p: bytearray) -> None:
+            fn(p)
+            more(p)
+
+        return patch
+
+    def put32(at: int, value: int):
+        return lambda p: p.__setitem__(slice(at, at + 4), value.to_bytes(4, "little"))
+
+    def add_checked(n: int):  # keeps the totals adding up when a fixture adds replies of another class
+        return lambda p: p.__setitem__(slice(4, 8), (int.from_bytes(p[4:8], "little") + n).to_bytes(4, "little"))
+
+    def is_fail_with(res_, text: str) -> bool:
+        return res_["panel-replies"].status == "fail" and text in res_["panel-replies"].summary and "rests on your statement" not in res_["panel-replies"].summary
+
+    res, _, _ = run_bench(bad_on(range(21, 41), total=45))
+    check("counts per panel that do not account for every bad reply fail: 40 named, 45 counted", is_fail_with(res, "add up to 40, not 45"), res["panel-replies"].summary)
+    res, _, _ = run_bench(also(bad_on(range(21, 41)), lambda p: p.__setitem__(slice(69 + 2 * 20, 71 + 2 * 20), (65535).to_bytes(2, "little"))))
+    check("a count per panel at its limit fails: the counts cannot account for every bad reply", is_fail_with(res, "at its limit (65535)"), res["panel-replies"].summary)
+    res, _, _ = run_bench(also(also(bad_on(range(21, 41), total=38), put32(12, 2)), add_checked(2)))
+    check("an empty reply (a panel answered) is not explained by a position with no panel: fail", is_fail_with(res, "2 empty and 0 wrong replies cannot come from a position with no panel"), res["panel-replies"].summary)
+    res, _, _ = run_bench(also(also(bad_on(range(21, 41), total=38), put32(20, 2)), add_checked(2)))
+    check("a wrong reply is not explained by a position with no panel: fail", is_fail_with(res, "0 empty and 2 wrong replies"), res["panel-replies"].summary)
+    res, _, _ = run_bench(also(also(bad_on(range(21, 41)), put32(32, 3)), add_checked(3)))
+    check(
+        "missing replies on empty positions with PSRAM errors as well fail, for that reason (the counters add up)",
+        is_fail_with(res, "3 bad replies after a frame from panel memory (PSRAM)") and "are not named by panel" in res["panel-replies"].summary and "do not add up" not in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
+
+    def none_good_mixed(p: bytearray) -> None:  # 42 checked, none good: 2 missing on an empty position, 40 after PSRAM frames
+        put32(4, 42)(p)
+        put32(8, 0)(p)
+        put32(16, 2)(p)
+        put32(28, 40)(p)
+        p[69 + 2 * 20 : 71 + 2 * 20] = (2).to_bytes(2, "little")
+
+    res, _, ctx = run_bench(none_good_mixed)
+    check(
+        "42 checked and not one good fails before any explanation by empty positions; it is the only failed check, and the run is no record",
+        failed(res) == ["panel-replies"] and "not one good" in res["panel-replies"].summary and bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET) == "a check of this run failed",
+        f"{failed(res)} {res['panel-replies'].summary}",
+    )
+    real_replies = checks.CHECKS["panel-replies"]
+
+    def replies_after_change(ctx_):
+        ctx_.state["inventory_changed"] = True  # as the identity sweep sets it when a panel came or went
+        return real_replies(ctx_)
+
+    checks.CHECKS["panel-replies"] = replies_after_change
+    try:
+        res, _, _ = run_bench(bad_on(range(21, 41)))
+    finally:
+        checks.CHECKS["panel-replies"] = real_replies
+    check("when the panels found changed during the run, missing replies on empty positions are not explained away", is_fail_with(res, "changed during this run"), res["panel-replies"].summary)
+
+    def status_of(panel: int, status: int):
+        def patch(p: bytearray) -> None:
+            k = panel - 1 - p[3]  # p[3] = the first position of this page
+            if 0 <= k < p[4]:
+                p[18 + 5 * k] = status
+
+        return patch
+
+    for panel, status, what in ((5, 7, "a status this script does not know in a named row"), (5, 0, "a position not scanned in a named row"), (25, 0, "a position not scanned beyond the named rows"), (25, 7, "an unknown status beyond the named rows")):
+        res, _, _ = run_patched(cat, sim_options=bench, patches={0xD1: status_of(panel, status)}, answers={**ANSWERS, "rows": 2})
+        s_ = res["panels-present"].summary
+        check(f"{what}: not 'all 20 answered', the check fails", res["panels-present"].status == "fail" and "All 20" not in s_, s_)
+    res, _, _ = run_bench(bad_on([3] + list(range(21, 41))))
+    s_ = res["panel-replies"].summary
+    check("a bad reply from a fitted panel fails and names that panel, apart from the empty positions", res["panel-replies"].status == "fail" and "Bad replies on panel: 3." in s_ and "Also on positions beyond the rows you named" in s_, s_)
+    res, _, _ = run_patched(cat, sim_options=bench, patches={0xD4: bad_on([], total=5)})
+    check("bad replies that no panel is named for fail", res["panel-replies"].status == "fail" and "names no panel" in res["panel-replies"].summary, res["panel-replies"].summary)
+    res, _, _ = run_patched(cat, patches={0xD4: bad_on([7])})
+    check("on a full arena a bad reply still fails", res["panel-replies"].status == "fail" and "on panel: 7." in res["panel-replies"].summary, res["panel-replies"].summary)
+    res, _, _ = run_patched(cat, sim_options=bench, answers={**ANSWERS, "rows": 2})
+    s_ = res["panels-present"].summary
+    check("the tester names 2 rows, all 20 answer, the controller drives 4: CHECK, a setting and not a fault", res["panels-present"].status == "check" and "All 20 panels of the 2 rows you named answered" in s_ and "set to drive 4 rows" in s_, s_)
+    res, _, _ = run_patched(cat, sim_options={**bench, "absent": [4] + list(range(21, 41))}, answers={**ANSWERS, "rows": 2})
+    s_ = res["panels-present"].summary
+    check("the same with a panel missing in a named row fails", res["panels-present"].status == "fail" and "You named 2 rows" in s_, s_)
+
+    # A real port: after one lost reply the run sends nothing more.
+    link = PatchLink(SimLink({"uniform": True}), late={0xD8}, simulated=False)
+    try:
+        ctx = checks.Context(link, dict(ANSWERS))
+        res = checks.run_checks(ctx, cat)
+    finally:
+        link.close()
+    after = link.sent[max(i for i, f in enumerate(link.sent) if f[1] == 0xD8) + 1 :]
+    check(
+        "a real port: after a reply that came too late the script sends no more commands",
+        res["panel-temperature"].status == "fail" and not after and all(res[k].status == "not_run" and "failed earlier" in res[k].summary for k in ("metronome-rest", "power-input", "controller-load")),
+        f"{[f.hex() for f in after]} {res['metronome-rest'].summary}",
+    )
+    # The same rule for a reply with the wrong echo and for a frame that is cut short.
+    def wrong_echo(reply: bytes) -> bytes:
+        return reply[:2] + bytes([0xD4]) + reply[3:]
+
+    def cut_frame(reply: bytes) -> bytes:
+        return reply[:-2]  # the length byte now names more bytes than there are
+
+    for name, mangle in (("a reply with the wrong echo", wrong_echo), ("a frame that is cut short", cut_frame)):
+        link = PatchLink(SimLink({"uniform": True}), simulated=False, raw={0xD8: mangle})
+        try:
+            ctx = checks.Context(link, dict(ANSWERS))
+            res = checks.run_checks(ctx, cat)
+        finally:
+            link.close()
+        after = link.sent[max(i for i, f in enumerate(link.sent) if f[1] == 0xD8) + 1 :]
+        check(
+            f"a real port: after {name} the script sends no more commands",
+            res["panel-temperature"].status == "fail" and not after and all(res[k].status == "not_run" and "failed earlier" in res[k].summary for k in ("metronome-rest", "power-input", "controller-load")),
+            f"{[f.hex() for f in after]} {res['panel-temperature'].summary}",
+        )
+
+    # Inside one check too: an identity record that does not decode ends the series of requests.
+    cut_at = []
+
+    def third_record_short(p: bytearray, link_) -> None:
+        if len(link_.sent[-1]) == 3 and link_.sent[-1][2] == 3 and not cut_at:  # the request names panel 3
+            del p[4:]
+            cut_at.append(len(link_.sent))
+
+    link = PatchLink(SimLink({"uniform": True}), {0xDE: third_record_short}, simulated=False)
+    try:
+        ctx = checks.Context(link, dict(ANSWERS))
+        res = checks.run_checks(ctx, cat)
+    finally:
+        link.close()
+    check(
+        "a real port: an identity record that does not decode ends the run inside the check, with no further request",
+        bool(cut_at) and len(link.sent) == cut_at[0] and res["panel-identity"].status == "fail" and "panel 3 could not be read" in res["panel-identity"].summary and res["panel-replies"].status == "not_run" and "failed earlier" in res["panel-replies"].summary,
+        f"{cut_at} {len(link.sent)} {res['panel-identity'].summary}",
+    )
+    check(
+        "the two identities read before that are kept and shown, the panels after it are named as not asked, and the record is not complete",
+        sorted(ctx.state.get("identity", {})) == [1, 2] and "Not asked: panel 4, 5" in res["panel-identity"].summary and "2 panels were read" in res["panel-identity"].summary and not report.record_complete(ctx.state),
+        f"{sorted(ctx.state.get('identity', {}))} {res['panel-identity'].summary}",
+    )
+
+    # A health record that is whole but does not decode: the same stop. The health record is asked more than once.
+    health_asks = []
+
+    def second_health_short(p: bytearray, link_) -> None:
+        health_asks.append(len(link_.sent))
+        if len(health_asks) == 2:
+            del p[6:]
+
+    link = PatchLink(SimLink({"uniform": True}), {0xCA: second_health_short}, simulated=False)
+    try:
+        ctx = checks.Context(link, dict(ANSWERS))
+        res = checks.run_checks(ctx, cat)
+    finally:
+        link.close()
+    check(
+        "a real port: a health record that does not decode ends the run, with no further request (no second try of 0xCA)",
+        len(health_asks) == 2 and len(link.sent) == health_asks[1] and "health" in ctx.state.get("link_failed", "") and "does not decode" in ctx.state.get("link_failed", "") and res["controller-load"].status == "not_run",
+        f"{health_asks} {len(link.sent)} {ctx.state.get('link_failed')}",
+    )
+    cut_at.clear()
+    res, link, _ = run_patched(cat, patches={0xDE: third_record_short})
+    check("the simulated controller goes on after such a record, and the check still fails", bool(cut_at) and len(link.sent) > cut_at[0] and res["panel-identity"].status == "fail", res["panel-identity"].summary)
+
+    # A lost-tick counter (one byte) that was full before the measurement cannot show a new loss.
+    def lost(*values):
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            p[7] = values[min(len(seen), len(values) - 1)]
+            seen.append(1)
+
+        return patch
+
+    res, _, _ = run_patched(cat, patches={0x95: lost(255, 255)})
+    m_ = res["metronome-rest"]
+    check(
+        "lost ticks 255 then 255: CHECK, the summary does not say 'no lost tick', the details say the loss is not known",
+        m_.status == "check" and "no lost tick" not in m_.summary and "not known" in m_.summary and ("Lost ticks in that time", "not known (the counter is at its limit, 255)") in [tuple(d) for d in m_.details],
+        m_.summary,
+    )
+    res, _, _ = run_patched(cat, patches={0x95: lost(254, 255)})
+    m_ = res["metronome-rest"]
+    check("lost ticks 254 then 255: a loss was seen, FAIL", m_.status == "fail" and "1 lost ticks or more" in m_.summary, m_.summary)
+    res, _, _ = run_patched(cat, patches={0x95: lost(3, 3)})
+    m_ = res["metronome-rest"]
+    check("lost ticks 3 then 3: none in the measurement, the 3 from before make it CHECK", m_.status == "check" and "no lost tick" in m_.summary and "3 lost ticks" in m_.summary, m_.summary)
+
+    res, _, _ = run_patched(cat, patches={0x95: lost(3, 0)})
+    m_ = res["metronome-rest"]
+    check(
+        "lost ticks 3 then 0 (another program cleared the counters): CHECK, never PASS, no 'no lost tick', no negative count",
+        m_.status == "check" and "were cleared" in m_.summary and "no lost tick" not in m_.summary and not any("-" in str(v) for k, v in m_.details if k == "Lost ticks in that time"),
+        f"{m_.status} {m_.summary}",
+    )
+    res, _, _ = run_patched(cat, patches={0x95: lost(3, 1)})
+    m_ = res["metronome-rest"]
+    check("lost ticks 3 then 1: one tick was lost after the clear, inside the measurement: FAIL", m_.status == "fail" and "1 lost ticks" in m_.summary, f"{m_.status} {m_.summary}")
+
+    # The clear also sets the conversion count to 0. That alone shows it, also when a fault counter
+    # is as high after the clear as it was before.
+    def readings(*fns):  # one patch for each reading of the record, the last one repeats
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            fn = fns[min(len(seen), len(fns) - 1)]
+            seen.append(1)
+            fn(p)
+
+        return patch
+
+    def fields(**kv):  # conversions at 28, conversions missed at 36, lost ticks at 7
+        at = {"conversions": 28, "missed": 36}
+
+        def fn(p: bytearray) -> None:
+            for k, v in kv.items():
+                if k == "lost":
+                    p[7] = v
+                else:
+                    p[at[k] : at[k] + 4] = v.to_bytes(4, "little")
+
+        return fn
+
+    res, _, ctx = run_patched(cat, patches={0x95: readings(fields(conversions=800000), fields(conversions=4000))})
+    m_ = res["metronome-rest"]
+    check(
+        "the conversion count falls from 800000 to 4000 with all else steady: the counters were cleared, CHECK and never PASS, and the run is no record",
+        m_.status == "check" and "were cleared" in m_.summary and "another program" in bringup.why_not_promote(res, ctx.state, None, "2026-12-21T00:00:00.000000Z"),
+        f"{m_.status} {m_.summary} / {bringup.why_not_promote(res, ctx.state, None, '2026-12-21T00:00:00.000000Z')}",
+    )
+    res, _, _ = run_patched(cat, patches={0x95: readings(fields(conversions=800000, lost=1), fields(conversions=4000, lost=1))})
+    m_ = res["metronome-rest"]
+    check("one lost tick before the clear and one after it: the one after it is inside the measurement, FAIL", m_.status == "fail" and "1 lost ticks" in m_.summary, f"{m_.status} {m_.summary}")
+    res, _, _ = run_patched(cat, patches={0x95: readings(fields(missed=0xFFFFFFFF), fields(missed=0))})
+    m_ = res["metronome-rest"]
+    check("a 32-bit counter that wraps (0xFFFFFFFF to 0) is one new missed conversion, not a clear: FAIL", m_.status == "fail" and "1 missed conversions" in m_.summary and "cleared" not in m_.summary, f"{m_.status} {m_.summary}")
+    res, _, ctx = run_patched(cat, patches={0x95: lost(255, 255)})
+    check(
+        "a run whose lost-tick counter was full before the measurement has no failed check and is still no record",
+        not [r.id for r in res.values() if r.status == "fail"] and "lost-tick counter was full" in bringup.why_not_promote(res, ctx.state, None, "2026-12-21T00:00:00.000000Z"),
+        bringup.why_not_promote(res, ctx.state, None, "2026-12-21T00:00:00.000000Z"),
+    )
+
+    def run_real(patches=None, raw=None):
+        link_ = PatchLink(SimLink({"uniform": True}), patches, simulated=False, raw=raw)
+        try:
+            ctx_ = checks.Context(link_, dict(ANSWERS))
+            res_ = checks.run_checks(ctx_, cat)
+        finally:
+            link_.close()
+        return res_, link_, ctx_
+
+    def after_last(link_, opcode: int) -> list:
+        return [f.hex() for f in link_.sent[max(i for i, f in enumerate(link_.sent) if f[1] == opcode) + 1 :]]
+
+    def asked(link_, opcode: int) -> int:
+        return sum(1 for f in link_.sent if f[1] == opcode)
+
+    WHEN = "2026-12-21T00:00:00.000000Z"
+    res, link, ctx = run_real()
+    whole = (asked(link, 0x95), asked(link, 0xCA), len(link.sent))
+    check(
+        "a real port with nothing wrong: no failed check, the run is whole, nothing stopped it, exit status 0",
+        failed(res) == [] and not ctx.state.get("link_failed") and bringup.exit_status(len(failed(res)), False, ctx.state) == 0 and whole[0] == 2,
+        f"{failed(res)} {whole}",
+    )
+    check("one failed check on a whole run is exit status 1", bringup.exit_status(1, False, {}) == 1 and bringup.exit_status(0, True, {}) == 1 and bringup.exit_status(0, False, {}) == 0)
+    res, link, ctx = run_real({0x95: readings(fields(conversions=800000), fields(conversions=4000))})
+    check(
+        "a real port: counters cleared by another program end the run (two readings, then no 0x9B and no 0xCA)",
+        res["metronome-rest"].status == "check" and asked(link, 0x95) == 2 and after_last(link, 0x95) == [] and res["power-input"].status == "not_run" and "found in use" in res["power-input"].summary,
+        f"{after_last(link, 0x95)} {res['power-input'].summary}",
+    )
+    n_failed = len([r.id for r in res.values() if r.status == "fail"])
+    check("that run has no failed check and still exits with status 1", n_failed == 0 and bringup.exit_status(n_failed, False, ctx.state) == 1)
+    page = report.build_html({"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": False, "board": None, "rows": None, "have": [], "script": "s"}, cat, res, ctx.trace, ctx.state)
+    check("its report says that the run was stopped early, and does not say that nothing needs a decision", "The run was stopped early" in page and "Nothing failed and nothing needs a decision" not in page)
+    res, link, ctx = run_real({0x95: readings(fields(conversions=2**32 - 12000, lost=1), fields(conversions=4000, lost=1))})
+    m_ = res["metronome-rest"]
+    check(
+        "a conversion count near its limit that 'wraps' by more than the ticks allow is a clear, not a wrap: the lost tick after it fails",
+        m_.status == "fail" and "1 lost ticks" in m_.summary and bool(ctx.state.get("link_failed")),
+        f"{m_.status} {m_.summary}",
+    )
+    def conversions_past_the_limit(extra: int, lost: int):
+        """The conversion count starts 100 under its 32-bit limit and grows as the ticks do, plus `extra`."""
+        t_first = []
+
+        def patch(p: bytearray) -> None:
+            t = int.from_bytes(p[8:12], "little")
+            t_first.append(t)
+            grown = (t - t_first[0]) + (extra if len(t_first) > 1 else 0)
+            p[28:32] = ((2**32 - 100 + grown) & 0xFFFFFFFF).to_bytes(4, "little")
+            p[7] = lost
+
+        return patch
+
+    res, link, ctx = run_real({0x95: conversions_past_the_limit(200, lost=1)})
+    m_ = res["metronome-rest"]
+    check(
+        "conversions that grow by 200 more than the ticks did are a clear, not a wrap: the lost tick counted after it fails, and the run is stopped",
+        m_.status == "fail" and "1 lost ticks" in m_.summary and "cleared" in ctx.state.get("link_failed", ""),
+        f"{m_.status} {m_.summary} / {ctx.state.get('link_failed')}",
+    )
+    res, link, ctx = run_real({0x95: conversions_past_the_limit(0, lost=1)})
+    m_ = res["metronome-rest"]
+    check(
+        "the same with conversions that grow exactly as the ticks: a true wrap, the lost tick is from before, CHECK, the run goes on",
+        m_.status == "check" and "1 lost ticks" in m_.summary and not ctx.state.get("link_failed") and asked(link, 0x9B) == 1,
+        f"{m_.status} {m_.summary} / {ctx.state.get('link_failed')}",
+    )
+
+    # During the reading of the panels' records another sweep starts (another program).
+    def other_sweep_from_panel_3(p: bytearray, link_) -> None:
+        sent = link_.sent[-1]
+        if len(sent) == 3 and sent[2] >= 3:
+            p[1] = (p[1] + 1) & 0xFF  # the sweep id of a panel's record
+
+    res, link, ctx = run_real({0xDE: other_sweep_from_panel_3})
+    s_ = res["panel-identity"].summary
+    check(
+        "a real port: a panel record of another sweep ends the run there; panels 1 and 2 are kept, panel 4 on is not asked",
+        res["panel-identity"].status == "fail" and "another sweep" in s_ and sorted(ctx.state.get("identity", {})) == [1, 2] and link.sent[-1] == bytes([2, 0xDE, 3]) and res["panel-replies"].status == "not_run",
+        f"{s_} {link.sent[-1].hex()} {sorted(ctx.state.get('identity', {}))}",
+    )
+
+    def refuse_sweep(reply: bytes) -> bytes:  # the controller refuses the sweep: a status that is not "display active"
+        return bytes([2, 1, 0xD0])
+
+    res, link, ctx = run_real(raw={0xD0: refuse_sweep})
+    check(
+        "a real port: a refused identity sweep (for example a file transfer is going on) ends the run with no further request",
+        res["panel-identity"].status == "fail" and "not idle" in res["panel-identity"].summary and after_last(link, 0xD0) == [] and res["panel-replies"].status == "not_run",
+        f"{res['panel-identity'].summary} {after_last(link, 0xD0)}",
+    )
+
+    def tail_cut(p: bytearray) -> None:
+        del p[3:]
+
+    res, link, ctx = run_real({0xD8: tail_cut})
+    check(
+        "a real port: a temperature table that does not decode ends the run too (one rule for every command)",
+        res["panel-temperature"].status == "fail" and after_last(link, 0xD8) == [] and asked(link, 0x95) == 0 and "does not decode" in ctx.state.get("link_failed", ""),
+        f"{after_last(link, 0xD8)} {ctx.state.get('link_failed')}",
+    )
+
+    res, link, ctx = run_real({0x95: or_byte(1, 0x01)})  # the metronome says frames are being sent
+    check(
+        "a real port: a display that started during the run ends it at the first reading, and the run is no record",
+        res["metronome-rest"].status != "pass" and asked(link, 0x95) == 1 and after_last(link, 0x95) == [] and res["power-input"].status == "not_run" and "a display is running" in bringup.why_not_promote(res, ctx.state, None, WHEN) and bringup.exit_status(0, False, ctx.state) == 1,
+        f"{res['metronome-rest'].status} {asked(link, 0x95)} {after_last(link, 0x95)} {bringup.why_not_promote(res, ctx.state, None, WHEN)}",
+    )
+
+    def display_from(n: int):  # the health record says a display runs, from the n-th reading on
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) >= n:
+                p[1] |= 0x04  # health flags, bit 2 = a display runs
+
+        return patch
+
+    res, link, ctx = run_real({0xCA: display_from(whole[1])})
+    check(
+        "a real port: a display seen only in the last health reading (the load check) stops the run: no record, exit status 1",
+        "a display is running" in ctx.state.get("link_failed", "") and bringup.why_not_promote(res, ctx.state, None, WHEN) != "" and bringup.exit_status(0, False, ctx.state) == 1 and after_last(link, 0xCA) == [],
+        f"{ctx.state.get('link_failed')} / {bringup.why_not_promote(res, ctx.state, None, WHEN)}",
+    )
+    res, link, ctx = run_real({0xCA: display_from(1)})
+    check(
+        "a real port: a display seen in the health reading before the identity sweep: the sweep command is not sent",
+        "a display is running" in ctx.state.get("link_failed", "") and bytes([2, 0xD0, 2]) not in link.sent and asked(link, 0xCA) == 1 and after_last(link, 0xCA) == [],
+        f"{ctx.state.get('link_failed')} {asked(link, 0xCA)} {[f.hex() for f in link.sent[-4:]]}",
+    )
+
+    def sweep_of_another(p: bytearray, link_) -> None:
+        if len(link_.sent[-1]) == 2 and any(f == bytes([2, 0xD0, 2]) for f in link_.sent):
+            p[4] = (p[4] + 5) & 0xFF  # the sweep id of the state record
+
+    res, link, ctx = run_real({0xDE: sweep_of_another})
+    check(
+        "a real port: an identity sweep that is not this run's (another program) ends the run with no further request",
+        res["panel-identity"].status == "fail" and "Another program" in res["panel-identity"].summary and after_last(link, 0xDE) == [] and res["panel-replies"].status == "not_run",
+        f"{res['panel-identity'].summary} {after_last(link, 0xDE)}",
+    )
+
+    def mode_cut(p: bytearray) -> None:
+        del p[6:]
+
+    res, link, ctx = run_real({0x1E: mode_cut})
+    check(
+        "a real port: a mode record that does not decode ends the run: it is not known whether a display runs",
+        asked(link, 0x1E) == 1 and after_last(link, 0x1E) == [] and "operating mode" in ctx.state.get("link_failed", "") and "does not decode" in ctx.state.get("link_failed", ""),
+        f"{after_last(link, 0x1E)} {ctx.state.get('link_failed')}",
+    )
+
+    # A request of the identity series that gets no usable reply: the identities read before it are kept.
+    holder = {}
+
+    def late_for_panel_3(reply: bytes) -> bytes:
+        sent = holder["link"].sent[-1]
+        if len(sent) == 3 and sent[2] == 3:
+            raise LinkError("the answer came too late (test)")
+        return reply
+
+    for real in (True, False):
+        link = PatchLink(SimLink({"uniform": True}), simulated=not real, raw={0xDE: late_for_panel_3})
+        holder["link"] = link
+        try:
+            ctx = checks.Context(link, dict(ANSWERS))
+            res = checks.run_checks(ctx, cat)
+        finally:
+            link.close()
+        s_ = res["panel-identity"].summary
+        check(
+            f"{'a real port' if real else 'the simulated controller'}: a lost reply for panel 3 keeps the identities of panels 1 and 2 and names the panels not asked",
+            res["panel-identity"].status == "fail" and sorted(ctx.state.get("identity", {})) == [1, 2] and "came too late" in s_ and "Not asked: panel 4, 5" in s_ and not report.record_complete(ctx.state),
+            f"{sorted(ctx.state.get('identity', {}))} {s_}",
+        )
+
+    # The reply record must fit the arena on every path, also when no reply is bad.
+    def good_replies(panels=None, counts_for=None):
+        def fn(p: bytearray) -> None:
+            p[4:8] = (100).to_bytes(4, "little")
+            p[8:12] = (100).to_bytes(4, "little")
+            if panels is not None:
+                p[2] = panels
+            if counts_for is not None:
+                p[3] = counts_for
+                del p[69 + 2 * counts_for :]
+
+        return fn
+
+    res, _, _ = run_patched(cat, patches={0xD4: good_replies()})
+    check("100 replies, all good, on a record that fits the arena passes", res["panel-replies"].status == "pass", res["panel-replies"].summary)
+    res, _, _ = run_patched(cat, patches={0xD4: good_replies(panels=1)})
+    check("the same on a record for 1 position, on an arena of 20, fails", res["panel-replies"].status == "fail" and "must agree" in res["panel-replies"].summary, res["panel-replies"].summary)
+    res, _, _ = run_patched(cat, patches={0xD4: good_replies(counts_for=0)})
+    check("the same on a record with no counts per panel fails", res["panel-replies"].status == "fail" and "does not fit itself" in res["panel-replies"].summary, res["panel-replies"].summary)
+
+    # Firmware that does not report the rows it drives: the script cannot say that a silent position is in a named row.
+    def no_rows_setting(p: bytearray) -> None:
+        p[0] = 1  # the older build record: it does not say which rows the controller drives
+
+    res, _, _ = run_bench(bad_on(range(21, 41)), more={0xCB: no_rows_setting})
+    s_ = res["panel-replies"].summary
+    check(
+        "firmware without the row setting: silent positions are named, and no panel is said to be in a named row",
+        res["panel-replies"].status == "fail" and "does not say which rows it drives" in s_ and "in the rows you named" not in s_,
+        f"{res['firmware'].summary} / {s_}",
+    )
+
+    res, link, _ = run_patched(cat, late={0xD8})
+    check("the simulated controller goes on after a late reply, so the other checks are still shown", res["metronome-rest"].status != "not_run" and any(f[1] == 0x95 for f in link.sent))
+    rc = subprocess.run([sys.executable, str(ROOT / "rig" / "bringup" / "bringup.py"), "--sim", "--sa"], capture_output=True, text=True)
+    check("a flag cut short (--sa for --save-record) is refused", rc.returncode == 2 and "unrecognized arguments" in rc.stderr, rc.stderr[-200:])
+    rc = subprocess.run([sys.executable, str(ROOT / "rig" / "bringup" / "bringup.py"), "--sim", "--pa"], capture_output=True, text=True)
+    check("a flag cut short (--pa for --panel-query) is refused", rc.returncode == 2 and "unrecognized arguments" in rc.stderr, rc.stderr[-200:])
+
 
     def contract_of_nothing(p: bytearray) -> None:
         p[10:14] = bytes(4)
@@ -1242,7 +1805,7 @@ def main() -> int:
         p[28:32] = (42).to_bytes(4, "little")  # all 42 missing while a stored pattern played
 
     res, _, _ = run_patched(cat, patches={0xD4: replies_none_good})
-    check("42 replies checked, none good (missing while a stored pattern played) fails", res["panel-replies"].status == "fail", res["panel-replies"].summary)
+    check("42 replies checked, none good (missing after PSRAM frames) fails", res["panel-replies"].status == "fail" and "not one good" in res["panel-replies"].summary, res["panel-replies"].summary)
 
     def replies(checked: int, match: int, absent: int = 0):
         def fn(p: bytearray) -> None:
@@ -1307,6 +1870,29 @@ def main() -> int:
     # ── 4c. SerialLink against a stand-in for pyserial (no port is opened) ──
     print("== SerialLink (stand-in for pyserial)")
     link_mod.RESYNC_QUIET_S, link_mod.RESYNC_MAX_S = 0.02, 0.2
+
+    class InterruptedSerial(FakeSerialModule):
+        def read(self, n: int = 1) -> bytes:
+            raise KeyboardInterrupt
+
+    stopped = InterruptedSerial()
+    try:
+        SerialLink("/dev/fake-port", serial_module=stopped)
+        interrupted = False
+    except KeyboardInterrupt:
+        interrupted = True
+    check("Ctrl-C while the port is opened: the port is closed and the interrupt goes on", interrupted and stopped.closed)
+    class ChattySerial(FakeSerialModule):
+        def read(self, n: int = 1) -> bytes:
+            return b"\x55" * n  # something keeps sending
+
+    chatty = ChattySerial()
+    try:
+        SerialLink("/dev/fake-port", serial_module=chatty)
+        refused_busy = ""
+    except LinkError as e:
+        refused_busy = str(e)
+    check("a port that never becomes quiet is refused, closed, and nothing is written to it", "did not become quiet" in refused_busy and chatty.closed and not chatty.tx, refused_busy)
     reply = bytes([4, 0, 0xC2, 1, 0x80])
     fake = FakeSerialModule()
     ser = SerialLink("/dev/fake-port", serial_module=fake)

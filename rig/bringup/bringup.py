@@ -17,8 +17,9 @@ The script asks what you have, runs every check it can, and writes into the rig'
                                                          only with --save-record, and only by
                                                          a complete run with no failure
 
-THIS VERSION ONLY READS FROM THE CONTROLLER. It shows no frame, drives no output and stores
-nothing. One check talks to the panels (the panel identity query): on a real controller it
+THIS VERSION ONLY READS FROM THE CONTROLLER. It shows no frame, drives no output and changes
+no setting, calibration or file. (The controller notes every command it gets in its own log,
+in memory.) One check talks to the panels (the panel identity query): on a real controller it
 runs only when you allow it, because a panel with old firmware shows the code PE04 when it
 gets the query. The checks that show frames, drive outputs, calibrate or store are in the
 catalog (checks.toml) as planned.
@@ -29,8 +30,9 @@ arena is idle: it asks on a terminal, and without a terminal it needs --yes.
 
 On a terminal the report opens in the browser when the run ends (--no-open: do not).
 
-Exit status: 0 = no check failed, 1 = a check failed (or --save-record was asked and the
-rig's record could not be replaced), 2 = the script could not run.
+Exit status: 0 = no check failed and the run was whole, 1 = a check failed, or the run was
+stopped early (the link failed or the arena was found in use), or --save-record was asked and
+the rig's record could not be replaced, 2 = the script could not run.
 Standard library only (a real controller also needs pyserial; `pixi run bringup` has it).
 """
 
@@ -93,9 +95,11 @@ def ask(prompt: str, default: str = "") -> str:
 
 IDLE_NOTE = (
     "Use an arena that is idle. Stop any experiment or display on it and disconnect G6 Studio first.\n"
+    "Nothing else may be going on: no LED scan, no PWM on Digital IO 3 or 4, no upload or download of a pattern.\n"
     "This script only reads, but any command to the controller counts as activity: an output that another\n"
-    "program left on will not time out while the script runs, and on a bench build the first command\n"
-    "ends a running LED scan."
+    "program left on will not time out while the script runs, the first command ends a running LED scan\n"
+    "and closes a pattern that is being read, and an upload that is not finished takes the script's bytes\n"
+    "for file data. The controller notes every command in its own log (telemetry, in memory), as for any program."
 )
 
 
@@ -218,6 +222,12 @@ def write_atomic(path: Path, text: str) -> None:
             tmp.unlink()
 
 
+def exit_status(failed: int, refused: bool, state: dict) -> int:
+    """0 only for a whole run with no failed check. A run that was stopped early (the link
+    failed, or the arena was found in use) is 1 also when no check is marked FAIL."""
+    return 1 if failed or refused or state.get("link_failed") else 0
+
+
 def why_not_promote(results: dict, state: dict, existing: str | None, run_utc: str = "") -> str:
     """Why this run must not replace the rig's hardware record. Empty when it may.
 
@@ -227,6 +237,15 @@ def why_not_promote(results: dict, state: dict, existing: str | None, run_utc: s
     failed = [r.id for r in results.values() if r.status == checks.FAIL]
     if failed:
         return "a check of this run failed"
+    # A CHECK is for a person to judge. For the two checks that say which panels the arena has,
+    # that judgment comes before the run may become the rig's record.
+    look = [r.id for r in results.values() if r.status == checks.CHECK and r.id in ("panels-present", "panel-replies")]
+    if look:
+        return "a check about the panels needs a person's look first (" + ", ".join(look) + "): the record is for an arena whose panels all answer and reply"
+    if state.get("link_failed"):
+        return f"the run was not whole: the link failed or the arena was found in use ({state['link_failed']})"
+    if state.get("lost_ticks_unknown"):
+        return "the controller's lost-tick counter was full before the measurement, so the metronome was not judged whole (restart the controller, then run again)"
     rate = (state.get("mode") or {}).get("metronome_hz")
     if rate is None:
         return "this run did not read the controller's metronome rate (the operating mode record)"
@@ -320,7 +339,7 @@ def list_checks(cat: dict, markdown: bool) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Test a G6 arena and write a report.", epilog="This version shows no frame, drives no output and stores nothing on the arena.")
+    ap = argparse.ArgumentParser(description="Test a G6 arena and write a report.", epilog="This version shows no frame, drives no output and changes no setting, calibration or file on the arena.", allow_abbrev=False)
     ap.add_argument("--sim", action="store_true", help="use a simulated controller (no hardware)")
     ap.add_argument("--port", help="serial port of a real controller, for example /dev/cu.usbmodem1234 or COM5")
     ap.add_argument("--rig", help="name of the rig (the folder the record and the reports go to)")
@@ -329,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rows", type=int, help="rows of panels fitted")
     ap.add_argument("--have", help="what you have, comma separated: " + ", ".join(EQUIPMENT))
     ap.add_argument("--rigs-dir", type=Path, default=DEFAULT_RIGS_DIR, help=f"where rig folders live (default {DEFAULT_RIGS_DIR})")
-    ap.add_argument("--yes", action="store_true", help="ask no questions; use the flags and the defaults")
+    ap.add_argument("--yes", action="store_true", help="ask no questions; use the flags and the defaults. With --port this is your statement that the arena is idle: no display, no LED scan, no upload or download, no other program on the port")
     ap.add_argument("--no-open", action="store_true", help="do not open the report in the browser when the run ends")
     ap.add_argument("--panel-query", action="store_true", help="allow the panel identity query (a panel with old firmware shows the code PE04)")
     ap.add_argument("--save-record", action="store_true", help="make this run's hardware record the rig's record (only a complete run with no failure, on a controller whose metronome runs at 8000 ticks per second, does)")
@@ -417,7 +436,7 @@ def run(args, cat: dict, answers: dict, link) -> int:
     meta["run_utc"] = now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
     print(f"\nG6 arena bring-up: {meta['rig']} ({link.name})")
-    print("This version shows no frame, drives no output and stores nothing on the arena.")
+    print("This version shows no frame, drives no output and changes no setting, calibration or file on an arena that is idle.")
     if not link.simulated:
         print("NOTE: the serial link of this script has not been run on a real controller yet (2026-12-21).")
     print()
@@ -479,6 +498,18 @@ def run(args, cat: dict, answers: dict, link) -> int:
     results["hardware-record"] = res
     show(record_check, res)
 
+    n = report.counts(results)
+    status = exit_status(n[checks.FAIL], refused, ctx.state)
+    fault = ctx.state.get("link_failed") or ""
+    # The run as a whole, for a program that reads bringup.json: a run can be stopped with no
+    # check marked FAIL, so the list of failed checks alone does not say how it went.
+    meta["outcome"] = {
+        "exit_status": status,
+        "fault": fault,  # why a run on a real controller stops sending; empty for a whole run
+        "stopped_early": bool(fault) and not link.simulated,
+        "record_asked": bool(args.save_record),
+        "record_replaced": promoted,
+    }
     html_path = run_dir / "report.html"
     write_atomic(html_path, report.build_html(meta, cat, results, ctx.trace, ctx.state))
     write_atomic(
@@ -486,7 +517,6 @@ def run(args, cat: dict, answers: dict, link) -> int:
         json.dumps({"meta": meta, "results": [r.as_dict() for r in results.values()], "trace": ctx.trace}, indent=1),
     )
 
-    n = report.counts(results)
     planned = sum(1 for c in cat["checks"] if not c["built"])
     print(f"\n{n[checks.PASS]} passed, {n[checks.FAIL]} failed, {n[checks.CHECK]} to check, {n[checks.NOT_RUN]} not run. {planned} more checks are planned.")
     print(f"Report: {html_path}")
@@ -496,12 +526,16 @@ def run(args, cat: dict, answers: dict, link) -> int:
         print(f"The rig's hardware record: {rig_record_path}")
     if refused:
         print("The rig's hardware record was NOT replaced (see Hardware record above).")
+    if fault and link.simulated:
+        print(f"A FAULT THAT STOPS A RUN ON A REAL CONTROLLER: {fault}. (The simulated controller went on.)")
+    elif fault:
+        print(f"THE RUN WAS STOPPED EARLY: {fault}. It is not a whole run.")
     if sys.stdin.isatty() and sys.stdout.isatty() and not args.yes and not args.no_open:
         try:
             webbrowser.open(html_path.as_uri())
         except Exception:
             pass  # the path is printed above
-    return 1 if n[checks.FAIL] or refused else 0
+    return status
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ The bring-up is one script. It asks what you have, runs every check it can, and 
 You do not need a coding agent to run it.
 
 **State, 2026-12-21: first version.** It reads from the controller. It shows no frame, drives no
-output and stores nothing. One check talks to the panels, and only when you allow it (see "The
+output and changes no setting, calibration or file. One check talks to the panels, and only when you allow it (see "The
 panel identity query"). 14 of 63 checks are built. It has run against a simulated controller
 only, not on an arena. The other checks are in the catalog as planned, with the two test kits
 and the time each check may take.
@@ -61,8 +61,10 @@ On Windows the port is a name like `COM5`.
   program can hold the port.
 
 The script only reads in this version. But any command to the controller counts as activity: an
-output that another program left on does not time out while the script runs, and on a bench
-build the first command ends a running LED scan. The script asks you to confirm that the
+output that another program left on does not time out while the script runs, the first command
+ends a running LED scan and closes a pattern that is being read, and an upload that is not
+finished takes the script's bytes for file data. So also make sure that no LED scan runs, no PWM
+is on at Digital IO 3 or 4, and no upload or download is going. The script asks you to confirm that the
 arena is idle. Enter alone means no.
 
 ### The questions
@@ -83,8 +85,10 @@ To skip the questions, give the answers as flags and add `--yes`:
 pixi run bringup -- --port COM5 --rig rig03 --by Ana --board 10-10-v2 --rows 2 --have ad3,light-sensor --panel-query --save-record --yes
 ```
 
-With `--yes` you state that the arena is idle. A real controller is never tested without that
-statement: when there is no terminal to ask on (a script, a scheduled job), `--port` alone is
+With `--yes` you state that the arena is idle. The script cannot check that statement before it
+sends its first command: a controller with an upload that is not finished takes the script's
+bytes for file data, so the promise that nothing is changed holds for an idle arena only. A real
+controller is never tested without that statement: when there is no terminal to ask on (a script, a scheduled job), `--port` alone is
 refused and `--yes` is needed.
 
 ## The two runs and the two test kits (planned)
@@ -131,6 +135,10 @@ With `--save-record` the run's record also becomes the rig's record (`<rig>/hard
 That happens only when all of this is true:
 
 - No check failed.
+- Panels present and Panel reply errors are not CHECK. Those two say which panels the arena has,
+  and a person decides first.
+- The link did not fail, and nothing showed that the arena was in use during the run.
+- The lost-tick counter was not full (255) before the metronome was measured.
 - The run read the controller's metronome rate, and it is 8000 ticks per second (the supported
   firmware).
 - The run read the controller's id and build, and a firmware fingerprint and the identity of
@@ -149,7 +157,8 @@ The record that was replaced is kept in the run folder as `hardware-before.yaml`
 ## The panel identity query
 
 The check "Panel identity" asks every panel for its chip id, label and settings. The controller
-scans for its panels again and sends each one a query. Nothing is stored.
+scans every position for a panel again and reads three pages from each panel that answers. No
+setting is changed. While it scans, the controller does nothing else for about a second.
 
 A panel with firmware older than the query shows the code PE04 on its LEDs. So on a real
 controller the check runs only when you allow it: type `y` at the question, or give
@@ -175,8 +184,9 @@ Each check has one of four results.
 For each check the report says what the function is, what the script did, what proves it, and what
 the result means for your arena.
 
-The script exits with status 0 when no check failed, 1 when a check failed (or `--save-record`
-was asked and the rig's record was not replaced), and 2 when it could not run.
+The script exits with status 0 when no check failed, 1 when a check failed, when the run was
+stopped early (the link failed or the arena was found in use), or when `--save-record` was asked
+and the rig's record was not replaced, and 2 when it could not run.
 
 ## The checks
 
@@ -195,7 +205,9 @@ lists every check with what it needs and the time it may take. The catalog is
 - It never talks to the panels unless you allow the panel identity query.
 - It never sends a command that the firmware does not list. Old firmware shows an error on the
   arena when it gets a command it does not know.
-- It never stores anything on the controller, the panels or the SD card.
+- It never changes a setting, a calibration or a file on the controller, the panels or the SD
+  card. The controller notes every command it gets in its own log (telemetry, in memory), as it
+  does for any program, and counts it as activity.
 - It never formats the SD card.
 
 Later versions will show frames, drive outputs, calibrate and store. Each stored change will ask
@@ -214,6 +226,11 @@ first.
 | Hardware record is CHECK | You gave `--save-record`, and the rig's record was not replaced. The report says why. The record of the run is in its run folder. |
 | Panel identity is NOT RUN | Allow the panel query, name your board, and stop a running display. The report says which. |
 | `delete hardware.yaml.lock` | A run stopped while it wrote the rig's record. Check that no other run is going, then delete that file in the rig's folder. |
+| Many checks are NOT RUN: "The link to the controller failed earlier" | One reply was lost, wrong or could not be read, so the script stopped sending. Check the cable, close every other program on the port, run again. |
+| Panel reply errors is CHECK: "beyond the rows you named" | Positions that are meant to be empty give missing replies until the controller has scanned its panels after a start. The result rests on the rows you named: a row without power looks the same. |
+| Panel reply errors is FAIL and names positions where the scan found no panel | Either you named no rows (`--rows`), or the position is in a row you named, or the counters do not account for every bad reply. For a position in a named row: check the panel's power and connector. Otherwise restart the controller, run again with `--rows`, and report it if it stays. |
+| Metronome at rest: "Lost ticks in that time are not known" | The lost-tick counter was full (255) before the measurement. Restart the controller, then run again. |
+| Metronome at rest: "The fault counters were cleared while they were measured" | Another program cleared the counters during the measurement. Close it, then run again. |
 | Panels present fails: "No panel answers in row ..." | Check the power and the cables of that row first. Only when the empty rows are the last ones (above the highest row that answers) and have no panels fitted: the controller drives more rows than are fitted. Then set the active panel rows in Arena Studio (Controller, Panel rows). That setting is stored in the controller. For an empty row below a row that answers, do not change the setting: find the fault. |
 | Metronome is CHECK: "could not be timed" | A reply was slow. In the first 12 s after the controller starts, a reply can take more than a second when positions have no panel. Wait and run again. |
 | A panel shows PE04 after the run | Its panel firmware is older than the identity query. Update the panel firmware. |

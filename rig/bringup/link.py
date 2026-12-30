@@ -42,9 +42,10 @@ class _Link:
     def request(self, frame: bytes, timeout: float = 2.0) -> bytes:
         raise NotImplementedError
 
-    def resync(self) -> None:
+    def resync(self) -> bool:
         """After a reply that did not come or did not fit: throw away what is still on its
-        way, so the next request starts at a frame boundary."""
+        way, so the next request starts at a frame boundary. True when the line became quiet."""
+        return True
 
     def close(self) -> None:
         pass
@@ -117,17 +118,18 @@ class SimLink(_Link):
         head = self._read_exact(1, timeout)
         return head + self._read_exact(head[0], timeout)
 
-    def resync(self) -> None:
+    def resync(self) -> bool:
         self._buf = b""
         end = time.monotonic() + RESYNC_MAX_S
         while time.monotonic() < end:
             try:
                 chunk = self._rx.get(timeout=RESYNC_QUIET_S)
             except queue.Empty:
-                return
+                return True
             if chunk is None:
                 self._rx.put(None)  # the child stopped: the next request says so
-                return
+                return False
+        return False
 
     def close(self) -> None:
         if self._proc.poll() is None:
@@ -195,7 +197,18 @@ class SerialLink(_Link):
                 self._ser = serial.Serial(port, 115200, timeout=0.2, write_timeout=2.0)
         except Exception as e:  # serial.SerialException, or the OS refusing the port
             raise LinkError(f"could not open {port}: {e}") from None
-        self.resync()
+        try:
+            quiet = self.resync()
+        except BaseException:  # Ctrl-C while the line is drained: the port is open, close it
+            self.close()
+            raise
+        if not quiet:
+            # Replies carry no request number: a run must start on a line with nothing on it.
+            self.close()
+            raise LinkError(
+                f"{port} did not become quiet: the controller keeps sending, or the port cannot be read. "
+                "Close every other program that uses the arena, stop a running stream or scan, then run again."
+            )
 
     def _read(self, n: int) -> bytes:
         try:
@@ -229,17 +242,21 @@ class SerialLink(_Link):
                 raise LinkError("the controller sent an empty frame")
             return head + self._read_exact(head[0], end)
 
-    def resync(self) -> None:
-        """Read and drop bytes until the line has been quiet for RESYNC_QUIET_S."""
+    def resync(self) -> bool:
+        """Read and drop bytes until the line has been quiet for RESYNC_QUIET_S. True when it
+        became quiet; False when bytes kept coming for RESYNC_MAX_S or the port could not be read."""
         end = time.monotonic() + RESYNC_MAX_S
         quiet_since = time.monotonic()
         try:
-            while time.monotonic() < end and time.monotonic() - quiet_since < RESYNC_QUIET_S:
+            while time.monotonic() - quiet_since < RESYNC_QUIET_S:
+                if time.monotonic() >= end:
+                    return False
                 if self._ser.read(256):
                     quiet_since = time.monotonic()
             self._ser.reset_input_buffer()
         except Exception:
-            pass  # the next request reports a dead port
+            return False  # the next request reports a dead port
+        return True
 
     def close(self) -> None:
         try:

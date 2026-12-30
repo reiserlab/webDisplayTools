@@ -5,9 +5,9 @@ This module holds the code of the checks that are built, keyed by the catalog id
 runner that decides for each catalog row: run it, or mark it NOT RUN with the reason.
 
 Every check that is built today only READS, with one exception that the tester must allow:
-the panel identity check sends one query to every panel (see check_panel_identity). No check
-shows a frame, drives an output, or changes anything stored on the controller, the panels or
-the SD card.
+the panel identity check makes the controller scan for panels again and read three pages from
+every panel that answers (see check_panel_identity). No check shows a frame, drives an output,
+or changes a setting, a calibration or a file on the controller, the panels or the SD card.
 
 Standard library only.
 """
@@ -62,6 +62,7 @@ SCAN_WAIT_S = 120.0
 IDENTITY_WAIT_S = 60.0
 
 PRESENT = wire.PANEL_PRESENT  # inventory statuses of a panel that answered the scan
+ABSENT = 1  # inventory status of a position where the scan found no panel (0 = not scanned)
 FINGERPRINTED = wire.PANEL_FINGERPRINTED  # only these carry a firmware fingerprint
 
 
@@ -229,6 +230,10 @@ class Context:
         The request goes into the trace before it is sent, so one that gets no reply is still
         there. After a lost or wrong reply the link is brought back to a frame boundary.
         """
+        if self.halted:
+            # Replies carry no request number. After a lost, wrong or unreadable reply on a real
+            # port a late one could be taken for the answer to this request, so nothing is sent.
+            raise LinkError(f"not sent ({what}): the link failed earlier in this run ({self.state['link_failed']})")
         entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": frame.hex(" "), "rx": ""}
         self.trace.append(entry)
         self._log({"n": len(self.trace), "t": entry["t"], "what": what, "tx": entry["tx"]})
@@ -237,6 +242,7 @@ class Context:
                 reply = self.link.request(frame, timeout=timeout)
             except LinkError as e:
                 entry["error"] = str(e)
+                self.state.setdefault("link_failed", f"{what}: {e}")
                 self.link.resync()
                 raise
             entry["rx"] = reply.hex(" ")
@@ -248,14 +254,53 @@ class Context:
                 problem = f"{what}: the reply is for command 0x{r['echo_cmd']:02X}, not 0x{frame[1]:02X}"
             if problem:
                 entry["error"] = problem
+                self.state.setdefault("link_failed", problem)
                 self.link.resync()
                 raise LinkError(problem)
+            self._watch(frame[1], r)
             return r
         finally:
             done = {"n": len(self.trace), "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
             if "error" in entry:
                 done["error"] = entry["error"]
             self._log(done)
+
+    def read(self, decoder, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S):
+        """ask(), then decode. One rule for every command: a reply that the controller marks as
+        accepted and that does not decode stops the run (see fault). The script and the firmware
+        do not agree on the record, and replies carry no request number. A refusal is a whole
+        answer, so this reader does not stop the run for it; a check for which a refusal shows
+        that the arena is in use (the identity sweep) stops the run itself."""
+        r = self.ask(frame, what, timeout)
+        rec = decoder(r)
+        if rec is None and r["ok"]:
+            self.fault(f"{what}: the reply does not decode")
+        return rec
+
+    def _watch(self, opcode: int, r: dict) -> None:
+        """Every reply that says whether a display runs is looked at here, whichever check asked
+        for it. This version of the script starts no display, so a running one is somebody
+        else's: the arena is in use. The run is stopped (see fault) and is no record."""
+        spec = _SAYS_DISPLAY_RUNS.get(opcode)
+        if spec:
+            rec = spec[0](r)
+            if rec and rec.get(spec[1]):
+                self.fault("a display is running on this arena")
+
+    def fault(self, text: str) -> None:
+        """The run cannot go on as a whole run. Either the link can no longer be trusted (a reply
+        was lost, was for another command, or is whole but cannot be read where the same command
+        is asked more than once: inventory pages, identity records, health, metronome, mode), or
+        the arena was found in use (a display runs, another program started a sweep or cleared
+        counters). On a real port the run sends no more commands. The run exits with status 1,
+        the report says so, and the run does not become the rig's record."""
+        self.state.setdefault("link_failed", text)
+
+    @property
+    def halted(self) -> bool:
+        """True when ask() will send nothing more (a real port after a fault)."""
+        # a link that does not say it is simulated is taken for a real one
+        return bool(self.state.get("link_failed")) and not getattr(self.link, "simulated", False)
 
     def _log(self, entry: dict) -> None:
         """Append one line to the run's trace file now. A request is written before it is
@@ -280,6 +325,23 @@ class Context:
         return wire.has_feature(self.state.get("info"), bit)
 
 
+def _decode_health_whole(r) -> dict | None:
+    """wire.decode_health, but a record of the version that holds the load (6 and later) and
+    is too short to hold it is no record: it was cut."""
+    rec = wire.decode_health(r)
+    if rec and rec["ver"] >= 6 and "load" not in rec:
+        return None
+    return rec
+
+
+# reply -> (decoder, the field that is true while a display runs)
+_SAYS_DISPLAY_RUNS = {
+    wire.encode_get_health()[1]: (wire.decode_health, "display_active"),
+    wire.encode_get_operating_mode()[1]: (wire.decode_operating_mode, "running"),
+    wire.encode_get_metronome()[1]: (wire.decode_metronome, "sending"),
+}
+
+
 def _refused(r: dict) -> str:
     text = wire.refusal_text(r)
     return f"status {r['status']}" + (f": {text}" if text else "")
@@ -296,26 +358,31 @@ def _read_inventory(ctx: Context, timeout: float = REQUEST_TIMEOUT_S) -> dict | 
     """All pages of 0xD1, merged. None when a page does not decode or the pages do not fit
     together (same rules as js/studio-panel-inventory.js)."""
     for _attempt in range(2):
-        first_page = wire.decode_panel_inventory(ctx.ask(wire.encode_get_panel_inventory(), "panel inventory", timeout=timeout))
+        first_page = ctx.read(wire.decode_panel_inventory, wire.encode_get_panel_inventory(), "panel inventory", timeout=timeout)
         if first_page is None or first_page["first"] != 0:
+            ctx.fault("the panel inventory does not decode")
             return None
         entries = list(first_page["entries"])
         ok = True
         while len(entries) < first_page["panel_count"] and ok:
-            page = wire.decode_panel_inventory(ctx.ask(wire.encode_get_panel_inventory(len(entries)), "panel inventory page"))
+            page = ctx.read(wire.decode_panel_inventory, wire.encode_get_panel_inventory(len(entries)), "panel inventory page")
             if page is None or page["n"] == 0:
+                ctx.fault("a page of the panel inventory does not decode")
                 return None
             if page["scan_id"] != first_page["scan_id"]:
                 ok = False  # a scan ran between two pages: read again
             elif page["first"] != len(entries) or page["panel_count"] != first_page["panel_count"]:
-                return None  # the pages do not fit together
+                ctx.fault("the pages of the panel inventory do not fit together")
+                return None
             entries.extend(page["entries"])
         if ok:
             if len(entries) != first_page["panel_count"]:
+                ctx.fault("the pages of the panel inventory do not fit together")
                 return None
             inv = dict(first_page)
             inv["entries"] = entries
             return inv
+    ctx.fault("the panel inventory changed between its pages, twice")
     return None
 
 
@@ -324,7 +391,7 @@ def _present_of(inv: dict | None) -> list[int]:
 
 
 def check_connect(ctx: Context) -> Result:
-    info = wire.decode_controller_info(ctx.ask(wire.encode_get_controller_info(), "controller info", timeout=FIRST_REQUEST_TIMEOUT_S))
+    info = ctx.read(wire.decode_controller_info, wire.encode_get_controller_info(), "controller info", timeout=FIRST_REQUEST_TIMEOUT_S)
     if info is None:
         return Result("connect", FAIL, "The controller answered, but its info record does not decode.")
     ctx.state["info"] = info
@@ -333,7 +400,7 @@ def check_connect(ctx: Context) -> Result:
     # bit 7 says the command is there.
     ctx.state["fw"] = None
     if info.get("capability", 0) & wire.CAP_HEALTH:
-        fw = wire.decode_firmware_version(ctx.ask(wire.encode_get_firmware_version(), "firmware version"))
+        fw = ctx.read(wire.decode_firmware_version, wire.encode_get_firmware_version(), "firmware version")
         if fw is None:
             return Result("connect", FAIL, "The controller answered, but its firmware version does not decode.")
         ctx.state["fw"] = fw
@@ -427,7 +494,9 @@ def check_features(ctx: Context) -> Result:
 
 def _mode_record(ctx: Context) -> dict | None:
     if "mode" not in ctx.state:
-        ctx.state["mode"] = wire.decode_operating_mode(ctx.ask(wire.encode_get_operating_mode(), "operating mode"))
+        ctx.state["mode"] = ctx.read(wire.decode_operating_mode, wire.encode_get_operating_mode(), "operating mode")
+        if ctx.state["mode"] is None:
+            ctx.fault("the operating mode record does not decode, so it is not known whether a display runs")
     return ctx.state["mode"]
 
 
@@ -589,6 +658,23 @@ def check_panels_present(ctx: Context) -> Result:
     # The rows the controller drives are known only from firmware that reports the setting.
     rows_named = ctx.answers.get("rows")
     rows_hint = _empty_rows_text(inv, fw["rows"], fw["cols"], rows_named) if fw and fw["rows_setting"] else ""
+    if rows_named and fw and fw["rows_setting"] and rows_named < fw["rows"] and len(inv["entries"]) == fw["rows"] * fw["cols"]:
+        by_panel = sorted(inv["entries"], key=lambda e: e["panel"])
+        fitted, beyond = by_panel[: rows_named * fw["cols"]], by_panel[rows_named * fw["cols"] :]
+        # answered = a status this script knows as present; empty = the scan found no panel (status 1).
+        # Unknown (0) and a status this script does not know count as neither.
+        if all(e["status"] in PRESENT for e in fitted) and all(e["status"] == ABSENT for e in beyond):
+            # Not a fault of the arena: every panel that is fitted answers. The setting is for a person to look at.
+            return Result(
+                "panels-present",
+                CHECK,
+                f"All {len(fitted)} panels of the {rows_named} rows you named answered. The controller is set to drive {fw['rows']} rows, "
+                f"and no panel answers in the other {fw['rows'] - rows_named}. A pattern made for {rows_named} rows does not play while the controller drives {fw['rows']}. "
+                f"If those rows are not fitted, set the controller to drive {rows_named} rows (active panel rows, in Arena Studio). "
+                "A row without power looks the same, so check that first if the rows should be there.",
+                details,
+                table=table,
+            )
     if rows_named and fw and rows_named * fw["cols"] != inv["panel_count"]:
         return Result(
             "panels-present",
@@ -613,8 +699,8 @@ def _display_running(ctx: Context) -> bool | None:
 
 
 PANEL_QUERY_NOTE = (
-    "This check sends one query to every panel. A panel with firmware older than the query shows the code PE04 "
-    "on its LEDs. Nothing is stored."
+    "This check makes the controller scan every position for a panel again and read three pages of settings from each "
+    "panel that answers. A panel with firmware older than the query shows the code PE04 on its LEDs. No setting is changed."
 )
 
 
@@ -633,25 +719,32 @@ def check_panel_identity(ctx: Context) -> Result:
     up_before = _uptime_ms(ctx)
     # The controller numbers its sweeps. The number it shows now is noted, so that the answers
     # read below are known to be of the sweep this run started, not of an earlier one.
-    earlier = wire.decode_identity_summary(ctx.ask(wire.encode_get_panel_identity(), "identity sweep state, before"))
+    earlier = ctx.read(wire.decode_identity_summary, wire.encode_get_panel_identity(), "identity sweep state, before")
     if earlier is None:
+        ctx.fault("the state of the identity sweep does not decode")
         return Result("panel-identity", FAIL, "The state of the identity sweep does not decode.")
     if earlier["running"]:
-        return Result("panel-identity", NOT_RUN, "An identity sweep is running already: another program is using this controller. Close it, then run again.")
+        return Result("panel-identity", NOT_RUN, "An identity sweep is running already: the controller's own sweep after a start, or another program. Wait a minute, close other programs, then run again.")
     r = ctx.ask(wire.encode_start_identity_sweep(), "start the identity sweep", timeout=10.0)
     if r["status"] == STATUS_DISPLAY_ACTIVE:
+        ctx.fault("a display is running on this arena (the controller refused the identity sweep)")
         return Result("panel-identity", NOT_RUN, "A display is running, and this check needs it stopped. Stop the display, then run again.")
     if not r["ok"]:
-        return Result("panel-identity", FAIL, "The controller refused the identity sweep (" + _refused(r) + ").")
+        # for example a file transfer that is going on: the arena is not idle
+        ctx.fault("the controller refused the identity sweep (" + _refused(r) + "): the arena is not idle")
+        return Result("panel-identity", FAIL, "The controller refused the identity sweep (" + _refused(r) + "). The arena is not idle: something else is using the controller.")
     if wire.decode_panel_inventory(r) is None:
+        ctx.fault("the answer to the identity sweep command does not decode")
         return Result("panel-identity", FAIL, "The controller's answer to the identity sweep command does not decode.")
     expected_sweep = (earlier["sweep_id"] + 1) & 0xFF  # the controller counts one up for each sweep it starts
     t_start = time.monotonic()
     while True:
-        summary = wire.decode_identity_summary(ctx.ask(wire.encode_get_panel_identity(), "identity sweep state"))
+        summary = ctx.read(wire.decode_identity_summary, wire.encode_get_panel_identity(), "identity sweep state")
         if summary is None:
+            ctx.fault("the state of the identity sweep does not decode")
             return Result("panel-identity", FAIL, "The state of the identity sweep does not decode.")
         if summary["sweep_id"] not in (earlier["sweep_id"], expected_sweep):
+            ctx.fault(f"the controller shows identity sweep {summary['sweep_id']}, not the one this run started: another program is using this controller")
             return Result(
                 "panel-identity",
                 FAIL,
@@ -662,7 +755,9 @@ def check_panel_identity(ctx: Context) -> Result:
                 return Result("panel-identity", FAIL, f"The controller did not start a new identity sweep (it still shows sweep {earlier['sweep_id']}).")
             break
         if time.monotonic() - t_start > IDENTITY_WAIT_S:
-            return Result("panel-identity", FAIL, f"The identity sweep is not finished after {IDENTITY_WAIT_S:.0f} s.")
+            # The controller holds a sweep back while a display runs or a file is moved.
+            ctx.fault(f"the identity sweep is not finished after {IDENTITY_WAIT_S:.0f} s: the controller is busy with something else")
+            return Result("panel-identity", FAIL, f"The identity sweep is not finished after {IDENTITY_WAIT_S:.0f} s. The controller holds a sweep back while a display runs or a file is moved.")
         time.sleep(0.1)
     took = time.monotonic() - t_start
     # The sweep scans presence again. Its inventory must show the same panels as the scan at
@@ -701,14 +796,44 @@ def check_panel_identity(ctx: Context) -> Result:
     records = {}
     incomplete = []
     stale = []
+    cut_short = ""  # set when the link was stopped inside the series: the panels after that were not asked
     for panel in _present_of(after):
-        rec = wire.decode_panel_identity(ctx.ask(wire.encode_get_panel_identity(panel), f"identity of panel {panel}"))
+        try:
+            rec = ctx.read(wire.decode_panel_identity, wire.encode_get_panel_identity(panel), f"identity of panel {panel}")
+            lost = ""
+        except LinkError as e:  # no reply, a wrong one, a cut frame: ask() has set the stop
+            rec, lost = None, str(e)
         if rec is None:
+            ctx.fault(f"the identity record of panel {panel} does not decode")
             incomplete.append(panel)
+            if lost or ctx.halted:
+                # The series ends here (on a real port nothing more is sent at all). What was
+                # read so far is kept and shown.
+                not_asked = [q for q in _present_of(after) if q > panel]
+                incomplete.extend(not_asked)
+                cut_short = f"The identity record of panel {panel} could not be read" + (f" ({lost})" if lost else "") + ", so the sweep was not read further."
+                cut_short += f" Not asked: panel {_panels(not_asked)}." if not_asked else ""
+                break
             continue
-        if rec["sweep_id"] != summary["sweep_id"] or rec["stale"]:
-            stale.append(panel)  # an answer from an earlier sweep: not a reading of this run
-            continue
+        if rec["sweep_id"] != summary["sweep_id"]:
+            # Another sweep was started while this run read its own: another program is using the controller.
+            ctx.fault(f"the identity record of panel {panel} is of sweep {rec['sweep_id']}, not sweep {summary['sweep_id']} that this run started: another program is using this controller")
+            not_asked = [q for q in _present_of(after) if q > panel]
+            stale.append(panel)
+            incomplete.extend(not_asked)
+            cut_short = f"The identity record of panel {panel} is of another sweep ({rec['sweep_id']}, not {summary['sweep_id']}), so the sweep was not read further. Another program is using this controller."
+            cut_short += f" Not asked: panel {_panels(not_asked)}." if not_asked else ""
+            break
+        if rec["stale"]:
+            # The firmware marks a record stale when a panel's table, label or firmware was written
+            # after the sweep. This run writes nothing: another program is using the controller.
+            ctx.fault(f"the identity record of panel {panel} is marked stale (the panel was written to after the sweep): another program is using this controller")
+            not_asked = [q for q in _present_of(after) if q > panel]
+            stale.append(panel)
+            incomplete.extend(not_asked)
+            cut_short = f"The identity record of panel {panel} is marked stale: the panel was written to after this run's sweep, so the sweep was not read further. Another program is using this controller."
+            cut_short += f" Not asked: panel {_panels(not_asked)}." if not_asked else ""
+            break
         if not (rec["scan"] and rec["trig"] and rec["id"]) or not rec["id"]["chip_id"].strip("0") or not rec["id"]["chip_id"].upper().strip("F"):
             incomplete.append(panel)  # a chip id of all 0 or all F is no id
         records[panel] = rec
@@ -761,6 +886,9 @@ def check_panel_identity(ctx: Context) -> Result:
             notes,
             table,
         )
+    if cut_short:
+        also_stale = f" No answer of this sweep from panel: {_panels(stale)}." if stale else ""
+        return Result("panel-identity", FAIL, cut_short + f" {len(records)} panels were read before that; they are in the table." + also_stale, details, notes, table)
     if stale:
         return Result("panel-identity", FAIL, f"No answer of this sweep from panel: {_panels(stale)}. The controller holds an older answer.", details, notes, table)
     if incomplete:
@@ -858,50 +986,120 @@ def check_panels_same(ctx: Context) -> Result:
 
 
 def check_panel_replies(ctx: Context) -> Result:
-    rec = wire.decode_panel_reply_summary(ctx.ask(wire.encode_get_panel_reply_stats(), "panel reply counters"))
+    rec = ctx.read(wire.decode_panel_reply_summary, wire.encode_get_panel_reply_stats(), "panel reply counters")
     if rec is None:
         return Result("panel-replies", FAIL, "The reply counters do not decode.")
     ctx.state["replies"] = rec
+    since = "since start-up or the last clear"
     stored = rec["psram_empty"] + rec["psram_none"] + rec["psram_mismatch"]
-    bad = rec["empty"] + rec["none"] + rec["mismatch"] + stored
+    pixel_bad = rec["empty"] + rec["none"] + rec["mismatch"]
+    # The firmware counts every checked reply in exactly one of eight counters (32 bits each).
+    adds_up = (rec["match"] + rec["absent"] + pixel_bad + stored) & 0xFFFFFFFF == rec["checked"]
+    sum_text = f"The counters do not add up: {rec['checked']} replies checked, {rec['match']} good, {rec['absent']} from empty positions, {pixel_bad + stored} bad."
     details = [
         ("Reply check", "on" if rec["check_on"] else "off"),
-        ("Replies checked since start-up", str(rec["checked"])),
+        (f"Replies checked {since}", str(rec["checked"])),
         ("Good", str(rec["match"])),
         ("Empty", str(rec["empty"])),
         ("Missing", str(rec["none"])),
         ("Wrong", str(rec["mismatch"])),
-        ("Bad while a stored pattern played", str(stored)),
+        ("Bad after a frame from panel memory (PSRAM)", str(stored)),
         ("From positions known to be empty", str(rec["absent"])),
     ]
     if not rec["check_on"]:
         return Result("panel-replies", CHECK, "The reply check is switched off on this controller.", details)
+    inv = ctx.state.get("inventory")
+    if len(rec["bad_per_panel"]) < rec["panels"]:
+        return Result("panel-replies", FAIL, f"The reply counters name {rec['panels']} positions but hold counts for {len(rec['bad_per_panel'])}. The record does not fit itself.", details)
+    if inv and rec["panels"] != inv["panel_count"]:
+        return Result("panel-replies", FAIL, f"The reply counters are for {rec['panels']} positions and the panel inventory has {inv['panel_count']}. The two must agree.", details)
+    if rec["checked"] and rec["match"] == 0:
+        # before any explanation below: an arena on which no reply is good is not explained by empty positions
+        return Result("panel-replies", FAIL, f"{rec['checked']} replies checked {since}, and not one good.", details)
+    # The counts per panel hold the three classes after a pixel frame (not the PSRAM ones) and stop at 65535.
     bad_panels = [i + 1 for i, n in enumerate(rec["bad_per_panel"]) if n]
-    if bad or bad_panels:
-        where = f"on panel: {_panels(bad_panels)}" if bad_panels else "not counted per panel (they came while a stored pattern played)"
-        return Result("panel-replies", FAIL, f"{bad} bad replies since start-up, {where}.", details)
-    if rec["checked"] == 0:
-        return Result(
-            "panel-replies",
-            NOT_RUN,
-            "No frame has been sent since start-up, so there is no reply to judge. The full run will show a test frame first.",
-            details,
-        )
-    if rec["match"] == 0:
-        return Result("panel-replies", FAIL, f"{rec['checked']} replies checked since start-up, and not one good.", details)
-    if rec["match"] + rec["absent"] != rec["checked"]:
-        # the firmware counts the replies of positions it knows to be empty among the checked ones
+    if stored or pixel_bad or bad_panels:
+        parts = []
+        if pixel_bad or bad_panels:
+            parts.append(f"{pixel_bad} bad replies {since}")
+        if stored:
+            # For the five-byte block this firmware sends, these are error counts like the others
+            # (firmware README, panel reply check). The summary names no panel for them.
+            parts.append(f"{stored} bad replies after a frame from panel memory (PSRAM)")
+        head = " and ".join(parts) + "."
+        fw = ctx.state.get("fw")
+        rows_named = ctx.answers.get("rows")
+        scanned = bool(inv and inv["flags"] & wire.INVENTORY_FLAGS["presence_valid"])
+        no_panel = {e["panel"] for e in inv["entries"] if e["status"] == ABSENT} if scanned else set()
+        # Positions that are meant to be empty: beyond the rows the tester says are fitted. That
+        # needs the rows the controller drives (firmware that reports the setting). The scan alone
+        # cannot tell an empty position from a panel without power or with a broken return line.
+        shape_known = bool(scanned and fw and fw["rows_setting"] and rows_named and len(inv["entries"]) == fw["rows"] * fw["cols"])
+        beyond = {p for p in no_panel if p > rows_named * fw["cols"]} if shape_known else set()
+        on_beyond = [p for p in bad_panels if p in beyond]
+        on_silent = [p for p in bad_panels if p in no_panel and p not in beyond]
+        on_answering = [p for p in bad_panels if p not in no_panel]
+        if on_answering or on_silent:
+            where = []
+            if on_answering:
+                where.append(f"Bad replies on panel: {_panels(on_answering)}.")
+            if on_silent:
+                if shape_known:
+                    why = "These are in the rows you named, so a panel there has no power or a bad connector."
+                elif not rows_named:
+                    why = "An empty position and a panel without power look the same: say how many rows are fitted (--rows)."
+                else:
+                    why = "An empty position and a panel without power look the same, and this firmware does not say which rows it drives, so the script cannot tell which of these are meant to be empty."
+                where.append(f"Bad replies on positions where the scan found no panel: {_panels(on_silent)}. {why}")
+            if on_beyond:
+                where.append(f"Also on positions beyond the rows you named: {_panels(on_beyond)}.")
+            return Result("panel-replies", FAIL, head + " " + " ".join(where), details)
+        # One case is not a fault to repair: a position that is meant to be empty gives "missing"
+        # replies until the controller has scanned its panels (the dark frames at start-up go out
+        # before the scan). It is accepted only when the records leave nothing else open.
+        why_not = ""
+        if not adds_up:
+            why_not = sum_text
+        elif stored:
+            why_not = "The replies after a frame from panel memory are not named by panel."
+        elif not bad_panels:
+            why_not = "The controller names no panel."
+        elif rec["empty"] or rec["mismatch"]:
+            why_not = f"{rec['empty']} empty and {rec['mismatch']} wrong replies cannot come from a position with no panel, and the controller's counts per panel do not say which reply came from where."
+        elif any(n >= 0xFFFF for n in rec["bad_per_panel"]):
+            why_not = "A count per panel is at its limit (65535), so the counts cannot account for every bad reply."
+        elif sum(rec["bad_per_panel"]) != pixel_bad:
+            why_not = f"The counts per panel add up to {sum(rec['bad_per_panel'])}, not {pixel_bad}, so some bad replies are not accounted for."
+        elif ctx.state.get("inventory_changed"):
+            why_not = "The panels found changed during this run, so a position that is empty now may have held a panel."
+        if why_not:
+            seen = f" The counts per panel name only positions beyond the rows you named ({_panels(on_beyond)})." if on_beyond else ""
+            return Result("panel-replies", FAIL, head + seen + " " + why_not, details)
         return Result(
             "panel-replies",
             CHECK,
-            f"The counters do not add up: {rec['checked']} replies checked, {rec['match']} good, {rec['absent']} from empty positions, none counted bad.",
+            f"{pixel_bad} missing replies {since}, all from positions beyond the {rows_named} rows you named, where the scan found no panel ({_panels(on_beyond)}). "
+            "A possible cause: the controller counts such replies until it has scanned its panels after a start. The counts per panel account for every one. "
+            "This rests on your statement that those rows are not fitted: a row without power looks the same.",
             details,
         )
-    return Result("panel-replies", PASS, f"{rec['checked']} replies checked since start-up, none bad.", details)
+    if rec["checked"] == 0:
+        if not adds_up:
+            return Result("panel-replies", CHECK, sum_text, details)
+        return Result(
+            "panel-replies",
+            NOT_RUN,
+            "No reply has been checked since start-up or the last clear, so there is none to judge. The full run will show a test frame first.",
+            details,
+        )
+    if not adds_up:
+        # the firmware counts the replies of positions it knows to be empty among the checked ones
+        return Result("panel-replies", CHECK, sum_text, details)
+    return Result("panel-replies", PASS, f"{rec['checked']} replies checked {since}, none bad.", details)
 
 
 def check_panel_temperature(ctx: Context) -> Result:
-    rec = wire.decode_panel_tail_table(ctx.ask(wire.encode_get_panel_tail(), "panel temperatures"))
+    rec = ctx.read(wire.decode_panel_tail_table, wire.encode_get_panel_tail(), "panel temperatures")
     if rec is None:
         return Result("panel-temperature", FAIL, "The temperature table does not decode.")
     ctx.state["tail"] = rec
@@ -974,28 +1172,34 @@ def check_metronome_rest(ctx: Context) -> Result:
     identity query hold the controller and can add to them."""
     stopped_text = "A display is running, and this check needs it stopped. Stop the display, then run again."
     t_ask = time.monotonic()
-    first = wire.decode_metronome(ctx.ask(wire.encode_get_metronome(), "metronome counters"))
+    first = ctx.read(wire.decode_metronome, wire.encode_get_metronome(), "metronome counters")
     t_first = time.monotonic()
     slow = t_first - t_ask  # how long the reply took: the reading was taken somewhere in that time
     if first is None:
+        ctx.fault("the metronome record does not decode")
         return Result("metronome-rest", FAIL, "The metronome record does not decode.")
     if first["sending"]:
+        ctx.fault("a display is running on this arena (the metronome sends frames)")
         return Result("metronome-rest", NOT_RUN, stopped_text)
     time.sleep(RATE_INTERVAL_S)
     t_ask = time.monotonic()
-    rec = wire.decode_metronome(ctx.ask(wire.encode_get_metronome(), "metronome counters, second reading"))
+    rec = ctx.read(wire.decode_metronome, wire.encode_get_metronome(), "metronome counters, second reading")
     seconds = time.monotonic() - t_first
     slow += time.monotonic() - t_ask
     unsure = slow / seconds  # share of the interval that the two replies may have shifted
     if rec is None:
+        ctx.fault("the metronome record does not decode")
         return Result("metronome-rest", FAIL, "The metronome record does not decode.")
     if rec["sending"]:
+        ctx.fault("a display is running on this arena (the metronome sends frames)")
         return Result("metronome-rest", NOT_RUN, stopped_text)
     ctx.state["metronome"] = rec
     if not rec["metronome_hz"] or rec["metronome_hz"] != first["metronome_hz"]:
+        ctx.fault(f"the metronome rate changed during the measurement ({first['metronome_hz']}, then {rec['metronome_hz']}): a setting was changed, or the record is not sound")
         return Result("metronome-rest", FAIL, f"The metronome reports a rate of {first['metronome_hz']}, then {rec['metronome_hz']} ticks per second. It must be one steady rate above 0.")
     mode = ctx.state.get("mode")
     if mode and mode["metronome_hz"] != rec["metronome_hz"]:
+        ctx.fault(f"the metronome rate ({rec['metronome_hz']}) is not the one the mode record gave earlier in this run ({mode['metronome_hz']}): a setting was changed")
         return Result(
             "metronome-rest",
             FAIL,
@@ -1003,6 +1207,28 @@ def check_metronome_rest(ctx: Context) -> Result:
         )
     d = {k: _delta32(rec[k], first[k]) for k in ("ticks", "samples", "samples_held", "conversions_missed", "skipped_slots", "skipped_frames", "late_slots")}
     lost_now = rec["lost_ticks"] - first["lost_ticks"]  # one byte that stops at 255
+    lost_full = first["lost_ticks"] == 255  # full before the measurement: a loss during it cannot be seen
+    if lost_full:
+        ctx.state["lost_ticks_unknown"] = True  # such a run does not become the rig's record
+    # Another program can clear the fault counters (not the tick and sample counts) between the
+    # two readings. Then a counter is lower than before, and its growth cannot be taken. What it
+    # holds now was counted after the clear, inside the measurement, so that much is still judged.
+    # A clear sets all of them to 0 at once, the conversion count (one per tick) among them. A
+    # single 32-bit counter that is lower without that has wrapped: its growth is taken as before.
+    # The firmware takes the tick count and the conversion count in one snapshot, and a tick
+    # holds one conversion at most. Growth of the conversion count (taken with the wrap) beyond
+    # the growth of the tick count is not growth: the count was set back. The computer's timing
+    # plays no part in this.
+    grow_max = d["ticks"] + 2
+    cleared = _delta32(rec["conversions"], first["conversions"]) > grow_max or rec["lost_ticks"] < first["lost_ticks"] or rec["tick_isr_max_us"] < first["tick_isr_max_us"]
+    if cleared:
+        # Another program is using this controller. On a real port the run sends no more, and
+        # the run does not become the rig's record.
+        ctx.fault("the metronome's fault counters were cleared during the measurement: another program is using this controller")
+        for k in ("samples_held", "conversions_missed", "skipped_slots", "skipped_frames", "late_slots"):
+            d[k] = rec[k]
+        lost_now, lost_full = rec["lost_ticks"], False
+        ctx.state.pop("lost_ticks_unknown", None)
     tick_rate = d["ticks"] / seconds
     sample_rate = d["samples"] / seconds
     held_share = d["samples_held"] / d["samples"] if d["samples"] else 0.0
@@ -1012,7 +1238,7 @@ def check_metronome_rest(ctx: Context) -> Result:
         ("Measured over", f"{seconds:.2f} s"),
         ("Ticks per second", f"{tick_rate:.0f}"),
         ("1 ms samples per second", f"{sample_rate:.0f}"),
-        ("Lost ticks in that time", str(lost_now)),
+        ("Lost ticks in that time", "not known (the counter is at its limit, 255)" if lost_full else str(lost_now) + (" after the counters were cleared" if cleared else "")),
         ("Conversions missed in that time", str(d["conversions_missed"])),
         ("Samples held in that time", f"{d['samples_held']} ({held_share * 100:.2f} %)"),
         ("Since start-up: lost ticks", str(rec["lost_ticks"]) + (" or more" if rec["lost_ticks"] == 255 else "")),
@@ -1024,7 +1250,7 @@ def check_metronome_rest(ctx: Context) -> Result:
     ]
     notes = [
         "The computer's clock times the two readings. A reply that is slow shifts the measured rates, so they are judged with a wide limit (5 %).",
-        "This run did not clear the counters. Counts since start-up include the panel scan at start-up and the identity query.",
+        "This run did not clear the counters. The counts called since start-up run from the start, or from the last clear by another program. They include the panel scan at start-up and the identity query.",
     ]
     bad = []
     untimed = []  # a rate that is off by less than the computer's own timing can explain
@@ -1035,9 +1261,7 @@ def check_metronome_rest(ctx: Context) -> Result:
         elif off > RATE_TOLERANCE:
             untimed.append(f"{rate:.0f} {unit} per second (expected {nominal})")
     if lost_now > 0:
-        bad.append(f"{lost_now} lost ticks")
-    elif first["lost_ticks"] == 255:
-        bad.append("the lost-tick counter is at its limit of 255, so a new loss cannot be seen")
+        bad.append(f"{lost_now} lost ticks" + (" or more (the counter reached its limit, 255)" if rec["lost_ticks"] == 255 else ""))
     if d["conversions_missed"]:
         bad.append(f"{d['conversions_missed']} missed conversions")
     if held_share >= HELD_MAX_SHARE:
@@ -1046,8 +1270,9 @@ def check_metronome_rest(ctx: Context) -> Result:
         bad.append(f"{d['skipped_slots']} skipped slots and {d['skipped_frames']} skipped frames")
     if d["late_slots"]:
         bad.append(f"{d['late_slots']} late slots")
-    d_frames = _delta32(rec["frames"], first["frames"])
+    d_frames = rec["frames"] if cleared else _delta32(rec["frames"], first["frames"])
     if d_frames:
+        ctx.fault(f"{d_frames} frames were sent during the metronome measurement: the arena is in use")
         bad.append(f"{d_frames} frames were sent although the controller says no frames are being sent")
     limit = TICK_ISR_MAX_US if rec["metronome_hz"] == METRONOME_HZ else None
     not_judged = ""  # said once with every verdict below: a second run cannot make this one a PASS
@@ -1056,13 +1281,25 @@ def check_metronome_rest(ctx: Context) -> Result:
             f"The longest tick interrupt ({rec['tick_isr_max_us']} us) is not judged: the limit ({TICK_ISR_MAX_US} us) is for {METRONOME_HZ} ticks per second, "
             f"and this controller runs at {rec['metronome_hz']}."
         )
-    isr_new = limit is not None and rec["tick_isr_max_us"] >= limit and rec["tick_isr_max_us"] > first["tick_isr_max_us"]
+    isr_new = limit is not None and rec["tick_isr_max_us"] >= limit and (cleared or rec["tick_isr_max_us"] > first["tick_isr_max_us"])
     if isr_new:
         bad.append(f"a tick interrupt of {rec['tick_isr_max_us']} us (limit {limit} us)")
     if bad:
         return Result("metronome-rest", FAIL, "The metronome did not keep its schedule while it was measured: " + ", ".join(bad) + ".", details, notes + ([not_judged] if not_judged else []))
+    if cleared and not untimed:
+        return Result(
+            "metronome-rest",
+            CHECK,
+            "The fault counters were cleared while they were measured, so the measurement is not whole: a fault before the clear cannot be seen. "
+            f"None was counted after it ({tick_rate:.0f} ticks and {sample_rate:.0f} samples per second). Another program is using this controller: close it, then run again."
+            + (" " + not_judged if not_judged else ""),
+            details,
+            notes,
+        )
     earlier = []
-    if rec["lost_ticks"]:
+    if lost_full:
+        earlier.append("255 or more lost ticks")
+    elif rec["lost_ticks"]:
         earlier.append(f"{rec['lost_ticks']} lost ticks")
     if rec["conversions_missed"]:
         earlier.append(f"{rec['conversions_missed']} missed conversions")
@@ -1081,7 +1318,13 @@ def check_metronome_rest(ctx: Context) -> Result:
             details,
             notes,
         )
-    clean = f"{tick_rate:.0f} ticks and {sample_rate:.0f} samples per second, no lost tick and no missed conversion while it was measured."
+    if lost_full:
+        clean = (
+            f"{tick_rate:.0f} ticks and {sample_rate:.0f} samples per second and no missed conversion while it was measured. "
+            "Lost ticks in that time are not known: the counter was at its limit (255) before the measurement. Restart the controller, then run again."
+        )
+    else:
+        clean = f"{tick_rate:.0f} ticks and {sample_rate:.0f} samples per second, no lost tick and no missed conversion while it was measured."
     if earlier:
         clean += " Before that, since start-up: " + ", ".join(earlier) + "."
     if limit is None:
@@ -1102,7 +1345,7 @@ def check_metronome_rest(ctx: Context) -> Result:
 
 
 def check_power_input(ctx: Context) -> Result:
-    rec = wire.decode_power_input(ctx.ask(wire.encode_get_power_input(), "power input"))
+    rec = ctx.read(wire.decode_power_input, wire.encode_get_power_input(), "power input")
     if rec is None:
         return Result("power-input", FAIL, "The power input record does not decode.")
     ctx.state["power"] = rec
@@ -1119,7 +1362,7 @@ def check_power_input(ctx: Context) -> Result:
     if not rec["power_good"]:
         return Result("power-input", FAIL, "Power is not good at the power input.", details)
     if rec["power_good_drops"]:
-        return Result("power-input", FAIL, f"Power dropped {rec['power_good_drops']} times since start-up: the supply shut off under load.", details)
+        return Result("power-input", FAIL, f"Power good went low {rec['power_good_drops']} times since start-up. The supply may have shut off under load.", details)
     if rec["contract"] and not (rec["contract_mv"] and rec["contract_ma"]):
         return Result("power-input", FAIL, f"The controller reports a USB-C contract of {rec['contract_mv']} mV and {rec['contract_ma']} mA. That is not a contract.", details)
     if not rec["contract"]:
@@ -1137,9 +1380,10 @@ def _health(ctx: Context) -> dict | None:
         if not info.get("capability", 0) & wire.CAP_HEALTH:
             ctx.state["health"] = None
         else:
-            health = wire.decode_health(ctx.ask(wire.encode_get_health(), "controller health"))
+            health = ctx.read(_decode_health_whole, wire.encode_get_health(), "controller health")
             if health is None:  # listed by the firmware, so "not there" is not the reason
-                raise LinkError("the health record does not decode")
+                ctx.fault("the health record is cut short or does not decode")
+                raise LinkError("the health record is cut short or does not decode")
             ctx.state["health"] = health
     return ctx.state["health"]
 
@@ -1150,7 +1394,10 @@ def _health_now(ctx: Context) -> dict | None:
     info = ctx.state.get("info") or {}
     if not info.get("capability", 0) & wire.CAP_HEALTH:
         return None
-    return wire.decode_health(ctx.ask(wire.encode_get_health(), "controller health"))
+    health = ctx.read(_decode_health_whole, wire.encode_get_health(), "controller health")
+    if health is None:
+        ctx.fault("the health record does not decode")
+    return health
 
 
 def _uptime_ms(ctx: Context) -> int | None:
@@ -1221,7 +1468,8 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
         cid = check["id"]
         if not check["built"] or cid == "hardware-record":
             continue
-        busy = (ctx.state.get("mode") or {}).get("running") and not getattr(ctx.link, "simulated", True)
+        real = not getattr(ctx.link, "simulated", False)
+        busy = (ctx.state.get("mode") or {}).get("running") and real
         if cid != "connect" and not ctx.state.get("connected"):
             res = Result(cid, NOT_RUN, "There is no connection to the controller.")
         elif busy and cid != "board":
@@ -1229,6 +1477,15 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
             # that another program left on, so the script sends no more. It does not send Stop:
             # the display may be somebody's experiment.
             res = Result(cid, NOT_RUN, "A display is running on this arena, so it is not idle. The script sent no more commands. Stop the display, then run again.")
+        elif real and ctx.state.get("link_failed"):
+            # Replies carry no request number. After a lost or wrong reply on a real port a late
+            # one could be taken for the answer to a later request, so the run ends here.
+            res = Result(
+                cid,
+                NOT_RUN,
+                f"The link to the controller failed earlier in this run, or the arena was found in use ({ctx.state['link_failed']}). The script sent no more commands. "
+                "Check the cable and that no other program uses the arena, then run again.",
+            )
         else:
             missing = missing_features(ctx, check) if cid != "connect" else []
             if missing:
@@ -1237,6 +1494,7 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
                 try:
                     res = CHECKS[cid](ctx)
                 except LinkError as e:
+                    ctx.fault(f"{cid}: {e}")  # whatever raised it: on a real port the run ends here
                     res = Result(cid, FAIL, f"The controller did not answer as expected: {e}.")
                 except Exception as e:  # a fault of this script: say so, keep going
                     res = Result(cid, FAIL, f"The script failed in this check ({type(e).__name__}: {e}). This is a fault of the script, not of the arena.")

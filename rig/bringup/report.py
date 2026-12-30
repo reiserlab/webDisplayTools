@@ -313,7 +313,17 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
     # ── 2. what to do next ──
     todo = [c for c in built if results[c["id"]].status in (FAIL, CHECK)]
     w('<h2 id="next">What to do next</h2>')
-    if not todo:
+    stopped = state.get("link_failed")
+    if stopped:
+        if meta.get("simulated"):
+            head, tail = "A fault that stops a run on a real controller.", "The simulated controller went on, so the checks after it are shown."
+        else:
+            head, tail = "The run was stopped early.", "The script sent no more commands after that, so this is not a whole run."
+        w(
+            f'<div class="card">{badge(FAIL)} &nbsp;<strong>{head}</strong> {esc(stopped[:1].upper() + stopped[1:])}. {tail} '
+            "Check the cable, close every other program that uses the arena, stop any display, then run again.</div>"
+        )
+    elif not todo:
         w('<div class="card">Nothing failed and nothing needs a decision.</div>')
     for c in todo:
         r = results[c["id"]]
