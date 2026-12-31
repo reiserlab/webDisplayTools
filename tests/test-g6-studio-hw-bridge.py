@@ -121,6 +121,7 @@ out.level = [1, 2, 3, 4].map((p) => hex(Wire.encodeSetDigitalOut(p, 1)));
 out.d34 = hex(Wire.encodeSetDio34('outputs'));
 out.pwm = [hex(Wire.encodeSetDio34PwmDuty(3, 500)), hex(Wire.encodeSetDio34Pwm(3, 500, 1000))];
 out.windows = hex(GW.encodeApplyPanelWindows(1, 1, 0, [0, 100, 200, 300]));
+out.windowsRange = hex(GW.encodeApplyPanelWindows(1, 3, 0, [0, 100, 200, 300]));
 // Never: whatever the options of the pass.
 out.never = {
     'all on that names no range': build(Wire.encodeAllOn),
@@ -255,12 +256,61 @@ class Arena:
         self.all_on_range = all_on_range
         self.roles = {}
         self.d34 = None
+        # Digital IO 3 / 4 and their PWM; one panel's table (mode, four on-times in ns)
+        self.outputs, self.period, self.duty = False, 1000, {3: 0, 4: 0}
+        self.table = (1, [7700, 9900, 16100, 11300])
+        self.stop_ends_pwm = True  # False: a controller that leaves a duty after Stop
+        self.table_read = True   # False: the panel gives no valid reply to the table read
+        self.table_flags = 0x01  # flags of the table read: bit 0 = the scan runs this table
+        self.table_set = 0       # the result byte of a table request (0 = as requested)
+        self.edges = 0           # the edge recording of Digital IO 3 / 4
+        self.d34_sticks = False  # True: a new direction is acknowledged and not taken
+        self.stop_acks = None    # a number: only that many Stops are answered
+
+    def pwm_record(self):
+        rec = bytearray(16)
+        rec[0], rec[1] = 1, 0x01 | (0x02 if self.outputs else 0) | (0x04 if any(self.duty.values()) else 0)
+        rec[2:4], rec[4:6] = self.duty[3].to_bytes(2, 'little'), self.duty[4].to_bytes(2, 'little')
+        rec[6:10] = self.period.to_bytes(4, 'little')
+        rec[14] = 10
+        return bytes(rec)
 
     def __call__(self, frame):
         op = frame[1]
+        if op == 0x93:
+            return bytes([2 + 16, 0, 0x93]) + self.pwm_record()
+        if op == 0x92:
+            if not self.outputs:
+                return bytes([0x02, 0x01, 0x92])  # only while the ports are outputs
+            if frame[0] == 4:
+                self.duty[frame[2]] = frame[3] | frame[4] << 8
+            elif frame[0] == 5:
+                self.period = int.from_bytes(frame[2:6], 'little')
+            return bytes([2 + 16, 0, 0x92]) + self.pwm_record()
+        if op == 0xDC:
+            if self.running:
+                return bytes([0x02, 10, 0xDC])  # the display must be stopped
+            if not self.table_read:
+                return bytes([0x02, 0x01, 0xDC])
+            page = bytes([1, self.table_flags, self.table[0]]) + b''.join(w.to_bytes(2, 'little') for w in self.table[1]) + bytes([0xFF]) + bytes(8)
+            return bytes([2 + 21, 0, 0xDC, 0]) + page
+        if op == 0xDD:
+            if self.running:
+                return bytes([0x02, 10, 0xDD])
+            if self.table_set == 0:
+                self.table = (frame[5], [frame[6 + 2 * i] | frame[7 + 2 * i] << 8 for i in range(4)])
+            return bytes([2 + 4, 0, 0xDD, frame[2], frame[3], 1 if self.table_set == 0 else 0, self.table_set])
+        if op == 0xAF:
+            return bytes([2 + 7, 0, 0xAF, 0x01, int(self.outputs), self.edges, 0, 0, 0, 0])
         if op == 0x30:
+            if self.stop_acks is not None:
+                if self.stop_acks <= 0:
+                    return None
+                self.stop_acks -= 1
             if self.stop_works:
                 self.running = False
+            if self.stop_ends_pwm:
+                self.duty = {3: 0, 4: 0}
             return STOP_OK
         if op == 0x1E:
             if not self.record:
@@ -274,6 +324,8 @@ class Arena:
             self.roles[frame[2]] = frame[3]
         if op == 0xAE:
             self.d34 = (frame[2], frame[3])
+            if not self.d34_sticks:
+                self.outputs, self.edges, self.duty = frame[2] == 1, frame[3], {3: 0, 4: 0}  # a new direction ends a PWM
         return bytes([0x02, 0x00, op])
 
 
@@ -515,10 +567,129 @@ def guard_tests(fr):
     bad = bytearray(h(fr['qwXfer']))
     bad[2] = 0x80
     check(fed(armed(qwiic=True), bytes(bad)) is not None, 'a Qwiic transfer to an address above 0x7F is held back')
-    check(fed(armed(), h(fr['windows'])) is not None and fed(armed(windows=True), h(fr['windows'])) is None, 'the session window table goes through only with --windows')
-    stored = bytearray(h(fr['windows']))
+    # ── the session window table: one panel, the one whose table the script read on the wire ──
+    one, win = h(fr['windows']), h(fr['windowsRange'])  # as the page builds them: for panel 1, and for panels 1 to 3
+    lo, hi = win[2], win[3]
+    V05 = [7700, 9900, 16100, 11300]
+
+    def table_reply(mode=1, times=V05, flags=0x01, fmt=1):
+        return bytes([0, fmt, flags, mode]) + b''.join(w.to_bytes(2, 'little') for w in times) + bytes([0xFF]) + bytes(8)
+
+    def table_guard(panel=lo, reply=None, **kw):
+        g = armed(windows=True, **kw)
+        fed(g, bytes([0x02, 0xDC, panel]))
+        g.reply(0, 0xDC, table_reply() if reply is None else reply)
+        return g
+
+    check(hi > lo and one[2] == one[3] == lo, 'the page\'s requests in this test: one panel, and a range that starts at it', (lo, hi))
+    check(fed(armed(), one) is not None, 'the session window table is held back without --windows')
+    g = armed(windows=True)
+    check(g.grant_table(lo) is not None and fed(g, one) is not None, 'with --windows and no table read on the wire: no grant, and the request is held back')
+    g = table_guard()
+    T_TEST = [w - 100 for w in V05]
+    check(g.grant_table(lo) is None and g.table_found == (1, V05) and g.table_test == T_TEST and fed(g, hw.panel_table_frame(lo, 1, T_TEST)) is None
+          and fed(g, hw.panel_table_frame(lo, 1, V05)) is None,
+          'after the script read that panel\'s table on the wire: granted, the table is kept, and a request for that one panel goes through with the test table (each on-time 100 ns shorter) or the table it had')
+    check(fed(g, one) is not None, 'a request for the granted panel with any other table is held back', one.hex(' '))
+    g = table_guard()
+    g.grant_table(lo)
+    check(fed(g, hw.panel_table_frame(lo, 0, T_TEST)) is not None, 'and so is one with the test table in another mode (a guard of its own: the first refusal closes a guard)')
+    g = table_guard()
+    g.grant_table(lo)
+    n = g.table_sent
+    why, tag = g.judge(hw.panel_table_frame(lo, 1, T_TEST))
+    g.sent(tag)
+    g.reply(0, 0x30, b'')
+    check(why is None and g.table_sent == n + 1 and g.stop_ok == 1, 'the guard counts the table requests the bridge writes to the device, and the acknowledged Stops')
+    g = table_guard(reply=table_reply(times=[0, 0, 0, 0]))
+    check(g.grant_table(lo) is None and g.table_test == [100, 100, 100, 100], 'a panel whose table is all 0 gets 100 ns each as the test table')
+    g = table_guard()
+    g.grant_table(lo)
+    n = g.set_n
+    g.reply(0, 0xDD, bytes([lo, lo, 1, 0]))
+    check(g.set_n == n + 1 and g.set_seen == bytes([lo, lo, 1, 0]), 'the guard keeps the controller\'s reply to a table request, as it read it on the wire')
+    g.reply(1, 0xDD, b'refused')
+    check(g.set_n == n + 2 and g.set_seen is None, 'a refused table request replaces it with nothing')
+    g = table_guard()
+    g.grant_table(lo)
+    check(fed(g, win) is not None, 'a request for a range of panels is held back, also when its first panel is the granted one')
+    g = table_guard()
+    g.grant_table(lo)
+    other = bytes(one[:2]) + bytes([lo + 1, lo + 1]) + bytes(one[4:])
+    check(fed(g, other) is not None, 'a request for another panel than the granted one is held back')
+    g = table_guard()
+    g.grant_table(lo)
+    g.revoke_table()
+    check(fed(g, one) is not None, 'after the grant is taken back the request is held back')
+    g = table_guard()
+    g.grant_table(lo)
+    stored = bytearray(one)
     stored[4] = 1
-    check(fed(armed(windows=True), bytes(stored)) is not None, 'a window table that is stored on the panel is held back with --windows too')
+    check(fed(g, bytes(stored)) is not None, 'a window table that is stored on the panel is held back for the granted panel too')
+    g = table_guard(panel=lo + 1)
+    check(g.grant_table(lo) is not None, 'the table of another panel does not grant this one')
+    g = table_guard()
+    check(g.grant_table(lo, now=time.monotonic() + 10) is not None, 'a table read 10 s ago does not grant')
+    for what, reply in (('a table the scan does not run yet', table_reply(flags=0x00)), ('a scan mode a request cannot carry', table_reply(mode=2)),
+                        ('an on-time above 45000 ns', table_reply(times=[46000, 0, 0, 0])), ('on-times that are together above 48000 ns', table_reply(times=[20000, 20000, 5000, 4000])),
+                        ('a page of another format', table_reply(fmt=2)), ('a reply that is too short', table_reply()[:20])):
+        g = table_guard(reply=reply)
+        check(g.grant_table(lo) is not None and fed(g, one) is not None, 'no grant on %s' % what)
+    g = armed(windows=True)
+    fed(g, bytes([0x02, 0xDC, lo]))
+    g.reply(1, 0xDC, b'no valid reply')
+    check(g.grant_table(lo) is not None, 'no grant when the panel gave no valid reply to the read')
+    g = table_guard()
+    fed(g, bytes([0x02, 0xDC, lo]))  # asked again, its reply not yet read
+    check(g.grant_table(lo) is not None and g.table_now(lo) is None, 'a table read that is under way is not a table: the earlier reply does not count')
+    # A reply carries no panel number. The page gives up on panel 10's read and asks panel
+    # 11; then panel 10's reply comes. It must not be taken as panel 11's table.
+    V04 = [3200, 4500, 10200, 29900]
+    g = armed(windows=True)
+    fed(g, bytes([0x02, 0xDC, 10]))
+    fed(g, bytes([0x02, 0xDC, 11]))
+    g.reply(0, 0xDC, table_reply(times=V05))   # panel 10's, late
+    check(g.table_now(11) is None and g.grant_table(11) is not None and g.table_now(10) is None, 'two table reads open at once: the first reply is not taken as the table of either panel')
+    g.reply(0, 0xDC, table_reply(times=V04))   # panel 11's
+    check(g.table_now(11) is None and g.grant_table(11) is not None, 'nor is the second: which reply is whose is not known')
+    fed(g, bytes([0x02, 0xDC, 11]))
+    g.reply(0, 0xDC, table_reply(times=V04))
+    check(g.grant_table(11) is None and g.table_found == (1, V04), 'after both are answered, a read that is alone on the wire counts again')
+    g = armed(windows=True)
+    fed(g, bytes([0x02, 0xDC, 10]))
+    fed(g, bytes([0x02, 0xDC, 11]))
+    g.reply(0, 0xDC, table_reply(times=V04))
+    fed(g, bytes([0x02, 0xDC, 11]))
+    g.reply(0, 0xDC, table_reply(times=V04))
+    check(g.grant_table(11) is not None, 'while a reply is still owed (the first read was never answered) no table reply counts: no grant')
+    # `since`: only a reply that came after the question
+    g = table_guard()
+    n = g.table_n
+    check(g.table_now(lo, since=n) is None and g.grant_table(lo, since=n) is not None, 'a table reply from before the question is no answer to it')
+    fed(g, bytes([0x02, 0xDC, lo]))
+    g.reply(0, 0xDC, table_reply())
+    check(g.table_now(lo, since=n) == (1, V05) and g.grant_table(lo, since=n) is None, 'the reply that comes after the question is')
+    g = table_guard(reply=bytes([0x40]) + table_reply()[1:])
+    check(g.grant_table(lo) is not None, 'no grant on a panel that reports a status other than 0 with its table')
+
+    # ── the PWM record, read on the wire ──
+    g = armed(d34=True)
+    check(g.pwm_found() is None, 'no PWM record on the wire yet: none is known')
+    g.reply(0, 0x93, bytes([1, 0x03, 250, 0, 0, 0, 0xD0, 0x07, 0, 0, 0, 0, 0, 0, 10, 0]))
+    check(g.pwm_found() == {'present': True, 'outputs': True, 'duty3': 250, 'duty4': 0, 'period': 2000} and g.pwm_found(now=time.monotonic() + 10) is None,
+          'the PWM record the controller gave is kept for a few seconds', g.pwm_found())
+    g.reply(0, 0x93, bytes(8))
+    check(g.pwm_found() is None, 'a PWM reply that does not read as the record replaces it with "not known"')
+    idle = bytes([1, 0x01, 0, 0, 0, 0, 0xE8, 0x03, 0, 0, 0, 0, 0, 0, 10, 0])
+    g.reply(0, 0x93, idle)
+    n = g.pwm_n
+    check(g.pwm_found() is not None and g.pwm_found(since=n) is None, 'a PWM record from before the question is no answer to it')
+    g.reply(1, 0x93, b'refused')
+    check(g.pwm_found() is None and g.pwm_found(since=n) is None and g.pwm_n == n + 1, 'a PWM read that the controller refuses replaces the earlier record: what the PWM does is not known')
+    g.reply(0, 0x93, idle)
+    check(g.pwm_found(since=n) == {'present': True, 'outputs': False, 'duty3': 0, 'duty4': 0, 'period': 1000}, 'the record that comes after the question is the answer')
+    g.reply(0, 0x93, bytes([1, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0]))
+    check(g.pwm_found() is None, 'a PWM record with a period no request could set (0 us) is not taken as one')
 
     # ── a sweep over every command: the allow list is exactly this ──
     READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,), 0x93: (1,),
@@ -651,15 +822,35 @@ async def end_tests():
     check(dev.writes == [hw.STOP, hw.GET_MODE, bytes([0x02, 0x1D, 0x00]), hw.GET_MODE], 'the mode is put back on what the controller\'s record says, not on what the pass believes', dev.writes)
     check(arena.selected == 0 and rep.count('fail') == 0 and left['record_after']['selected'] == 0, 'and the record is read again after it', report_rows(rep))
 
+    # the controller's own feature list, as the guard reads it on the wire
+    gf = hw.Guard(3)
+    check(gf.features is None, 'before a controller info reply the guard knows no feature list')
+    gf.reply(0, 0xC2, bytes([1, 0x3F, 1, 2, 3, 4, 5, 6, 3, 0x00, 0x06, 0x02]))
+    check(gf.features == 0x020600 and gf.features >> 9 & 1 == 1 and gf.features >> 8 & 1 == 0, 'the guard reads the feature bits of a controller info reply (0xC2): bit 9 is the PWM', gf.features)
+    gf.reply(0, 0xC2, bytes([1, 0x3F, 1, 2, 3, 4, 5, 6, 4, 0x00, 0x06]))
+    check(gf.features is None, 'a feature list that is cut short is read as none')
+    gf.reply(0, 0xC2, bytes([1, 0x3F]))
+    check(gf.features is None, 'and so is a reply of old firmware without one')
+
     # roles and the direction of 3 / 4 the page did not put back
     arena = Arena()
     dev, g, bridge = setup(arena)
     rep = quiet_report()
     fl = dict(fl0, roles={2: 1, 1: 0}, d34=(0, 0x05))
     await hw.own_stop(bridge, g, fl, rep)
-    check(dev.writes == [hw.STOP, hw.GET_MODE, bytes([0x03, 0xAC, 1, 0]), bytes([0x03, 0xAC, 2, 1]), bytes([0x03, 0xAE, 0, 0x05]), hw.GET_MODE],
-          'after Stop the script sets the roles of Digital IO 1 / 2 and the direction and edges of 3 / 4 it found', dev.writes)
-    check(rep.count('fail') == 0, 'each of them is a passed check', report_rows(rep))
+    check(dev.writes == [hw.STOP, hw.GET_MODE, bytes([0x03, 0xAC, 1, 0]), bytes([0x03, 0xAC, 2, 1]), bytes([0x03, 0xAE, 0, 0x05]), hw.GET_D34, hw.GET_MODE],
+          'after Stop the script sets the roles of Digital IO 1 / 2 and the direction and edges of 3 / 4 it found, and reads the direction again', dev.writes)
+    check(rep.count('fail') == 0 and any(k == 'ok' and 'Digital IO 3 / 4 have the direction and the edge recording the pass found' in m for k, m in report_rows(rep)),
+          'each of them is a passed check, and so is the direction the controller reports', report_rows(rep))
+
+    # the controller acknowledges the direction and keeps the ports as outputs
+    arena = Arena()
+    arena.outputs, arena.d34_sticks = True, True
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, d34=(0, 0)), rep)
+    check(left['d34']['now'] == (1, 0) and rep.count('fail') == 1 and any(k == 'fail' and 'THEY DO NOT' in m for k, m in report_rows(rep)),
+          'a direction that is acknowledged and not taken fails the end: the script reads what the ports are, not only the acknowledgment', report_rows(rep))
 
     # Stop is acknowledged, but the record says a display still runs
     dev, g, bridge = setup(Arena(stop_works=False))
@@ -686,7 +877,7 @@ async def end_tests():
     dev, g, bridge = setup(Arena(selected=1, stop_works=False))
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 3, 2: 1}, d34=(1, 0)), rep)
-    check(set(dev.writes) == {hw.STOP, hw.GET_MODE} and len(left['not_put_back']) == 4, 'a display that still runs after three Stops: no mode, no role and no direction is written', dev.writes)
+    check(set(dev.writes) == {hw.STOP, hw.GET_MODE, hw.GET_D34} and len(left['not_put_back']) == 4, 'a display that still runs after three Stops: no mode, no role and no direction is written (the direction is only read)', dev.writes)
     check(sum(1 for k, m in report_rows(rep) if k == 'fail' and m.startswith('NOT put back')) == 4, 'and each of them is named in the report as not put back', report_rows(rep))
 
     # Stop acknowledged, no mode record: an input role is put back, an output is not
@@ -695,6 +886,262 @@ async def end_tests():
     left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 3, 2: 1}, d34=(1, 0)), rep)
     check(bytes([0x03, 0xAC, 2, 1]) in dev.writes and bytes([0x03, 0xAC, 1, 3]) not in dev.writes and bytes([0x03, 0xAE, 1, 0]) not in dev.writes,
           'without a mode record after Stop: a port is put back as an input, none is made an output', dev.writes)
+
+    # ── what the opt-in tests changed is read again at the end, and set when it differs ──
+    GET_PWM = bytes([0x01, 0x93])
+    V05 = [7700, 9900, 16100, 11300]
+    GET_T = bytes([0x02, 0xDC, 7])
+    SET_T = hw.panel_table_frame(7, 1, V05)
+    check(SET_T == bytes([0x0D, 0xDD, 7, 7, 0, 1, 0x14, 0x1E, 0xAC, 0x26, 0xE4, 0x3E, 0x24, 0x2C]) and hw.Guard(3, windows=True).allow[0xDD] == (SET_T[0],),
+          'the table request of the script is the one the guard knows from the page: one panel, action 0 (nothing stored)', SET_T.hex(' '))
+
+    # nothing of it was touched: no request about PWM or a table
+    dev, g, bridge = setup(Arena())
+    left = await hw.own_stop(bridge, g, dict(fl0), quiet_report())
+    check(not any(w[1] in (0x93, 0x92, 0xDC, 0xDD) for w in dev.writes) and 'pwm' not in left and 'win' not in left,
+          'a pass that did not test PWM or a window table asks nothing about them at its end', dev.writes)
+
+    # PWM: the period is the one found
+    dev, g, bridge = setup(Arena())
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000), rep)
+    check(dev.writes == [hw.STOP, hw.GET_MODE, GET_PWM] and left['pwm']['now']['period'] == 1000 and rep.count('fail') == 0 and rep.count('ok') == 3,
+          'PWM tested, period as found: the end reads the PWM record once and reports it as a passed check', (dev.writes, report_rows(rep)))
+
+    # PWM: another period, a duty still set, the ports still outputs (the pass was ended in the test)
+    arena = Arena()
+    arena.outputs, arena.period, arena.duty, arena.stop_ends_pwm = True, 2000, {3: 250, 4: 0}, False
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000, d34=(0, 0)), rep)
+    i_off, i_per, i_dir = (dev.writes.index(f) if f in dev.writes else -1 for f in (bytes([0x04, 0x92, 3, 0, 0]), bytes([0x05, 0x92, 0xE8, 0x03, 0, 0]), bytes([0x03, 0xAE, 0, 0])))
+    check(0 < i_off < i_per < i_dir and bytes([0x04, 0x92, 4, 0, 0]) not in dev.writes,
+          'PWM left running with another period: the duty is set to 0, then the period the pass found, and only then the ports are made inputs again', dev.writes)
+    check(arena.period == 1000 and arena.duty == {3: 0, 4: 0} and not arena.outputs and left['pwm']['now']['period'] == 1000 and rep.count('fail') == 0,
+          'and the record read after that says so', report_rows(rep))
+
+    # PWM: another period, the ports still outputs, and Stop has ended the duty (as the firmware does)
+    arena = Arena()
+    arena.outputs, arena.period, arena.duty = True, 2000, {3: 250, 4: 0}
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000, d34=(0, 0)), rep)
+    check(not any(w[:2] == bytes([0x04, 0x92]) for w in dev.writes) and bytes([0x05, 0x92, 0xE8, 0x03, 0, 0]) in dev.writes and arena.period == 1000 and not arena.outputs and rep.count('fail') == 0,
+          'the pass was ended in its PWM test: Stop ended the duty, the script sets the period it found while the ports are outputs, then makes them inputs', dev.writes)
+
+    # PWM: the period request is acknowledged and not taken the first time
+    class Deaf(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0x92 and frame[0] == 5:
+                self.asked = getattr(self, 'asked', 0) + 1
+                if self.asked == 1:
+                    return bytes([2 + 16, 0, 0x92]) + self.pwm_record()
+            return super().__call__(frame)
+    arena = Deaf()
+    arena.outputs, arena.period = True, 2000
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000, d34=(0, 0)), rep)
+    per, i_dir = bytes([0x05, 0x92, 0xE8, 0x03, 0, 0]), dev.writes.index(bytes([0x03, 0xAE, 0, 0]))
+    check(dev.writes[:i_dir].count(per) == 2 and arena.period == 1000 and not arena.outputs and rep.count('fail') == 0,
+          'a period request that is acknowledged and not taken: the script reads the record while the ports are still outputs and sends it once more, before it makes them inputs', dev.writes)
+
+    # window table: the read at the end fails, so Stop goes out before the table request
+    arena = Arena()
+    arena.table_read = False
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(dev.writes[2:5] == [GET_T, hw.STOP, SET_T], 'a table read that fails at the end is followed by Stop before the table request (the panel may still wait for a read)', dev.writes)
+
+    # window table: the read at the end fails and the Stop after it gets no answer: no table request
+    arena = Arena()
+    arena.table_read, arena.stop_acks = False, 1
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(SET_T not in dev.writes and dev.writes.count(GET_T) == 1 and left['win']['now'] is None
+          and any(k == 'fail' and m.startswith('NOT put back') and 'panel 7' in m for k, m in report_rows(rep)),
+          'when the Stop after a failed table read is not acknowledged, no table request and no further read go to the panel, and the report names it', (dev.writes, report_rows(rep)))
+
+    # window table: another table on the panel, and the pass never asked for a change: it is not the pass's to set
+    arena = Arena()
+    arena.table = (1, [7600, 9800, 16000, 11200])
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T not in dev.writes and arena.table == (1, [7600, 9800, 16000, 11200]) and left.get('win_conflict') is True
+          and any(k == 'fail' and '(it sent no table request): it is left as it is' in m for k, m in report_rows(rep)),
+          'a table that differs from the one the pass read, when the pass sent no table request, is left as it is and reported as a failure', (dev.writes, report_rows(rep)))
+
+    # window table: what the guard saw decides. A table request went to the device: the table is the pass's to set
+    arena = Arena()
+    arena.table = (1, [7600, 9800, 16000, 11200])
+    dev, g, bridge = setup(arena)
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T in dev.writes and arena.table == (1, V05) and rep.count('fail') == 0, 'the bridge wrote a table request and the panel has the test table: the end sets the table the pass read', dev.writes)
+    # ... and a third table, neither the one read nor the test table, is someone else's
+    arena = Arena()
+    arena.table = (1, [5000, 5000, 5000, 5000])
+    dev, g, bridge = setup(arena)
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and left.get('win_conflict') is True and rep.count('fail') == 2,
+          'a table that is neither the one the pass read nor its test table is left as it is, also after the pass sent a table request, and reported', (dev.writes, report_rows(rep)))
+
+    # window table: the read after the table request fails too: Stop follows that read as well
+    class ReadOnce(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0xDC:
+                self.reads = getattr(self, 'reads', 0) + 1
+                self.table_read = self.reads == 1
+            return super().__call__(frame)
+    arena = ReadOnce()
+    arena.table = (1, [7600, 9800, 16000, 11200])
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(dev.writes[2:6] == [GET_T, SET_T, GET_T, hw.STOP] and left['win']['now'] is None and left['win_stop'][0],
+          'a read that fails after the table request is followed by Stop too: the panel is not left waiting for a read', dev.writes)
+
+    # PWM: another period, and the ports are inputs already: it cannot be set, and the report says so
+    arena = Arena()
+    arena.period = 2000
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000), rep)
+    check(not any(w[1] == 0x92 for w in dev.writes) and rep.count('fail') == 1 and any(k == 'fail' and 'IT IS 2000 us' in m and 'only while Digital IO 3 / 4 are outputs' in m for k, m in report_rows(rep)),
+          'another period while the ports are inputs: no PWM request is sent (the controller would refuse it), and the end fails with the reason', report_rows(rep))
+
+    # PWM: the record cannot be read at the end
+    class NoPwm(Arena):
+        def __call__(self, frame):
+            return bytes([0x02, 0x01, 0x93]) if frame[1] == 0x93 else super().__call__(frame)
+    arena = NoPwm()
+    arena.outputs, arena.period = True, 2000
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000, d34=(0, 0)), rep)
+    i_per, i_dir = (dev.writes.index(f) if f in dev.writes else -1 for f in (bytes([0x05, 0x92, 0xE8, 0x03, 0, 0]), bytes([0x03, 0xAE, 0, 0])))
+    check(left['pwm']['now'] is None and 0 < i_per < i_dir and arena.period == 1000 and not arena.outputs and not any(w[:2] == bytes([0x04, 0x92]) for w in dev.writes),
+          'a PWM record that cannot be read at the end: the period the pass found is set all the same, before the ports are made inputs (after that it could not be set)', dev.writes)
+    check(rep.count('fail') == 1 and any(k == 'fail' and 'at the end the PWM record' in m for k, m in report_rows(rep)), 'and the record that could not be read stays a failure', report_rows(rep))
+    dev, g, bridge = setup(NoPwm())
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000), rep)
+    check(left['pwm']['now'] is None and rep.count('fail') == 2, 'the same while the ports are inputs: the controller refuses the period, and both are failures', report_rows(rep))
+
+    # PWM while a display still runs: nothing is set
+    arena = Arena(stop_works=False)
+    arena.outputs, arena.period, arena.duty, arena.stop_ends_pwm = True, 2000, {3: 250, 4: 0}, False
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, pwm=1000), rep)
+    check(not any(w[1] == 0x92 for w in dev.writes) and len(left['not_put_back']) == 2, 'while a display still runs no PWM request is sent either', (dev.writes, left['not_put_back']))
+
+    # window table: as found
+    dev, g, bridge = setup(Arena())
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(dev.writes == [hw.STOP, hw.GET_MODE, GET_T] and left['win']['now'] == (1, V05) and rep.count('fail') == 0 and rep.count('ok') == 3,
+          'window-table test, table as found: the end reads the panel\'s table once and reports it as a passed check', (dev.writes, report_rows(rep)))
+
+    # window table: the test table is still on the panel (the pass was ended before Revert)
+    arena = Arena()
+    arena.table = (1, [7600, 9800, 16000, 11200])
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(dev.writes == [hw.STOP, hw.GET_MODE, GET_T, SET_T, GET_T, hw.GET_MODE] and arena.table == (1, V05) and rep.count('fail') == 0,
+          'the test table still on the panel: the script sets the table it read before the test, and reads it again', (dev.writes, report_rows(rep)))
+
+    # window table: the panel does not take it
+    arena = Arena()
+    arena.table, arena.table_set = (1, [7600, 9800, 16000, 11200]), 1
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(rep.count('fail') == 2 and any(k == 'fail' and 'not as asked' in str(d) for k, m, d in rep.rows if k == 'fail') and left['win']['now'] != left['win']['found'],
+          'a table request that is acknowledged with "no valid reply" for the panel is not taken as put back: two failures', [(k, m) for k, m, _ in rep.rows])
+    check(dev.writes == [hw.STOP, hw.GET_MODE, GET_T, SET_T, hw.STOP, GET_T, hw.GET_MODE] and left['win_stop'][0] and left['stops'] == 2,
+          'after that result the script sends Stop before it reads the panel again (the firmware\'s rule: the panel may still wait for a read)', dev.writes)
+
+    # window table: the panel does not take it, and the Stop after it gets no answer
+    arena = Arena()
+    arena.table, arena.table_set, arena.stop_acks = (1, [7600, 9800, 16000, 11200]), 1, 1
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    i_set = dev.writes.index(SET_T)
+    check(GET_T not in dev.writes[i_set:] and left['win']['now'] is None and left['win_stop'][0] is False
+          and any(k == 'fail' and 'Stop is acknowledged before the next request to the panel' in m for k, m in report_rows(rep)),
+          'when that Stop is not acknowledged the panel is not read, and the report says so', (dev.writes, report_rows(rep)))
+
+    # window table: it cannot be read at the end, so it is set again
+    arena = Arena()
+    arena.table_read = False
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(SET_T in dev.writes and rep.count('fail') == 1 and left['win']['now'] is None, 'a table that cannot be read at the end: the table found is set again (it changes nothing when it is there), and "not read" is a failure', report_rows(rep))
+
+    # window table while a display still runs: no table request
+    arena = Arena(stop_works=False)
+    arena.table = (1, [7600, 9800, 16000, 11200])
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(SET_T not in dev.writes and any('table panel 7 had' in w for w in left['not_put_back']), 'while a display still runs no table is sent to a panel', (dev.writes, left['not_put_back']))
+
+    check(hw.read_pwm_record(bytes(13)) is None and hw.read_pwm_record(bytes([2] + [0] * 15)) is None
+          and hw.read_pwm_record(bytes([1, 0x07, 250, 0, 0xE8, 0x03, 0xD0, 0x07, 0, 0, 0, 0, 0, 0])) == {'present': True, 'outputs': True, 'duty3': 250, 'duty4': 1000, 'period': 2000},
+          'the PWM record gives the period, both duties and the direction; another length or version is not read as one')
+    check(hw.read_panel_table(bytes(20)) is None and hw.read_panel_table(bytes([0, 2] + [0] * 19)) is None
+          and hw.read_panel_table(bytes([0, 1, 0x0B, 0, 0x14, 0x1E, 0xAC, 0x26, 0xE4, 0x3E, 0x24, 0x2C, 0xFF]) + bytes(8)) == (0, V05),
+          'the table read gives the mode and the four on-times; another page format is not read as one')
+    check(hw.read_panel_table(bytes([0x40, 1, 0x01, 1, 0x14, 0x1E, 0xAC, 0x26, 0xE4, 0x3E, 0x24, 0x2C, 0xFF]) + bytes(8)) is None
+          and hw.read_panel_table(bytes([0, 1, 0x00, 1, 0x14, 0x1E, 0xAC, 0x26, 0xE4, 0x3E, 0x24, 0x2C, 0xFF]) + bytes(8)) is None
+          and hw.read_panel_table(bytes([0, 1, 0x01, 2, 0x14, 0x1E, 0xAC, 0x26, 0xE4, 0x3E, 0x24, 0x2C, 0xFF]) + bytes(8)) is None
+          and hw.read_panel_table(bytes([0, 1, 0x01, 1, 0xB0, 0xB3, 0, 0, 0, 0, 0, 0, 0xFF]) + bytes(8)) is None,
+          'a panel status other than 0, a table the scan does not run yet, a mode that is not 0 or 1 and an on-time over the limit are not read as a table the script may set')
+
+    # window table: the request is acknowledged with "no valid reply" for the panel, and the panel has the table all the same
+    class Mute(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0xDD:
+                self.table = (frame[5], [frame[6 + 2 * i] | frame[7 + 2 * i] << 8 for i in range(4)])
+                return bytes([2 + 4, 0, 0xDD, frame[2], frame[3], 0, 1])
+            return super().__call__(frame)
+    arena = Mute()
+    arena.table = (1, [7600, 9800, 16000, 11200])
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(dev.writes.count(GET_T) == 2 and dev.writes[dev.writes.index(SET_T) + 1] == hw.STOP and left['win']['now'] == (1, V05) and rep.count('fail') == 1,
+          'a table request with a failed result is still followed by a read: the report gives what the panel has now, and the failed request stays a failure', report_rows(rep))
+
+    # window table: the panel holds the table found, but its scan does not run it
+    arena = Arena()
+    arena.table_flags = 0x00
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep)
+    check(SET_T in dev.writes and left['win']['now'] is None and rep.count('fail') == 1, 'a table that the panel holds and its scan does not run is not "as found": the end sets it again and fails', report_rows(rep))
+
+    # the end runs out of time after its Stop: the Stop that was acknowledged stays acknowledged
+    class SlowTable(Arena):
+        def __call__(self, frame):
+            return None if frame[1] == 0xDC else super().__call__(frame)
+    dev, g, bridge = setup(SlowTable())
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05), win_changed=True), rep, limit=1.0)
+    rows = report_rows(rep)
+    check(left['stop'] and left['stopped'] is True and 'longer than' in left.get('error', ''), 'a put-back that takes longer than the limit of the end does not undo what was done: Stop acknowledged, the display stopped', left)
+    check(any(k == 'ok' and 'own Stop' in m for k, m in rows) and any(k == 'fail' and 'It did not' in m for k, m in rows) and not any('NOT KNOWN' in m for _, m in rows),
+          'the report says: Stop acknowledged, and the end did not run to its end; it does not say that the state of the arena is unknown', rows)
 
     # Stop is acknowledged, but the record cannot be read
     dev, g, bridge = setup(Arena(record=False))

@@ -364,6 +364,193 @@ async def run(args):
         await click(p, '#btnWinRevert')
         await wait_for(p, '!window.G6Studio.st.busy', 15)
         rep.check(await p.js('JSON.stringify(window.G6SimController.panels[1].windows) === "[7700,9900,16100,11300]"'), 'Revert puts the earlier table back')
+        # A panel whose table in use cannot be read gets no test table: Revert could not put it back.
+        v05 = '"[7700,9900,16100,11300]"'
+        await p.js('window.G6SimController.state.inject.windowRead = [2]; true')
+        n_log = await p.js('window.G6SimController.state.log.length')
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js(f'JSON.stringify(window.G6SimController.panels[1].windows) === {v05}'), 'Apply leaves out a panel whose table could not be read')
+        seq = await p.js(f'window.G6SimController.state.log.slice({n_log}).filter(c => c === 0xdd || c === 0x30 || c === 0xdc).join(",")')
+        rep.check(seq == '48,220,220,48,220,221,221', 'after the read that got no valid reply the page sends Stop before the next panel is read (Stop, read 1, read 2, Stop, read 3, two table requests)', seq)
+        rep.check(await p.js('JSON.stringify(window.G6SimController.panels[0].windows) === "[1000,2000,3000,4000]" && JSON.stringify(window.G6SimController.panels[2].windows) === "[1000,2000,3000,4000]"'),
+                  'the panels on both sides of it have the test table')
+        note = await text('#winNote')
+        rep.check('2 of 2 panels' in note and 'Panel 2: the table in use could not be read' in note and '2 kept for Revert' in note, 'the note names the panel that was left out', note)
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js(f'[0,1,2].every(i => JSON.stringify(window.G6SimController.panels[i].windows) === {v05})'), 'after Revert every panel has its earlier table')
+        await p.js('window.G6SimController.state.inject.windowRead = [1, 2, 3]; true')
+        n_dd = await p.js("window.G6SimController.state.log.filter(l => l === 0xdd).length")
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js(f'[0,1,2].every(i => JSON.stringify(window.G6SimController.panels[i].windows) === {v05})') and 'nothing was applied' in await text('#notice'),
+                  'no table could be read: nothing is applied, and the page says so', await text('#notice'))
+        rep.check(n_dd == await p.js("window.G6SimController.state.log.filter(l => l === 0xdd).length"), 'and no table request was sent', n_dd)
+        rep.check(await p.js('window.G6Studio.st.winBefore.size === 0'), 'and no table is kept for Revert: none was changed')
+        # The Stop that must follow a table read with no valid reply is refused: the panel
+        # may still wait for a read, so no display starts until a Stop is acknowledged.
+        SIMLOG = 'window.G6SimController.state.log'
+        await p.js('window.G6SimController.state.inject.windowRead = [2]; window.G6SimController.state.inject.stopSkip = 1; window.G6SimController.state.inject.stopRefuse = 1; true')
+        n_dd = await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length')
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check('refused Stop' in await text('#notice') and n_dd == await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length') and await p.js('!!window.G6Studio.st.stopOwed'),
+                  'the Stop after a table read with no valid reply is refused: Apply ends, no table request is sent', await text('#notice'))
+        n_on = await p.js(f'{SIMLOG}.filter(l => l === 0xff).length')
+        await click(p, '#btnAllOn')
+        await asyncio.sleep(0.6)
+        rep.check('Press STOP first' in await text('#notice') and n_on == await p.js(f'{SIMLOG}.filter(l => l === 0xff).length'),
+                  'and All on is refused until a Stop is acknowledged', await text('#notice'))
+        await click(p, '#btnStop')
+        await asyncio.sleep(0.6)
+        rep.check(await p.js('window.G6Studio.st.stopOwed === "" && window.G6Studio.st.winBefore.size === 0'), 'STOP, acknowledged, ends that')
+        # A table request that a panel answers with "no valid reply": the page stops the
+        # display and reads that panel right after its range, and keeps its table for Revert.
+        await p.js('window.G6SimController.state.inject.windowRead = []; true')
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js('window.G6Studio.st.winBefore.size === 3 && [0,1,2].every(i => JSON.stringify(window.G6SimController.panels[i].windows) === "[1000,2000,3000,4000]")'),
+                  'Apply to panels 1 to 3 again: three tables are kept for Revert')
+        await p.js('window.G6SimController.state.inject.windowSet = {2: 1}; true')
+        n_log = await p.js(f'{SIMLOG}.length')
+        mark = await p.js('window.G6Studio.logMark()')
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        seq = await p.js(f'(() => {{ const l = {SIMLOG}.slice({n_log}); return l.slice(l.indexOf(0xdd)).filter(c => c === 0xdd || c === 0x30 || c === 0xdc).join(","); }})()')
+        rep.check(seq == '221,48,220', 'Revert, and panel 2 gives no valid reply to the request: the page sends Stop and then reads that panel (0xDD, 0x30, 0xDC)', seq)
+        since = await p.js(f'window.G6Studio.logSince({mark})')
+        rep.check('panel 2 after the Stop: it answers a read of its table.' in since, 'and the log says what the read after the Stop gave', since[-400:])
+        note = await text('#winNote')
+        rep.check(await p.js('JSON.stringify([...window.G6Studio.st.winBefore.keys()]) === "[2]"') and '2 of 3 panels' in note and '1 still kept for Revert' in note,
+                  'the two panels that report their earlier table are forgotten, panel 2 is still kept', note)
+        # Which table panel 2 runs is not known now: no display starts until Revert has put it back.
+        n_on = await p.js(f'{SIMLOG}.filter(l => l === 0xff).length')
+        await click(p, '#btnAllOn')
+        await asyncio.sleep(0.6)
+        rep.check('Which window table the panels run is not known' in await text('#notice') and n_on == await p.js(f'{SIMLOG}.filter(l => l === 0xff).length'),
+                  'after a table request that did not end with every panel reporting its table, All on is refused', await text('#notice'))
+        await p.js('window.G6SimController.state.inject.windowSet = {}; true')
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js(f'[0,1,2].every(i => JSON.stringify(window.G6SimController.panels[i].windows) === {v05})') and await p.js('window.G6Studio.st.winBefore.size === 0 && window.G6Studio.st.winUnsure === ""'),
+                  'a second Revert puts panel 2\'s table back and forgets it, and displays are allowed again')
+
+        connects = [1]
+
+        async def reconnect():
+            connects[0] += 1
+            await click(p, '#btnConnect')
+            await asyncio.sleep(0.8)
+            await click(p, '#btnConnect')
+            return await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+
+        # A read that gets no answer at all ends Apply: a reply has no panel number, and one that
+        # comes late would be read as the next panel's table. No table request is sent on
+        # that connection after it, and the tables kept for Revert stay through the reconnect.
+        await set_value(p, '#winPanels', '1', 'input')
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js('window.G6Studio.st.winBefore.size === 1 && JSON.stringify(window.G6SimController.panels[0].windows) === "[1000,2000,3000,4000]"'),
+                  'Apply to panel 1 alone: it has the test table, and its own is kept')
+        await set_value(p, '#winPanels', '1-3', 'input')
+        await p.js('window.G6SimController.state.inject.windowSilent = [2]; true')
+        n_dd = await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length')
+        await click(p, '#btnWinApply')
+        await asyncio.sleep(1.0)
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check('the read of panel 2\'s table failed' in await text('#notice') and n_dd == await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length')
+                  and await p.js('window.G6Studio.st.winBefore.size === 1 && !!window.G6Studio.st.tableOpen && window.G6Studio.st.tableOpen.panels === " 2"'),
+                  'a table read that gets no answer ends Apply: no table is sent to any panel, and the table kept before stays kept', await text('#notice'))
+        rep.check('then press Revert' in await text('#notice'), 'the notice says how to get the kept table back: connect again, then Revert', await text('#notice'))
+        await p.js('window.G6SimController.state.inject.windowSilent = []; true')
+        n_dc = await p.js(f'{SIMLOG}.filter(l => l === 0xdc).length')
+        n_dd = await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length')
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        refused_apply = 'Disconnect and connect again' in await text('#notice')
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(refused_apply and 'Disconnect and connect again' in await text('#notice') and n_dc == await p.js(f'{SIMLOG}.filter(l => l === 0xdc).length')
+                  and n_dd == await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length'),
+                  'after it Apply and Revert are refused on this connection, and no table request is sent', await text('#notice'))
+        rep.check(await reconnect() and await p.js('window.G6Studio.st.tableOpen === null && window.G6Studio.st.winBefore.size === 1'),
+                  'after Disconnect and Connect to the same controller table requests are on again, and the table of panel 1 is still kept for Revert')
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js(f'JSON.stringify(window.G6SimController.panels[0].windows) === {v05} && window.G6Studio.st.winBefore.size === 0'),
+                  'Revert on the new connection gives panel 1 its table back')
+        # A table request that gets no answer: what the panels have is not known. The tables
+        # stay kept, no table request follows on this connection, and Revert works after a
+        # new connection (an answer that comes late cannot be taken for Revert's).
+        await p.js('window.G6SimController.state.inject.windowSetSilent = true; true')
+        await click(p, '#btnWinApply')
+        await asyncio.sleep(8.0)
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js('window.G6Studio.st.winBefore.size === 3 && !!window.G6Studio.st.tableOpen && window.G6Studio.st.tableOpen.write === true')
+                  and await p.js('[0,1,2].every(i => JSON.stringify(window.G6SimController.panels[i].windows) === "[1000,2000,3000,4000]")'),
+                  'a table request that gets no answer: the three tables stay kept (the panels have the test table)', await text('#notice'))
+        await p.js('window.G6SimController.state.inject.windowSetSilent = false; true')
+        # Which table the panels run is not known: no display starts, Stop still works.
+        n_on = await p.js(f'{SIMLOG}.filter(l => l === 0xff).length')
+        await click(p, '#btnAllOn')
+        await asyncio.sleep(0.6)
+        rep.check('Disconnect and connect again' in await text('#notice') and n_on == await p.js(f'{SIMLOG}.filter(l => l === 0xff).length')
+                  and not await p.js('window.G6SimController.state.displayActive'),
+                  'while a table request has no answer All on is refused: no display with tables that are not known', await text('#notice'))
+        n_stop = await p.js(f'{SIMLOG}.filter(l => l === 0x30).length')
+        await click(p, '#btnStop')
+        await asyncio.sleep(0.6)
+        rep.check(n_stop < await p.js(f'{SIMLOG}.filter(l => l === 0x30).length'), 'and Stop is still sent')
+        n_dd = await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length')
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check('Disconnect and connect again' in await text('#notice') and n_dd == await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length'),
+                  'Revert is refused on that connection: no table request goes out that a late answer could be taken for', await text('#notice'))
+        rep.check(await reconnect() and await p.js('window.G6Studio.st.winBefore.size === 3'), 'Connect again: the three tables are still kept')
+        n_on = await p.js(f'{SIMLOG}.filter(l => l === 0xff).length')
+        await click(p, '#btnAllOn')
+        await asyncio.sleep(0.6)
+        rep.check('Which window table the panels run is not known' in await text('#notice') and n_on == await p.js(f'{SIMLOG}.filter(l => l === 0xff).length'),
+                  'the new connection does not make the tables known: All on is still refused before Revert', await text('#notice'))
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js(f'[0,1,2].every(i => JSON.stringify(window.G6SimController.panels[i].windows) === {v05})') and await p.js('window.G6Studio.st.winBefore.size === 0 && window.G6Studio.st.winUnsure === ""'),
+                  'Revert on the new connection gives all three panels their tables back, and displays are allowed again')
+        # Panels 10 and 11 have different tables. Panel 10's reply comes 5.3 s late (the page
+        # waits 2 s). It must not become panel 11's table for Revert, also not in a later Apply.
+        v04 = '"[3200,4500,10200,29900]"'
+        rep.check(await p.js(f'JSON.stringify(window.G6SimController.panels[9].windows) === {v05} && JSON.stringify(window.G6SimController.panels[10].windows) === {v04}'),
+                  'panels 10 and 11 start with different tables')
+        await set_value(p, '#winPanels', '10-11', 'input')
+        await p.js('window.G6SimController.state.inject.windowLate = {panel: 10, ms: 5300}; true')
+        await click(p, '#btnWinApply')
+        await asyncio.sleep(1.0)
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check('the read of panel 10\'s table failed' in await text('#notice') and await p.js('window.G6Studio.st.winBefore.size === 0'),
+                  'a table reply that comes late ends Apply; no table is kept from it', await text('#notice'))
+        await p.js('window.G6SimController.state.inject.windowLate = null; true')
+        n_dc = await p.js(f'{SIMLOG}.filter(l => l === 0xdc).length')
+        n_dd = await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length')
+        await click(p, '#btnWinApply')  # while the late reply is still on its way
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        await asyncio.sleep(4.5)  # the late reply has come by now
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(n_dc == await p.js(f'{SIMLOG}.filter(l => l === 0xdc).length') and n_dd == await p.js(f'{SIMLOG}.filter(l => l === 0xdd).length')
+                  and await p.js('window.G6Studio.st.winBefore.size === 0 && window.G6Studio.session.connected'),
+                  'Apply before and after the reply that comes 5.3 s late: no table is read or sent, the late reply becomes no panel\'s table', await text('#notice'))
+        rep.check(await reconnect() and await p.js('window.G6Studio.st.tableOpen === null'), 'Connect again after the late reply')
+        await click(p, '#btnWinApply')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js('JSON.stringify([...window.G6Studio.st.winBefore.values()].map(b => b.windows)) === "[[7700,9900,16100,11300],[3200,4500,10200,29900]]"'),
+                  'on the new connection Apply keeps each panel\'s own table',
+                  await p.js('JSON.stringify([...window.G6Studio.st.winBefore.values()])'))
+        await click(p, '#btnWinRevert')
+        await wait_for(p, '!window.G6Studio.st.busy', 15)
+        rep.check(await p.js(f'JSON.stringify(window.G6SimController.panels[9].windows) === {v05} && JSON.stringify(window.G6SimController.panels[10].windows) === {v04}')
+                  and await p.js('window.G6Studio.st.winBefore.size === 0'),
+                  'Revert gives panels 10 and 11 their own, different tables back, and forgets them')
         await set_value(p, '#win0', 46000, 'input')
         rep.check('45000' in await text('#winNote'), 'an on-time above the limit is refused on the page', await text('#winNote'))
         await set_value(p, '#win0', 7700, 'input')
@@ -433,8 +620,8 @@ async def run(args):
         rep.check(await p.js(f'{SIM}.unknown === 0'), 'the page sent no command the controller does not know, in the whole pass',
                   await p.js(f'{SIM}.unknown'))
         c2_now = await p.js(f'{SIM}.log.filter((c) => c === 0xc2).length')
-        rep.check(c2_at_connect >= 1 and c2_now == c2_at_connect,
-                  f'in the simulator the controller info (0xC2) is asked at Connect only ({c2_at_connect} times), never after it', (c2_at_connect, c2_now))
+        rep.check(c2_at_connect >= 1 and c2_now == c2_at_connect * connects[0],
+                  f'in the simulator the controller info (0xC2) is asked at Connect only ({c2_at_connect} times at each of {connects[0]} connects), never after it', (c2_at_connect, c2_now))
 
         print('\n== disconnect ==')
         await click(p, '#btnConnect')

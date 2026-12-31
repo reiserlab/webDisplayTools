@@ -663,6 +663,17 @@
         return scan;
     }
 
+    // A table read from a panel (decodePanelWindows) → {mode, windows} when a request can
+    // set it again and it is what the panel shows with, else null: not read, a panel that
+    // reports a status other than 0 (the controller counts that as a failed read-back), a
+    // table the scan does not run yet, a mode other than 0 or 1, on-times over the limits.
+    function revertibleTable(scan) {
+        if (!scan || scan.panelStatus !== 0 || !scan.applied) return null;
+        if (scan.activeMode !== 0 && scan.activeMode !== 1) return null;
+        if (windowsProblem(scan.activeWindows)) return null;
+        return { mode: scan.activeMode, windows: scan.activeWindows.slice() };
+    }
+
     // [0D DD first last 00 mode 4 x u16]: apply a table to panels first..last for this
     // session only (action 0: nothing is stored on a panel). This page never sends
     // action 1 (store) or 2 (erase), so the encoder does not take an action.
@@ -693,7 +704,9 @@
         const first = p[0];
         const last = p[1];
         const n = last - first + 1;
-        if (n < 1 || p.length < 3 + n) return null;
+        // The reply is exactly its count and one result per panel, and the count is the
+        // number of results 0: a reply that contradicts itself is not read.
+        if (n < 1 || p.length !== 3 + n) return null;
         const panels = [];
         for (let i = 0; i < n; i++) {
             const code = p[3 + i];
@@ -704,6 +717,7 @@
                 text: SET_RESULT_TEXT[code] || 'result ' + code
             });
         }
+        if (panels.filter((x) => x.ok).length !== p[2]) return null;
         return { first, last, okCount: p[2], allOk: p[2] === n, panels };
     }
 
@@ -764,6 +778,7 @@
         windowsProblem,
         encodeGetPanelWindows,
         decodePanelWindows,
+        revertibleTable,
         encodeApplyPanelWindows,
         decodeSetPanelWindows,
         SET_RESULT_TEXT

@@ -140,7 +140,25 @@
             runStartedAt: null,
             framesBefore: 0,
             metBase: { late: 0, skippedSlots: 0, skippedFrames: 0, frames: 0 },
-            inject: { late: 0, skippedSlots: 0, skippedFrames: 0 },
+            // windowRead: panel numbers that give no valid reply to the table read (0xDC);
+            // windowSilent: panel numbers whose table read gets no answer from the controller;
+            // windowLate: {panel, ms}: the answer to that panel's table read comes this late
+            // (in the browser transport only); windowSet: {panel number: result code} that a
+            // table request (0xDD) reports for the panel, which then keeps its table;
+            // windowSetSilent: a table request sets the tables and gets no answer;
+            // stopRefuse: this many Stops are refused, after stopSkip Stops that are not
+            inject: {
+                late: 0,
+                skippedSlots: 0,
+                skippedFrames: 0,
+                windowRead: [],
+                windowSilent: [],
+                windowLate: null,
+                windowSet: {},
+                windowSetSilent: false,
+                stopSkip: 0,
+                stopRefuse: 0
+            },
             calFlags: o.calFlags || 0,
             unknown: 0, // requests with an opcode this controller does not know
             log: []
@@ -366,6 +384,11 @@
                     st.trialRange = false; // the trial is over, and its range with it
                     return reply(cmd, 0, 'All-Off Received');
                 case 0x30: // STOP: display dark and every output off
+                    if (st.inject.stopSkip > 0) st.inject.stopSkip--;
+                    else if (st.inject.stopRefuse > 0) {
+                        st.inject.stopRefuse--;
+                        return reply(cmd, 1, 'Stop refused (injected)');
+                    }
                     setActive(false, 0);
                     st.trialRange = false;
                     stopOutputs();
@@ -749,8 +772,13 @@
                     if (st.displayActive) return reply(cmd, 10, NEEDS_STOP);
                     const p = panels[b[2] - 1];
                     if (!p) return reply(cmd, 1, 'Panel number out of range');
-                    if (!p.present) return reply(cmd, 1, 'no valid reply');
-                    return reply(cmd, 0, [0, ...page0(p)]);
+                    if (st.inject.windowSilent.includes(p.panel)) return new Uint8Array(0);
+                    if (!p.present || st.inject.windowRead.includes(p.panel))
+                        return reply(cmd, 1, 'no valid reply');
+                    const out = reply(cmd, 0, [0, ...page0(p)]);
+                    const late = st.inject.windowLate;
+                    if (late && late.panel === p.panel) out.lateMs = late.ms;
+                    return out;
                 }
                 case 0xdd: {
                     if (st.displayActive) return reply(cmd, 10, NEEDS_STOP);
@@ -770,6 +798,7 @@
                     for (let n = first; n <= last; n++) {
                         const p = panels[n - 1];
                         if (!p.present) out.push(1);
+                        else if (st.inject.windowSet[n]) out.push(st.inject.windowSet[n]);
                         else {
                             p.mode = mode;
                             p.windows = w.slice();
@@ -777,6 +806,7 @@
                             out[2]++;
                         }
                     }
+                    if (st.inject.windowSetSilent) return new Uint8Array(0);
                     return reply(cmd, 0, out);
                 }
                 case 0xde: {
@@ -961,9 +991,15 @@
                 const frame = rx.slice(0, total);
                 rx = rx.slice(total);
                 const out = ctl.handle(frame);
-                setTimeout(() => {
-                    if (open && reader) reader.enqueue(out);
-                }, delayMs);
+                // A reply goes to the connection that asked: one that comes after the port
+                // was closed, or opened again, is dropped.
+                const to = reader;
+                setTimeout(
+                    () => {
+                        if (open && reader && reader === to && out.length) reader.enqueue(out);
+                    },
+                    delayMs + (out.lateMs || 0)
+                );
             }
         }
 

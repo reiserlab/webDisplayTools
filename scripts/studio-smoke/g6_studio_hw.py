@@ -117,6 +117,8 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 IGNORE_ERR = ('favicon.ico', 'fonts.googleapis.com', 'fonts.gstatic.com')
 STOP = bytes([0x01, 0x30])
 GET_MODE = bytes([0x01, 0x1E])  # the mode record: byte 7 bit 0 = a display is running
+GET_PWM = bytes([0x01, 0x93])   # the PWM record of Digital IO 3 / 4
+GET_D34 = bytes([0x01, 0xAF])   # their direction and edge recording
 RANGE_MIN = 2  # nothing in this pass is brighter (range 0 = full light)
 RANGE_MAX = 6
 
@@ -310,6 +312,9 @@ class Guard:
       - Digital IO 1 / 2 may be cabled to 3 / 4. A port is made an output or driven only
         while the pass has granted it (`grant_dio`, `grant_d34`: after a read, made at
         that moment, that the other side is an input), and never both sides at once;
+      - a session-only window table goes to ONE panel, the one the pass has granted
+        (`grant_table`: after the script read that panel's table on the wire, so it is
+        known what to set again), and never to a range of panels;
       - the Qwiic bus, Analog Out, the digital ports and the window table go through
         only with their option.
 
@@ -342,6 +347,8 @@ class Guard:
         self.d34 = bool(d34)
         self.may_drive = set()  # of Digital IO 1 / 2: granted by the pass for one check
         self.may_d34 = False    # Digital IO 3 / 4 may be outputs: granted by the pass for one check
+        self.may_table = None   # the one panel that may get a session-only window table
+        self.table_found = None  # (mode, on-times) of that panel, read on the wire before the grant
         self.trial = 'none'     # 'asked': a trial a frame position may follow was forwarded; 'live': acknowledged
         self.allow = dict(self.CHANGES)
         if qwiic:
@@ -360,6 +367,20 @@ class Guard:
         self.mode_seen = None   # (time, mode record or None) of the last 0x1E reply
         self.roles_seen = None  # (time, (role of Digital IO 1, of 2)) of the last 0xAD reply
         self.d34_seen = None    # (time, 'inputs' | 'outputs' | 'none' | 'unknown') of the last 0xAF reply
+        self.features = None    # the feature bits of the last 0xC2 reply (None: it reported none)
+        self.pwm_seen = None    # (time, PWM record or None) of the last 0x93 reply
+        self.pwm_n = 0          # replies to 0x93 so far (also a refusal): "a reply after this point"
+        self.table_asked = None  # the panel of the last table read (0xDC) that went to the device
+        self.table_seen = None  # (time, panel, (mode, on-times) or None) of the last 0xDC reply
+        self.table_n = 0        # replies to 0xDC so far
+        self.table_open = 0     # table reads that went out and have no reply yet
+        self.table_test = None  # the test table of the granted panel (on-times)
+        self.may_tables = ()    # the (mode, on-times) a table request for the granted panel may carry
+        self.set_n = 0          # replies to a table request (0xDD) so far
+        self.table_sent = 0     # table requests (0xDD) the bridge wrote to the device
+        self.stop_ok = 0        # acknowledged Stops (status 0, echo 0x30) so far
+        self.set_seen = None    # the payload of the last one with status 0, None after a refusal
+        self.table_mixed = False  # two were open at once: whose reply is whose is not known
         self.found_running = False  # a mode record before the pass was armed said "a display runs"
         self.framing_lost = False   # the replies did not read as frames at some point
         self.closed = None  # the reason the guard closed, once it has
@@ -443,15 +464,79 @@ class Guard:
     def revoke_d34(self):
         self.may_d34 = False
 
+    def pwm_found(self, since=None, now=None):
+        """→ the PWM record of Digital IO 3 / 4 as the controller's LAST reply gave it
+        (period, duties, direction), or None: no reply in the last seconds, a refusal, a
+        reply that does not read as the record. `since` = a value of `pwm_n` taken before
+        a read: only a reply that came after it counts (an older record is no answer)."""
+        if since is not None and self.pwm_n <= since:
+            return None
+        return self.pwm_seen[1] if self._fresh(self.pwm_seen, now) else None
+
+    def table_now(self, panel, since=None, now=None):
+        """→ (mode, on-times) of `panel` as the controller's last table reply gave it, or
+        None: none in the last seconds, not for this panel, not a table the script can
+        set again, or a reply that cannot be told from that of another read (two reads
+        were open at once). `since` = a value of `table_n` taken before a read."""
+        if since is not None and self.table_n <= since:
+            return None
+        seen = self.table_seen
+        return seen[2] if self._fresh(seen, now) and seen[1] == panel else None
+
+    def grant_table(self, panel, since=None, now=None):
+        """`panel` may get a session-only window table until `revoke_table`. → None, or the
+        reason it is not granted. Needed: the table this panel uses, read on the wire in
+        the last seconds, in a form the script can set again. It is kept in `table_found`."""
+        if 0xDD not in self.allow:
+            return 'the window-table test was not asked for'
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point'
+        table = self.table_now(panel, since, now)
+        if table is None:
+            return ('no table of panel %s that could be set again was read on the wire in the last %.0f s '
+                    '(not read, not the table the scan runs, or outside the limits of a request)' % (panel, self.FRESH))
+        self.may_table, self.table_found = panel, table
+        # The test table is not the panel's own, so Revert has something to give back:
+        # each on-time 100 ns shorter (never longer, so never over a limit). The panel
+        # may get this one and the one it had, and no other.
+        test = [max(0, w - 100) for w in table[1]]
+        self.table_test = [100, 100, 100, 100] if test == list(table[1]) else test
+        self.may_tables = ((table[0], tuple(table[1])), (table[0], tuple(self.table_test)))
+        return None
+
+    def revoke_table(self):
+        self.may_table, self.may_tables = None, ()
+
     def reply(self, status, echo, payload=b'', now=None):
         """A reply frame of the controller, as the bridge reads it."""
         now = time.monotonic() if now is None else now
+        # What the controller said last about the PWM and about a panel's table, also when
+        # it refused: a refusal replaces an older record (the older one is no answer to
+        # the newer question).
+        if echo == 0x93:
+            self.pwm_n += 1
+            self.pwm_seen = (now, read_pwm_record(payload) if status == 0 else None)
+        elif echo == 0xDC:
+            # A table reply carries no panel number. It is the answer to the one read that
+            # is open; with two open at once (the page gave up on one, and its reply may
+            # still come) no reply is taken as a panel's table until all are answered.
+            self.table_n += 1
+            clear = self.table_open == 1 and not self.table_mixed
+            self.table_open = max(0, self.table_open - 1)
+            self.table_seen = (now, self.table_asked, read_panel_table(payload) if status == 0 else None) if clear else None
+            if self.table_open == 0:
+                self.table_mixed = False
+        elif echo == 0xDD:
+            self.set_n += 1
+            self.set_seen = bytes(payload) if status == 0 else None
         if status != 0:
             # The firmware shows the error on the arena, and that ends a trial: the range
             # the trial named is no longer in force (a refused frame position, a failed
             # read of the card, a command it does not know).
             self.trial = 'none'
             return
+        if echo == 0x30:
+            self.stop_ok += 1
         if echo == 0x08 and self.trial == 'asked':
             self.trial = 'live'  # a trial counts only once the controller has accepted it
         elif echo == 0x1E:
@@ -459,6 +544,9 @@ class Guard:
             self.mode_seen = (now, rec)
             if rec and rec['running'] and not self.armed:
                 self.found_running = True
+        elif echo == 0xC2:  # [version, capability, MAC (6), N, N feature bytes]
+            n = payload[8] if len(payload) >= 9 else 0
+            self.features = int.from_bytes(payload[9:9 + min(n, 4)], 'little') if n and len(payload) >= 9 + n else None
         elif echo == 0xAD and len(payload) >= 4:  # [role 1, level 1, role 2, level 2]
             self.roles_seen = (now, (payload[0], payload[2]))
         elif echo == 0xAF and len(payload) >= 7:  # [flags (bit 0: the ports are there), direction, edges, …]
@@ -513,6 +601,12 @@ class Guard:
         if why:
             return why, None
         if op in self.READS:
+            if op == 0xDC:
+                if self.table_open:
+                    self.table_mixed = True  # the reply of the earlier read may still come
+                self.table_open += 1
+                self.table_asked = frame[2]
+                self.table_seen = None  # until its reply is read
             return None, ('read', op)
         tag = ('change', op)
         if not self.displays and op in (0xFF, 0x08, 0x70):
@@ -560,8 +654,15 @@ class Guard:
                 why = 'Digital IO 3 / 4 as outputs at a moment the pass has not read that Digital IO 1 / 2 are inputs'
         elif op == 0x92 and not self.may_d34:
             why = 'PWM on Digital IO 3 / 4 at a moment the pass has not granted them as outputs'
-        elif op == 0xDD and frame[4] != 0:
-            why = 'a panel window table that is stored or erased on the panel (action %d)' % frame[4]
+        elif op == 0xDD:
+            if frame[4] != 0:
+                why = 'a panel window table that is stored or erased on the panel (action %d)' % frame[4]
+            elif frame[2] != frame[3] or frame[2] != self.may_table:
+                why = ('a window table for panel%s: the pass has granted %s, the one whose table it has read'
+                       % (' %d' % frame[2] if frame[2] == frame[3] else 's %d to %d' % (frame[2], frame[3]),
+                          'none' if self.may_table is None else 'panel %d only' % self.may_table))
+            elif (frame[5], tuple(frame[6 + 2 * i] | frame[7 + 2 * i] << 8 for i in range(4))) not in self.may_tables:
+                why = 'a window table for panel %d that is neither the one it had nor the test table of this pass' % frame[2]
         if why is None and op in self.ENDS_TRIAL:
             self.trial = 'none'
         return why, (None if why else tag)
@@ -574,6 +675,8 @@ class Guard:
                 self.raw = True
             return
         self.writes += 1
+        if tag == ('change', 0xDD):
+            self.table_sent += 1
         if tag[0] in self.shown:
             self.shown[tag[0]] += 1
             self.brightest = tag[1] if self.brightest is None else min(self.brightest, tag[1])
@@ -1144,11 +1247,57 @@ def read_mode_record(rec):
     return {'selected': rec[2], 'running': bool(rec[7] & 0x01), 'all_on_range': rec[13]}
 
 
-async def leave_dark(bridge, fl):
+PWM_RECORD_BYTES = 14
+
+
+def read_pwm_record(rec):
+    """The payload of the PWM record of Digital IO 3 / 4 (0x93) → the shared period, both
+    duties and whether the ports are outputs, or None when it is not that record."""
+    if len(rec) < PWM_RECORD_BYTES or rec[0] != 1:
+        return None
+    if not 100 <= int.from_bytes(rec[6:10], 'little') <= 1000000:
+        return None  # not a period a request could set again
+    return {'present': bool(rec[1] & 0x01), 'outputs': bool(rec[1] & 0x02), 'duty3': rec[2] | rec[3] << 8, 'duty4': rec[4] | rec[5] << 8,
+            'period': int.from_bytes(rec[6:10], 'little')}
+
+
+TABLE_MAX_NS, TABLE_SUM_MAX_NS = 45000, 48000  # the limits of a table request (one on-time, the four together)
+
+
+def read_panel_table(rec):
+    """The payload of one panel's table read (0xDC: the panel's status byte, then page 0)
+    → (mode, four on-times in ns), or None. None also for a table the script could not
+    set again with a request, or that is not what the panel shows with: a panel status
+    other than 0 (the controller counts that as a failed read-back), a page of another
+    format, a table the scan does not run yet (flags bit 0 clear), a mode that is not 0
+    or 1, on-times over the limits of a request."""
+    if len(rec) < 21 or rec[0] != 0 or rec[1] != 1 or not rec[2] & 0x01 or rec[3] not in (0, 1):
+        return None
+    times = [rec[4 + 2 * i] | rec[5 + 2 * i] << 8 for i in range(4)]
+    if max(times) > TABLE_MAX_NS or sum(times) > TABLE_SUM_MAX_NS:
+        return None
+    return rec[3], times
+
+
+def panel_table_frame(panel, mode, times):
+    """[0D DD first last 00 mode 4 x u16]: this table on one panel until it restarts
+    (action 0: nothing is stored on the panel)."""
+    return bytes([0x0D, 0xDD, panel, panel, 0x00, mode]) + b''.join(int(w).to_bytes(2, 'little') for w in times)
+
+
+def nothing_left():
+    """What the end of a pass has done, before it has done anything."""
+    return {'stop': False, 'reply': '', 'stopped': None, 'put_back': [], 'not_put_back': [], 'twice': False, 'record': None, 'stops': 0}
+
+
+async def leave_dark(bridge, fl, res=None):
     """The script takes the port from the page and sends Stop itself, reads the mode
-    record, then puts back what the page did not. → what happened. No word is printed
-    here and nothing is written to a file: the Stop depends on the device alone."""
-    res = {'stop': False, 'reply': '', 'stopped': None, 'put_back': [], 'twice': False, 'record': None, 'stops': 0}
+    record, then puts back what the page did not, and reads again what the opt-in tests
+    changed (the PWM period, a panel's table). → what happened. It is written into `res`
+    step by step, so a caller that gives up waiting still has what was done until then.
+    No word is printed here and nothing is written to a file: the Stop depends on the
+    device alone."""
+    res = nothing_left() if res is None else res
     await bridge.take()
     # Also with a device that looks lost: the attempt costs nothing, and a write that fails
     # is reported by the caller.
@@ -1184,20 +1333,111 @@ async def leave_dark(bridge, fl):
             todo.append(('the mode the pass found (%d)' % before, bytes([0x02, 0x1D, before])))
     for port, code in sorted(fl.get('roles', {}).items()):
         todo.append(('the role of Digital IO %d the pass found (code %d)' % (port, code), bytes([0x03, 0xAC, port, code])))
-    d34 = fl.get('d34')
-    if d34 and d34[0] is not None:
-        todo.append(('the direction and edge recording of Digital IO 3 / 4 the pass found', bytes([0x03, 0xAE, d34[0], d34[1] or 0])))
     confirmed = res['stopped'] is True
-    res['not_put_back'] = []
-    for what, frame in todo:
+
+    async def put(what, frame, accepted=None, wait=None, tries=None):
         # While a display still runs, nothing is put back. Without the record, nothing
         # that makes a port an output (a "frame start" output would pulse with a display).
         enables = (frame[1] == 0xAC and frame[3] >= 2) or (frame[1] == 0xAE and frame[2] == 1)
         if res['stopped'] is False or (enables and not confirmed):
             res['not_put_back'].append(what)
-            continue
-        ok, _, seen = await bridge.direct(frame, 'script sets ' + what)
+            return False
+        ok, payload, seen = await bridge.direct(frame, 'script sets ' + what, wait=wait, tries=tries)
+        if ok and accepted is not None and not accepted(payload):
+            ok, seen = False, seen + ' (acknowledged, but not as asked: %s)' % payload.hex(' ')
         res['put_back'].append((what, ok, seen))
+        return ok
+
+    for what, frame in todo:
+        await put(what, frame)
+
+    # The PWM of Digital IO 3 / 4, before their direction: the controller takes a duty
+    # and a period only while the ports are outputs. Read first; set only what differs.
+    pwm = fl.get('pwm')  # the period the pass found before its PWM test, in us
+    pwm_now = pwm_seen = None
+    if pwm is not None:
+        ok, rec, seen = await bridge.direct(GET_PWM, 'script reads the PWM record (0x93)', tries=2)
+        pwm_now, pwm_seen = (read_pwm_record(rec) if ok else None), (rec.hex(' ') or seen)
+        res['pwm'] = {'found': pwm, 'now': pwm_now, 'seen': pwm_seen}
+        if pwm_now and pwm_now['outputs']:
+            for port in (3, 4):
+                if pwm_now['duty%d' % port]:
+                    await put('PWM off on Digital IO %d' % port, bytes([0x04, 0x92, port, 0, 0]))
+            # Read again while the ports are still outputs (as inputs the controller takes no
+            # period): a request that was acknowledged and not taken is sent once more.
+            for _ in range(2):
+                if not pwm_now or pwm_now['period'] == pwm:
+                    break
+                if not await put('the PWM period the pass found (%d us)' % pwm, bytes([0x05, 0x92]) + pwm.to_bytes(4, 'little')):
+                    break
+                ok, rec, seen = await bridge.direct(GET_PWM, 'script reads the PWM record after the period (0x93)', tries=2)
+                pwm_now, pwm_seen = (read_pwm_record(rec) if ok else None), (rec.hex(' ') or seen)
+        elif pwm_now is None:
+            # The record could not be read. The period is set all the same, before the
+            # ports become inputs (after that the controller takes none): setting the
+            # period it already has changes nothing, and Stop has ended every duty.
+            await put('the PWM period the pass found (%d us), set without the record' % pwm, bytes([0x05, 0x92]) + pwm.to_bytes(4, 'little'))
+    d34 = fl.get('d34')
+    if d34 and d34[0] is not None:
+        await put('the direction and edge recording of Digital IO 3 / 4 the pass found', bytes([0x03, 0xAE, d34[0], d34[1] or 0]))
+        # Not only "accepted": what the controller says the ports are now.
+        ok, rec, seen = await bridge.direct(GET_D34, 'script reads the direction of Digital IO 3 / 4 (0xAF)', tries=2)
+        res['d34'] = {'found': (d34[0], d34[1] or 0), 'now': (rec[1], rec[2]) if ok and len(rec) >= 7 and rec[0] & 0x01 else None, 'seen': rec.hex(' ') or seen}
+    if pwm is not None:
+        if res['put_back'] or res['not_put_back']:
+            ok, rec, seen = await bridge.direct(GET_PWM, 'script reads the PWM record again (0x93)', tries=2)
+            pwm_now, pwm_seen = (read_pwm_record(rec) if ok else None), (rec.hex(' ') or seen)
+        res['pwm'] = {'found': pwm, 'now': pwm_now, 'seen': pwm_seen}
+
+    # The table of the panel the window-table test changed: read, and set again when it
+    # is not the one the pass read before the test (session only, nothing is stored).
+    win = fl.get('win')  # (panel, mode, on-times) read before the test
+    if win is not None:
+        panel, mode, times = win[0], win[1], list(win[2])
+        get = bytes([0x02, 0xDC, panel])
+        quiet = True  # False once a Stop after a failed panel request was not acknowledged: nothing more goes to the panel
+
+        async def stop_after():
+            # The firmware's rule after a table read or request that a panel did not answer
+            # as asked: the panel may still wait for a read. Stop before the next request.
+            nonlocal quiet
+            ok, _, seen = await bridge.direct_stop()
+            res['stops'] += 1
+            if quiet:
+                res['win_stop'] = (ok, seen)
+            quiet = quiet and ok
+
+        async def read(what):
+            # One try (a panel answers within 2 s or not at all): the end has a time limit.
+            ok, rec, seen = await bridge.direct(get, what, wait=3.0, tries=1)
+            if not ok and res['stopped'] is not False:
+                await stop_after()
+            return (read_panel_table(rec) if ok else None), (rec.hex(' ') or seen)
+
+        table, table_seen = await read('script reads the table of panel %d (0xDC)' % panel)
+        res['win'] = {'panel': panel, 'found': (mode, times), 'now': table, 'seen': table_seen}
+        what = 'the table panel %d had before the window-table test (%s ns)' % (panel, ', '.join(map(str, times)))
+        if table == (mode, times):
+            pass
+        elif not fl.get('win_changed') or (table is not None and fl.get('win_test') is not None and table != (mode, list(fl['win_test']))):
+            # The pass sent no table request, or the panel has a table that is neither the
+            # one the pass read nor its test table: not the pass's own change. It is left,
+            # and reported.
+            res['win_conflict'] = table is not None
+        elif not quiet:
+            res['not_put_back'].append(what + ' (the Stop after its failed read was not acknowledged)')
+        else:
+            took = await put(what, panel_table_frame(panel, mode, times), accepted=lambda p: len(p) == 4 and p[0] == p[1] == panel and p[2] == 1 and p[3] == 0, wait=5.0, tries=1)
+            if res['stopped'] is not False:
+                if not took:
+                    await stop_after()
+                if quiet:
+                    # Read again whatever the request's result says: what the panel has now.
+                    table, table_seen = await read('script reads the table of panel %d again (0xDC)' % panel)
+                else:
+                    table, table_seen = None, 'not read: the Stop before the read was not acknowledged (%s)' % res['win_stop'][1]
+        res['win'] = {'panel': panel, 'found': (mode, times), 'now': table, 'seen': table_seen}
+
     if res['put_back']:
         ok, rec, seen = await bridge.direct(GET_MODE, 'script reads the mode record again (0x1E)')
         res['record_after'] = read_mode_record(rec) if ok else None
@@ -1217,10 +1457,20 @@ async def own_stop(bridge, guard, fl, rep, limit=40.0):
         except BaseException:  # noqa: BLE001
             pass
     else:
+        left = nothing_left()
+        # A panel's table is the pass's to set again only when the bridge wrote a table
+        # request to the device (also one whose reply was lost), and then only when the
+        # panel has the test table of this pass or none that can be read.
+        if guard.table_sent:
+            fl['win_changed'] = True
+        if guard.table_test is not None:
+            fl['win_test'] = list(guard.table_test)
         try:
-            left = await asyncio.wait_for(leave_dark(bridge, fl), limit)
+            await asyncio.wait_for(leave_dark(bridge, fl, left), limit)
         except BaseException as e:  # noqa: BLE001 — a failed Stop is reported, not raised
-            left = {'stop': False, 'reply': '', 'stopped': None, 'put_back': [], 'twice': False, 'record': None, 'stops': 0, 'error': repr(e)[:300]}
+            # What was done until here stays in `left`: a Stop that was acknowledged
+            # before a later step ran out of time is still an acknowledged Stop.
+            left['error'] = ('the end of the pass took longer than %.0f s' % limit) if isinstance(e, asyncio.TimeoutError) else repr(e)[:300]
     rep.head('The script\'s own Stop')
     if left is None:
         rep.note('no Stop sent', 'the pass only read from the controller: the guard on the wire let no other request through (%d reads, %d held back)' % (guard.reads, guard.held))
@@ -1242,6 +1492,13 @@ async def own_stop(bridge, guard, fl, rep, limit=40.0):
         else:
             rep.check(left['stopped'], 'after it, the controller\'s mode record (read by the script) says that no display is running'
                       + ('' if left['stopped'] else '. IT SAYS THAT A DISPLAY RUNS, after %d Stops' % left['stops']), left.get('mode_record'))
+    if left['stop'] and left.get('error'):
+        open_ = [what for key, what in (('pwm', 'the PWM period of Digital IO 3 / 4'), ('d34', 'the direction of Digital IO 3 / 4'), ('win', 'the table of the panel of the window-table test'))
+                 if fl.get(key) is not None and key not in left]
+        if fl.get('roles') or fl.get('d34') or fl.get('mode_touched'):
+            open_.append('the mode, the roles and the direction of the digital ports, as far as they are not listed below as set again')
+        rep.check(False, 'the end of the pass ran to its end. It did not: what follows is what was done until then', left['error']
+                  + ('. Not read again, so not known to be as found: ' + '; '.join(open_) if open_ else ''))
     for what, ok, seen in left['put_back']:
         rep.check(ok, 'the script sets again: ' + what, seen)
     for what in left.get('not_put_back', []):
@@ -1251,6 +1508,29 @@ async def own_stop(bridge, guard, fl, rep, limit=40.0):
         before = fl.get('mode_before')
         rep.check(bool(after) and not after['running'] and (before is None or after['selected'] == before),
                   'after that the mode record says: no display is running, and the mode is the one the pass found', after)
+    pw = left.get('pwm')
+    if pw:
+        now = pw['now']
+        why = ''
+        if now and now['period'] != pw['found'] and not now['outputs']:
+            why = ('. IT IS %d us: the controller takes a period only while Digital IO 3 / 4 are outputs, and the pass leaves them as inputs; '
+                   'a restart of the controller sets its own' % now['period'])
+        rep.check(bool(now) and now['period'] == pw['found'] and not now['duty3'] and not now['duty4'],
+                  'at the end the PWM record (read by the script) says: the period is the one the pass found (%d us), and no PWM runs%s' % (pw['found'], why), pw['seen'])
+    d3 = left.get('d34')
+    if d3:
+        rep.check(d3['now'] == d3['found'], 'at the end the controller says (read by the script): Digital IO 3 / 4 have the direction and the edge recording the pass found'
+                  + ('' if d3['now'] == d3['found'] else '. THEY DO NOT: found %s, now %s' % (d3['found'], d3['now'])), d3['seen'])
+    ws = left.get('win_stop')
+    if ws:
+        rep.check(ws[0], 'after a table read or request that the panel did not answer as asked, the script\'s Stop is acknowledged before the next request to the panel', ws[1])
+    wn = left.get('win')
+    if left.get('win_conflict'):
+        rep.check(False, 'panel %d has a table that is not the one the pass read and not one the pass set (it sent %s): it is left as it is'
+                  % (wn['panel'], 'a table request' if fl.get('win_changed') else 'no table request'), wn['seen'])
+    if wn:
+        rep.check(wn['now'] == wn['found'], 'at the end panel %d has the table it had before the window-table test (read by the script: %s ns)'
+                  % (wn['panel'], ', '.join(map(str, wn['found'][1]))), wn['seen'])
     return left
 
 
@@ -1293,7 +1573,11 @@ async def run(args, flags=None):
           'allon_found': None, 'allon_now': None,
           # what the script itself puts back after its Stop when the page did not:
           'roles': {},      # Digital IO port -> the role code the pass found
-          'd34': None}      # (mode code, edges byte) of Digital IO 3 / 4 as found
+          'd34': None,      # (mode code, edges byte) of Digital IO 3 / 4 as found
+          # what the script reads again after its Stop, and sets when it differs:
+          'win_changed': False,  # set at the end: the bridge wrote a table request to the device
+          'pwm': None,      # the PWM period of Digital IO 3 / 4 as found, in us
+          'win': None}      # (panel, mode, on-times) of the panel of the window-table test, as found
 
     async def body():
         fl['server'] = serve(REPO, http_port)
@@ -1460,6 +1744,36 @@ async def run(args, flags=None):
                     if(d) {{ out.d34 = d.present ? d.mode : 'none'; if(d.present) {{ out.d34Code=d.modeCode; out.edges=d.edges; }} }} }} }} catch(_) {{}}
                 return out;}})()""")
 
+        async def pwm_fresh():
+            """The PWM record of Digital IO 3 / 4, read now through the page's session. → None
+            on firmware without it, on a board without the ports, and when the read fails."""
+            return await p.js(f"""(async()=>{{const s={ST}; const W=window.ArenaWireG6; if(!s.g||!s.g.pwm) return null;
+                try {{ const d=W.decodeDio34Pwm(await window.G6Studio.session.send(W.encodeGetDio34Pwm(), {FRESH}));
+                    return d && d.present ? {{period:d.periodUs, duty3:d.duty3, duty4:d.duty4, outputs:!!d.outputs}} : null; }} catch(_) {{ return null; }}}})()""")
+
+        async def win_fresh(panel):
+            """The table one panel uses now (mode, four on-times in ns), read from the panel
+            through the page's own guarded read (after one that fails the page stops the
+            display or switches table requests off). The display must be stopped. → None
+            when it could not be read."""
+            return await p.js(f"""(async()=>{{const GW=window.G6StudioWire; const s={ST}; if(!s.g||!s.g.windows) return null;
+                try {{ const w=await window.G6Studio.readPanelTable({int(panel)});
+                    return w ? {{mode:w.activeMode, windows:Array.from(w.activeWindows)}} : null; }} catch(_) {{ return null; }}}})()""")
+
+        async def pwm_wire():
+            """The PWM record as this script reads it on the wire, in a reply that comes
+            after this moment. → None when no such reply reads as the record."""
+            n = guard.pwm_n
+            await pwm_fresh()
+            return guard.pwm_found(since=n)
+
+        async def table_wire(panel):
+            """(mode, on-times) of one panel as this script reads it on the wire, in a reply
+            that comes after this moment. → None when no such reply reads as its table."""
+            n = guard.table_n
+            await win_fresh(panel)
+            return guard.table_now(panel, since=n)
+
         async def met():
             """The controller's frame counters, read now through the page's session (the page's
             own copy is up to a second old), as differences from the display's start."""
@@ -1556,6 +1870,22 @@ async def run(args, flags=None):
         if not rep.check(not (outs and d34_wire == 'outputs'), 'Digital IO 1 / 2 and Digital IO 3 / 4 are not both outputs (they may share a cable)',
                          'Digital IO %s and 3 / 4 are outputs' % outs):
             raise RuntimeError('outputs on both sides of the digital ports: the pass changes nothing on this controller')
+        # A PWM on Digital IO 3 / 4 is kept going by a program that talks to this controller,
+        # and every Stop ends it. A controller found with one is in use: the pass leaves it.
+        # Whether this firmware has the PWM: the controller's own feature list as the script
+        # read it on the wire (bit 9), not only the page's reading of it.
+        pwm_wire_bit = None if guard.features is None else bool(guard.features >> 9 & 1)
+        has_pwm = bool(g.get('pwm')) or bool(pwm_wire_bit)
+        if pwm_wire_bit is not None:
+            rep.check(pwm_wire_bit == bool(g.get('pwm')), 'the page and the controller\'s feature list (read on the wire by the script) agree on the PWM of Digital IO 3 / 4',
+                      'page: %s, wire: %s' % (bool(g.get('pwm')), pwm_wire_bit))
+        if has_pwm:
+            pw = await pwm_wire()
+            if not rep.check(pw is not None, 'the controller says what the PWM of Digital IO 3 / 4 does (its record, read on the wire by the script)', guard.pwm_seen and guard.pwm_seen[1]):
+                raise RuntimeError('what the PWM of Digital IO 3 / 4 does is not known: the pass changes nothing on this controller')
+            if not rep.check(not (pw['duty3'] or pw['duty4']), 'no PWM runs on Digital IO 3 / 4',
+                             'Digital IO 3 at %.1f %%, 4 at %.1f %%' % (pw['duty3'] / 10, pw['duty4'] / 10)):
+                raise RuntimeError('a PWM runs on Digital IO 3 / 4: the Stop of this pass would end it, so the pass leaves the controller as it is')
         gate = await p.js("(()=>{const r=window.G6Studio.session.bootGateResult; return r ? r.outcome : null;})()")
         if not rep.check(gate != 'display_active', 'no display was running when the page connected (the session\'s start-up check)', gate):
             raise RuntimeError('a display was running at Connect: the pass leaves the controller as it is')
@@ -2113,11 +2443,17 @@ async def run(args, flags=None):
             rep.skip('Digital IO 1 and 2', 'not asked for (--dio 1, --dio 2 or --dio 12)', optional=True)
         if args.d34:
             io1 = await dio_fresh()
+            pwm0 = await pwm_wire() if has_pwm else None  # the record as the script read it on the wire, just now
             roles = io1['roles']
             if not roles or any((not isinstance(r, str)) or r.startswith('out') or r.startswith('role') for r in roles):
                 rep.skip('Digital IO 3 and 4', 'Digital IO 1 and 2 are not known to be inputs or off (read now: %s): this pass does not drive 3 and 4 against them' % (roles,))
             elif io1['d34'] not in ('inputs', 'outputs'):
                 rep.skip('Digital IO 3 and 4', 'their direction could not be read, or this board has none (%s)' % io1['d34'])
+            elif has_pwm and pwm0 is None:
+                rep.skip('Digital IO 3 and 4', 'their PWM record could not be read on the wire: what the ports do now is not known, so the pass does not drive them')
+            elif pwm0 and (pwm0['duty3'] or pwm0['duty4']):
+                rep.skip('Digital IO 3 and 4', 'a PWM runs on them (Digital IO 3 at %.1f %%, 4 at %.1f %%), started since the pass began: this pass does not drive the ports'
+                         % (pwm0['duty3'] / 10, pwm0['duty4'] / 10))
             else:
                 found34 = io1['d34']
                 fl['d34'] = (io1['d34Code'], io1['edges'])  # before the first change: the end puts it back
@@ -2133,14 +2469,50 @@ async def run(args, flags=None):
                         await act('#btnD3High', 'Digital IO 3 HIGH')
                         await asyncio.sleep(0.4)
                         await act('#btnD3Low', 'Digital IO 3 LOW')
-                        if await act('#btnPwmSet', 'PWM'):
-                            await asyncio.sleep(0.6)
-                            rep.note('PWM read back', await text('#pwmNow'))
+                        if not (await usable('#btnPwmSet'))['ok']:
+                            rep.skip('PWM', (await usable('#btnPwmSet'))['why'])
+                        elif pwm0 is None:
+                            # The test changes the period both ports share, and it could not be put back.
+                            rep.skip('PWM', 'the PWM record could not be read before the test: the period it changes could not be put back')
+                        else:
+                            fl['pwm'] = pwm0['period']  # before the first change: the end reads it again
+                            # A frequency that is not the one found, so the period does change.
+                            hz = 500 if pwm0['period'] != 2000 else 1000
+                            await set_value('#pwmHz', hz, 'input')
+                            # What the controller must report, worked out here and not by the page:
+                            # the duty in thousandths, the period in us.
+                            form = await p.js("[Number(document.getElementById('pwmPort').value), Number(document.getElementById('pwmDuty').value)]")
+                            want = {'port': int(form[0]), 'duty': int(round(form[1] * 10)), 'us': int(round(1e6 / hz))}
+                            if await act('#btnPwmSet', 'PWM'):
+                                await asyncio.sleep(0.6)
+                                rep.note('PWM read back', await text('#pwmNow'))
+                                pw = await pwm_fresh()
+                                rep.check(bool(pw) and pw['period'] == want['us'] and pw['duty%d' % want['port']] == want['duty'],
+                                          'PWM on Digital IO %d: the controller reports the duty and the period that were set (%.1f %%, %d us)' % (want['port'], want['duty'] / 10, want['us']), pw)
                         since = await log_since(n0)
                         rep.check(not refused(since), 'Digital IO 3 / 4 as outputs are accepted', since)
                     else:
                         rep.skip('Digital IO 3 and 4', (await usable('#d34Mode'))['why'])
                 finally:
+                    back = {'pwm': fl['pwm'] is None}
+
+                    async def pwm_back():
+                        # While 3 / 4 are still outputs (the controller takes no period otherwise):
+                        # duty 0 on the port of the test and the period the pass found, in one request.
+                        port = await p.js("Number(document.getElementById('pwmPort').value)")
+                        await p.js(f"""(async()=>{{const W=window.ArenaWireG6;
+                            try {{ await window.G6Studio.session.send(W.encodeSetDio34Pwm({int(port)}, 0, {int(pwm0['period'])}), {{silent:true, quiet:true}}); }} catch(_) {{}} return true;}})()""")
+                        await asyncio.sleep(0.3)
+                        now = await pwm_wire()  # as the script reads it on the wire, in a reply that comes now
+                        back['pwm'] = rep.check(bool(now) and now['period'] == pwm0['period'] and not now['duty3'] and not now['duty4'],
+                                                'PWM is off again, and its period is the one the pass found (%d us)' % pwm0['period'], now)
+                    if not back['pwm']:
+                        await put_back(pwm_back(), 'PWM is off again, and its period is the one the pass found')
+                    if not back['pwm'] and not flags.get('cleanup'):
+                        # Not: make the ports inputs now. As inputs the controller takes no period,
+                        # and the script could not set it after its Stop either.
+                        raise RuntimeError('the PWM period of Digital IO 3 / 4 could not be put back through the page: the pass ends here, '
+                                           'and the script sets it after its Stop, while the ports are still outputs')
                     async def d34_back():
                         await p.js('window.confirm = () => false; true')
                         await set_value('#d34Mode', found34)
@@ -2160,11 +2532,11 @@ async def run(args, flags=None):
 
         # ───────────── Stop ─────────────
         rep.head('Stop (row 6)')
-        n0 = await log_len()
+        n0, n_stop = await log_len(), guard.stop_ok
         await click('#btnStop')
         await asyncio.sleep(1.5)
         since = await log_since(n0)
-        rep.check('failed' not in since.lower(), 'STOP is acknowledged', since)
+        rep.check(guard.stop_ok > n_stop and not refused(since), 'STOP is acknowledged (a reply with status 0 and echo 0x30, read on the wire by the script)', since)
         rep.note('log after STOP', ' / '.join(since.strip().split('\n')[-4:]))
         await running_says(False, 'the controller reports the display as stopped after STOP')
         rep.note('Analog Out after STOP, as the controller reports it', await text('#aoNow'))
@@ -2213,17 +2585,62 @@ async def run(args, flags=None):
                 first = await p.js(f'(()=>{{const x={ST}.panels.find(q=>q && q.identity); return x ? x.panel : null;}})()')
                 if first is None:
                     rep.skip('window-table test', 'no panel reported its identity')
+                elif not (await usable('#btnWinApply'))['ok']:
+                    # Before any table request: firmware without window tables does not know the read either.
+                    rep.skip('window-table test', (await usable('#btnWinApply'))['why'])
                 else:
-                    await set_value('#winPanels', str(first), 'input')
-                    n0 = await log_len()
-                    if await act('#btnWinApply', 'window table: Apply'):
-                        await wait_for(p, f'!{ST}.busy', 30, 0.25)
-                        rep.note('Apply on panel %s' % first, await text('#winNote'))
-                        await act('#btnWinRevert', 'window table: Revert')
-                        await wait_for(p, f'!{ST}.busy', 30, 0.25)
-                        since = await log_since(n0)
-                        rep.check('failed' not in since.lower(), 'Apply and Revert on panel %s are accepted' % first, since)
-                        rep.note('after Revert', await text('#winNote'))
+                    # Read before the page changes anything. The table that counts is the one the
+                    # script reads on the wire: on it the guard grants this ONE panel, and the
+                    # end of the pass sets it again when the page did not.
+                    n_t = guard.table_n
+                    before = await win_fresh(first)
+                    why_t = guard.grant_table(first, since=n_t)
+                    try:
+                        if why_t:
+                            rep.skip('window-table test', why_t)
+                        else:
+                            found = guard.table_found
+                            fl['win'] = (first, found[0], found[1])  # with the grant, before anything changes: the end reads it again
+                            rep.check(bool(before) and (before['mode'], before['windows']) == found, 'the page reads the same table of panel %s as the script reads on the wire (%s ns)'
+                                      % (first, ', '.join(map(str, found[1]))), before)
+                            test = guard.table_test  # the one other table the guard lets through for this panel
+                            done_ok = bytes([first, first, 1, 0])  # a table request's reply: this panel, one panel as requested
+                            await set_value('#winPanels', str(first), 'input')
+                            await set_value('#winMode', found[0])
+                            for i, w in enumerate(test):
+                                await set_value(f'#win{i}', w, 'input')
+                            form = await p.js("[document.getElementById('winPanels').value.trim(), Number(document.getElementById('winMode').value)]"
+                                              ".concat([0,1,2,3].map(i => Number(document.getElementById('win'+i).value)))")
+                            if form != [str(first), found[0]] + test:
+                                rep.skip('window-table test', 'the page did not take the panel and the table of the test (it has %s)' % (form,))
+                            else:
+                                n0 = await log_len()
+                                n_set = guard.set_n
+                                await click('#btnWinApply')
+                                await asyncio.sleep(0.3)
+                                ended = [await wait_for(p, f'!{ST}.busy', 30, 0.25)]
+                                rep.note('Apply on panel %s' % first, await text('#winNote'))
+                                rep.check(guard.set_n == n_set + 1 and guard.set_seen == done_ok, 'Apply: the controller\'s reply to the table request (read on the wire by the script) reports panel %s as set' % first,
+                                          (guard.set_n - n_set, guard.set_seen.hex(' ') if guard.set_seen else None))
+                                during = await table_wire(first)
+                                rep.check(during == (found[0], test), 'Apply: panel %s reports the test table (%s ns)' % (first, ', '.join(map(str, test))), during)
+                                ended.append(False)
+                                n_set = guard.set_n
+                                if await act('#btnWinRevert', 'window table: Revert'):
+                                    await asyncio.sleep(0.3)
+                                    ended[1] = await wait_for(p, f'!{ST}.busy', 30, 0.25)
+                                rep.check(guard.set_n == n_set + 1 and guard.set_seen == done_ok, 'Revert: the controller\'s reply to the table request (read on the wire by the script) reports panel %s as set' % first,
+                                          (guard.set_n - n_set, guard.set_seen.hex(' ') if guard.set_seen else None))
+                                since = await log_since(n0)
+                                rep.check(all(ended) and not refused(since) and 'failed' not in since.lower(), 'Apply and Revert on panel %s finish and are accepted' % first,
+                                          ('' if all(ended) else 'NOT FINISHED in 30 s (Apply, Revert): %s. ' % ended) + since)
+                                rep.note('after Revert', await text('#winNote'))
+                                after = await table_wire(first)
+                                if not rep.check(after == found, 'after Revert panel %s reports the table it had before (%s ns)' % (first, ', '.join(map(str, found[1]))), after):
+                                    # Nothing more is shown with a table that is not the panel's own.
+                                    raise RuntimeError('panel %s does not have its earlier window table after Revert: the pass ends here, and the script sets it after its Stop' % first)
+                    finally:
+                        guard.revoke_table()
             else:
                 rep.skip('window-table test', 'not asked for (--windows)', optional=True)
 
@@ -2304,11 +2721,11 @@ async def run(args, flags=None):
             await asyncio.sleep(1.5)
             now = await mode_rec()
             rep.check(bool(now) and now['selected'] == fl['mode_before'], 'the mode the pass found is set again', await text('#stMode'))
-        n0 = await log_len()
+        n0, n_stop = await log_len(), guard.stop_ok
         await click('#btnStop')
         await asyncio.sleep(1.5)
         since = await log_since(n0)
-        rep.check('failed' not in since.lower() and bridge.lost is None, 'the final STOP is acknowledged', since)
+        rep.check(guard.stop_ok > n_stop and not refused(since) and bridge.lost is None, 'the final STOP is acknowledged (read on the wire by the script)', since)
         end = await supply(1.5, 1.0)
         if end and i0:
             rep.check(abs(end['ma'] - i0['ma']) <= args.dark_ma, 'at the end the supply current is at the stopped level (within %d mA)' % args.dark_ma,

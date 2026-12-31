@@ -467,6 +467,16 @@ console.log('\n=== wire: replies ===');
         [false, 3, [true, true, false, true], 5]
     );
     check(
+        'a set-windows reply that contradicts itself is not read: a count that is not the number of results 0, a byte too many, a byte too few',
+        [
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [3, 6, 4, 0, 0, 1, 0])),
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [3, 6, 3, 0, 0, 1, 0, 0])),
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [3, 6, 3, 0, 0, 1])),
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [7, 7, 1, 1]))
+        ],
+        [null, null, null, null]
+    );
+    check(
         'windowsProblem',
         [
             GW.windowsProblem([1, 2, 3, 4]),
@@ -794,6 +804,20 @@ console.log('\n=== core: panels (rows 19 to 21) ===');
             [6, 6, 3200]
         ]
     );
+    const kept = new Map([
+        [1, {}],
+        [3, {}]
+    ]);
+    check(
+        'the test table goes only to panels whose table was read',
+        Core.windowTargets([1, 2, 3, 4], kept),
+        { apply: [1, 3], left: [2, 4] }
+    );
+    check('no table read: no panel gets the test table', Core.windowTargets([5, 6], new Map()), {
+        apply: [],
+        left: [5, 6]
+    });
+    check('no panels asked', Core.windowTargets(null, kept), { apply: [], left: [] });
 }
 
 console.log('\n=== core: protocol plan (rows 22 and 23) ===');
@@ -1298,6 +1322,82 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         [w2.activeWindows, w2.storedWindows],
         [[1000, 2000, 3000, 4000], null]
     );
+    ctl.state.inject.windowRead = [2];
+    check(
+        'a panel can be made to give no reply to the table read',
+        [
+            Wire.decodeResponse(ask(GW.encodeGetPanelWindows(2))).ok,
+            !!GW.decodePanelWindows(ask(GW.encodeGetPanelWindows(3)))
+        ],
+        [false, true]
+    );
+    ctl.state.inject.windowRead = [];
+    ctl.state.inject.windowSilent = [2];
+    check(
+        'a panel can be made to give no answer at all to the table read',
+        [
+            ctl.handle(GW.encodeGetPanelWindows(2)).length,
+            ctl.handle(GW.encodeGetPanelWindows(3)).length > 0
+        ],
+        [0, true]
+    );
+    ctl.state.inject.windowSilent = [];
+    {
+        const scan = GW.decodePanelWindows(ask(GW.encodeGetPanelWindows(3)));
+        check('a table that was read can be set again', GW.revertibleTable(scan), {
+            mode: scan.activeMode,
+            windows: scan.activeWindows
+        });
+        const not = (change) => GW.revertibleTable(Object.assign({}, scan, change));
+        check(
+            'not kept for Revert: no table, a panel status other than 0, a table the scan does not run yet, a mode or on-times a request cannot carry',
+            [
+                GW.revertibleTable(null),
+                not({ panelStatus: 0x40 }),
+                not({ applied: false }),
+                not({ activeMode: 2 }),
+                not({ activeWindows: [46000, 0, 0, 0] }),
+                not({ activeWindows: [20000, 20000, 5000, 4000] })
+            ],
+            [null, null, null, null, null, null]
+        );
+        ctl.state.inject.windowLate = { panel: 3, ms: 2300 };
+        check(
+            'a table reply can be marked to come late (the browser transport delays it)',
+            [
+                ctl.handle(GW.encodeGetPanelWindows(3)).lateMs,
+                ctl.handle(GW.encodeGetPanelWindows(2)).lateMs
+            ],
+            [2300, undefined]
+        );
+        ctl.state.inject.windowLate = null;
+        ctl.state.inject.windowSet = { 2: 1 };
+        const forced = GW.decodeSetPanelWindows(
+            ctl.handle(GW.encodeApplyPanelWindows(1, 3, 1, [1100, 2100, 3100, 4100]))
+        );
+        check(
+            'a table request can be made to fail for one panel: its result is reported, it keeps its table, the others take the new one',
+            [
+                forced.okCount,
+                forced.panels.map((x) => x.code),
+                GW.decodePanelWindows(ctl.handle(GW.encodeGetPanelWindows(2))).activeWindows.join(),
+                GW.decodePanelWindows(ctl.handle(GW.encodeGetPanelWindows(3))).activeWindows.join()
+            ],
+            [2, [0, 1, 0], '1000,2000,3000,4000', '1100,2100,3100,4100']
+        );
+        ctl.state.inject.windowSet = {};
+        ctl.state.inject.windowSetSilent = true;
+        check(
+            'a table request can be made to get no answer, and the panels have the table all the same',
+            [
+                ctl.handle(GW.encodeApplyPanelWindows(1, 3, 1, [1200, 2200, 3200, 4200])).length,
+                GW.decodePanelWindows(ctl.handle(GW.encodeGetPanelWindows(2))).activeWindows.join()
+            ],
+            [0, '1200,2200,3200,4200']
+        );
+        ctl.state.inject.windowSetSilent = false;
+        ctl.handle(GW.encodeApplyPanelWindows(1, 3, 1, [1000, 2000, 3000, 4000]));
+    }
     for (const r of Core.revertPlan(before))
         ask(GW.encodeApplyPanelWindows(r.first, r.last, r.mode, r.windows));
     check(
@@ -2275,8 +2375,8 @@ console.log('\n=== one firmware build per board ===');
         const own = hw.slice(hw.indexOf('async def own_stop('), hw.indexOf('async def run('));
         checkBool(
             'in own_stop the device comes before the first word of the report',
-            own.indexOf('leave_dark(bridge, fl)') > 0 &&
-                own.indexOf('leave_dark(bridge, fl)') < own.indexOf('rep.') &&
+            own.indexOf('leave_dark(bridge, fl, left)') > 0 &&
+                own.indexOf('leave_dark(bridge, fl, left)') < own.indexOf('rep.') &&
                 own.indexOf('bridge.take()') < own.indexOf('rep.')
         );
         const dark = hw.slice(
@@ -2312,6 +2412,217 @@ console.log('\n=== one firmware build per board ===');
             /window\.localStorage\.setItem\('arena\.blockReads', 'on'\)/.test(hw) &&
             /dog\.start\(\)/.test(hw)
     );
+    {
+        const apply = html.slice(
+            html.indexOf("on('btnWinApply', 'click'"),
+            html.indexOf("on('btnWinRevert', 'click'")
+        );
+        // Each text must be there (a position of -1 would pass an "is before" test), in this order.
+        const inOrder = (text, parts) => {
+            let from = 0;
+            for (const part of parts) {
+                const i = text.indexOf(part, from);
+                if (i < 0) return false;
+                from = i + part.length;
+            }
+            return true;
+        };
+        checkBool(
+            'the page applies a test table only to panels whose table it has read and can set again',
+            inOrder(apply, [
+                "GW.revertibleTable(await readPanelTable(p, 'Window-table test', gen))",
+                'const t = Core.windowTargets(list.panels, {',
+                'if (!t.apply.length) throw new Error(',
+                'if (!st.winBefore.has(p)) st.winBefore.set(p, read.get(p));',
+                'if (read.has(p)) st.winBefore.delete(p);',
+                "await applyWindows(Core.toRanges(t.apply), mode, windows, 'Apply the table to', gen, {",
+                'onSend: keep,',
+                'onUnsent: unkeep',
+                '} finally {',
+                'winCheck();'
+            ]) &&
+                (apply.match(/await applyWindows\(/g) || []).length === 1 &&
+                (apply.match(/st\.winBefore\.set\(/g) || []).length === 1 &&
+                !/toRanges\(list\.panels\)/.test(apply) &&
+                !/catch/.test(apply)
+        );
+        const lock = html.slice(
+            html.indexOf('async function busy('),
+            html.indexOf('const sleep = ')
+        );
+        checkBool(
+            'the busy lock is released only by the operation that took it (a disconnect clears it, and another operation may hold it by then)',
+            inOrder(lock, [
+                'const mine = (st.busyOwner = {});',
+                '} finally {',
+                'if (st.busyOwner === mine) {',
+                "st.busy = '';"
+            ]) &&
+                (html.match(/st\.busy = ''/g) || []).length === 2 &&
+                /st\.busy = '';\s+st\.busyOwner = null;\s+st\.tableOpen = null;/.test(html)
+        );
+        const tables = html.slice(
+            html.indexOf('async function readPanelTable('),
+            html.indexOf("on('btnWinApply', 'click'")
+        );
+        checkBool(
+            'after a table request that got no answer none is sent on that connection, a request the link never wrote is not kept, and a panel that gave no valid reply is read after a Stop, right after its range',
+            inOrder(tables, [
+                'mustBeLive(gen, what);',
+                'refuseIfTablesOff(what);',
+                'const bytes = GW.encodeGetPanelWindows(p);',
+                'try {',
+                'await ask(bytes, { timeoutMs: 2000 })',
+                "if (!live(gen) || (e && e.code === 'ARENA_NOT_SENT')) throw e;",
+                "st.tableOpen = { write: false, panels: ' ' + p };",
+                'throw new Error(what + ',
+                "st.stopOwed = 'Panel ' + p + ' gave no valid reply to a table read';",
+                "await stopAll(what + ': panel ' + p + ' gave no valid reply');",
+                'async function afterNoReply(panels, what, gen) {',
+                "st.stopOwed = 'Panel' + (panels.length === 1 ? ' ' : 's ') +",
+                'await stopAll(what);',
+                'await readPanelTable(p, what, gen);',
+                'mustBeLive(gen, what);',
+                'refuseIfTablesOff(what);',
+                'if (h.onSend) h.onSend(r);',
+                'const was = st.winUnsure;',
+                "st.winUnsure = what + ' ' + name;",
+                'res = GW.decodeSetPanelWindows(',
+                'if (!res || res.first !== r.first || res.last !== r.last) throw new Error(',
+                'if (e && e.refusal) {',
+                'st.winUnsure = was;',
+                'if (h.onUnsent) h.onUnsent(r);',
+                "} else if (live(gen) && !(e && e.code === 'ARENA_NOT_SENT')) {",
+                'st.tableOpen = { write: true, panels: name.slice(5) };',
+                'if (p.code === 1) noReply.push(p.panel);',
+                'if (done.length === res.panels.length) st.winUnsure = was;',
+                'if (h.onDone) h.onDone(done);',
+                'if (noReply.length) await afterNoReply(noReply, what, gen);'
+            ]) &&
+                /onDone: \(ps\) => ps\.forEach\(\(p\) => st\.winBefore\.delete\(p\)\)/.test(html) &&
+                !/if \(ok === n\) st\.winBefore\.clear\(\);/.test(html) &&
+                // every table request of the page goes through the two guarded functions
+                (html.match(/GW\.encodeGetPanelWindows\(/g) || []).length === 1 &&
+                (html.match(/GW\.encodeApplyPanelWindows\(/g) || []).length === 1 &&
+                !/encodeGetPanelWindows/.test(hw) &&
+                /await window\.G6Studio\.readPanelTable\(/.test(hw) &&
+                /window\.G6Studio\.readPanelTable = \(panel\) =>\s+busy\('Table read', \(\) => readPanelTable\(panel, 'Table read', st\.gen\)\);/.test(
+                    html
+                ) &&
+                // which table the panels run: taken back in two places only, and dropped with the kept tables
+                (html.match(/st\.winUnsure = was;/g) || []).length === 2 &&
+                (html.match(/st\.winUnsure = '';/g) || []).length === 1 &&
+                /if \(!st\.winBefore\.size\) st\.winUnsure = '';/.test(html) &&
+                !/await sleep\(3000\)/.test(tables)
+        );
+        checkBool(
+            'the tables kept for Revert are dropped by no connection, and used only on the connection or the controller they were read from; no display starts while a table request has no answer, the tables are not known, or a Stop is owed',
+            inOrder(html, [
+                'function refuseIfModeBad(what) {',
+                "if (st.tableOpen) throw new Error(what + ': ' + tablesOff());",
+                "if (st.winUnsure && !keptForOther()) throw new Error(what + ': ' + unsureText());",
+                'if (st.stopOwed) throw new Error(',
+                "st.stopOwed = '';",
+                'function teardown() {',
+                'st.tableOpen = null;',
+                'async function initController(gen) {',
+                'const keptHere = () => !st.winBefore.size || st.winGen === st.gen || !!(st.info && st.info.mac && st.info.mac === st.winMac);',
+                'const keptForOther = () =>',
+                "refuseIfTablesOff('Window-table test');",
+                "refuseIfKeptElsewhere('Window-table test');",
+                "await stopAll('Window-table test');",
+                "mustBeLive(gen, 'Window-table test');",
+                'st.winMac = st.info ? st.info.mac : null;',
+                'st.winGen = st.gen;',
+                "refuseIfTablesOff('Revert window tables');",
+                "refuseIfKeptElsewhere('Revert window tables');",
+                "await stopAll('Revert window tables');",
+                "mustBeLive(gen, 'Revert window tables');"
+            ]) &&
+                // no connection drops the kept tables: only a page load does
+                (html.match(/st\.winBefore\.clear\(\)/g) || []).length === 0 &&
+                (html.match(/st\.stopOwed = '';/g) || []).length === 1 &&
+                /if \(d && !d\.ok\) throw new Error\('the controller refused Stop/.test(html)
+        );
+        checkBool(
+            'the hardware pass grants one panel for the window-table test, on the table it read on the wire, and keeps that table before the first change',
+            inOrder(hw, [
+                "elif not (await usable('#btnWinApply'))['ok']:",
+                'n_t = guard.table_n',
+                'before = await win_fresh(first)',
+                'why_t = guard.grant_table(first, since=n_t)',
+                'found = guard.table_found',
+                "fl['win'] = (first, found[0], found[1])",
+                'test = guard.table_test',
+                "await set_value('#winPanels', str(first), 'input')",
+                'n_set = guard.set_n',
+                "await click('#btnWinApply')",
+                'rep.check(guard.set_n == n_set + 1 and guard.set_seen == done_ok, ',
+                "await act('#btnWinRevert', 'window table: Revert')",
+                'rep.check(guard.set_n == n_set + 1 and guard.set_seen == done_ok, ',
+                'after = await table_wire(first)',
+                "raise RuntimeError('panel %s does not have its earlier window table after Revert",
+                'guard.revoke_table()'
+            ]) &&
+                (hw.match(/click\('#btnWinApply'\)/g) || []).length === 1 &&
+                (hw.match(/guard\.grant_table\(/g) || []).length === 1
+        );
+        checkBool(
+            'the hardware pass keeps the PWM period it read on the wire before it changes it, and does not make the ports inputs when the period could not be put back',
+            inOrder(hw, [
+                "raise RuntimeError('a PWM runs on Digital IO 3 / 4",
+                'why_not = guard.arm(displays=show_ok)',
+                'pwm0 = await pwm_wire() if has_pwm else None',
+                "fl['pwm'] = pwm0['period']",
+                "await act('#btnPwmSet', 'PWM')",
+                'await put_back(pwm_back(), ',
+                "if not back['pwm'] and not flags.get('cleanup'):",
+                "raise RuntimeError('the PWM period of Digital IO 3 / 4 could not be put back",
+                'async def d34_back():'
+            ]) && (hw.match(/act\('#btnPwmSet'/g) || []).length === 1
+        );
+        checkBool(
+            'the end of the hardware pass reads the PWM record and the panel table again, the PWM before the direction of the ports',
+            inOrder(
+                hw.slice(hw.indexOf('async def leave_dark('), hw.indexOf('async def own_stop(')),
+                [
+                    "pwm = fl.get('pwm')",
+                    "bytes([0x05, 0x92]) + pwm.to_bytes(4, 'little')",
+                    "await bridge.direct(GET_PWM, 'script reads the PWM record after the period (0x93)', tries=2)",
+                    'elif pwm_now is None:',
+                    "d34 = fl.get('d34')",
+                    'bytes([0x03, 0xAE, d34[0], d34[1] or 0])',
+                    'await bridge.direct(GET_D34, ',
+                    "win = fl.get('win')",
+                    'async def stop_after():',
+                    'await bridge.direct_stop()',
+                    'async def read(what):',
+                    "if not ok and res['stopped'] is not False:",
+                    'await stop_after()',
+                    "elif not fl.get('win_changed') or (",
+                    'elif not quiet:',
+                    "res['not_put_back'].append(",
+                    'panel_table_frame(panel, mode, times)',
+                    'if not took:',
+                    'await stop_after()',
+                    'if quiet:',
+                    "'script reads the table of panel %d again (0xDC)'"
+                ]
+            )
+        );
+        checkBool(
+            'the hardware pass takes the PWM gate from the feature list the script read on the wire too, and Apply and Revert must finish',
+            inOrder(hw, [
+                'pwm_wire_bit = None if guard.features is None else bool(guard.features >> 9 & 1)',
+                "has_pwm = bool(g.get('pwm')) or bool(pwm_wire_bit)",
+                'if has_pwm:',
+                "raise RuntimeError('a PWM runs on Digital IO 3 / 4",
+                "ended = [await wait_for(p, f'!{ST}.busy', 30, 0.25)]",
+                "ended[1] = await wait_for(p, f'!{ST}.busy', 30, 0.25)",
+                "rep.check(all(ended) and not refused(since) and 'failed' not in since.lower(), "
+            ])
+        );
+    }
     checkBool(
         'the hardware pass reads the page log by counted lines, not by characters on the screen',
         /window\.G6Studio\.logMark\(\)/.test(hw) &&

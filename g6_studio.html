@@ -308,8 +308,8 @@ footer a { color: var(--dim); }
             <input id="win3" type="number" min="0" max="45000" step="100" value="11300" data-gate="windows" data-norun title="On-time of bank 4 (yellow-orange): 0 to 45000 ns">
         </div>
         <div class="row">
-            <button id="btnWinApply" data-gate="windows" data-norun title="Stop the display and apply this table to the panels until they restart. Nothing is stored on a panel.">Apply</button>
-            <button id="btnWinRevert" data-gate="windows" data-norun title="Put back the tables the panels had before the first Apply">Revert</button>
+            <button id="btnWinApply" data-gate="windows" data-norun title="Stop the display and apply this table to the panels until they restart. Nothing is stored on a panel. A panel whose table in use cannot be read is left as it is.">Apply</button>
+            <button id="btnWinRevert" data-gate="windows" data-norun title="Put back the tables the panels had before the first Apply. They stay kept through Disconnect and Connect to the same controller, until the page is loaded again.">Revert</button>
             <span class="note" id="winNote"></span>
         </div>
     </section>
@@ -356,12 +356,12 @@ footer a { color: var(--dim); }
 <script src="js/studio-qwiic.js"></script>
 <!-- The page and its three own modules are one set: change the ?v= token of all three
      whenever the page uses something new of them (a cached older module would stop the page). -->
-<script src="js/g6-studio-wire.js?v=20261230f"></script>
-<script src="js/g6-studio-core.js?v=20261230f"></script>
+<script src="js/g6-studio-wire.js?v=20261230n"></script>
+<script src="js/g6-studio-core.js?v=20261230n"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js?v=20261230f"><\/script>');
+    document.write('<script src="js/g6-studio-sim.js?v=20261230n"><\/script>');
 }
 </script>
 
@@ -437,7 +437,7 @@ const st = {
     showing: null, // 'allon' | 'frame' | 'pattern' | 'hold' | 'stream' | null
     patterns: [], lookup: null, pat: null, patToken: 0,
     patBytes: null, // { index, bytes }: the file of the selected pattern, as read for the preview
-    panels: [], panelSel: null, winBefore: new Map(),
+    panels: [], panelSel: null, winBefore: new Map(), winMac: null, winGen: -1, winUnsure: '', stopOwed: '', tableOpen: null, busyOwner: null,
     exp: null, protoName: '', plan: null, runStart: 0,
     busy: '', // a multi-step operation that owns the controls
     qw: [], qwScanned: false, qwBus: null, qwBusy: false
@@ -485,10 +485,13 @@ const ask = (bytes, opts) => session.send(bytes, Object.assign({ silent: true },
 async function command(what, bytes, opts) {
     say('cmd', what + '   [' + Core.hexBytes(bytes, 14) + ']');
     let resp;
+    let answered = false;
     try {
         resp = await session.send(bytes, opts);
+        answered = !!resp;
         IO.checkReply(Wire, resp, what);
     } catch (e) {
+        if (answered && e) e.refusal = true; // the controller answered, and refused
         say('error', errText(e));
         throw e;
     }
@@ -535,6 +538,12 @@ function modeBad() {
 function refuseIfModeBad(what) {
     const bad = modeBad();
     if (bad) throw new Error(what + ': ' + bad + '.');
+    // And none while a table request has no answer, or while a table request did not end
+    // with every panel reporting the table: which table the panels run is not known.
+    if (st.tableOpen) throw new Error(what + ': ' + tablesOff());
+    if (st.winUnsure && !keptForOther()) throw new Error(what + ': ' + unsureText());
+    // And none while a panel may still wait for a read (a Stop that is owed).
+    if (st.stopOwed) throw new Error(what + ': ' + st.stopOwed + ', and the Stop that must follow was not acknowledged. Press STOP first.');
 }
 
 // ───────────── gates: a control is enabled only when its command exists ─────────────
@@ -673,7 +682,10 @@ async function stopAll(why) {
     await endStream(); // no frame of the browser's may follow the STOP
     say('cmd', 'STOP' + (why ? ' (' + why + ')' : '') + '   [01 30]');
     try {
-        await session.stop();
+        const r = await session.stop();
+        const d = r instanceof Uint8Array ? Wire.decodeResponse(r) : null;
+        if (d && !d.ok) throw new Error('the controller refused Stop (status ' + d.status + ')');
+        st.stopOwed = '';
     } catch (e) {
         say('error', 'STOP: ' + errText(e));
         throw e;
@@ -726,10 +738,14 @@ function teardown() {
     st.patBytes = null;
     st.patToken++;
     st.busy = '';
+    st.busyOwner = null;
+    st.tableOpen = null;
     st.qw = [];
     st.qwScanned = false;
     st.qwBus = null;
-    st.winBefore.clear();
+    // The tables kept for Revert stay: after a table request that got no answer the page
+    // asks for a new connection, and the panels still have the test table then. They are
+    // dropped at Connect when another controller answers (initController).
     // What was read from the panels belongs to the connection that read it.
     st.panels = [];
     st.replySum = null;
@@ -745,6 +761,13 @@ function teardown() {
 async function initController(gen) {
     try {
         st.info = Wire.decodeControllerInfo(await ask(Wire.encodeGetControllerInfo()));
+        if (st.winBefore.size) {
+            // Kept tables are for the controller they were read from (its address). They are
+            // never dropped by a connection: on another controller Apply and Revert are
+            // refused until that controller is connected again, or the page is loaded again.
+            say('warn', 'Window tables of ' + st.winBefore.size + ' panel(s) are still kept for Revert (they were changed before this connection).' + (keptHere() ? '' : ' ' + keptElsewhere()));
+            winCheck();
+        }
         const caps = (st.info && st.info.capabilities) || [];
         // The version command is sent only to firmware that has it (an unknown
         // command draws an error on the arena).
@@ -1739,13 +1762,18 @@ $('qwField').addEventListener('change', () => traces.qw.clear());
 // ───────────── panels (rows 19 to 21) ─────────────
 async function busy(name, fn) {
     refuseIfRunning(name);
+    const mine = (st.busyOwner = {});
     st.busy = name;
     applyGates();
     try {
         return await fn();
     } finally {
-        st.busy = '';
-        applyGates();
+        // Only its own lock: a disconnect clears it, and another operation may hold it now.
+        if (st.busyOwner === mine) {
+            st.busy = '';
+            st.busyOwner = null;
+            applyGates();
+        }
     }
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -1779,9 +1807,10 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
             r.identity = GW.decodePanelIdentity(await ask(GW.encodeGetPanelIdentity(r.panel)));
         }
     } else if (st.g.windows) {
-        for (const r of present) {
+        if (st.tableOpen) say('warn', 'Read panels: the window tables are not read. ' + tablesOff());
+        else for (const r of present) {
             note.textContent = 'Reading window tables: panel ' + r.panel + ' …';
-            const w = GW.decodePanelWindows(await ask(GW.encodeGetPanelWindows(r.panel), { timeoutMs: 2000 }));
+            const w = await readPanelTable(r.panel, 'Read panels', gen);
             r.identity = w ? { scan: w, trig: null, id: null } : null;
         }
     }
@@ -1896,24 +1925,128 @@ function winCheck() {
     const w = winInputs();
     const why = GW.windowsProblem(w);
     const sum = w.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
-    $('winNote').textContent = why || 'Sum ' + sum + ' ns of ' + GW.WINDOW_SUM_MAX_NS + '.' + (st.winBefore.size ? ' Tables of ' + st.winBefore.size + ' panel(s) are kept for Revert.' : '');
+    $('winNote').textContent = why || 'Sum ' + sum + ' ns of ' + GW.WINDOW_SUM_MAX_NS + '.' + (st.winBefore.size ? ' Tables of ' + st.winBefore.size + ' panel(s) are kept for Revert.' : '') + (st.winUnsure ? ' No display starts until Revert has put them back.' : '');
     $('winNote').className = 'note' + (why ? ' err' : '');
     return why;
 }
 [0, 1, 2, 3].forEach((i) => $('win' + i).addEventListener('input', winCheck));
-async function applyWindows(ranges, mode, windows, what) {
+// Two things are kept apart. `st.tableOpen`: a reply may still be on its way (it ends with
+// the connection). `st.winUnsure`: which table the panels run is not known. It is set
+// before a table request goes out and taken back only when the reply says that every
+// panel has the table, or that the controller refused the request (nothing went to a
+// panel). It stays through Disconnect and Connect, and ends when Revert has put every
+// kept table back. While either is set no display starts.
+const unsureText = () => 'Which window table the panels run is not known ("' + st.winUnsure + '" did not end with every panel reporting its table). Press Revert until no table is kept'
+    + (st.tableOpen ? ' (after Disconnect and Connect)' : '') + '; loading the page again drops this check and the kept tables.';
+// An operation that started on one connection sends nothing on the next one.
+function mustBeLive(gen, what) {
+    if (!live(gen)) throw new Error(what + ': the connection changed meanwhile. Nothing more was sent.');
+}
+// The tables kept for Revert belong to one controller: this connection read them, or this
+// connection's controller reports the address they were read from.
+const keptHere = () => !st.winBefore.size || st.winGen === st.gen || !!(st.info && st.info.mac && st.info.mac === st.winMac);
+const keptElsewhere = () => 'They were read from the controller ' + (st.winMac || 'of an earlier connection (it reported no address)') + ', and this connection is not known to be that one: connect to it again, or load the page again to drop them.';
+// True when this connection's controller reports ANOTHER address than the one the kept
+// tables were read from: what is not known about that controller's panels does not hold
+// up a display on this one.
+const keptForOther = () => st.winGen !== st.gen && !!(st.info && st.info.mac && st.winMac && st.info.mac !== st.winMac);
+function refuseIfKeptElsewhere(what) {
+    if (!keptHere()) throw new Error(what + ': tables of ' + st.winBefore.size + ' panel(s) are kept for Revert. ' + keptElsewhere());
+}
+// A reply to a table request names no request (a table read not even its panel), so the
+// answer to one that got no answer in time, coming late, would be read as the answer to
+// the next one. After such a request no table request is sent on this connection (the
+// link drops a late reply while none is under way). The tables kept for Revert stay
+// through Disconnect and Connect.
+const tablesOff = () => 'A table ' + (st.tableOpen.write ? 'request for' : 'read of') + ' panel' + st.tableOpen.panels + ' got no answer on this connection, and a late answer would be read as the answer to another request. Disconnect and connect again'
+    + (st.winBefore.size ? ', then press Revert: the tables of ' + st.winBefore.size + ' panel(s) stay kept for it.' : ' to read or set tables.');
+function refuseIfTablesOff(what) {
+    if (st.tableOpen) throw new Error(what + ': ' + tablesOff());
+}
+// One panel's table, read from the panel. → the decoded reply, or null when the controller
+// answered that it got no valid reply (no panel there, panel firmware without the read).
+// After that answer the panel may still wait for a read: Stop before anything else is
+// sent to a panel (the firmware's rule).
+async function readPanelTable(p, what, gen) {
+    mustBeLive(gen, what);
+    refuseIfTablesOff(what);
+    const bytes = GW.encodeGetPanelWindows(p); // a panel number that is none ends here: nothing was sent
+    let w;
+    try {
+        w = GW.decodePanelWindows(await ask(bytes, { timeoutMs: 2000 }));
+    } catch (e) {
+        // A request that was never written leaves no answer on its way.
+        if (!live(gen) || (e && e.code === 'ARENA_NOT_SENT')) throw e;
+        st.tableOpen = { write: false, panels: ' ' + p };
+        throw new Error(what + ': the read of panel ' + p + '\'s table failed (' + errText(e) + '). Nothing more was sent. ' + tablesOff());
+    }
+    if (!w) {
+        st.stopOwed = 'Panel ' + p + ' gave no valid reply to a table read';
+        await stopAll(what + ': panel ' + p + ' gave no valid reply');
+    }
+    return w;
+}
+// The firmware's rule after "no valid reply" to a table request: the panel may still wait
+// for a read. Stop, then read it, before the display is used again. A read that fails
+// ends the operation (and table requests on this connection).
+async function afterNoReply(panels, what, gen) {
+    st.stopOwed = 'Panel' + (panels.length === 1 ? ' ' : 's ') + Core.rangesText(panels) + ' gave no valid reply to a table request';
+    await stopAll(what);
+    for (const p of panels) {
+        const w = await readPanelTable(p, what, gen);
+        say(w ? 'info' : 'warn', '  panel ' + p + ' after the Stop: ' + (w ? 'it answers a read of its table.' : 'still no valid reply.'));
+    }
+}
+// → {ok, n}. `hooks.onSend(range)` runs right before a range's request goes out,
+// `hooks.onUnsent(range)` when the controller refused it (nothing went to a panel; a
+// request the link reports as not written keeps its tables: that is not as certain), and
+// `hooks.onDone(panels)` with the panels of a range that report the table, before
+// anything else is sent.
+async function applyWindows(ranges, mode, windows, what, gen, hooks) {
+    const h = hooks || {};
     let ok = 0;
     let n = 0;
     for (const r of ranges) {
-        const resp = await command(what + ' panel' + (r.first === r.last ? ' ' + r.first : 's ' + r.first + '-' + r.last) + ': ' + windows.join(', ') + ' ns',
-            GW.encodeApplyPanelWindows(r.first, r.last, mode, windows), { timeoutMs: 8000 });
-        const res = GW.decodeSetPanelWindows(resp);
-        if (!res) throw new Error(what + ': the reply could not be read.');
+        const name = 'panel' + (r.first === r.last ? ' ' + r.first : 's ' + r.first + '-' + r.last);
+        mustBeLive(gen, what);
+        refuseIfTablesOff(what);
+        if (h.onSend) h.onSend(r);
+        const was = st.winUnsure;
+        st.winUnsure = what + ' ' + name;
+        let res;
+        try {
+            res = GW.decodeSetPanelWindows(await command(what + ' ' + name + ': ' + windows.join(', ') + ' ns',
+                GW.encodeApplyPanelWindows(r.first, r.last, mode, windows), { timeoutMs: 8000 }));
+            // The reply names its panels: one for other panels, or one that contradicts
+            // itself, is not the answer to this request (which then has none).
+            if (!res || res.first !== r.first || res.last !== r.last) throw new Error(what + ': the reply could not be read as the answer for ' + name + '.');
+        } catch (e) {
+            if (e && e.refusal) {
+                // The controller refused the request: nothing went to a panel.
+                st.winUnsure = was;
+                if (h.onUnsent) h.onUnsent(r);
+            } else if (live(gen) && !(e && e.code === 'ARENA_NOT_SENT')) {
+                // No answer (or one that could not be read): what the panels have is not known.
+                st.tableOpen = { write: true, panels: name.slice(5) };
+                say('warn', '  ' + tablesOff());
+            }
+            throw e;
+        }
+        const done = [];
+        const noReply = [];
         res.panels.forEach((p) => {
             n++;
-            if (p.ok) ok++;
-            else say('warn', '  panel ' + p.panel + ': ' + (GW.SET_RESULT_TEXT[p.result] || 'result ' + p.result));
+            if (p.ok) {
+                ok++;
+                done.push(p.panel);
+            } else {
+                say('warn', '  panel ' + p.panel + ': ' + p.text);
+                if (p.code === 1) noReply.push(p.panel);
+            }
         });
+        if (done.length === res.panels.length) st.winUnsure = was;
+        if (h.onDone) h.onDone(done);
+        if (noReply.length) await afterNoReply(noReply, what, gen);
     }
     return { ok, n };
 }
@@ -1925,33 +2058,69 @@ on('btnWinApply', 'click', () => busy('Window-table test', async () => {
     if (why) throw new Error('Window-table test: ' + why);
     const windows = winInputs();
     const mode = Number($('winMode').value);
+    const gen = st.gen;
+    refuseIfTablesOff('Window-table test');
+    refuseIfKeptElsewhere('Window-table test');
     await stopAll('Window-table test');
-    // Keep what each panel has now, once, so Revert can put it back.
+    mustBeLive(gen, 'Window-table test');
+    // What each panel has now, read once, so Revert can put it back. A panel the
+    // controller gets no valid reply from, or with a table a request could not set
+    // again, gets no test table.
+    const read = new Map();
     for (const p of list.panels) {
         if (st.winBefore.has(p)) continue;
-        const w = GW.decodePanelWindows(await ask(GW.encodeGetPanelWindows(p), { timeoutMs: 2000 }));
-        if (w) st.winBefore.set(p, { panel: p, mode: w.activeMode, windows: w.activeWindows });
-        else say('warn', '  panel ' + p + ': its table could not be read; Revert will not cover it.');
+        const w = GW.revertibleTable(await readPanelTable(p, 'Window-table test', gen));
+        if (w) read.set(p, { panel: p, mode: w.mode, windows: w.windows });
     }
-    const r = await applyWindows(Core.toRanges(list.panels), mode, windows, 'Apply the table to');
+    const t = Core.windowTargets(list.panels, { has: (p) => st.winBefore.has(p) || read.has(p) });
+    const one = t.left.length === 1;
+    const leftText = t.left.length ? 'Panel' + (one ? ' ' : 's ') + Core.rangesText(t.left) + ': the table in use could not be read, so ' + (one ? 'it is left as it is.' : 'they are left as they are.') : '';
+    if (leftText) say('warn', '  ' + leftText);
+    if (!t.apply.length) throw new Error('Window-table test: the table in use could be read from no panel, so nothing was applied.');
+    // A panel's table is kept for Revert right before its request goes out (a request whose
+    // reply is lost may still have reached the panel), and not for a request that never went.
+    const keep = (r) => {
+        st.winMac = st.info ? st.info.mac : null;
+        st.winGen = st.gen;
+        for (let p = r.first; p <= r.last; p++) if (!st.winBefore.has(p)) st.winBefore.set(p, read.get(p));
+    };
+    const unkeep = (r) => { for (let p = r.first; p <= r.last; p++) if (read.has(p)) st.winBefore.delete(p); };
+    let r;
+    try {
+        r = await applyWindows(Core.toRanges(t.apply), mode, windows, 'Apply the table to', gen, { onSend: keep, onUnsent: unkeep });
+    } finally {
+        winCheck();
+    }
     say(r.ok === r.n ? 'info' : 'warn', 'Window-table test: ' + r.ok + ' of ' + r.n + ' panels have the table. Nothing is stored: a panel restart puts its own table back.');
-    winCheck();
-    $('winNote').textContent = r.ok + ' of ' + r.n + ' panels have the table until they restart. ' + st.winBefore.size + ' kept for Revert.';
-    $('winNote').className = 'note' + (r.ok === r.n ? '' : ' warn');
+    $('winNote').textContent = r.ok + ' of ' + r.n + ' panels have the table until they restart. ' + (leftText ? leftText + ' ' : '') + st.winBefore.size + ' kept for Revert.' + (st.winUnsure ? ' No display starts until Revert has put them back.' : '');
+    $('winNote').className = 'note' + (r.ok === r.n && !t.left.length ? '' : ' warn');
 }));
 on('btnWinRevert', 'click', () => busy('Revert window tables', async () => {
     if (!st.winBefore.size) throw new Error('Revert: nothing was applied from this page on this connection.');
+    const gen = st.gen;
+    refuseIfTablesOff('Revert window tables');
+    refuseIfKeptElsewhere('Revert window tables');
     await stopAll('Revert window tables');
+    mustBeLive(gen, 'Revert window tables');
     let ok = 0;
     let n = 0;
-    for (const r of Core.revertPlan(Array.from(st.winBefore.values()))) {
-        const res = await applyWindows([{ first: r.first, last: r.last }], r.mode, r.windows, 'Put back the table of');
-        ok += res.ok;
-        n += res.n;
+    try {
+        for (const r of Core.revertPlan(Array.from(st.winBefore.values()))) {
+            // Forgotten one by one, as soon as its range reports it: only a panel that
+            // reported its earlier table.
+            const res = await applyWindows([{ first: r.first, last: r.last }], r.mode, r.windows, 'Put back the table of', gen,
+                { onDone: (ps) => ps.forEach((p) => st.winBefore.delete(p)) });
+            ok += res.ok;
+            n += res.n;
+        }
+        // Every panel a request went to was kept, and each is forgotten only when it
+        // reported its earlier table: with none kept, the tables are known again.
+        if (!st.winBefore.size) st.winUnsure = '';
+    } finally {
+        winCheck();
     }
-    if (ok === n) st.winBefore.clear();
     say(ok === n ? 'info' : 'warn', 'Revert: ' + ok + ' of ' + n + ' panels have their earlier table.');
-    $('winNote').textContent = ok + ' of ' + n + ' panels have their earlier table.';
+    $('winNote').textContent = ok + ' of ' + n + ' panels have their earlier table.' + (st.winBefore.size ? ' ' + st.winBefore.size + ' still kept for Revert.' : '') + (st.winUnsure ? ' No display starts until Revert has put them back.' : '');
     $('winNote').className = 'note' + (ok === n ? '' : ' warn');
 }));
 
@@ -1984,6 +2153,10 @@ function openProtocol(text, name) {
 window.G6Studio.openProtocol = openProtocol;
 // Read-only hooks for the test scripts: what the page shows, as numbers.
 window.G6Studio.supplyNow = supplyNow;
+// NOT read-only: one panel's table through the page's own guarded read (a read that fails
+// switches table requests off; "no valid reply" is followed by Stop). → the reply or null.
+// It is an operation of the page like Apply: one at a time, not during a run.
+window.G6Studio.readPanelTable = (panel) => busy('Table read', () => readPanelTable(panel, 'Table read', st.gen));
 // The log by counted lines (the box on the page shows only the last 800 of them).
 window.G6Studio.logMark = () => log.total;
 window.G6Studio.logSince = (n) => log.since(n).map((l) => l.t.slice(11, 23) + ' ' + l.text).join('\n');

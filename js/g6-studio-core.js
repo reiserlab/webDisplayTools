@@ -1045,6 +1045,20 @@
         return out;
     }
 
+    /**
+     * Row 21. Which of the asked panels get the test table. Revert can put a table back
+     * only when it was read before the first Apply, so a panel whose table could not be
+     * read is left as it is. `kept` = the panels with a table kept for Revert (a Map or a
+     * Set of panel numbers).
+     * → {apply: [panel], left: [panel]}
+     */
+    function windowTargets(panels, kept) {
+        const apply = [];
+        const left = [];
+        for (const p of panels || []) (kept && kept.has(p) ? apply : left).push(p);
+        return { apply, left };
+    }
+
     // ───────────────────────── patterns and protocol (rows 11, 12, 22, 23) ─────────────────────────
 
     // The name a protocol uses for a file on the card: no folder, no ".pat", no index
@@ -1353,6 +1367,7 @@
         compareText,
         replyLine,
         revertPlan,
+        windowTargets,
         sdLogicalName,
         patternLookup,
         resolvePattern,
