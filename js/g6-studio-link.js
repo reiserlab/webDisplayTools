@@ -51,10 +51,14 @@
  * resolves with the reply in the form the decoders read ([length, status, opcode, ...]).
  * Messages keep the name "ArenaLink" (callers and tests read them).
  *
+ * STRUCTURED REPLIES: `send(bytes, { structured: true })` resolves with the reply's
+ * fields, { status, opcode, payload (Uint8Array) }, whatever its length (up to the reader's
+ * limit, Frame.MAX_N_REPLY). G6 Studio's block read asks this way (js/g6-studio-wire.js).
+ *
  * KNOWN LIMITS: the request number is 8 bits, so a reply that is 255 commands late and
  * has the opcode of the request in flight would be taken. A reply longer than 253 bytes
- * of payload has no place in the reply form: its request is rejected
- * (ARENA_REPLY_TOO_LONG); G6 Studio asks for nothing that long.
+ * of payload has no place in the reply form: a request that did not ask for a structured
+ * reply is rejected (ARENA_REPLY_TOO_LONG).
  *
  * The description of the link itself (single flight, two lanes, one teardown, one port at
  * a time, read errors, the gotchas) is the header of js/arena-link.js and holds here,
@@ -829,7 +833,8 @@ const G6StudioLink = (function () {
                     resolve,
                     reject,
                     timer: null,
-                    quiet: !!(opts && opts.quiet)
+                    quiet: !!(opts && opts.quiet),
+                    structured: !!(opts && opts.structured)
                 };
                 entry.timer = setTimeout(() => {
                     if (this._inflight !== entry) return;
@@ -1106,6 +1111,23 @@ const G6StudioLink = (function () {
 
                 clearTimeout(entry.timer);
                 this._inflight = null;
+                if (entry.structured) {
+                    // The caller reads the fields: no reply form, so no limit of 253 bytes.
+                    if (!entry.quiet) {
+                        const f = got.fields;
+                        this._log(
+                            '  <- status ' +
+                                f.status +
+                                ', 0x' +
+                                f.opcode.toString(16) +
+                                ', ' +
+                                f.payload.length +
+                                ' bytes'
+                        );
+                    }
+                    entry.resolve(got.fields);
+                    continue;
+                }
                 if (!got.reply) {
                     // The answer is longer than the reply form holds (see the header).
                     const tooLong = new Error(

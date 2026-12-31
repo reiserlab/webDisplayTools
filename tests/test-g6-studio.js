@@ -1748,10 +1748,13 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
     {
         const page = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
         const gate = page.indexOf('if (!st.g.blockRead)');
-        const read = page.indexOf('session.readPatternFile(');
+        const read = page.indexOf('GW.readFileBlocks(');
         checkBool(
             'the page asks that gate before it reads a pattern file, and reads one in one place only',
-            gate > 0 && read > gate && page.indexOf('session.readPatternFile(', read + 1) < 0
+            gate > 0 &&
+                read > gate &&
+                page.indexOf('GW.readFileBlocks(', read + 1) < 0 &&
+                !/readPatternFile|sendBulkRead|encodeGetPatternBlock/.test(page)
         );
         // The simulated controller reads a block with the 16-bit length of the wire: 1024
         // bytes in one reply, more than the reply form holds, through the frame file.
@@ -1790,8 +1793,25 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
             most && most.body.length,
             13 + Math.min(4096, size)
         );
-        const small = ask(184, 42);
-        check('and 184 bytes, as the page asks, give 184', small && small.body.length, 13 + 184);
+        const small = ask(GW.BLOCK_BYTES, 42);
+        check(
+            'and 480 bytes, as the page asks, give 480',
+            [GW.BLOCK_BYTES, small && small.body.length],
+            [480, 13 + 480]
+        );
+        // The longest frame such a reply can be: every byte behind the marker escaped.
+        const worst = FrameFile.buildFrame(
+            0xf5,
+            0xf5,
+            new Array(1 + 12 + GW.BLOCK_BYTES).fill(0xf5)
+        );
+        checkBool(
+            'the reply to a block of that size is under 1 KB on the wire, whatever its bytes',
+            worst.length < 1024 &&
+                FrameFile.buildFrame(1, 0x8c, new Array(1 + 12 + GW.BLOCK_BYTES + 16).fill(0xf5))
+                    .length > 1024,
+            worst.length
+        );
         // What the firmware refuses, the simulated controller refuses too.
         const frameOf = (outs) => {
             const ev = FrameFile.reader(FrameFile.MAX_N_REPLY).feed(outs[0].bytes);
@@ -1819,6 +1839,33 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
             [past && past.body[0], /past the end/.test(text(past))],
             [1, true]
         );
+
+        // G6 Studio's own block reader against the simulated controller, through the
+        // frame file both ways, with structured replies (no one-byte length anywhere).
+        check(
+            'the block read request: index, offset and a 16-bit length',
+            Array.from(GW.encodeBlockRead(3, 0x01020304, 480)),
+            [9, 0x8c, 3, 0, 4, 3, 2, 1, 0xe0, 0x01]
+        );
+        check(
+            'on the wire it is the 8 argument bytes as they are',
+            Array.from(FrameFile.commandToWire(GW.encodeBlockRead(3, 0x01020304, 480), 7)),
+            Array.from(FrameFile.buildFrame(7, 0x8c, [3, 0, 4, 3, 2, 1, 0xe0, 0x01]))
+        );
+        for (const [bad, why] of [
+            [() => GW.encodeBlockRead(0, 0, 480), /index/],
+            [() => GW.encodeBlockRead(1, -1, 480), /offset/],
+            [() => GW.encodeBlockRead(1, 0, 4097), /length/],
+            [() => GW.encodeBlockRead(1.5, 0, 480), /index/]
+        ]) {
+            let said = '';
+            try {
+                bad();
+            } catch (e) {
+                said = e.message;
+            }
+            checkBool('a block read request out of range is refused: ' + why, why.test(said), said);
+        }
     }
 
     // The simulated controller: a build of 4 rows that drives 2, without feature bit 17.
@@ -2866,8 +2913,13 @@ console.log('\n=== page ===');
         );
         checkBool('and its boot gate', /enableBootGate\(\)/.test(html));
         checkBool(
-            'SD reads go through session.readPatternFile',
-            /session\.readPatternFile\(/.test(html)
+            "a pattern file is read with G6 Studio's own block reader, through session.send",
+            /GW\.readFileBlocks\(\(cmd, o\) => session\.send\(cmd, o\), p\.index, \{/.test(html) &&
+                /const lane = \{ structured: true, background: true, silent: true, quiet: true \};/.test(
+                    html
+                ) &&
+                /maxBytes: PREVIEW_MAX_BYTES,/.test(html) &&
+                /cancelled: \(\) => token !== st\.patToken \|\| !live\(gen\),/.test(html)
         );
         checkBool(
             'the page has no raw file reader of its own',
@@ -2911,6 +2963,207 @@ console.log('\n=== page ===');
             (t) => !/\btitle=/.test(t) && !/type="file"/.test(t)
         );
         check('every button, select and input has a tooltip', missingTitle, []);
+    }
+}
+
+// ───────────────────── G6 Studio's own block reader, whole files ─────────────────────
+// Against the simulated controller, through the frame file both ways, with structured
+// replies. It is called from the async part at the end of this file.
+async function blockReaderTests() {
+    console.log('\n=== block reader: whole files in blocks (structured replies) ===');
+    {
+        const FrameFile = require('../js/g6-studio-frame.js');
+        const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+        const sim = Sim.createController({ patterns: pats });
+        const stream = Sim.byteStream(sim);
+        const size = pats[0].bytes.length;
+        let no = 60;
+        const seen = [];
+        const viaWire = (onAsk) => async (cmd, o) => {
+            no = (no % 255) + 1;
+            seen.push({ cmd: Array.from(cmd), o });
+            if (onAsk) {
+                const other = onAsk(cmd);
+                if (other !== undefined) return other;
+            }
+            const outs = stream.feed(FrameFile.commandToWire(cmd, no));
+            const got = FrameFile.replyReader()
+                .feed(outs[0].bytes)
+                .filter((g) => g.fields);
+            return got.length === 1 && got[0].reqNo === no ? got[0].fields : null;
+        };
+        const progress = [];
+        const whole = await GW.readFileBlocks(viaWire(), 1, {
+            send: { background: true },
+            onProgress: (got, sz) => progress.push([got, sz])
+        });
+        check(
+            'a whole file in blocks of 480: every byte, the number of blocks, the progress',
+            [
+                Buffer.from(whole.bytes).equals(Buffer.from(pats[0].bytes)),
+                whole.blocks,
+                seen.length,
+                progress.length,
+                progress[progress.length - 1],
+                seen.every((s) => s.cmd[8] === 0xe0 && s.cmd[9] === 1 && s.o.background === true)
+            ],
+            [
+                true,
+                Math.ceil(size / 480),
+                Math.ceil(size / 480),
+                Math.ceil(size / 480),
+                [size, size],
+                true
+            ]
+        );
+        const big = await GW.readFileBlocks(viaWire(), 1, { blockBytes: 4096 });
+        check(
+            'and in blocks of 4096 (the most the controller gives)',
+            [Buffer.from(big.bytes).equals(Buffer.from(pats[0].bytes)), big.blocks],
+            [true, Math.ceil(size / 4096)]
+        );
+        const fails = async (name, p, re, code) => {
+            let said = null;
+            try {
+                await p;
+            } catch (e) {
+                said = e;
+            }
+            checkBool(
+                name,
+                !!said && re.test(said.message) && (code === undefined || said.code === code),
+                said && said.message
+            );
+        };
+        seen.length = 0;
+        await fails(
+            'a file the controller reports as larger than the limit is not read: one request, nothing allocated',
+            GW.readFileBlocks(viaWire(), 1, { maxBytes: size - 1 }),
+            /refused: the controller reports a file of/
+        );
+        check('one request went out for it', seen.length, 1);
+        let asked = 0;
+        seen.length = 0;
+        await fails(
+            'a read that is no longer wanted ends between two blocks',
+            GW.readFileBlocks(viaWire(), 1, { cancelled: () => ++asked > 4 }),
+            /cancelled at 960\//,
+            GW.READ_CANCELLED
+        );
+        check('two blocks were read, no third request', seen.length, 2);
+        await fails(
+            'no pattern with that index: the text of the controller',
+            GW.readFileBlocks(viaWire(), 200, {}),
+            /failed at byte 0: No such file/
+        );
+        sim.state.displayActive = true;
+        await fails(
+            'a display runs: the text of the controller, which the page reads',
+            GW.readFileBlocks(viaWire(), 1, {}),
+            /stop display first/i
+        );
+        sim.state.displayActive = false;
+        const fake = (change) =>
+            viaWire((cmd) => {
+                const off = (cmd[4] | (cmd[5] << 8) | (cmd[6] << 16) | (cmd[7] << 24)) >>> 0;
+                const base = {
+                    size,
+                    offset: off,
+                    generation: 1,
+                    index: 1,
+                    n: Math.min(480, size - off)
+                };
+                const f = Object.assign(base, change(off) || {});
+                const p = new Uint8Array(12 + f.n);
+                new DataView(p.buffer).setUint32(0, f.size, true);
+                new DataView(p.buffer).setUint32(4, f.offset, true);
+                new DataView(p.buffer).setUint16(8, f.generation, true);
+                new DataView(p.buffer).setUint16(10, f.index, true);
+                return f.raw !== undefined ? f.raw : { status: 0, opcode: 0x8c, payload: p };
+            });
+        await fails(
+            'a reply for another offset',
+            GW.readFileBlocks(
+                fake((off) => (off ? { offset: 0 } : null)),
+                1,
+                {}
+            ),
+            /failed at byte 480: the reply is for pattern 1, byte 0/
+        );
+        await fails(
+            'a reply for another pattern',
+            GW.readFileBlocks(
+                fake(() => ({ index: 2 })),
+                1,
+                {}
+            ),
+            /the reply is for pattern 2/
+        );
+        await fails(
+            'the pattern list changed while the file was read',
+            GW.readFileBlocks(
+                fake((off) => (off ? { generation: 2 } : null)),
+                1,
+                {}
+            ),
+            /the files on the card changed/
+        );
+        await fails(
+            'the file size changed while it was read',
+            GW.readFileBlocks(
+                fake((off) => (off ? { size: size + 1 } : null)),
+                1,
+                {}
+            ),
+            /the files on the card changed/
+        );
+        await fails(
+            'a block with fewer bytes than asked for',
+            GW.readFileBlocks(
+                fake((off) => (off ? { n: 479 } : null)),
+                1,
+                {}
+            ),
+            /a block of 479 bytes, expected 480/
+        );
+        await fails(
+            'a reply to another command',
+            GW.readFileBlocks(
+                fake(() => ({ raw: { status: 0, opcode: 0x88, payload: new Uint8Array(20) } })),
+                1,
+                {}
+            ),
+            /no block reply/
+        );
+        await fails(
+            'a reply in the reply form (not structured)',
+            GW.readFileBlocks(
+                fake(() => ({ raw: Uint8Array.from([2, 0, 0x8c]) })),
+                1,
+                {}
+            ),
+            /no block reply/
+        );
+        await fails(
+            'the time limit',
+            GW.readFileBlocks(
+                viaWire(() => new Promise((r) => setTimeout(() => r(undefined), 30))),
+                1,
+                { timeoutMs: 10 }
+            ),
+            /timed out after 0\/null bytes|timed out after/
+        );
+        let bad = '';
+        try {
+            await GW.readFileBlocks(viaWire(), 1, { blockBytes: 5000 });
+        } catch (e) {
+            bad = e.message;
+        }
+        checkBool(
+            'a block size above 4096 is refused',
+            /blockBytes must be 1\.\.4096/.test(bad),
+            bad
+        );
     }
 }
 
@@ -3090,6 +3343,8 @@ console.log('\n=== page ===');
         checkBool('the page shows the board id of the mode record', /st\.mode\.boardId/.test(html));
         checkBool('no inferred board name on the page', !/inferred/.test(html));
     }
+
+    await blockReaderTests();
 
     console.log(`\n=== Summary ===\n${total - failures} / ${total} checks passed`);
     process.exit(failures > 0 ? 1 : 0);

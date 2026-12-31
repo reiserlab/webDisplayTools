@@ -985,6 +985,16 @@ def guard_tests(fr):
     check(wire.is_stream(bytes([0x32, 0x02, 0x00, 1, 2])) and not wire.is_stream(bytes([0x32, 0x02, 0x00, 1])) and not wire.is_stream(bytes([0x01, 0x30])) and not wire.is_stream(b'\x32'),
           'a streamed frame is as long as its byte count says; anything else that starts with 0x32 is a command')
 
+    # ── the page's block read: 480 bytes a block, the 16-bit length of the wire ──
+    read480 = bytes([0x09, 0x8C, 1, 0, 0xE0, 0x01, 0, 0, 0xE0, 0x01])  # index 1, offset 480, length 480
+    g = armed()
+    why = fed(g, read480)
+    check(why is None and not g.closed and cmd_of(framed(read480, 9)) == read480 and len(framed(read480, 9)) == 6 + 9,
+          'a block read of 480 bytes (9 bytes in the command form) goes through the guard as the read it is', why)
+    g = armed()
+    check(fed(g, bytes([0x0A, 0x8C, 1, 0, 0, 0, 0, 0, 0xE0, 0x01, 0])) is not None and g.closed,
+          'a block read with one byte more is held back')
+
     # ── frames the page may not write, whatever command is in them ──
     read8c = bytes([0x08, 0x8C, 1, 0, 0, 0, 0, 0, 184])  # block read: index, offset, length (one byte in the command form)
     good = framed(read8c, 9)
@@ -1522,7 +1532,7 @@ def guard_tests(fr):
     # ── a sweep over every command: the allow list is exactly this ──
     READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,), 0x93: (1,),
              0xA1: (1,), 0xAD: (1,), 0xA7: (1,), 0xCA: (1,), 0x80: (1,), 0x82: (3,), 0x97: (6,), 0xD4: (1,), 0x88: (3,),
-             0x8C: (8,), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,)}
+             0x8C: (8, 9), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,)}
     CHANGES = {0x30: (1,), 0x00: (1,), 0xFF: (2,), 0x08: (13,), 0x1D: (2,), 0x70: (3,), 0xD0: (2,)}
 
     def swept(g):
@@ -2926,6 +2936,25 @@ async def main():
     await until(lambda: len(ws.sent) > n_sent)
     check(dev.writes == [i2c46] and ws.sent[n_sent:] == [frame(0, 0xB1)] and not bridge.violation.is_set() and g.shown['streamed frame'] == 0,
           'a Qwiic write of 46 data bytes goes through the bridge to the device and its reply to the page', (dev.writes, g.closed))
+    await ws.close()
+    await page
+    # The page's block read of 480 bytes and its reply of 492 bytes (more than the reply
+    # form holds): both go through the bridge whole, the reply with the page's number.
+    read480 = bytes([0x09, 0x8C, 1, 0, 0xE0, 0x01, 0, 0, 0xE0, 0x01])
+    body492 = bytes([1, 0, 0xE0, 0x01, 0, 0, 0x40, 0x9C, 0, 0, 5, 0]) + bytes(i % 251 for i in range(480))
+    dev = None
+
+    def long_block(req):
+        return Raw(wire.reply_to_wire(0, 0x8C, body492, dev.numbers[-1])) if req[1] == 0x8C else frame(0, req[1])
+    dev, g, bridge, ws, page = await paged(long_block)
+    n_sent = len(ws.sent_wire)
+    await asks(ws, dev, read480)
+    await until(lambda: len(ws.sent_wire) > n_sent)
+    back = wire.Replies().feed(b''.join(ws.sent_wire[n_sent:]))
+    check(dev.writes == [read480] and len(back) == 1 and back[0].req_no == ws.numbers[-1] and tuple(back[0])[:2] == (0, 0x8C)
+          and bytes(tuple(back[0])[2]) == body492 and not bridge.violation.is_set() and not bridge.asked and bridge.stale == 0,
+          'a block read of 480 bytes goes through the bridge to the device, and its reply of 492 bytes to the page, whole and with the number the page gave',
+          (dev.writes, len(back), g.closed))
     await ws.close()
     await page
     # The same with a trial and a table read that get no reply: the guard's own counts of

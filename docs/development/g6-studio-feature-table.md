@@ -112,7 +112,7 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 8 | Brightness range | **Display → Range**: 0 to 6 (0 = full, each step half). One control; all-on, the test frame and a played pattern all use it. The largest value comes from the controller. With triggered panels (2P imaging) ranges 5 and 6 read "1/32*" and "1/64*"; the note beside the control is the legend (not exact halvings there, use 0 to 4 when the light level matters; a measured limit of the default Triggered table). | `P`: each step halves the light (photodiode) and the supply current falls. `A`: the all-on range read back equals the control. `N`: the range encoding tests. | `[02 FF range]`; last byte of each `0x32` block; `0x08` param 11 (range + 1) | contract (bit 14) |
 | 9 | All on, all off | **Display → All on** and **All off**. All-on is sent in the selected mode at the current range. All off blanks the panels and leaves the outputs as they are (Stop is row 6). | `P`: every LED lit, then dark. `A`: supply current rises and falls. | `0xFF`, `0x00` | ready; mode and range as rows 7 and 8 |
 | 10 | Test frame | **Display → Test frame**: pick one of a few built-in frames (panel numbers, checkerboard, gray steps, one color bank, one panel), then **Show**. | `P`: the frame on the arena matches the preview on the page, with panel numbers in the right places. `N`: `tests/test-studio-stream-geometry.js`. | `0x32` | ready |
-| 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. The preview is read only while the display is off and no protocol runs (the controller reads no pattern file while a display runs); otherwise the page shows the pattern's record and a line that says to press All off (or to wait for the run) and click the pattern again (or press Enter in the list). An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile`) | ready; the old-file mark is contract (bit 14) |
+| 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. The preview is read only while the display is off and no protocol runs (the controller reads no pattern file while a display runs); otherwise the page shows the pattern's record and a line that says to press All off (or to wait for the run) and click the pattern again (or press Enter in the list). An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile` in today's form; on the frame branch through G6 Studio's own block reader, see "The command frame") | ready; the old-file mark is contract (bit 14) |
 | 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Show frame** to hold one frame, then the slider or the two arrow buttons step it. **A pattern with more panel rows than the controller drives** (same columns) is not refused: a warning block names both sizes and the rows that reach the arena, and the preview dims the others. Firmware with feature bit 17 plays it and leaves out the other rows. On firmware without the bit, Play, Show frame and the slider send panel rows 1 to N of each frame from the browser as streamed frames; the frame timing is then the browser's. A pattern of any other size gets the same kind of warning; the controller refuses it. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72`; a larger pattern without feature bit 17: `0x32` | ready; range as row 8. A larger pattern: contract (bit 17); without the bit it needs the file on the page (read for the preview, up to 1 MiB) |
 | 13 | Analog Out | **Inputs and outputs → Analog Out**: a voltage field and **Set**. The row shows the level the controller confirms. | `P`: meter on the BNC. `A`: read-back equals the value set; with a cable to Analog In 1, that row follows. | `0xA0`, `0xA1` | ready |
 | 14 | Digital IO 1 and 2 | One row each: live level; a choice of Input, Output or Frame start; **Low** and **High** when it is an output. | `P`: scope or meter on the BNC; Frame start rises at the first send of a frame and falls after the last. `A`: the level read-back follows Low and High; an input row follows a driven signal. | `0xAA`, `0xAC`, `0xAD` | ready |
@@ -160,7 +160,7 @@ breakpoints or spacers are copied. The look does not hold up the function.
 The 41: `0x00 0x08 0x1D 0x1E 0x30 0x32 0x70 0x72 0x80 0x82 0x88 0x8C 0x92 0x93 0x94 0x95 0x97 0x9B 0xA0 0xA1
 0xA4 0xA7 0xAA 0xAC 0xAD 0xAE 0xAF 0xB0 0xB1 0xC2 0xCA 0xCB 0xD0 0xD1 0xD2 0xD4 0xD8 0xDC 0xDD 0xDE 0xFF`
 (`0xA7` is new in revision 9; `0xD2`, read since revision 7, was missing from this list). Of these,
-`0x30` goes out through `session.stop()`, `0x8C` through `session.readPatternFile()` and `0xB0` / `0xB1`
+`0x30` goes out through `session.stop()`, `0x8C` through `session.readPatternFile()` (on the frame branch: `GW.readFileBlocks`) and `0xB0` / `0xB1`
 through `js/qwiic-drivers.js`. A protocol run sends only commands of this list (`trialParams`, `allOn`,
 `allOff`, `stopDisplay`, `setPositionX`, `setAnalogOut`, `setDigitalOut`, `ledDrive`). `0xDD` is sent with
 action 0 only; `0xD0` with action 2 only.
@@ -1426,32 +1426,37 @@ command's; every other frame is dropped.
 | The frame: build, escape, read, limits (8125 / 255 / 4110), retired commands (`84`, `8A`, `85`, `E0`) | `js/g6-studio-frame.js`, `g6_studio_hw_frame.py` | The spec's vector file is a test in both languages (`tests/fixtures/g6-command-frame-vectors-v2.json`, pinned by its SHA-256): 24 frames, 19 sequences for a controller's reader, 6 byte streams for a host's reader, each also a byte at a time. The two builders are compared request by request |
 | The link: request numbers 1 to 255 from a random start, one command at a time, a reply with another number or opcode dropped and counted. The bytes received go to one reader that keeps the unfinished frame (no receive buffer; 1 MiB of markers in front of a reply is read in well under a second). Old input is forgotten at the open: the open is done when 20 ms brought no byte, at the latest after 2 s. Until then the link is not connected, nothing is sent, a second Connect waits for the first, and half an old reply is dropped with the rest | `js/g6-studio-link.js` (generated) | `tests/test-g6-studio-link.js` |
 | The simulated controller: reads frames by the three rules, answers with the request's number, refuses the retired commands, a command of more than 255 bytes, a block read whose body is not 8 bytes and one that starts past the end of the file, does not run a command with number 0, counts as `9C` says, gives at most 4096 bytes for a block read with a 16-bit length | `js/g6-studio-frame.js` (`byteStream`), `js/g6-studio-sim.js` | `tests/test-g6-studio-frame.js`, `tests/test-g6-studio.js`, the browser smoke |
-| The page: a pattern file is read in blocks (`8C`) on every computer, and only when the controller's feature list has the block read (bit 13); a notice when the controller does not answer in this form, and nothing else is sent then | `g6_studio.html`, `js/g6-studio-core.js` | `tests/test-g6-studio.js`, browser smoke |
-| The hardware pass: the request numbers on the controller's side are the bridge's. A page request is written with the bridge's next number (1 to 127), and its reply goes back to the page with the page's own number. The bridge's own reads for the output rule have the numbers 128 to 255, each one once with one opcode in a pass | `g6_studio_hw_bridge.py`, `g6_studio_hw_guard.py` | `tests/test-g6-studio-hw-bridge.py` |
+| Structured replies: the frame file gives every reply as its fields (status, opcode, payload of any length up to the reply limit), and a request sent with `{ structured: true }` gets them. Without it a request gets the reply form as before, and a reply above 253 payload bytes is rejected | `js/g6-studio-frame.js` (`replyFromFrame`), `js/g6-studio-link.js` (generated) | `tests/test-g6-studio-link.js` (a 492-byte payload, the 16-bit length on the wire, a refusal with its text, a long reply with another number or opcode) |
+| G6 Studio's own block reader (`GW.readFileBlocks`): a file in blocks of `GW.BLOCK_BYTES` = 480 (the most a request may ask for is `GW.BLOCK_BYTES_LIMIT` = 4096; the reply limit of the reader stays 4110), each reply checked for its index, its offset and the card's generation. A size limit that is checked on the first block, before any memory is taken; a question before every request and after every reply whether the read is still wanted; a time limit a request | `js/g6-studio-wire.js` | `tests/test-g6-studio.js` (whole files at 480 and 4096 against the simulated controller through the frame file both ways; the limit, the cancel, a wrong index, a wrong offset, a changed card, a short block, a refusal, no reply) |
+| The page: a pattern preview is read with that reader on every computer, and only when the controller's feature list has the block read (bit 13). It is limited to 1 MiB, and a click on another pattern ends the read of the first at its next block. A notice when the controller does not answer in this form, and nothing else is sent then | `g6_studio.html`, `js/g6-studio-core.js` | `tests/test-g6-studio.js`, browser smoke |
+| The hardware pass: the request numbers on the controller's side are the bridge's. A page request is written with the bridge's next number (1 to 127), and its reply goes back to the page with the page's own number. The bridge's own reads for the output rule have the numbers 128 to 255, each one once with one opcode in a pass. The guard takes the page's block read in both lengths of the command form (8: a block of at most 255 bytes; 9: the 16-bit length), and a reply of 492 bytes goes to the page whole | `g6_studio_hw_bridge.py`, `g6_studio_hw_guard.py` | `tests/test-g6-studio-hw-bridge.py` |
 
-Checked on 2026-12-31 (the last full run: 13:37 to 13:48), **without hardware**. The bench build is in today's form; the firmware session
+Checked on 2026-12-31 (the last full run: 14:03 to 14:14, on the tree with the block reader), **without hardware**. The bench build is in today's form; the firmware session
 ran its new-frame build (`a67f2ce`) on the bench for its own tests from 12:24 to 12:28 and flashed
 `eea938a` back. No page and no pass of G6 Studio has talked to a controller in this form.
 
 | Check | Result |
 |---|---|
 | `tests/test-g6-studio-frame.js` (the vectors, the reading rules, the simulated controller's reader) | 323 of 323 |
-| `tests/test-g6-studio-link.js` | 109 of 109 |
-| `tests/test-g6-studio.js` | 510 of 510 |
-| `tests/test-g6-studio-hw-bridge.py` (guard, bridge, end of a pass, the random model of the bench) | 749 of 749 |
+| `tests/test-g6-studio-link.js` | 113 of 113 |
+| `tests/test-g6-studio.js` | 534 of 534 |
+| `tests/test-g6-studio-hw-bridge.py` (guard, bridge, end of a pass, the random model of the bench) | 752 of 752 |
 | Browser smoke (`g6_studio_smoke.py`) | 197 of 197 |
 | Simulated hardware pass, every option (`--range 4 --tee --dio 12 --dio-loop --d34 --windows --qwiic`) | 116 passed, 0 failed, 0 skipped |
 | Simulated hardware pass, the bench options (`--range 3 --strict --tee --dio 12 --dio-loop --no-trigger --expect-build arena-10-10-v2`) | 111 passed, 0 failed, 3 skipped |
-| `pixi run test` | 89 of 89 files (317.5 s) |
+| `pixi run test` | 89 of 89 files (326.5 s) |
 
-**Against the firmware itself, without a controller** (2026-12-31 13:00, and again at 13:45 on the tree of this commit, with the same result): the simulator session built the
+**Against the firmware itself, without a controller** (2026-12-31 13:00 and 13:45; at 14:01 with the block reader, the numbers below): the simulator session built the
 firmware (`c4102ae`, host link version 2) to WebAssembly (`arena-sim-c4102ae` in the shared notes folder).
 The page's link, its frame file and the shared session with the boot gate ran against it in Node: Connect
 ends ready; feature bits 20 and 13 are set; firmware version and mode record decode; all on at range 3 and
 Stop; a refused command with its text; a command with `F5` and `F6` in its body; pattern 1 read in 443
-blocks, every one of its 81,338 bytes equal to the file; a streamed frame with every block byte `F5`; the
-link counters (version 2: 456 commands run, no bad or unfinished frame, no refused command, no byte and
-no reply dropped); the retired raw download refused by the link before anything is written. 19 of 19.
+blocks of 184 by the shared session's reader, every one of its 81,338 bytes equal to the file; the same
+file with G6 Studio's own reader in 170 blocks of 480 and in 20 blocks of 4096; a file above the size
+limit refused after one request; a file the card does not have, with the firmware's own text; a streamed
+frame with every block byte `F5`; the link counters (version 2: 648 commands run, no bad or unfinished
+frame, no refused command, no byte and no reply dropped); the retired raw download refused by the link
+before anything is written. 23 of 23.
 The script is `g6-studio-frame-v2-2026-12-31/page-stack-vs-firmware-sim.js` in the planning notes folder
 (it needs the simulator's folder, so it is not a test of this repo). This is the first check in which the
 other side was not written by the author of the page's side.
@@ -1462,9 +1467,12 @@ simulated hardware pass use this repo's own simulated controller.
 
 What the page's side of the frame does not do, each a limit that is named, not a fault found in a test:
 
-- **A reply of more than 253 payload bytes** has no place in the reply form that the code above the link
-  reads. The link rejects its request (`ARENA_REPLY_TOO_LONG`). The page asks for blocks of 184 bytes
-  (the shared session's size; the spec lets G6 Studio start at 480), and for nothing else that long.
+- **A reply of more than 253 payload bytes** has no place in the reply form that the shared session and
+  the shared decoders read. Only a request sent with `{ structured: true }` gets one; today that is the
+  block read alone. Every other request with such a reply is rejected (`ARENA_REPLY_TOO_LONG`).
+- **480 bytes a block is a choice, not a measured limit.** With every byte escaped, the reply to such a
+  request is 999 bytes on the wire, under the 1 KB that Chrome's serial input holds on macOS. No real
+  port in Chrome has shown that 480 is safe there, or how much faster a larger block would be.
 - **A command of 255 bytes at most** (the spec's limit since 12:56, firmware `c4102ae`). It was 67 for an hour, which cut an I2C write
   (`B1`) from 64 data bytes to 63: finding 8 in `frame-findings-2026-12-31.md`, answered by the firmware session. The shared
   encoder's longest I2C write fits again; 255 is also the most the command form holds.
@@ -1474,10 +1482,6 @@ What the page's side of the frame does not do, each a limit that is named, not a
   no upload and never answers 15.
 - **The 1 s after which the controller drops a reply that USB did not take** is not in the simulated
   controller. The page's link reads all the time, so the case needs a browser that stops reading.
-- **The preview's download is not cancelled between two blocks** when the selection changes (the shared
-  session's read loop; the review of the 1a state named it). The page drops the result.
-- **The preview has no size limit of its own.** The shared session reads the size from the first block and
-  reads to the end; the page asks only for files the card's list names. Named by the second review.
 - **The hardware pass does not show how Chrome hands over a reply in pieces.** The bridge reads the
   controller's bytes itself and gives the page whole replies. The link's own tests feed a reply a byte at
   a time; a real USB port in Chrome is the open check.
@@ -1555,12 +1559,14 @@ Two Codex reviews of the working tree ran on 2026-12-31 (the 1a state, and the v
 | The simulated controller took a 7-byte block read and an offset past the end | Fixed |
 | The command limit was 67 | Fixed (255) |
 | Old comments ("a reply carries no request number") | Fixed |
-| The preview is not cancelled between blocks and has no size limit; the recovery tests; the 253-byte reply form; whole replies from the bridge; the generated link | Open, named above |
+| The preview is not cancelled between blocks and has no size limit; the 253-byte reply form | Closed after the review by G6 Studio's own block reader with structured replies (the second commit of this section; no review of it, see below) |
+| The recovery tests; whole replies from the bridge; the generated link | Open, named above |
 | Keep a person at the arena for digital outputs | Kept (below) |
 
 **Codex reviews are on hold since 13:10** (Michael, for every session). The fixes above were made after
-the second review and have had no review. The commit is local and is listed in `CODEX-OWED.md` (shared
-notes folder); it is not pushed.
+the second review and have had no review, and the block reader with structured replies was written
+after it and has had none at all. Both commits are local and are listed in `CODEX-OWED.md` (shared
+notes folder); they are not pushed.
 
 ### `--dio` and `--d34` with nobody at the arena
 

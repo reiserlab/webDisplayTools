@@ -724,10 +724,183 @@
         return { first, last, okCount: p[2], allOk: p[2] === n, panels };
     }
 
+    // ───────────── a file on the card, read in blocks (0x8C, feature bit 13) ─────────────
+    // Wire format version 2 (command-frame-spec-v2-2026-12-31.md): the request is
+    // [index u16, offset u32, length u16]; the controller gives at most 4096 bytes. The
+    // reply: file size u32, the request's offset u32, pattern-list generation u16 (it
+    // changes when a file on the card is added, deleted, renamed or rewritten), the
+    // request's index u16, then the bytes.
+    //
+    // This is G6 Studio's own reader (the shared session's reads 184 bytes a request and
+    // decodes a reply with a one-byte length). It asks the link for STRUCTURED replies:
+    // send(command, { structured: true }) → { status, opcode, payload }.
+    //
+    // BLOCK_BYTES is what a page asks for. With every byte of the reply escaped, the frame
+    // of a 480-byte block is 999 bytes on the wire: under the 1 KB that the serial input
+    // queue of Chrome on macOS holds (a longer reply can lose bytes there; the check sum
+    // would catch it, and the read would fail).
+    const BLOCK_READ = 0x8c;
+    const BLOCK_HEADER = 12;
+    const BLOCK_BYTES = 480;
+    const BLOCK_BYTES_LIMIT = 4096; // the most the controller gives for one request
+    const READ_CANCELLED = 'G6_READ_CANCELLED';
+
+    // [09 8C index(2) offset(4) length(2)]: the command form with the 16-bit length of the
+    // wire (js/g6-studio-frame.js writes it as it is).
+    function encodeBlockRead(index, offset, length) {
+        const n = length == null ? BLOCK_BYTES : length;
+        for (const [v, name, max] of [
+            [index, 'index', 0xffff],
+            [offset, 'offset', 0xffffffff],
+            [n, 'length', BLOCK_BYTES_LIMIT]
+        ]) {
+            if (!Number.isInteger(v) || v < 0 || v > max)
+                throw new RangeError(name + ' must be 0..' + max + ', got ' + v);
+        }
+        if (index < 1) throw new RangeError('index must be >= 1 (1-based), got ' + index);
+        return Uint8Array.from([
+            9,
+            BLOCK_READ,
+            index & 0xff,
+            index >> 8,
+            offset & 0xff,
+            (offset >>> 8) & 0xff,
+            (offset >>> 16) & 0xff,
+            (offset >>> 24) & 0xff,
+            n & 0xff,
+            n >> 8
+        ]);
+    }
+
+    // A structured reply → { ok, status, fileSize, offset, generation, index, data, message },
+    // or null when it is not a reply to a block read, or too short to be one.
+    function decodeBlock(r) {
+        if (!r || r.opcode !== BLOCK_READ || !(r.payload instanceof Uint8Array)) return null;
+        const p = r.payload;
+        if (r.status !== 0) {
+            return {
+                ok: false,
+                status: r.status,
+                fileSize: null,
+                offset: null,
+                generation: null,
+                index: null,
+                data: new Uint8Array(0),
+                message: String.fromCharCode.apply(null, Array.from(p.subarray(0, 200)))
+            };
+        }
+        if (p.length < BLOCK_HEADER) return null;
+        const u32 = (i) => (p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | (p[i + 3] << 24)) >>> 0;
+        return {
+            ok: true,
+            status: 0,
+            fileSize: u32(0),
+            offset: u32(4),
+            generation: p[8] | (p[9] << 8),
+            index: p[10] | (p[11] << 8),
+            data: p.subarray(BLOCK_HEADER),
+            message: ''
+        };
+    }
+
+    /**
+     * One file of the card, block by block. Stops with an Error on: a refused request (the
+     * controller's own text is in the message), a reply for another index or offset, a
+     * file size or pattern-list generation that differs from the first block's, a block
+     * that is not exactly the bytes asked for, a file above `maxBytes` (asked BEFORE
+     * anything is allocated: the size comes from the controller), the time limit, and
+     * `cancelled()` (code 'G6_READ_CANCELLED'; asked before every request and after every
+     * reply, so a read that is no longer wanted ends between two blocks).
+     * @param {function} send (command, opts) → Promise of a structured reply
+     *   { status, opcode, payload }: the page passes (c, o) => session.send(c, o) and
+     *   names { structured: true } in opts.send
+     * @param {number} index 1-based pattern index
+     * @param {object} [opts] { blockBytes (BLOCK_BYTES), maxBytes (no limit), timeoutMs
+     *   (whole file, no limit), cancelled(), onProgress(bytesRead, fileSize), send: options
+     *   for every request (the lane), what (start of every error text) }
+     * @returns {Promise<{bytes: Uint8Array, generation: number, blocks: number}>}
+     */
+    async function readFileBlocks(send, index, opts) {
+        const o = opts || {};
+        const what = o.what || 'pattern read';
+        const block = o.blockBytes == null ? BLOCK_BYTES : o.blockBytes;
+        if (!Number.isInteger(block) || block < 1 || block > BLOCK_BYTES_LIMIT)
+            throw new RangeError('blockBytes must be 1..' + BLOCK_BYTES_LIMIT + ', got ' + block);
+        const t0 = Date.now();
+        const check = (got, size) => {
+            if (o.cancelled && o.cancelled()) {
+                const err = new Error(what + ' cancelled at ' + got + '/' + size + ' bytes');
+                err.code = READ_CANCELLED;
+                throw err;
+            }
+            if (o.timeoutMs && Date.now() - t0 > o.timeoutMs)
+                throw new Error(what + ' timed out after ' + got + '/' + size + ' bytes');
+        };
+        const fail = (got, text) => new Error(what + ' failed at byte ' + got + ': ' + text);
+        const changed = () =>
+            new Error(what + ' stopped: the files on the card changed while it was being read');
+        let size = null;
+        let generation = null;
+        let buf = null;
+        let got = 0;
+        let blocks = 0;
+        while (size === null || got < size) {
+            check(got, size);
+            const b = decodeBlock(await send(encodeBlockRead(index, got, block), o.send || {}));
+            check(got, size); // again after the reply: the request may have waited in the queue
+            if (!b) throw fail(got, 'no block reply');
+            if (!b.ok) throw fail(got, b.message || 'status ' + b.status);
+            if (b.index !== index || b.offset !== got)
+                throw fail(got, 'the reply is for pattern ' + b.index + ', byte ' + b.offset);
+            if (size === null) {
+                if (o.maxBytes != null && b.fileSize > o.maxBytes) {
+                    throw new Error(
+                        what +
+                            ' refused: the controller reports a file of ' +
+                            b.fileSize +
+                            ' bytes (the limit is ' +
+                            o.maxBytes +
+                            ')'
+                    );
+                }
+                size = b.fileSize;
+                generation = b.generation;
+                buf = new Uint8Array(size);
+            } else if (b.fileSize !== size || b.generation !== generation) throw changed();
+            // Exactly the bytes asked for, or what the file has left: fewer would never
+            // end, more is not this file.
+            const want = Math.min(block, size - got);
+            if (b.data.length !== want) {
+                throw new Error(
+                    what +
+                        ' stopped at ' +
+                        got +
+                        '/' +
+                        size +
+                        ' bytes: a block of ' +
+                        b.data.length +
+                        ' bytes, expected ' +
+                        want
+                );
+            }
+            buf.set(b.data, got);
+            got += want;
+            blocks++;
+            if (o.onProgress) o.onProgress(got, size);
+        }
+        return { bytes: buf, generation, blocks };
+    }
+
     const api = {
         OPCODES,
         FEATURE,
         hasFeature,
+        BLOCK_BYTES,
+        BLOCK_BYTES_LIMIT,
+        READ_CANCELLED,
+        encodeBlockRead,
+        decodeBlock,
+        readFileBlocks,
         refusalText,
         RANGE_MAX,
         isRange,

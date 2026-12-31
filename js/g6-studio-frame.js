@@ -60,8 +60,10 @@
  *     is one byte), so commandToWire never meets a longer one; the simulated controller
  *     answers a longer frame with status 1, as the firmware does.
  *   - A reply whose payload is longer than 253 bytes has no reply form (its length is one
- *     byte). The reply reader reports it as `tooLong` and gives no reply. G6 Studio asks
- *     for nothing that long today (block reads of 184 bytes).
+ *     byte). The reply reader reports it as `tooLong`, with no `reply`. Every reply also
+ *     comes as its FIELDS ({status, opcode, payload}), whatever its length: a caller that
+ *     asks the link for a structured reply (G6 Studio's block read, js/g6-studio-wire.js)
+ *     gets those and never meets the limit.
  *
  * Classic dual-export (window.G6StudioFrame + CommonJS). No DOM, no I/O.
  */
@@ -342,21 +344,30 @@
      *   { unasked: {kind, body} }       a frame the controller sent by itself (kind 1:
      *                                   debug text, UTF-8)
      *   { stray: size, noStatus: true } a frame with a request number and no status byte
-     *   { tooLong, reqNo, opcode }      a good reply that has no reply form (see the header)
-     *   { reply, reqNo }                one reply, in the reply form, and the request
+     *   { tooLong, reqNo, opcode, fields }
+     *                                   a good reply that has no reply form (see the header)
+     *   { reply, reqNo, fields }        one reply, in the reply form, and the request
      *                                   number of the command it answers
+     * `fields` = { status, opcode, payload (Uint8Array, a copy) }: the same reply without
+     * the reply form's one-byte length.
      */
     function replyFromFrame(frame, size) {
         if (frame.reqNo === UNASKED) return { unasked: { kind: frame.opcode, body: frame.body } };
         if (frame.body.length < 1) return { stray: size, noStatus: true };
         const payload = frame.body.length - 1;
-        if (payload > 253) return { tooLong: payload, reqNo: frame.reqNo, opcode: frame.opcode };
+        const fields = {
+            status: frame.body[0],
+            opcode: frame.opcode,
+            payload: Uint8Array.from(frame.body.subarray(1))
+        };
+        if (payload > 253)
+            return { tooLong: payload, reqNo: frame.reqNo, opcode: frame.opcode, fields };
         const reply = new Uint8Array(3 + payload);
         reply[0] = 2 + payload;
         reply[1] = frame.body[0];
         reply[2] = frame.opcode;
         reply.set(frame.body.subarray(1), 3);
-        return { reply, reqNo: frame.reqNo };
+        return { reply, reqNo: frame.reqNo, fields };
     }
 
     /**

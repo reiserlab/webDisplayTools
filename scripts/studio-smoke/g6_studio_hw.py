@@ -1000,7 +1000,7 @@ async def run(args, flags=None):
                 if has_preview:
                     pat = await p.js(f'({{frames: {ST}.pat.frames.length, rows: {ST}.pat.pixelRows || null, cols: {ST}.pat.pixelCols || null}})')
                     obs['pattern'] = {'name': pick['name'], 'index': pick['index'], **pat, 'read_s': round(dt, 2)}
-                    rep.note('pattern file read in blocks (0x8C)', await p.js('Promise.resolve(window.G6Studio.session.usesBlockReads()).then(String)'))
+                    rep.note('pattern file read in blocks (0x8C), bytes a block and blocks', await p.js(f'JSON.stringify({ST}.patRead ? [{ST}.patRead.blockBytes, {ST}.patRead.blocks, {ST}.patRead.bytes] : null)'))
                     lit = await p.js("(()=>{const c=document.getElementById('patCanvas'); const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data; let n=0; for(let i=0;i<d.length;i+=4) if(d[i]+d[i+1]+d[i+2]>0) n++; return n;})()")
                     rep.check(lit and lit > 0, 'the preview draws lit pixels', lit)
                 else:

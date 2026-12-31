@@ -280,8 +280,8 @@ async function main() {
         );
         checkBool(
             'a pattern file is read in blocks on every host (the link has no raw download)',
-            /const opts = \{ blocks: true, background: true/.test(html) &&
-                !/if \(sim\) opts\.blocks = true/.test(html)
+            /GW\.readFileBlocks\(\(cmd, o\) => session\.send\(cmd, o\)/.test(html) &&
+                !/readPatternFile|usesBlockReads/.test(html)
         );
         checkBool('the page reads no archive', !/readSdArchive|sendBulkRead/.test(html));
         checkBool(
@@ -564,6 +564,50 @@ async function main() {
             /too long/,
             'ARENA_REPLY_TOO_LONG'
         );
+
+        // a structured reply: the fields, whatever the length
+        const block = Uint8Array.from([9, 0x8c, 1, 0, 0, 0, 0, 0, 0xe0, 0x01]);
+        let sp = t.link.send(block, { timeoutMs: 300, structured: true });
+        await flush();
+        const longBody = [0, ...new Array(12 + 480).fill(0xf5)];
+        t.reader.push(Frame.buildFrame(t.last().reqNo, 0x8c, longBody));
+        let sr = await sp;
+        check(
+            'a request that asks for a structured reply gets status, opcode and payload, also above 253 bytes',
+            [
+                sr.status,
+                sr.opcode,
+                sr.payload.length,
+                sr.payload instanceof Uint8Array,
+                sr.payload[491]
+            ],
+            [0, 0x8c, 492, true, 0xf5]
+        );
+        check(
+            'the block read went out with its 16-bit length',
+            Array.from(t.writer.writes[t.writer.writes.length - 1]),
+            Array.from(Frame.buildFrame(t.last().reqNo, 0x8c, [1, 0, 0, 0, 0, 0, 0xe0, 0x01]))
+        );
+        sp = t.link.send(block, { timeoutMs: 300, structured: true });
+        await flush();
+        t.reader.push(Frame.buildFrame(t.last().reqNo, 0x8c, [10, 0x53, 0x74, 0x6f, 0x70]));
+        sr = await sp;
+        check(
+            'a short one comes the same way (a refusal with its text)',
+            [sr.status, sr.opcode, Buffer.from(sr.payload).toString()],
+            [10, 0x8c, 'Stop']
+        );
+        sp = t.link.send(block, { timeoutMs: 300, structured: true });
+        await flush();
+        t.reader.push(Frame.buildFrame((t.last().reqNo % 255) + 1, 0x8c, longBody));
+        t.reader.push(Frame.buildFrame(t.last().reqNo, 0x88, longBody));
+        await flush();
+        checkBool(
+            'a long reply with another number or another opcode does not answer it',
+            t.link._inflight !== null
+        );
+        t.reader.push(Frame.buildFrame(t.last().reqNo, 0x8c, longBody));
+        await sp;
 
         // a quiet request is not traced
         const lines = t.logs.length;
