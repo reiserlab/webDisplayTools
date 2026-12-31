@@ -863,8 +863,15 @@
                     const idx = b[2] | (b[3] << 8);
                     const off = (b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)) >>> 0;
                     const want = Math.min(184, b[8]);
+                    // The firmware reads no pattern file while a display runs
+                    // (CE_DISPLAY_ACTIVE, status 10, "Stop display first").
+                    if (st.displayActive) {
+                        st.blockRefused = (st.blockRefused || 0) + 1;
+                        return reply(cmd, 10, 'Stop display first');
+                    }
                     const pat = patterns[idx - 1];
                     if (!pat) return reply(cmd, 1, 'No such file');
+                    st.blockReads = (st.blockReads || 0) + 1;
                     const data = pat.bytes.subarray(off, off + want);
                     return reply(cmd, 0, [
                         ...le32(pat.bytes.length),

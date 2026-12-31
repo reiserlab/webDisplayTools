@@ -186,10 +186,10 @@ footer a { color: var(--dim); }
             <button id="btnPatRefresh" data-conn data-norun title="Read the list of patterns on the controller's SD card again">Refresh list</button>
             <span class="note" id="patCount"></span>
         </div>
-        <select id="patList" size="6" data-conn title="Patterns on the controller's SD card. Select one to see its preview and to play it."></select>
+        <select id="patList" size="6" data-conn title="Patterns on the controller's SD card. Select one to see its preview and to play it. The preview is read only while the display is off: after All off, click the pattern again or press Enter."></select>
         <div class="row"><span class="note" id="patInfo">No pattern selected.</span></div>
         <div id="patWarn" class="alert" role="alert" hidden></div>
-        <canvas id="patCanvas" width="200" height="40" title="Preview of the selected pattern, read from the card. Rows that do not reach the arena are dimmed."></canvas>
+        <canvas id="patCanvas" width="200" height="40" title="Preview of the selected pattern, read from the card while the display is off. Rows that do not reach the arena are dimmed."></canvas>
         <div class="row">
             <label for="patFrame">Frame</label>
             <input id="patFrame" type="range" min="0" max="0" value="0" data-conn title="Frame of the selected pattern shown in the preview: 0 to the last frame">
@@ -436,6 +436,12 @@ const st = {
     range: 0,
     showing: null, // 'allon' | 'frame' | 'pattern' | 'hold' | 'stream' | null
     patterns: [], lookup: null, pat: null, patToken: 0,
+    patBusy: 0, // the token of the pattern read that is under way (busy while it equals patToken)
+    patNoPreview: false, // the file was not read because a display or a protocol ran
+    heldFrom: null, // 'card' | 'browser': where the frames of a held pattern come from
+    heldFrame: 0, // the frame of the held pattern that was sent last
+    holdAt: null, // { conn, n }: the connection and the count of display requests right after the hold's last request
+    patSel: null, // card index of the pattern whose record was read last (the frame slider restarts for another one)
     patBytes: null, // { index, bytes }: the file of the selected pattern, as read for the preview
     panels: [], panelSel: null, winBefore: new Map(), winMac: null, winGen: -1, winUnsure: '', stopOwed: '', tableOpen: null, busyOwner: null,
     exp: null, protoName: '', plan: null, runStart: 0,
@@ -525,6 +531,19 @@ function displayGuard(what) {
         say('warn', what + ': not started, ' + why + '.');
         throw new Error(what + ': not started, ' + why + '.');
     };
+}
+// A held pattern is in force until anyone queues another display request (Stop, All off,
+// all on, a frame, a trial) or the connection changes. A frame position after that would
+// show the pattern the controller opened last, at the range stored in that file.
+const displayMark = () => ({ conn: session.connectionCount, n: session.displayCommandCount });
+const markStands = (m) => !!m && session.connected && session.connectionCount === m.conn && session.displayCommandCount === m.n;
+const holdLive = () => st.showing === 'hold' && markStands(st.holdAt);
+// A request of the hold itself: checked, queued and counted in one step (no await between).
+function holdSend(bytes, opts, what) {
+    if (!holdLive()) throw new Error(what + ': not sent. The held pattern is no longer in force (the display was changed or stopped). Press Show frame again.');
+    const sent = session.send(bytes, opts);
+    st.holdAt = displayMark();
+    return sent;
 }
 function refuseIfRunning(what) {
     if (session.running) throw new Error(what + ': a protocol is running. Stop it first.');
@@ -691,6 +710,7 @@ async function stopAll(why) {
         throw e;
     }
     st.showing = null;
+    knownDark();
     $('patNote').textContent = '';
     renderDisplayNotes();
     await refreshOutputs(st.gen);
@@ -736,6 +756,10 @@ function teardown() {
     st.lookup = null;
     st.pat = null;
     st.patBytes = null;
+    st.patSel = null;
+    st.held = null;
+    st.heldFrom = null;
+    st.holdAt = null;
     st.patToken++;
     st.busy = '';
     st.busyOwner = null;
@@ -1215,7 +1239,7 @@ on('rangeSel', 'change', async () => {
     if (session.running || st.busy) return;
     if (st.showing === 'allon') await allOn();
     else if (st.showing === 'frame') await showFrame();
-    else if (st.showing === 'hold' && stream.held) await sendStreamFrame(stream.held, Number($('patFrame').value) || 0);
+    else if (stream.held && holdLive()) await sendStreamFrame(stream.held, st.heldFrame, false, true);
     // a pattern the browser is playing takes the new range with its next frame
 });
 async function allOn() {
@@ -1232,6 +1256,7 @@ on('btnAllOff', 'click', async () => {
     await endStream();
     await command('All off', Wire.encodeAllOff());
     st.showing = null;
+    knownDark();
     renderDisplayNotes();
 });
 async function showFrame() {
@@ -1271,6 +1296,7 @@ async function loadPatterns(gen) {
     }
     if (!live(gen)) return;
     st.patterns = list;
+    st.patSel = null;
     st.lookup = Core.patternLookup(list.map((p) => p.name));
     renderPatternList();
     say('info', 'Card: ' + n + ' pattern' + (n === 1 ? '' : 's') + '.');
@@ -1317,12 +1343,47 @@ on('btnPatRefresh', 'click', async () => {
 $('patList').addEventListener('change', () => {
     selectPattern().catch((e) => { $('patInfo').textContent = errText(e); });
 });
+// The controller reads a pattern file only while no display runs ("Stop display first").
+// The page then shows the pattern's record and says so. It does not stop the display and
+// it does not read the file when the display stops: a click on the pattern is the request
+// (a click on the option that is already selected fires no `change`).
+// What the page knows: its own display, the mode record, or (firmware without modes) the
+// health record.
+const displayOn = () => !!(st.showing || (st.mode ? st.mode.running : st.health && st.health.displayActive));
+// After a Stop or All off that the controller acknowledged; the status poll reads the records again.
+function knownDark() {
+    if (st.mode) st.mode.running = false;
+    if (st.health) st.health.displayActive = false;
+}
+const NEEDS_DARK = ' No preview while the display is on: the controller reads a pattern file only with the display stopped. Press All off, then click the pattern again (or press Enter in the list).';
+const NEEDS_RUN_END = ' No preview while a protocol runs. Click the pattern again after the run (or press Enter in the list).';
+// A click or Enter on the selected pattern reads it again when it has no preview and no
+// read is under way (after a first click on another pattern, `change` has started one).
+function retryPattern() {
+    if (st.patBusy === st.patToken || st.pat || !selectedPattern()) return;
+    selectPattern().catch((e) => { $('patInfo').textContent = errText(e); });
+}
+$('patList').addEventListener('click', retryPattern);
+$('patList').addEventListener('keydown', (e) => { if (e.key === 'Enter') retryPattern(); });
 async function selectPattern() {
-    const p = selectedPattern();
     const token = ++st.patToken;
+    st.patBusy = token;
+    try {
+        await readSelected(token);
+    } finally {
+        if (st.patBusy === token) st.patBusy = 0;
+    }
+}
+async function readSelected(token) {
+    const p = selectedPattern();
     const gen = st.gen;
+    // As it is at the selection: a display that is stopped while the record is read is no
+    // request to read the file.
+    const onAtStart = displayOn();
+    const runAtStart = session.running;
     st.pat = null;
     st.patBytes = null;
+    st.patNoPreview = false;
     renderPatWarn(null);
     drawPattern();
     if (!p) return;
@@ -1339,11 +1400,16 @@ async function selectPattern() {
     const head = info.frameCount + ' frame' + (info.frameCount === 1 ? '' : 's') + ', ' + Core.patternLevels(info) + ' levels, ' + info.rows + ' x ' + info.cols + ' panels, ' + stored + '.';
     $('patInfo').textContent = head;
     $('patFrame').max = String(Math.max(0, info.frameCount - 1));
-    $('patFrame').value = '0';
-    $('patFrameNote').textContent = '0';
+    if (st.patSel !== p.index) {
+        const at = holdLive() && st.held === p.index ? Math.min(st.heldFrame, Math.max(0, info.frameCount - 1)) : 0;
+        $('patFrame').value = String(at);
+        $('patFrameNote').textContent = String(at);
+    }
+    st.patSel = p.index;
     if (!window.G6Parsers) { $('patInfo').textContent = head + ' No preview: the pattern reader did not load.'; return; }
     if (info.fileSize > PREVIEW_MAX_BYTES) { $('patInfo').textContent = head + ' No preview: the file is larger than 1 MiB.'; return; }
-    if (session.running) { $('patInfo').textContent = head + ' No preview while a protocol runs.'; return; }
+    if (session.running || runAtStart) { st.patNoPreview = true; $('patInfo').textContent = head + NEEDS_RUN_END; return; }
+    if (onAtStart || displayOn()) { st.patNoPreview = true; $('patInfo').textContent = head + NEEDS_DARK; return; }
     try {
         // The session reads the file (in blocks where the host needs it). The simulated
         // controller answers block reads only.
@@ -1359,7 +1425,11 @@ async function selectPattern() {
         $('patInfo').textContent = head;
         drawPattern();
     } catch (e) {
-        if (token === st.patToken) $('patInfo').textContent = head + ' No preview: ' + errText(e);
+        if (token !== st.patToken) return;
+        // A display the page did not start (another program, or one that began meanwhile).
+        const dark = /stop (the )?display first|status[ =]10\b/i.test(errText(e)); // block read: the firmware's words; stream read: "status=10"
+        st.patNoPreview = dark;
+        $('patInfo').textContent = head + (!dark ? ' No preview: ' + errText(e) : session.running ? NEEDS_RUN_END : NEEDS_DARK);
     }
 }
 function drawPattern() {
@@ -1413,15 +1483,20 @@ async function endStream() {
 }
 function streamSource(p, what) {
     if (!st.patBytes || st.patBytes.index !== p.index) {
-        throw new Error(what + ': ' + p.name + ' has more panel rows than the controller drives, and the page has not read the file (it reads files up to 1 MiB): it cannot send it.');
+        throw new Error(what + ': ' + p.name + ' has more panel rows than the controller drives, and the page has not read the file (' + (st.patNoPreview ? 'the display was on or a protocol ran when it was selected: press All off and click the pattern again' : 'it reads files up to 1 MiB') + '): it cannot send it.');
     }
     const geom = frameGeom();
     return { name: p.name, index: p.index, geom, panels: geom.rows * geom.cols, bytes: st.patBytes.bytes, layout: Core.patternLayout(st.patBytes.bytes, p.info) };
 }
 // `quiet`: the frames of a playing pattern are not written to the log one by one.
-async function sendStreamFrame(src, f, quiet) {
+// `hold`: a frame of the held pattern, sent only while the hold is in force.
+async function sendStreamFrame(src, f, quiet, hold) {
     const payload = Core.streamPayload(src.bytes, src.layout, f, src.panels, st.g && st.g.range ? st.range : null);
-    IO.checkReply(Wire, await session.send(Wire.encodeStreamFrame(payload, { panels: src.panels }), { silent: true, quiet: !!quiet, expectedCmd: 0x32, timeoutMs: 1500 }), src.name + ' frame ' + f);
+    const bytes = Wire.encodeStreamFrame(payload, { panels: src.panels });
+    const opts = { silent: true, quiet: !!quiet, expectedCmd: 0x32, timeoutMs: 1500 };
+    const sent = hold ? holdSend(bytes, opts, src.name + ' frame ' + f) : session.send(bytes, opts);
+    if (hold) st.heldFrame = f;
+    IO.checkReply(Wire, await sent, src.name + ' frame ' + f);
 }
 const streamSleep = (ms) => new Promise((res) => {
     const t = Runner.sleepTimer ? Runner.sleepTimer() : null; // a Worker timer: not slowed in a hidden window
@@ -1493,9 +1568,12 @@ on('btnPlay', 'click', async () => {
     if (!p) throw new Error('Play: select a pattern first.');
     const rate = Number($('patRate').value);
     if (!Number.isFinite(rate) || Math.abs(rate) > 1000) throw new Error('Play: the rate is -1000 to 1000 frames per second.');
+    if (!p.info) throw new Error('Play: the record of ' + p.name + ' is not read yet. Click the pattern again.');
+    if (fromBrowser(patternFit(p))) streamSource(p, 'Play'); // refuses here, before the display in place is touched
     const stillWanted = displayGuard('Play');
     await endStream();
     stillWanted();
+    if (selectedPattern() !== p) throw new Error('Play: the pattern list changed meanwhile.');
     const fit = patternFit(p);
     if (fromBrowser(fit)) { await playStream(p, rate); return; }
     rateCheck(rate, p.info ? p.info.frameCount : undefined);
@@ -1509,22 +1587,45 @@ on('btnShowOne', 'click', async () => {
     refuseIfModeBad('Show frame');
     const p = selectedPattern();
     if (!p) throw new Error('Show frame: select a pattern first.');
+    if (!p.info) throw new Error('Show frame: the record of ' + p.name + ' is not read yet. Click the pattern again.');
     const f = Number($('patFrame').value) || 0;
+    if (fromBrowser(patternFit(p))) streamSource(p, 'Show frame'); // refuses here, before the hold in place is touched
+    const stillWanted = displayGuard('Show frame');
     await endStream();
+    stillWanted(); // a Stop or another connection during the wait: nothing is sent
+    if (selectedPattern() !== p) throw new Error('Show frame: the pattern list changed meanwhile.');
+    const changed = 'Show frame: not held, the display was changed or stopped meanwhile.';
+    // The route and the source as they are now, after the wait.
     if (fromBrowser(patternFit(p))) {
         const src = streamSource(p, 'Show frame');
         say('cmd', 'Hold ' + p.name + ' from the browser (panel rows 1 to ' + src.geom.rows + ' of ' + p.info.rows + ')' + (st.g.range ? ', range ' + st.range : ''));
-        await sendStreamFrame(src, f);
+        const sent = sendStreamFrame(src, f);
+        const mark = displayMark(); // right after the frame is queued
+        await sent;
+        if (!markStands(mark)) throw new Error(changed);
         stream.held = src;
         st.held = p.index;
+        st.heldFrom = 'browser';
+        st.heldFrame = f;
+        st.holdAt = mark;
         displayStarted('hold');
         return;
     }
     stream.held = null;
-    await command('Hold ' + p.name + (st.g.range ? ', range ' + st.range : ''),
+    const trial = command('Hold ' + p.name + (st.g.range ? ', range ' + st.range : ''),
         Wire.encodeTrialParams({ mode: 3, patternId: p.index, frameRate: 0, duty: patternRange(p) }));
-    await command('Frame ' + f, Wire.encodeSetFramePosition(f));
+    let mark = displayMark(); // right after the trial is queued
+    await trial;
+    // Anything that changed the display since then ended the trial: no frame position after it.
+    if (!markStands(mark)) throw new Error(changed);
+    const pos = command('Frame ' + f, Wire.encodeSetFramePosition(f));
+    mark = displayMark();
+    await pos;
+    if (!markStands(mark)) throw new Error(changed);
     st.held = p.index;
+    st.heldFrom = 'card';
+    st.heldFrame = f;
+    st.holdAt = mark;
     displayStarted('hold');
 });
 // The slider steps a held pattern: one request at a time, the newest position wins.
@@ -1535,21 +1636,25 @@ $('patFrame').addEventListener('input', () => {
     $('patFrameNote').textContent = String(f);
     drawPattern();
     const p = selectedPattern();
-    if (st.showing !== 'hold' || !p || st.held !== p.index || session.running || st.busy) return;
+    if (!holdLive() || !p || st.held !== p.index || session.running || st.busy) return;
     stepWant = f;
     if (stepBusy) return;
     stepBusy = true;
     (async () => {
         try {
-            while (stepWant !== null && session.connected) {
+            while (stepWant !== null && holdLive()) {
                 const want = stepWant;
                 stepWant = null;
-                if (stream.held) {
-                    await sendStreamFrame(stream.held, want);
+                if (st.heldFrom !== 'card') {
+                    // The controller holds no pattern of the card: a frame position would show
+                    // the pattern it opened last, at the range stored in that file.
+                    if (!stream.held) throw new Error('Frame ' + want + ': the held frame was sent from the browser and its source is gone. Press Show frame again.');
+                    await sendStreamFrame(stream.held, want, false, true);
                     $('patFrameNote').textContent = want + ' · sent from the browser';
                     continue;
                 }
-                IO.checkReply(Wire, await session.send(Wire.encodeSetFramePosition(want), { silent: true }), 'Frame ' + want);
+                IO.checkReply(Wire, await holdSend(Wire.encodeSetFramePosition(want), { silent: true }, 'Frame ' + want), 'Frame ' + want);
+                st.heldFrame = want;
                 const pos = Wire.decodeFramePosition(await poll(Wire.encodeGetFramePosition()));
                 if (pos) $('patFrameNote').textContent = want + ' · arena: frame ' + pos.index + ' of ' + pos.frameCount;
             }
@@ -1557,6 +1662,7 @@ $('patFrame').addEventListener('input', () => {
             say('error', errText(e));
         } finally {
             stepBusy = false;
+            stepWant = null; // a position that was waiting when the hold ended is not sent later
         }
     })();
 });
@@ -2286,6 +2392,7 @@ on('btnRun', 'click', async () => {
     } finally {
         bar.hidden = true;
         st.showing = null;
+        if (summary && summary.stopAcked) knownDark(); // the runner's last Stop was acknowledged
         applyGates();
         await refreshOutputs(st.gen);
     }

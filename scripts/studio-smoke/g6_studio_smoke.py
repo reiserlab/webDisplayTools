@@ -236,7 +236,22 @@ async def run(args):
         await p.shot(os.path.join(out, '02-display.jpg'))
 
         print('\n== patterns (rows 11, 12, 23) ==')
+        # The last test frame still shows. The controller reads no pattern file while a
+        # display runs, so the page does not ask, and says what to do.
+        asked = f'(({SIM}.blockReads || 0) + ({SIM}.blockRefused || 0))'
+        n8c = await p.js(asked)
         await set_value(p, '#patList', 2)
+        ok = await wait_for(p, "document.getElementById('patInfo').textContent.includes('No preview while the display is on')", 5)
+        info = await text('#patInfo')
+        rep.check(ok and '16 frames' in info and 'Press All off, then click the pattern again' in info,
+                  'with the display on, a selected pattern shows its record and a plain line, not a preview', info)
+        rep.check(await p.js(asked) == n8c and await p.js('!window.G6Studio.st.pat') and 'failed' not in info,
+                  'and the page asks the controller for no pattern file', await p.js(asked) - n8c)
+        await click(p, '#btnAllOff')
+        await asyncio.sleep(0.5)
+        rep.check(await p.js(asked) == n8c and await p.js('!window.G6Studio.st.pat'),
+                  'All off alone reads no preview: the page reads nothing on its own')
+        await p.js("document.getElementById('patList').dispatchEvent(new MouseEvent('click', {bubbles: true}))")
         ok = await wait_for(p, 'window.G6Studio.st.pat && window.G6Studio.st.pat.frames.length === 16')
         rep.check(ok, 'the preview of pattern 2 is read through the session (16 frames)', await text('#patInfo'))
         rep.check(await p.js("document.getElementById('patCanvas').width === 200 && document.getElementById('patCanvas').height === 40"),
@@ -270,6 +285,47 @@ async def run(args):
         await asyncio.sleep(0.4)
         rep.check(await p.js(f'{SIM}.frameIndex === 3') and 'arena: frame 3 of 4' in await text('#patFrameNote'),
                   'one frame forward, and the position is read back from the controller', await text('#patFrameNote'))
+        # Stop while Show frame or a step of the slider is under way: nothing of the hold may
+        # follow the Stop (a frame position then shows the file at its stored range).
+        after_stop = f'(() => {{ const l = {SIM}.log; return l.slice(l.lastIndexOf(0x30) + 1).filter((c) => c === 0x70 || c === 0x08 || c === 0x32).length; }})()'
+        await p.js("document.getElementById('btnShowOne').click(); document.getElementById('btnStop').click(); true")
+        await asyncio.sleep(1.0)
+        rep.check(await p.js(f'!{SIM}.displayActive && !window.G6Studio.st.showing') and await p.js(after_stop) == 0,
+                  'Stop pressed while Show frame is under way: the display stays dark, no request of the hold follows the Stop',
+                  await p.js(f'{SIM}.log.slice(-6)'))
+        await click(p, '#btnShowOne')
+        await asyncio.sleep(0.4)
+        held = await p.js(f'{SIM}.displayActive && window.G6Studio.st.showing === "hold"')
+        await p.js("(() => { const s = document.getElementById('patFrame'); for (const v of ['0', '1', '2']) { s.value = v; s.dispatchEvent(new Event('input', {bubbles: true})); } document.getElementById('btnStop').click(); })(); true")
+        await asyncio.sleep(1.0)
+        rep.check(held and await p.js(f'!{SIM}.displayActive && !window.G6Studio.st.showing') and await p.js(after_stop) == 0,
+                  'Stop pressed while the slider steps: the positions that waited are not sent after the Stop',
+                  await p.js(f'{SIM}.log.slice(-6)'))
+
+        # A display that the page did not start (another program): the controller refuses
+        # the read, and the page shows the same plain line, not the refusal.
+        # (The page's status poll, once a second, can see the display first; then the page
+        # does not ask at all. So the step is made until the controller's refusal was seen.)
+        refused = 0
+        for k in range(4):
+            await click(p, '#btnAllOff')
+            await asyncio.sleep(0.3)
+            r0 = await p.js(f'{SIM}.blockRefused || 0')
+            await p.js(f"(()=>{{ {SIM}.displayActive = true; const s = document.getElementById('patList'); s.value = '{1 + k % 2}'; s.dispatchEvent(new Event('change', {{bubbles: true}})); }})()")
+            ok = await wait_for(p, "document.getElementById('patInfo').textContent.includes('No preview while the display is on')", 5)
+            info = await text('#patInfo')
+            refused = await p.js(f'({SIM}.blockRefused || 0) - {r0}')
+            if not ok or refused:
+                break
+        rep.check(ok and refused == 1 and 'failed at byte' not in info and await p.js('!window.G6Studio.st.pat'),
+                  'a display started behind the page: the controller refuses the read, and the page shows the same plain line, not the refusal',
+                  '%s (refused block reads: %s)' % (info, refused))
+        await p.js("(()=>{ const s = document.getElementById('patList'); s.value = '1'; return true; })()")
+        await click(p, '#btnAllOff')
+        await asyncio.sleep(0.3)
+        await p.js("document.getElementById('patList').dispatchEvent(new MouseEvent('click', {bubbles: true}))")
+        ok = await wait_for(p, 'window.G6Studio.st.patBytes && window.G6Studio.st.patBytes.index === 1 && window.G6Studio.st.pat')
+        rep.check(ok, 'after All off a click on the same pattern reads its preview', await text('#patInfo'))
 
         print('\n== a pattern with more panel rows than the controller drives (feature bit 17) ==')
         await set_value(p, '#patList', 4)
@@ -577,12 +633,23 @@ async def run(args):
                   'while it runs the display and mode controls are off and STOP is on')
         seen = await wait_for(p, f'{SIM}.pattern === 1 && {SIM}.range === 3', 3)
         rep.check(seen, 'trial 1 plays pattern 1 at the range the protocol names (3)')
+        # A pattern selected during the run: no file is read, and a click after the run reads it.
+        n8c = await p.js(f'(({SIM}.blockReads || 0) + ({SIM}.blockRefused || 0))')
+        await set_value(p, '#patList', 1)
+        ok = await wait_for(p, "document.getElementById('patInfo').textContent.includes('No preview while a protocol runs')", 5)
+        sel_run = ok and await p.js('window.G6Studio.session.running && !window.G6Studio.st.pat')
+        rep.check(sel_run and await p.js(f'(({SIM}.blockReads || 0) + ({SIM}.blockRefused || 0))') == n8c,
+                  'a pattern selected while a protocol runs shows its record and no preview, and no file is asked for', await text('#patInfo'))
         await p.shot(os.path.join(out, '05-run.jpg'))
         done = await wait_for(p, "!window.G6Studio.session.running && document.getElementById('runNote').textContent.startsWith('Run finished')", 20)
         rep.check(done, 'the run finishes', await text('#runNote'))
         rep.check(await p.js(f'!{SIM}.displayActive'), 'and the display is dark afterward')
         log = await p.js(LOG)
         rep.check('Step 1 of' in log and 'Step 2 of' in log, 'each step is in the log')
+        # At once, without waiting for the next status poll: the run's own Stop was acknowledged.
+        await p.js("document.getElementById('patList').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}))")
+        ok = await wait_for(p, 'window.G6Studio.st.pat && window.G6Studio.st.patBytes && window.G6Studio.st.patBytes.index === 1', 8)
+        rep.check(ok, 'right after the run, Enter on the same pattern reads its preview (also on a card with one pattern)', await text('#patInfo'))
         await set_value(p, '#modeSel', 1)
         await asyncio.sleep(0.4)
         await p.js('window.G6SimController.handle(Uint8Array.from([2, 0x1b, 3])); true')  # another tool changes a low-level setting
@@ -677,6 +744,51 @@ async def run(args):
         rep.check(await p.js(f'({SIM}.streamed || 0) === {n2} + 2') and 'browser' in await text('#patFrameNote'),
                   'the frame slider steps it', await text('#patFrameNote'))
         await p.shot(os.path.join(out, '05-larger-pattern-from-browser.jpg'))
+        # The held frame comes from the browser. Another pattern is selected and then this one
+        # again, with the display on: the page has no file now. Show frame is refused before
+        # the hold is touched, and the slider never becomes a frame position on the card.
+        pos0 = await p.js(f'{SIM}.log.filter((c) => c === 0x70).length')
+        r0 = await p.js(f'({SIM}.blockReads || 0) + ({SIM}.blockRefused || 0)')
+        held_at = await p.js("document.getElementById('patFrame').value")
+        held_frame = await p.js(f'JSON.stringify(Array.from({SIM}.lastStream))')
+        await set_value(p, '#patList', 2)
+        await wait_for(p, "document.getElementById('patInfo').textContent.includes('No preview while the display is on')", 5)
+        await set_value(p, '#patList', 4)
+        await wait_for(p, "document.getElementById('patInfo').textContent.includes('4 x 10 panels') && document.getElementById('patInfo').textContent.includes('No preview while the display is on')", 5)
+        rep.check(await p.js("document.getElementById('patFrame').value") == held_at and held_at != '0',
+                  'the frame slider comes back at the frame that is held, not at 0', held_at)
+        rep.check(await p.js('!window.G6Studio.st.patBytes') and await p.js(f'({SIM}.blockReads || 0) + ({SIM}.blockRefused || 0)') == r0,
+                  'with the browser-held frame showing, selecting patterns reads no file', await text('#patInfo'))
+        n3 = await p.js(f'{SIM}.streamed || 0')
+        await click(p, '#btnShowOne')
+        await asyncio.sleep(0.4)
+        rep.check('has not read the file' in await text('#notice') and await p.js(f'({SIM}.streamed || 0) === {n3} && {SIM}.displayActive'),
+                  'Show frame without the file is refused, and nothing is sent', await text('#notice'))
+        await click(p, '#btnFrameNext')
+        await asyncio.sleep(0.5)
+        rep.check(await p.js(f'{SIM}.log.filter((c) => c === 0x70).length') == pos0 and await p.js(f'({SIM}.streamed || 0) === {n3} + 1'),
+                  'the slider still steps the held frame from the browser: no frame position goes to the card pattern',
+                  await text('#patFrameNote'))
+        rep.check(await p.js(f'JSON.stringify(Array.from({SIM}.lastStream))') != held_frame, 'and the frame sent is the next one, not the held one again')
+        # Show frame waits for the player's last frame. A reconnect during that wait: the
+        # frame is not sent to the new connection.
+        await click(p, '#btnAllOff')
+        await p.js("document.getElementById('patList').dispatchEvent(new MouseEvent('click', {bubbles: true}))")
+        await wait_for(p, 'window.G6Studio.st.patBytes && window.G6Studio.st.patBytes.index === 4 && window.G6Studio.st.pat', 8)
+        await set_value(p, '#patRate', 0.5, 'input')
+        await click(p, '#btnPlay')
+        await asyncio.sleep(0.4)
+        playing = await p.js(f'{SIM}.displayActive && window.G6Studio.st.showing === "stream"')
+        await p.js("document.getElementById('btnShowOne').click(); document.getElementById('btnConnect').click(); true")
+        gone = await wait_for(p, '!window.G6Studio.session.connected', 5)
+        await click(p, '#btnConnect')
+        back = await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.rows', 10)
+        n4 = await p.js(f'{SIM}.streamed || 0')
+        await asyncio.sleep(2.6)
+        rep.check(playing and gone and back and await p.js(f'({SIM}.streamed || 0) === {n4}') and await p.js('!window.G6Studio.st.showing'),
+                  'a Show frame that was waiting when the page reconnected sends nothing on the new connection',
+                  [playing, gone, back, await p.js(f'({SIM}.streamed || 0) - {n4}')])
+        await set_value(p, '#patRate', 20, 'input')
         await click(p, '#btnAllOff')
         await set_value(p, '#patList', 1)
         await wait_for(p, "document.getElementById('patWarn').hidden", 5)

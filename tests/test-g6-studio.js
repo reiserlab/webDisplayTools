@@ -1484,7 +1484,20 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         [ctl.state.displayActive, ctl.state.range],
         [true, 5]
     );
+    // The firmware reads no pattern file while a display runs (tests/test_pattern_block.py:
+    // test_block_refused_while_display_active). The page's preview depends on it.
+    const held = Wire.decodePatternBlock(ask(Wire.encodeGetPatternBlock(1, 0, 184)));
+    check(
+        'a block read while a display runs is refused with status 10 and the words of the firmware',
+        [held.ok, held.status, held.message, ctl.state.blockRefused],
+        [false, 10, 'Stop display first', 1]
+    );
     checkBool('All off ends the trial', ok(Wire.encodeAllOff()));
+    check(
+        'and answered again after All off',
+        Wire.decodePatternBlock(ask(Wire.encodeGetPatternBlock(1, 0, 184))).ok,
+        true
+    );
     checkBool('a frame position after it is accepted', ok(Wire.encodeSetFramePosition(1)));
     check(
         'and shows the frame at the range stored in the file, not at the range of the trial',
@@ -2075,6 +2088,35 @@ console.log('\n=== firmware of 2026-12-30 ===');
             fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8')
         )
     );
+
+    // A pattern read that the controller refuses because a display runs: the page tells it
+    // from both read paths (block read: the firmware's words; stream read: "status=10").
+    {
+        const src = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+        const m = /const dark = \/(.+?)\/i\.test\(errText\(e\)\);/.exec(src);
+        const dark = m ? new RegExp(m[1], 'i') : /$^/;
+        check(
+            'the page tells a pattern read refused for a running display, from the block read and from the stream read',
+            [
+                'pattern read failed at byte 0: Stop display first',
+                'get-pattern-file error: status=10',
+                'pattern read failed at byte 0: status 10',
+                'get-pattern-file error: status=1',
+                'pattern read failed at byte 0: No such file'
+            ].map((x) => dark.test(x)),
+            [true, true, true, false, false]
+        );
+        checkBool(
+            'and asks the controller for no pattern file while it knows that a display is on, or was on at the selection',
+            /if \(onAtStart \|\| displayOn\(\)\) \{ st\.patNoPreview = true; \$\('patInfo'\)\.textContent = head \+ NEEDS_DARK; return; \}\s+try \{/.test(
+                src
+            )
+        );
+        checkBool(
+            'a held frame that came from the browser is never stepped with a frame position',
+            /if \(st\.heldFrom !== 'card'\) \{[^}]*if \(!stream\.held\) throw new Error\(/.test(src)
+        );
+    }
 
     // The lead of the frame-number output (a firmware constant that has changed twice) stays
     // out of the page and its tests.
