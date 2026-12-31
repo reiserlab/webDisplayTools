@@ -10,14 +10,15 @@ file takes about 15 minutes. So it is in sections, and each section runs in a pr
 
     python tests/test-rig-bringup.py                      all sections, one after another (about 15 minutes)
     python tests/test-rig-bringup.py --section test-kit   one section, in this process (--list names them)
-    python tests/test-rig-bringup.py --jobs 8             all sections, 8 at a time (about 3 minutes)
+    python tests/test-rig-bringup.py --jobs 8             all sections, 8 at a time (about 6 minutes)
 
 A section is a function with `@section(seconds)`. What two sections use is at module level,
 above the first section. A section must leave the modules it changes as it found them: the
 next one may run without it. Every failure counts, however the sections run. Some checks
-time this computer, and sections that run side by side disturb them: with --jobs a check
-can fail with no fault. The run then names the commands that run the failed sections alone
-(see run_side_by_side). A section that is stopped takes the programs it started with it on
+time this computer, and sections that run side by side disturb them. So the sections with
+such checks are marked (`@section(seconds, timed=True)`), and with --jobs they run after
+the others, one at a time. Other programs on a busy computer can still disturb them: the
+run then names the commands that run the failed sections alone (see run_side_by_side). A section that is stopped takes the programs it started with it on
 macOS and Linux; on Windows it does not (not tested there).
 
 What it pins:
@@ -402,14 +403,20 @@ SHORT_RATE = (0.25, 0.25)
 # real_rate). The seconds only decide which section starts first when they run side by side;
 # --list shows them.
 SECTIONS: dict[str, tuple] = {}
+# The sections whose checks time this computer (a watch of a PWM output must not pause for
+# 10 ms). When sections run side by side these run after the others, one at a time.
+TIMED: set[str] = set()
 
 
-def section(seconds: int, real_rate: bool = False):
+def section(seconds: int, real_rate: bool = False, timed: bool = False):
     """Marks a function as a section of this file. Its name on the command line is the
-    function's, with hyphens."""
+    function's, with hyphens. `timed`: its checks time this computer (see TIMED)."""
 
     def register(fn):
-        SECTIONS[fn.__name__.replace("_", "-")] = (fn, seconds, real_rate)
+        name = fn.__name__.replace("_", "-")
+        SECTIONS[name] = (fn, seconds, real_rate)
+        if timed:
+            TIMED.add(name)
         return fn
 
     return register
@@ -546,8 +553,11 @@ def display_run(only, patches=None, dead=None, raw=None, sim_options=None, answe
         c["built"] = c["built"] and c["id"] in SHOWN | set(only)
     # A controller that has been up for a second: its 1 ms samples reach back past the window of the supply current.
     link = PatchLink(SimLink({"upMs": 1000, **(sim_options or {"uniform": True})}), patches, dead, late, simulated=simulated, raw=raw)
+    answers = answers or dict(DISPLAY_ANSWERS)
+    if (sim_options or {}).get("boardId") == records.SUPPORTED_BOARDS["10-14"] and answers.get("board") == "10-10-v2":
+        answers = dict(answers, board="10-14")  # the tester names the board the simulated controller is
     try:
-        ctx = checks.Context(link, answers or dict(DISPLAY_ANSWERS))
+        ctx = checks.Context(link, answers)
         ctx.person = person
         res = checks.run_checks(ctx, sub)
     finally:
@@ -589,7 +599,9 @@ def refuse(text: str):
     return lambda reply: bytes([reply[0], 1]) + text.encode()
 
 
-no_current = {"uniform": True, "features": 0x3FFFF & ~(1 << 5) & ~(1 << 16)}
+# A board without a supply current reading and without a power input record: the 10-14. (A
+# 10-10 v2 has the power input; when its firmware does not list the record, nothing is shown.)
+no_current = {"uniform": True, "boardId": 3, "features": 0x3FFFF & ~(1 << 5) & ~(1 << 16)}
 
 
 def display_at(n: int):  # the n-th health record says that a display runs
@@ -1432,12 +1444,29 @@ def sim_runs() -> None:
             check("the report holds the wire trace", "&gt; c2\n" in html_text)
             data_trace = json.loads((run_dir / "bringup.json").read_text(encoding="utf-8"))["trace"]
             lines = (run_dir / "trace.jsonl").read_text(encoding="utf-8").splitlines()
-            check("every command is also in trace.jsonl, written as it was sent", len(lines) == 2 * len(data_trace) and json.loads(lines[0])["tx"] == "c2", f"{len(lines)} lines")
+            check("every command is also in trace.jsonl, written as it was sent", len(lines) == 1 + 2 * len(data_trace) and json.loads(lines[1])["tx"] == "c2", f"{len(lines)} lines")
+            head = json.loads(lines[0])
+            check("the first line of trace.jsonl says what its rows hold (trace_format 2) and which run and script wrote them: a stopped run leaves no other file", head.get("trace_format") == 2 and head.get("run") == run_dir.name and bool(head.get("script")), str(head))
             data = json.loads((run_dir / "bringup.json").read_text(encoding="utf-8"))
             check(
                 "bringup.json names its run (the folder, as the hardware record does) and says how the run went",
                 data["meta"]["run"] == run_dir.name and data["meta"]["outcome"] == {"exit_status": rc, "fault": "", "stopped_early": False, "record_asked": False, "record_replaced": False},
                 f"{data['meta'].get('run')} {data['meta'].get('outcome')}",
+            )
+            numbers = [t.get("rn") for t in data["trace"]]
+            check(
+                "every row of the trace names the request number its frame carried (1 to 255, each the one after the last), and the run says which form its trace has",
+                data["meta"].get("trace_format") == 2 and all(isinstance(n, int) and 1 <= n <= 255 for n in numbers) and all(b == (a % 255) + 1 for a, b in zip(numbers, numbers[1:], strict=False)),
+                f"format {data['meta'].get('trace_format')}, {numbers[:6]}",
+            )
+            check("the report says whether the panel identity query was allowed, and what it does to the outputs", "Panel identity query" in html_text and "the controller turns its outputs off, as Stop does" in html_text)
+            rc2, out2, run_dir2 = run_bringup(["--sim", "--by", "tester", "--display", "--kit", "plain", "--sim-options", '{"framedLink": false}'], tmp / "noframe")
+            st2 = statuses(run_dir2) if run_dir2 else {}
+            trace2 = json.loads((run_dir2 / "bringup.json").read_text(encoding="utf-8"))["trace"] if run_dir2 else []
+            check(
+                "a controller that answers a frame and does not list the frame (feature bit 20): Connect fails, nothing more is asked, and no other check runs",
+                rc2 != 0 and st2.get("connect") == "fail" and "feature bit 20" in out2 and all(v == "not_run" for k, v in st2.items() if k != "connect") and [t["tx"] for t in trace2] == ["c2"],
+                f"exit {rc2}, {st2.get('connect')}, {[t['tx'] for t in trace2][:5]}, {sorted(k for k, v in st2.items() if v != 'not_run')}",
             )
             sent = [t["tx"].split() for t in data["trace"]]
             bad = [" ".join(s) for s in sent if s[0] not in READ_ONLY and s != ["d0", "02"]]
@@ -1932,15 +1961,65 @@ def review_cases() -> None:
             f"connect {res['connect'].status}; sent of the bit: {sorted(hex(o) for o in got)}; all sent: {sorted(hex(o) for o in {f[0] for f in link.sent})}",
         )
 
-    def bare(p: bytearray) -> None:  # no capability, no feature
+    FRAME_ONLY = 1 << records.FEATURE["framed_link"]
+
+    def bare(p: bytearray) -> None:  # no capability, and no feature but the frame itself
         p[1] = 0
-        p[9:13] = bytes(4)
+        p[9:13] = FRAME_ONLY.to_bytes(4, "little")
 
     res, link, ctx = run_patched(cat, patches={0xC2: bare})
     check(
-        "firmware with no feature and no health record: the run connects and sends one command, the info request",
-        res["connect"].status == "pass" and ctx.state["info"]["feature_bits"] == 0 and [bytes(f) for f in link.sent] == [cmd.get_controller_info()],
+        "firmware with no feature but the frame, and no health record: the run connects and sends one command, the info request",
+        res["connect"].status == "pass" and ctx.state["info"]["feature_bits"] == FRAME_ONLY and [bytes(f) for f in link.sent] == [cmd.get_controller_info()],
         f"connect {res['connect'].status}: {res['connect'].summary}; sent {[bytes(f).hex() for f in link.sent]}",
+    )
+
+    def no_frame_listed(p: bytearray) -> None:  # every feature but the frame
+        p[9:13] = (int.from_bytes(p[9:13], "little") & ~FRAME_ONLY).to_bytes(4, "little")
+
+    res, link, ctx = run_patched(cat, patches={0xC2: no_frame_listed})
+    check(
+        "firmware that answers a frame and lists every feature but the frame: Connect fails, one command was sent, and every other check is NOT RUN",
+        res["connect"].status == "fail" and "feature bit 20" in res["connect"].summary and [bytes(f) for f in link.sent] == [cmd.get_controller_info()] and all(r.status == "not_run" for cid, r in res.items() if cid != "connect"),
+        f"connect {res['connect'].status}: {res['connect'].summary}; sent {[bytes(f).hex() for f in link.sent]}",
+    )
+    def no_list(p: bytearray) -> None:  # the record ends before the feature list
+        del p[8:]
+
+    def empty_list(p: bytearray) -> None:  # a feature list of no bytes
+        p[8:] = bytes([0])
+
+    for name, patch in (("no feature list", no_list), ("a feature list of no bytes", empty_list)):
+        res, link, ctx = run_patched(cat, patches={0xC2: patch})
+        check(
+            f"firmware that answers a frame and gives {name}: Connect fails, one command was sent, and every other check is NOT RUN",
+            res["connect"].status == "fail" and "feature bit 20" in res["connect"].summary and [bytes(f) for f in link.sent] == [cmd.get_controller_info()] and all(r.status == "not_run" for cid, r in res.items() if cid != "connect"),
+            f"connect {res['connect'].status}: {res['connect'].summary}; sent {[bytes(f).hex() for f in link.sent]}",
+        )
+    refusing = PatchLink(SimLink({"uniform": True}), raw={0xD0: refuse("Not started: Analog Out did not answer (I2C)")})
+    try:
+        ctx = checks.Context(refusing, dict(ANSWERS))
+        res = checks.run_checks(ctx, cat)
+    finally:
+        refusing.close()
+    said = report._query_said({"panel_query": True}, ctx.state)
+    check(
+        "a scan of the panels that the controller did not start because Analog Out did not answer: Panel identity fails and says that Analog Out may still be on, the report's run table says it too, and the script does not call that output its own",
+        res["panel-identity"].status == "fail"
+        and "ANALOG OUT MAY STILL BE ON" in res["panel-identity"].summary
+        and "something else is using" not in res["panel-identity"].summary
+        and "ANALOG OUT" in said
+        and not ctx.state.get("own_outputs")
+        and not ctx.state.get("outputs_left_on")
+        and "Analog Out may still be on" in (ctx.state.get("link_failed") or ""),
+        f"{res['panel-identity'].summary[:200]} / {said}",
+    )
+    check(
+        "the report's run table says whether a scan of the panels was started: started, refused, or not sent",
+        "started the scan" in report._query_said({"panel_query": True}, {"panel_scan": "started"})
+        and "refused the scan" in report._query_said({"panel_query": True}, {"panel_scan": "refused"})
+        and "sent no scan command" in report._query_said({"panel_query": True}, {})
+        and "not allowed" in report._query_said({"panel_query": False}, {"panel_scan": "started"}),
     )
     check(
         "feature bit 17 (a larger pattern is played) is known and listed",
@@ -4177,6 +4256,162 @@ def display_checks() -> None:
         f"{res['all-on-off'].summary[:160]} / {res['range'].status} {res['play-pattern'].status} {ops(link).count(0xFF)} vs {all_on_alone}",
     )
 
+    def reset_and_errors_during_all_on(p, link):  # two faults in the one record after the display
+        if 0xFF in ops(link):
+            p[19], p[20] = 1, 5
+
+    res, link, ctx = display_run(["all-on-off", "range", "power-input"], patches={0x9B: reset_and_errors_during_all_on})
+    check(
+        "a hard reset of the supply and bus errors in the same record after a display: the check names both, no later check shows anything, and Supply power fails for it (the reset does not hide the bus errors)",
+        res["all-on-off"].status == "fail"
+        and res["all-on-off"].summary.startswith("The USB-C supply was reset during this check")
+        and "Also: The controller counted 5 errors on the bus" in res["all-on-off"].summary
+        and res["range"].status == "not_run"
+        and res["power-input"].status == "fail"
+        and res["power-input"].summary.startswith("Earlier in this run. At a display: The USB-C supply was reset")
+        and "5 errors on the bus" in res["power-input"].summary,
+        f"{res['all-on-off'].summary[:240]} / {res['range'].status} / {res['power-input'].summary[:240]}",
+    )
+
+    def reset_during_all_on(p, link):
+        if 0xFF in ops(link):
+            p[19] = 1
+
+    res, link, ctx = display_run(["all-on-off", "power-input"], patches={0x9B: reset_during_all_on})
+    check(
+        "a hard reset of the supply during a display, and a good record at the end: Supply power fails for it and does not say that the contract held",
+        res["all-on-off"].status == "fail" and res["power-input"].status == "fail" and res["power-input"].summary.startswith("Earlier in this run. At a display: The USB-C supply was reset"),
+        f"{res['all-on-off'].status} / {res['power-input'].summary[:200]}",
+    )
+
+    def from_reading(n: int, change):
+        """Changes the power input record from its nth reading of the run on (counts stay)."""
+        seen = []
+
+        def patch(p, link):
+            seen.append(1)
+            if len(seen) >= n:
+                change(p)
+
+        return patch
+
+    def reset_and_errors(p) -> None:
+        p[19], p[20] = 1, 5
+
+    # all-on-off reads the record twice (before and after its display): the third reading is the one before the next display
+    res, link, ctx = display_run(["all-on-off", "range", "play-pattern", "power-input"], patches={0x9B: from_reading(3, reset_and_errors)})
+    check(
+        "a hard reset and bus errors counted BETWEEN two displays (after one check ended, before the next began): the next check shows nothing, no later check shows anything, and Supply power fails for it",
+        res["all-on-off"].status == "pass"
+        and res["range"].status == "not_run"
+        and "The power input counted a hard reset of the USB-C supply and 5 errors on the bus to the USB-C chip" in res["range"].summary
+        and res["play-pattern"].status == "not_run"
+        and ops(link).count(0xFF) == all_on_alone
+        and 0x08 not in ops(link)
+        and res["power-input"].status == "fail"
+        and res["power-input"].summary.startswith("Earlier in this run. The power input counted a hard reset"),
+        f"{res['all-on-off'].status} / {res['range'].summary[:200]} / {ops(link).count(0xFF)} vs {all_on_alone} / {res['power-input'].summary[:200]}",
+    )
+
+    def drop(p) -> None:
+        p[19] = 1
+
+    res, link, ctx = display_run(["all-on-off", "power-input"], patches={0x9B: from_reading(3, drop)})
+    check(
+        "a hard reset counted after the last display, before Supply power reads: Supply power fails for it",
+        res["all-on-off"].status == "pass" and res["power-input"].status == "fail" and "The power input counted a hard reset of the USB-C supply since the last display" in res["power-input"].summary,
+        f"{res['all-on-off'].status} / {res['power-input'].summary[:200]}",
+    )
+
+    def reset_after_first_step(p, link):  # the supply is reset at the first, dimmest step of the range check
+        if 0xFF in ops(link):
+            p[19] = 1
+
+    res, link, ctx = display_run(["range", "power-input"], patches={0x9B: reset_after_first_step})
+    check(
+        "a hard reset counted at the first step of the brightness range check: no brighter step is shown, the check fails, and Supply power fails for it",
+        res["range"].status == "fail" and ops(link).count(0xFF) == 1 and "reset" in res["range"].summary and res["power-input"].status == "fail",
+        f"{res['range'].summary[:200]} / {ops(link).count(0xFF)} all-on / {res['power-input'].status}",
+    )
+    res, link, ctx = display_run(["range", "power-input"])
+    check(
+        "with a quiet power input the range check shows its five steps and reads the power input before each brighter one",
+        res["range"].status == "pass" and ops(link).count(0xFF) == 5 and ops(link).count(0x9B) >= 2 + 4 + 1,
+        f"{res['range'].status} {res['range'].summary[:120]} / {ops(link).count(0xFF)} all-on, {ops(link).count(0x9B)} power reads",
+    )
+
+    def at_reading(n: int, change):
+        """Changes the power input record at its nth reading of the run only: the reading after it is good again."""
+        seen = []
+
+        def patch(p, link):
+            seen.append(1)
+            if len(seen) == n:
+                change(p)
+
+        return patch
+
+    def not_good(p) -> None:
+        p[1] &= ~0x02
+
+    def no_chip(p) -> None:
+        p[1] &= ~0x01
+
+    def contradicts(p) -> None:
+        p[1] ^= 0x10
+
+    def refused_at(n: int):
+        seen = []
+
+        def raw(reply: bytes) -> bytes:
+            seen.append(1)
+            return bytes([0x9B, 1]) + b"busy (test)" if len(seen) == n else reply
+
+        return raw
+
+    # The range check reads the record before its display (reading 1), then before each brighter step: reading 2 is the one before range 5.
+    for name, how, words in (
+        ("power good low", {"patches": {0x9B: at_reading(2, not_good)}}, "supply is not good"),
+        ("no answer from the USB-C chip", {"patches": {0x9B: at_reading(2, no_chip)}}, "chip did not answer"),
+        ("a record that contradicts itself", {"patches": {0x9B: at_reading(2, contradicts)}}, "contradicts itself"),
+        ("a refused read of the power input", {"raw": {0x9B: refused_at(2)}}, "could not be read"),
+    ):
+        res, link, ctx = display_run(["range", "play-pattern", "power-input"], **how)
+        check(
+            f"{name} at ONE reading between two steps of the range check, and a good record after it: no brighter step is shown, no later check shows anything, and Supply power fails for it",
+            res["range"].status == "fail"
+            and words in res["range"].summary
+            and ops(link).count(0xFF) == 1
+            and res["play-pattern"].status == "not_run"
+            and 0x08 not in ops(link)
+            and res["power-input"].status == "fail"
+            and res["power-input"].summary.startswith("Earlier in this run. Between two displays of one check:"),
+            f"{res['range'].summary[:200]} / {ops(link).count(0xFF)} all-on / {res['play-pattern'].status} / {res['power-input'].summary[:160]}",
+        )
+
+    def reset_after_first_trial(p, link):  # the supply is reset while the first trial of Play pattern runs
+        if 0x08 in ops(link):
+            p[19] = 1
+
+    res, link, ctx = display_run(["play-pattern", "power-input"], patches={0x9B: reset_after_first_trial})
+    check(
+        "a hard reset counted during the first trial of Play pattern: the second trial and the all-on after it are not sent, the check fails, and Supply power fails for it",
+        res["play-pattern"].status == "fail" and ops(link).count(0x08) == 1 and 0xFF not in ops(link) and "reset" in res["play-pattern"].summary and res["power-input"].status == "fail",
+        f"{res['play-pattern'].summary[:200]} / {ops(link).count(0x08)} trials, {ops(link).count(0xFF)} all-on / {res['power-input'].status}",
+    )
+    res, link, ctx = display_run(["play-pattern"])
+    check(
+        "with a quiet power input Play pattern shows its two trials and the all-on, and reads the power input before the second trial and before the all-on",
+        res["play-pattern"].status in ("pass", "check") and (res["play-pattern"].status == "check" or (ops(link).count(0x08) == 2 and ops(link).count(0xFF) == 1 and ops(link).count(0x9B) >= 2 + 2)),
+        f"{res['play-pattern'].status} {res['play-pattern'].summary[:120]} / {ops(link).count(0x08)} trials, {ops(link).count(0xFF)} all-on, {ops(link).count(0x9B)} power reads",
+    )
+    res, link, ctx = display_run(["all-on-off", "range"], sim_options={"uniform": True, "features": ((1 << 21) - 1) & ~(1 << 16)})
+    check(
+        "a 10-10 v2 whose firmware does not list the power input record (feature bit 16): a drop of the supply could not be seen, so nothing is shown",
+        res["all-on-off"].status == "not_run" and "feature bit 16" in res["all-on-off"].summary and res["range"].status == "not_run" and not DISPLAY_OPS & set(ops(link)) and 0x9B not in ops(link),
+        f"{res['all-on-off'].status}: {res['all-on-off'].summary[:160]} / {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
+
     def old_errors(p, link):  # errors counted before the run, none during it
         p[20] = 5
 
@@ -4259,7 +4494,6 @@ def display_checks() -> None:
     link = PatchLink(SimLink({"uniform": True, "upMs": 1000}))
     try:
         ctx = checks.Context(link, dict(DISPLAY_ANSWERS))
-        real_has = ctx.has
 
         class NoHealth(dict):  # the state as it is, with the health capability taken away once the firmware record is read
             def __setitem__(self, k, v):
@@ -4520,7 +4754,7 @@ def display_checks() -> None:
         setattr(checks, k, v)
 
 
-@section(75)
+@section(75, timed=True)
 def test_kit() -> None:
     # ── 4e. the checks of the test kit, Stop, the range limits, the mode rules, health and the card ──
     print("== the test kit: outputs and inputs")
@@ -5407,7 +5641,7 @@ def stop_range_mode() -> None:
     )
 
 
-@section(55)
+@section(55, timed=True)
 def first_review() -> None:
     # ── what the review of 2026-12-30 found ──
     print("== the kit, the modes and the card: faults the review found")
@@ -5717,7 +5951,7 @@ def first_review() -> None:
     )
 
 
-@section(48)
+@section(48, timed=True)
 def first_review_pwm_counts() -> None:
     print("== the kit, the modes and the card: faults the review found (PWM: counts and samples)")
     cv = checks._count_verdict
@@ -5779,7 +6013,7 @@ def first_review_pwm_counts() -> None:
     )
 
 
-@section(87)
+@section(87, timed=True)
 def first_review_pwm_record() -> None:
     # the PWM record must stay as the check set it, both ports, at both counts of every watch
     print("== the kit, the modes and the card: faults the review found (PWM: the record stays as set)")
@@ -5895,7 +6129,7 @@ def first_review_pwm_record() -> None:
         )
 
 
-@section(64)
+@section(64, timed=True)
 def first_review_pwm_as_found() -> None:
     # two reads of the record before the first PWM command that give two periods
     print("== the kit, the modes and the card: faults the review found (PWM: the record as found, Stop)")
@@ -6155,7 +6389,7 @@ def first_review_modes_card() -> None:
     )
 
 
-@section(44)
+@section(44, timed=True)
 def second_review() -> None:
     # ── what the second review of 2026-12-30 found ──
     print("== the kit, the modes and the card: faults the second review found")
@@ -6554,10 +6788,10 @@ def third_review() -> None:
     # check is sent, and no last resort changes what the script never set.
     writes = {0xAE, 0xAC, 0xA0, 0xA3, 0xAA, 0x92, 0x1D, 0x16, 0x30, 0xFF}
     for ids in (["cabling", "stop"], ["mode-standard"]):
-        res, link, ctx = kit_run(ids, sim={"features": no_current["features"]})
+        res, link, ctx = kit_run(ids, sim={"features": no_current["features"], "boardId": no_current["boardId"]})
         n_health = ops(link)[: ops(link).index(0xFF)].count(0xCA)
         for real in (True, False):
-            res, link, ctx = kit_run(ids, sim={"features": no_current["features"]}, patches={0xCA: display_at(n_health)}, simulated=not real)
+            res, link, ctx = kit_run(ids, sim={"features": no_current["features"], "boardId": no_current["boardId"]}, patches={0xCA: display_at(n_health)}, simulated=not real)
             o = ops(link)
             after = o[[i for i, x in enumerate(o) if x == 0xCA][n_health - 1] + 1 :]
             check(
@@ -6632,7 +6866,7 @@ def third_review() -> None:
     check("pattern info that is refused: the card check fails with the controller's answer and does not call the card damaged on one run", res["sd-card"].status == "fail" and "busy" in res["sd-card"].summary and "When a second run says the same" in res["sd-card"].summary, res["sd-card"].summary)
 
 
-@section(55)
+@section(55, timed=True)
 def fourth_review() -> None:
     # ── what the fourth review of 2026-12-30 found ──
     print("== the kit, the modes and the card: faults the fourth review found")
@@ -6908,6 +7142,41 @@ def serial_link() -> None:
     said = asked(fake, ser, Mine(reply), before=text(b"loop 1") + cut[:4])
     took = time.monotonic() - t0
     check("text frames on the line before a request, also one whose end comes 0.1 s later, are no fault: the request waits for that end", said == "returned " + reply.hex(" ") and ser.text_lines == 3 and took >= 0.09, f"{said} after {took:.2f} s")
+
+    class ComesInRead(AnswerSerial):
+        """What is due comes while a read waits for it, as on a real port: that read returns
+        its first byte, and the rest waits on the line."""
+
+        @property
+        def in_waiting(self) -> int:
+            return len(self.rx)
+
+        def read(self, n: int = 1) -> bytes:
+            if not self.rx and self.due:
+                self.rx += self.due.pop(0)[1]
+            return FakeSerialModule.read(self, n)
+
+    slow = ComesInRead()
+    sser = SerialLink("/dev/fake-port", serial_module=slow)
+    cut = text(b"loop 4")
+    slow.rx += cut[:-1]
+    slow.later(0, cut[-1:] + stale)
+    said = asked(slow, sser, None)
+    check(
+        "a reply right behind the last byte of a text frame that had begun (both come while the link waits for that byte): it is found before the write, and nothing is sent",
+        said == f"NotSent: not sent: a reply came before the request was sent ({stale.hex(' ')})" and not slow.tx and sser.text_lines == 1,
+        said,
+    )
+    slow.rx += cut[:-1]
+    slow.later(0, cut[-1:] + stale)
+    left = sser.leftover(0)
+    check("the same after the last request of a run: that reply is found", left == f"a reply came after the last request ({stale.hex(' ')})", left)
+    slow.rx += cut[:-1]
+    slow.later(0, cut[-1:] + text(b"loop 5") + text(b"loop 6")[:-1])
+    slow.later(0, text(b"loop 6")[-1:])
+    said = asked(slow, sser, Mine(reply))
+    check("text frames behind it, one of them begun again, are still no fault: the request is written", said == "returned " + reply.hex(" ") and sser.text_lines == 5, f"{said}, {sser.text_lines} text frames")
+    sser.close()
     said = asked(fake, ser, [text(b"\xf5\xf6 raw \xff\n"), Mine(reply)])
     check("a text frame whose text holds the marker and the escape byte is still one frame", said == "returned " + reply.hex(" ") and ser.text_lines == 4, said)
     said = asked(fake, ser, [lib_frame.encode_frame(lib_frame.UNASKED, 0x7E, b"new"), Mine(reply)])
@@ -7043,6 +7312,109 @@ def serial_link() -> None:
     fake.rx += cut[:4]
     fake.later(0.1, cut[4:])
     check("when its end comes in that time, the line is clean", ser.leftover(0) == "", ser.leftover(0))
+    said = asked(fake, ser, [Mine(reply), stale[:5]])
+    before_count = ser.unasked
+    quiet = ser.resync()
+    check(
+        "the start of a numbered frame that came with a reply, and never ends: the wait for a quiet line throws it away and counts it as traffic nobody waited for",
+        said == "returned " + reply.hex(" ") and quiet and ser.unasked == before_count + 1 and ser.leftover(0) == "",
+        f"{said}, quiet {quiet}, {ser.unasked - before_count} counted",
+    )
+    said = asked(fake, ser, [Mine(reply), stale[:5]])
+    fake.later(0.005, stale[5:])
+    before_count = ser.unasked
+    quiet = ser.resync()
+    check("when its end comes during that wait it is a late reply: counted too", quiet and ser.unasked == before_count + 1 and ser.leftover(0) == "", f"quiet {quiet}, {ser.unasked - before_count} counted")
+    cut = text(b"loop 7")
+    said = asked(fake, ser, [Mine(reply), cut[:5]])
+    fake.later(0.005, cut[5:])
+    before_count, texts = ser.unasked, ser.text_lines
+    quiet = ser.resync()
+    check("the start of a text frame that ends during that wait is text: not counted", quiet and ser.unasked == before_count and ser.text_lines == texts + 1, f"quiet {quiet}, {ser.unasked - before_count} counted")
+    fake.rx += stale
+    before_count = ser.unasked
+    quiet = ser.resync()
+    fake.rx += stale
+    left = ser.leftover(0)
+    check(
+        "the wait for a quiet line does not empty the port's buffer: a reply that comes after its last read is found by the next look",
+        quiet and ser.unasked == before_count + 2 and left == f"a reply came after the last request ({stale.hex(' ')})",
+        f"quiet {quiet}, {ser.unasked - before_count} counted, {left}",
+    )
+    class AfterEmptyRead(AnswerSerial):
+        """Bytes that reach the port's buffer while a read that found nothing returns: that
+        read does not give them, and they wait in the buffer."""
+
+        armed: tuple | None = None
+
+        def read(self, n: int = 1) -> bytes:
+            out = super().read(n)
+            if not out and self.armed:
+                wait = self.armed[0] - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                self.rx += self.armed[1]
+                self.armed = None
+            return out
+
+    late_port = AfterEmptyRead()
+    lser = SerialLink("/dev/fake-port", serial_module=late_port)
+    late_port.armed = (time.monotonic() + link_mod.RESYNC_QUIET_S + 0.05, stale)
+    before_count = lser.unasked
+    quiet = lser.resync()
+    in_buffer = bytes(late_port.rx)
+    left = lser.leftover(0)
+    lser.close()
+    check(
+        "a reply that reaches the port's buffer while the last read of the wait for a quiet line returns: it is still in the buffer when that wait ends, and the next look finds it",
+        quiet and lser.unasked == before_count + 1 and in_buffer == stale and left == f"a reply came after the last request ({stale.hex(' ')})",
+        f"quiet {quiet}, in the buffer {in_buffer.hex(' ')}, {left}",
+    )
+    before_count = ser.unasked
+    said = asked(fake, ser, stale[:5])
+    check(
+        "the start of a numbered frame that comes in place of a reply, and never ends: the request times out, and those bytes are counted as traffic nobody waited for (as when they come before a request)",
+        said.startswith("LinkError: the controller did not answer in time; 5 byte(s) that did not end as a frame came") and ser.unasked == before_count + 1 and ser.leftover(0) == "",
+        f"{said}, {ser.unasked - before_count} counted",
+    )
+
+    class WaitsInRead(AnswerSerial):
+        """What is due comes while a read waits for it, at its time: that read returns its
+        first byte, and the rest waits on the line."""
+
+        wrote_at = 0.0
+
+        @property
+        def in_waiting(self) -> int:
+            return len(self.rx)
+
+        def read(self, n: int = 1) -> bytes:
+            if not self.rx and self.due:
+                wait = self.due[0][0] - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                self.rx += self.due.pop(0)[1]
+            return FakeSerialModule.read(self, n)
+
+        def write(self, data) -> int:
+            self.wrote_at = time.monotonic()
+            return super().write(data)
+
+    drip = WaitsInRead()
+    dser = SerialLink("/dev/fake-port", serial_module=drip)
+    pieces = [text(b"loop %d" % i) for i in range(10, 15)]
+    drip.rx += pieces[0][:-1]
+    for i in range(4):  # each frame ends 0.25 s after the one before, and the next one has begun by then
+        drip.later(0.25 * (i + 1), pieces[i][-1:] + pieces[i + 1][:-1])
+    t0 = time.monotonic()
+    said = asked(drip, dser, None, timeout=0.1, last=True)
+    wrote_after = drip.wrote_at - t0
+    dser.close()
+    check(
+        "text frames that come in pieces, each begun when the one before ends: a command of the last resort is written after the ONE time limit of the look (0.5 s), not after one limit for each frame",
+        0.45 <= wrote_after < 0.75 and "text kept coming before the request was sent" in said,
+        f"written after {wrote_after:.2f} s; {said}",
+    )
     fake.rx += b"\xf0"
     left = ser.leftover(0)
     check("one byte that is no frame, after the last reply of a run, is found", left == "after the last request, the controller sent 1 byte(s) that are not a frame (f0)", left)
@@ -7213,6 +7585,59 @@ def serial_link() -> None:
 
     with SimLink({"uniform": True}) as sim:
         idle_mode = sim.request(cmd.get_operating_mode())
+    with SimLink({"uniform": True, "aoStartMv": 2500}) as sim:
+        sim._port.write(lib_frame.encode_frame(lib_frame.UNASKED, 0xFF, bytes([3])))  # all-on with request number 0
+        time.sleep(0.3)
+        nothing = sim.leftover(0)
+        mode_now = records.decode_operating_mode(records.decode_response(sim.request(cmd.get_operating_mode())))
+        old_form = records.decode_response(sim.request(bytes([0x8C, 0, 0, 0, 0, 0, 0, 184])))  # a 1-byte length, the form before the frame
+        ao_before = records.decode_ao_voltage(records.decode_response(sim.request(cmd.get_ao_voltage())))
+        scan = records.decode_response(sim.request(bytes([0xD0, 2])))
+        ao_after = records.decode_ao_voltage(records.decode_response(sim.request(cmd.get_ao_voltage())))
+    check(
+        "the simulated controller does not run a command with request number 0 and sends no reply to it, as the firmware",
+        nothing == "" and mode_now is not None and not mode_now["running"],
+        f"{nothing!r}, running {mode_now and mode_now['running']}",
+    )
+    check("it refuses a block read in the form before the frame (a 1-byte length), as the firmware", old_form is not None and old_form["status"] == 1, str(old_form))
+    check(
+        "it turns its outputs off before a scan of the panels, as the firmware (Analog Out at 2.5 V is at 0 V after the panel identity query)",
+        ao_before is not None and ao_before["mv"] == 2500 and scan is not None and scan["ok"] and ao_after is not None and ao_after["mv"] == 0,
+        f"{ao_before and ao_before['mv']} mV, then {ao_after and ao_after['mv']} mV",
+    )
+    with SimLink({"uniform": True, "kit": "plain", "aoStartMv": 2500, "upMs": 1000}) as sim:
+        sctx = known(checks.Context(sim, dict(DISPLAY_ANSWERS)), features=(1 << 21) - 1)
+
+        def said_back(command: bytes):
+            return records.decode_response(sim.request(command))
+
+        said_back(cmd.set_dio34(records.DIO34_OUTPUTS))
+        said_back(cmd.set_dio34_pwm(3, 500))
+        time.sleep(0.15)
+        ai_on = checks._ai_mv(sctx, "before the scan", 50)["ai1"]
+        wrong_action = said_back(bytes([0xD0, 3]))
+        ao_kept = records.decode_ao_voltage(said_back(cmd.get_ao_voltage()))
+        pwm_kept = records.decode_dio34_pwm(said_back(cmd.get_dio34_pwm()))
+        scan = said_back(bytes([0xD0, 2]))
+        pwm_a = records.decode_dio34_pwm(said_back(cmd.get_dio34_pwm()))
+        time.sleep(0.2)
+        pwm_b = records.decode_dio34_pwm(said_back(cmd.get_dio34_pwm()))
+        ai_off = checks._ai_mv(sctx, "after the scan", 50)["ai1"]
+    check(
+        "it refuses a scan with an action it does not know before it changes an output, as the firmware (Analog Out and PWM stay on)",
+        wrong_action is not None and wrong_action["status"] == 1 and ao_kept is not None and ao_kept["mv"] == 2500 and pwm_kept is not None and pwm_kept["running"],
+        f"{wrong_action}, {ao_kept and ao_kept['mv']} mV, PWM running {pwm_kept and pwm_kept['running']}",
+    )
+    check(
+        "PWM ends at the scan: it is not running, both duties are 0, and its count of periods stands still from then on",
+        scan is not None and scan["ok"] and pwm_a is not None and pwm_b is not None and not pwm_a["running"] and (pwm_a["duty3"], pwm_a["duty4"]) == (0, 0) and pwm_a["periods"] >= pwm_kept["periods"] > 0 and pwm_b["periods"] == pwm_a["periods"],
+        f"{pwm_kept and pwm_kept['periods']} periods before, {pwm_a and pwm_a['periods']} at the scan, {pwm_b and pwm_b['periods']} 0.2 s later",
+    )
+    check(
+        "the 1 ms samples of Analog In follow: they read the level of Analog Out before the scan and 0 V after it",
+        ai_on > 2000 and ai_off < 300,
+        f"{ai_on:.0f} mV before, {ai_off:.0f} mV 0.2 s after",
+    )
     stop_ok = bytes([0x30, 0])
     stale_mode = wire(idle_mode, STRANGER)  # a mode record that answers somebody else's request
     want_outputs = b"".join(
@@ -7277,6 +7702,32 @@ def serial_link() -> None:
             (wrote_stop + wrote_outputs + wrote_mode).hex(" ") + " / " + str(ctx.trace[0].get("error")),
         )
         check("and with no answer to them the arena is reported as lit, the outputs as on, the mode as left", bool(ctx.state.get("display_left_on") and ctx.state.get("outputs_left_on") and ctx.state.get("mode_left")))
+
+        begun = AnswerSerial()
+        blink, ctx = last_resorts(begun)
+        begun.answers = [Mine(stop_ok), [Mine(idle_mode), stale_mode[:5]]]
+        ctx.last_stop()
+        confirmed = not ctx.state.get("display_left_on") and not ctx.state.get("own_display")
+        ctx.last_outputs_off()  # waits for a quiet line first: the start of that frame is thrown away there
+        blink.close()
+        check(
+            "Stop is confirmed, and the start of another numbered frame came with the mode record: when the next last resort throws those bytes away, the confirmation no longer counts (the arena is reported as lit)",
+            confirmed and bool(ctx.state.get("display_left_on")) and bool(ctx.state.get("unasked_traffic")),
+            f"confirmed {confirmed}, left on {ctx.state.get('display_left_on')}, unasked {ctx.state.get('unasked_traffic')}",
+        )
+
+        timed_out = AnswerSerial()
+        tlink, ctx = last_resorts(timed_out)
+        timed_out.answers = [Mine(stop_ok), Mine(idle_mode), stale_mode[:5]]
+        ctx.last_stop()
+        confirmed = not ctx.state.get("display_left_on") and not ctx.state.get("own_display")
+        ctx.last_outputs_off()  # its first command gets the start of another numbered frame in place of a reply, and times out
+        tlink.close()
+        check(
+            "the same when the start of that frame comes later, in the wait for the reply to the next command: the confirmation no longer counts either (the verdict does not depend on when the bytes came)",
+            confirmed and bool(ctx.state.get("display_left_on")) and bool(ctx.state.get("unasked_traffic")),
+            f"confirmed {confirmed}, left on {ctx.state.get('display_left_on')}, unasked {ctx.state.get('unasked_traffic')}",
+        )
 
         def stop_with(stop_answer, mode_answer, fail_waiting_at_mode: bool = False, before_mode: bytes = b"", after: bytes = b""):
             """last_stop on a fake port. `before_mode` comes onto the line after the reply to
@@ -8133,10 +8584,14 @@ def judge(rc: int | None, result) -> tuple[int, list[str], str]:
     return n, failed, ""
 
 
-def run_side_by_side(names: list[str], jobs: int, run=run_section, gap: float = START_GAP_S) -> int:
+def run_side_by_side(names: list[str], jobs: int, run=run_section, gap: float = START_GAP_S, alone: set[str] | None = None) -> int:
     """Every section in a process of its own, `jobs` at a time. As a section ends, one line
     says so, with its failures. At the end the output of each section is printed whole, in the
     order of the file. Every failure counts, and no section runs twice.
+
+    `alone` (default: TIMED): with more than one job these sections run after the others, one
+    at a time, so nothing of this file runs beside a check that times this computer. Other
+    programs on the computer can still disturb such a check.
 
     With `jobs` 1 (the default) the sections run in the order of the file. The checks wait on
     the real clock, so with more `jobs` the run takes a fraction of the time (the longest
@@ -8176,17 +8631,23 @@ def run_side_by_side(names: list[str], jobs: int, run=run_section, gap: float = 
         n, failed, wrong = judge(rc, result)
         return n, failed, wrong, out.rstrip("\n") + ("\n" + err.rstrip("\n") if err.strip() else ""), seconds
 
-    print(f"== {len(names)} sections, {jobs} at a time", flush=True)
+    solo = [n for n in names if n in (TIMED if alone is None else alone)] if jobs > 1 else []
+    print(f"== {len(names)} sections, {jobs} at a time" + (f"; then {len(solo)} that time this computer, one at a time" if solo else ""), flush=True)
     got: dict[str, tuple[int, list[str], str, str]] = {}  # name: (checks, failed lines, what is wrong with the process, output)
+
+    def ended(name: str, given) -> None:
+        n, failed, wrong, text, seconds = outcome(name, given)
+        got[name] = (n, failed, wrong, text)
+        print("\n".join([f"  .. {name}: {n - len(failed)} of {n} checks pass, {seconds:.0f} s" + (f"; the section {wrong}" if wrong else ""), *failed]), flush=True)
+
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
     try:
         order = names if jobs == 1 else sorted(names, key=lambda n: -SECTIONS[n][1] if n in SECTIONS else 0)
-        waiting = {pool.submit(one, name): name for name in order}
+        waiting = {pool.submit(one, name): name for name in order if name not in solo}
         for done in concurrent.futures.as_completed(waiting):
-            name = waiting[done]
-            n, failed, wrong, text, seconds = outcome(name, done.result())
-            got[name] = (n, failed, wrong, text)
-            print("\n".join([f"  .. {name}: {n - len(failed)} of {n} checks pass, {seconds:.0f} s" + (f"; the section {wrong}" if wrong else ""), *failed]), flush=True)
+            ended(waiting[done], done.result())
+        for name in solo:  # after the others, and one at a time: nothing of this file runs beside them
+            ended(name, pool.submit(one, name).result())
     except BaseException:  # Ctrl-C, or a fault of this runner: start nothing more, stop what runs
         stop_all()
         pool.shutdown(wait=False, cancel_futures=True)
@@ -8229,6 +8690,7 @@ def the_runner() -> None:
         count the runs in, for a run that does not return."""
         times = {} if times is None else times
         busy, most = [0], [0]
+        beside: dict[str, int] = {}  # name: how many sections ran when it started, itself counted
         lock = threading.Lock()
 
         def run(name: str):
@@ -8236,6 +8698,7 @@ def the_runner() -> None:
                 times[name] = times.get(name, 0) + 1
                 busy[0] += 1
                 most[0] = max(most[0], busy[0])
+                beside[name] = busy[0]
                 given = script[name][min(times[name], len(script[name])) - 1]
             try:
                 if meet:
@@ -8251,11 +8714,19 @@ def the_runner() -> None:
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = run_side_by_side(names or list(script), kw.pop("jobs", 3), run=run, gap=0.0, **kw)
-        times["most at a time"] = most[0]
+        times["most at a time"], times["ran at its start"] = most[0], beside
         return rc, out.getvalue(), times
 
     rc, out, times = runs({"a": [GOOD], "b": [GOOD], "c": [GOOD]})
     check("the runner: three sections that pass give exit 0, the sum of their counts, and each ran once", rc == 0 and out.rstrip().endswith("6 of 6 checks pass") and [times[k] for k in "abc"] == [1, 1, 1], f"{rc} {times} {out[-200:]}")
+    rc, out, times = runs({k: [GOOD] for k in "abcd"}, jobs=4, slow=("a", "b"), alone={"c", "d"})
+    check(
+        "the runner: sections that time this computer run after the others, one at a time (nothing runs beside them), each once, and the first line says so",
+        rc == 0 and times["ran at its start"]["c"] == 1 and times["ran at its start"]["d"] == 1 and times["most at a time"] == 2 and all(times[k] == 1 for k in "abcd") and "== 4 sections, 4 at a time; then 2 that time this computer, one at a time" in out,
+        f"{rc} {times} {out[:120]}",
+    )
+    rc, out, times = runs({k: [GOOD] for k in "abc"}, jobs=1, alone={"c"})
+    check("the runner: one at a time, they run in the order of the file like every other section", rc == 0 and "then" not in out.splitlines()[0] and all(times[k] == 1 for k in "abc"), f"{rc} {times} {out[:120]}")
     rc, out, times = runs({"a": [GOOD], "b": [BAD, GOOD], "c": [GOOD]})
     check(
         "the runner: a failed check is a failure: exit 1, the check is named at the end, and no section runs twice (a second run would pass)",
@@ -8531,7 +9002,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="The tests of the G6 arena bring-up. No hardware. With no option: every section, one after another, each in a process of its own (about 15 minutes). Every failure counts, with every option.")
     ap.add_argument("--section", action="append", metavar="NAME", help="run only this section, in this process (may be given more than once; they run in the order of the file; see --list)")
     ap.add_argument("--serial", action="store_true", help="every section in this one process, one after another (for a debugger; the default gives each section a process of its own)")
-    ap.add_argument("--jobs", type=positive, help="how many sections run at a time, each in a process of its own (default 1). 8 takes about 3 minutes. Some checks time this computer and can then fail with no fault; the run names the command that runs the failed sections alone")
+    ap.add_argument("--jobs", type=positive, help="how many sections run at a time, each in a process of its own (default 1). 8 takes about 6 minutes: the sections whose checks time this computer run after the others, one at a time. On a busy computer such a check can still fail with no fault; the run names the command that runs the failed sections alone")
     ap.add_argument("--list", action="store_true", help="name the sections and about how many seconds each takes")
     ap.add_argument("--result-file", help=argparse.SUPPRESS)  # with --section: where the result goes, for run_section()
     args = ap.parse_args(argv)

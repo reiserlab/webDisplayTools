@@ -314,6 +314,19 @@ def _display_said(meta: dict, state: dict) -> str:
     return f"allowed: the script sent {n} display commands, and {end}"
 
 
+def _query_said(meta: dict, state: dict) -> str:
+    if not meta.get("panel_query"):
+        return "not allowed (--panel-query): the script started no scan of the panels"
+    scan = state.get("panel_scan")
+    if scan == "started":
+        return "allowed, and the controller started the scan. Before it, the controller turned its outputs off, as Stop does: a level on Analog Out, an Analog Out table and PWM ended"
+    if scan == "analog out":
+        return "allowed. THE CONTROLLER DID NOT START THE SCAN: IT COULD NOT SWITCH ANALOG OUT OFF, WHICH MAY STILL BE ON (see Panel identity)"
+    if scan == "refused":
+        return "allowed. The controller refused the scan, and changed no output for it (see Panel identity)"
+    return "allowed. The script sent no scan command in this run (see Panel identity)"
+
+
 def _kit_said(meta: dict, state: dict) -> str:
     if not meta.get("kit"):
         return "not allowed (--kit): the script drove no output"
@@ -352,7 +365,7 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
     if state.get("display_left_on"):
         w(
             f'<div class="card">{badge(FAIL)} &nbsp;<strong>The arena may still show light.</strong> The script could not confirm that its own display stopped. '
-            "Send Stop from Arena Studio, or switch the arena's power off and on.</div>"
+            "Switch the arena's power off and on.</div>"
         )
 
     if state.get("outputs_left_on") or state.get("own_outputs"):
@@ -487,6 +500,7 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
                 ("Board named by the tester", meta.get("board") or "not named"),
                 ("Panel rows named by the tester", meta.get("rows") or "not named"),
                 ("Equipment the tester has", ", ".join(meta.get("have") or []) or "none named"),
+                ("Panel identity query", _query_said(meta, state)),
                 ("Display checks", _display_said(meta, state)),
                 ("Test kit checks", _kit_said(meta, state)),
                 ("Script", meta.get("script") or ""),

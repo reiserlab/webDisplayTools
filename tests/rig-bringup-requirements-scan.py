@@ -9,8 +9,10 @@ catalog (`needs_bits` in rig/bringup/checks.toml) and the code of a check (`ctx.
 controller did not report, and a check that is held back in the middle fails.
 
 This scan runs every built check against the simulated controller once with everything
-reported, and then 27 times, each time with one thing taken away: each of the 20 feature bits, three capabilities, three flags of the
-firmware version record, and an older version of that record. It fails when a check was
+reported, and then 27 times, each time with one thing taken away: each of the feature bits 0
+to 19, three capabilities, three flags of the firmware version record, and an older version
+of that record. Feature bit 20 (the command frame) is not taken away: the bring-up speaks the
+frame only, and a controller that does not list it fails Connect (the test file has that case). It fails when a check was
 held back by the net (a gap in the catalog or in the code's own gates), when the script
 itself failed, when the run did not connect or its link failed, or when the thing that was
 to be taken away was not taken away (the run then proves nothing).
@@ -37,7 +39,7 @@ import checks  # noqa: E402
 from link import SimLink  # noqa: E402
 
 ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": True, "display": True, "kit": "plain"}
-ALL_FEATURES = (1 << 20) - 1
+ALL_FEATURES = (1 << 21) - 1  # bits 0 to 20; bit 20 is the command frame, which every run needs
 
 
 class Patched:
@@ -102,21 +104,21 @@ def main() -> int:
 
     def without_capability(mask: int):
         def fn(frame: bytes, reply: bytearray) -> None:
-            if frame[1] == 0xC2:  # controller info: [len, status, echo, version, capabilities, ...]
-                reply[4] &= ~mask
+            if frame[0] == 0xC2:  # controller info. The reply: [echo, status, version, capabilities, ...]
+                reply[3] &= ~mask
 
         return fn
 
     def without_flag(mask: int):
         def fn(frame: bytes, reply: bytearray) -> None:
-            if frame[1] == 0xCB:  # firmware version: [len, status, echo, version, rows, cols, flags, ...]
-                reply[6] &= ~mask
+            if frame[0] == 0xCB:  # firmware version. The reply: [echo, status, version, rows, cols, flags, ...]
+                reply[5] &= ~mask
 
         return fn
 
     def record_version_1(frame: bytes, reply: bytearray) -> None:
-        if frame[1] == 0xCB:
-            reply[3] = 1
+        if frame[0] == 0xCB:
+            reply[2] = 1
 
     ok = True
     print("== one thing taken away at a time: is a command ever held back?")

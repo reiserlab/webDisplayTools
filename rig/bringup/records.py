@@ -302,6 +302,7 @@ MODES = [
 BOARDS = {1: "10-10 v1.1.7", 2: "10-10 v2", 3: "10-14", 4: "12-18", 5: "G6_2x10 (10-10 board)"}
 # Boards this bring-up supports (plan decision 44), by the key a user types.
 SUPPORTED_BOARDS = {"10-10-v2": 2, "10-14": 3}
+BOARDS_WITH_POWER_INPUT = {2}  # board ids with the USB-C power input: their firmware must give its record (feature bit 16)
 
 
 def mode_by_value(value: int) -> dict | None:

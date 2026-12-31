@@ -189,6 +189,13 @@ function pwmRunning() {
 function pwmSince() {
     return pwm.t0 === null ? 0 : ((performance.now() - pwm.t0) * 1000) / st.pwmPeriodUs;
 }
+// What the firmware turns off before a scan of the panels (0xD0): what Stop turns off.
+function outputsOff() {
+    st.aoMv = 0;
+    for (let i = 0; i < 2; i++) if (st.dioRole[i] === 2) st.dioLevel[i] = 0;
+    st.d34Level = [0, 0];
+    st.pwmDuty = [0, 0];
+}
 function pwmTrack(before) {
     // call after a command: `before` = { running, periodUs } as they were
     const running = pwmRunning();
@@ -343,6 +350,21 @@ function answer(frame) {
         return frameOf(cmd, 1, 'AO is in frame_number mode - SET_AO_MODE (0xA3) 0 first');
     }
     const before = { running: pwmRunning(), periodUs: st.pwmPeriodUs };
+    if (cmd === 0xd0) {
+        // A scan of the panels, in the firmware's order (handlePanelInventoryScan): the
+        // action is checked, then the display, then every output is turned off, as Stop
+        // does (firmware b51c72e). The page's model does not do the first and the last
+        // yet. This is before the two lines that track PWM and Analog Out, so the count
+        // of PWM periods ends here and the 1 ms samples see 0 V from here on.
+        if (frame[2] > 2) {
+            return frameOf(
+                cmd,
+                1,
+                'action must be 0 presence, 1 presence+fingerprint, 2 presence+identity'
+            );
+        }
+        if (!st.displayActive) outputsOff();
+    }
     const reply = ctl.handle(frame);
     pwmTrack(before);
     aoNote();
@@ -522,13 +544,21 @@ function blockRead(body) {
 // One command, as the frame carried it -> the reply frame with the same request number.
 const FRAMED_LINK = opts.framedLink !== false;
 function receive(number, opcode, body) {
+    // Number 0 is for frames the controller sends. The firmware does not run a command that
+    // carries it, and sends no reply: no reply could name that command.
+    if (number === 0) return;
     let reply;
     if (opcode === 0x32) {
         reply = send(Uint8Array.from([0x32, body.length & 0xff, body.length >> 8, ...body]));
     } else if (1 + body.length > PLAIN_MAX) {
         reply = frameOf(opcode, STATUS_TOO_LONG, []); // as the firmware answers a longer command
-    } else if (opcode === 0x8c && body.length === 8) {
-        reply = blockRead(body);
+    } else if (opcode === 0x8c) {
+        // The firmware takes one form: index (2), offset (4), length (2). The form before
+        // the frame (a 1-byte length) is refused, and not handed to the page's model.
+        reply =
+            body.length === 8
+                ? blockRead(body)
+                : frameOf(0x8c, 1, 'Expected [8C index u16, offset u32, length u16]');
     } else {
         reply = send(Uint8Array.from([1 + body.length, opcode, ...body]));
     }

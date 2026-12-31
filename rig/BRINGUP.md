@@ -6,8 +6,15 @@ You do not need a coding agent to run it.
 **This branch, 2026-12-31: the command frame.** The script speaks host link version 2 only:
 every request and every reply is one frame with a request number and a check sum. The
 controller needs firmware with the frame (feature bit 20). Firmware older than that does not
-answer, and Connect says so. With the frame the script has run against two simulated
-controllers, and not yet on an arena.
+answer, and Connect says so. A controller that answers a frame and does not list the frame
+(bit 20 not set, or no feature list at all) fails Connect too, and nothing more is asked of
+it. With the frame the script has run against two simulated controllers and twice on a bench
+arena (2026-12-31, build `5f83de0`): once without light and without the kit, and once with the
+panel identity query, the display checks and the kit without an AD3.
+
+Arena Studio in this branch still speaks the link form before the frame, so it cannot talk to
+this firmware. Where a text says "in Arena Studio", it means the Studio page of the release
+that speaks the frame. To end a display in an emergency, switch the arena's power off.
 
 **State, 2026-12-30: third version.** Without your OK it only reads from the controller: it
 shows no frame, drives no output and changes no setting, calibration or file. Three things need
@@ -25,7 +32,7 @@ need an AD3, a light sensor, or a part of the firmware that is not there yet.
 | `<rigs dir>/<rig>/reports/<date_time>/report.html` | The report. Summary tiles and a pass/fail checklist first, then the controller, the panels as a grid, and every check. |
 | `<rigs dir>/<rig>/reports/<date_time>/bringup.json` | The same results as data, with every command sent. |
 | `<rigs dir>/<rig>/reports/<date_time>/hardware.yaml` | The hardware record of this run: board, firmware, panels and their settings. |
-| `<rigs dir>/<rig>/reports/<date_time>/trace.jsonl` | Every command, written as it is sent. It is there even when a run is stopped. |
+| `<rigs dir>/<rig>/reports/<date_time>/trace.jsonl` | Every command, written as it is sent. It is there even when a run is stopped. `tx` and `rx` are a command and its reply without the frame (opcode first). `rn` is the request number the frame carried. The first line is not a command: it says `trace_format` 2 for this form, the run and the script. The run's `bringup.json` says `trace_format` 2 too. |
 | `<rigs dir>/<rig>/hardware.yaml` | The rig's hardware record. Written only when you give `--save-record` (see "The rig's hardware record"). |
 
 `<rigs dir>` is `~/g6-rigs` unless you give `--rigs-dir`.
@@ -384,7 +391,10 @@ scans every position for a panel again and reads three pages from each panel tha
 setting is changed. While it scans, the controller does nothing else for about a second.
 Before the scan the controller turns its outputs off, as Stop does: a level on Analog Out, a
 running Analog Out table and PWM on a Digital IO port end. Set them again afterwards if another
-program needs them.
+program needs them. The report's table "This run" says whether the controller started the scan.
+When the controller cannot switch Analog Out off, it does not start the scan. The check then
+fails and says **ANALOG OUT MAY STILL BE ON**: the script did not set that output, so it does
+not turn it off.
 
 A panel with firmware older than the query shows the code PE04 on its LEDs. So on a real
 controller the check runs only when you allow it: type `y` at the question, or give
@@ -418,7 +428,8 @@ What the script does around them:
 - It shows its frames in Standard mode only. In another mode the checks are NOT RUN.
 - It shows nothing until "Board id" and "Operating mode record" have passed, the firmware lists
   the brightness range and has a health record, the power input reports a good supply, and the
-  scan has found a panel.
+  scan has found a panel. On a 10-10 v2 the firmware must also list the power input record
+  (feature bit 16): without it a drop of the supply could not be seen.
 - All LEDs on is never brighter than range 2. Ranges 1 and 0 are not shown: with a USB-C PD
   supply, the load that all LEDs release at once when they go off at those ranges can restart
   the controller. The test frames are streamed at range 3.
@@ -433,6 +444,16 @@ What the script does around them:
   it did not start, it sends nothing more: that display may be somebody's experiment.
 - When the controller restarts during a display, or its power input reports a fault, the check
   fails and no later check shows anything.
+- The power input is watched over the whole run, not only inside one check. Each reading is
+  compared with the one before it: before a check shows light, before every further display
+  command of the same check (each brighter step of "Brightness range 6 to 2", each streamed
+  frame, the second trial of "Play a pattern"), after the check's display has ended, and at
+  Supply power. A power-good drop, a hard reset or errors on the bus to the USB-C chip that
+  were counted between two readings keep every later check from showing light, and Supply
+  power fails for them. So does a fault at ONE reading between two display commands of a
+  check (the supply not good, no answer from the USB-C chip, a record that contradicts
+  itself, a read that was refused), also when the next reading is good again: the next
+  display command is not sent, and no later check shows light.
 - "Panel reply errors" clears the panel reply counters before its test frame. Nothing is stored.
   The controller keeps the range of the last all-on until it restarts.
 - These checks set no output. But an output that an earlier program set to follow the display
@@ -548,6 +569,7 @@ stored change will ask first.
 | The list shows no serial port | Plug in the controller's USB cable, wait 10 s, start again. |
 | Connect fails with `the controller did not answer in time`, and the cable is good | The controller may run firmware older than the command frame. It does not answer a frame. Install the current controller firmware, then run again. |
 | A check fails with `not sent: a reply came before the request was sent`, `byte(s) that are not a frame`, or `it answers another request` | Something else talks to the controller, or the USB link lost bytes. The run stops there. When the message starts with `not sent`, the command did not go out. Close every other program that uses the arena (a Studio tab, a terminal), check the cable, then run again. |
+| Connect fails: "does not name the frame (feature bit 20)" | The controller answered a frame, and its feature list does not name the frame. The script knows no such firmware and asks nothing more. Install the current controller firmware. |
 | Connect fails | Check the USB cable. Unplug the controller, plug it in, wait 10 s, run again. |
 | Hardware record is CHECK | You gave `--save-record`, and the rig's record was not replaced. The report says why. The record of the run is in its run folder. |
 | Panel identity is NOT RUN | Allow the panel query, name your board, and stop a running display. The report says which. |
@@ -566,13 +588,16 @@ stored change will ask first.
 | Metronome is CHECK: "could not be timed" | A reply was slow. In the first 12 s after the controller starts, a reply can take more than a second when positions have no panel. Wait and run again. |
 | A display check is NOT RUN: "You did not allow it" | Run again with `--display`, or answer `y` to the question about light. |
 | A display check is NOT RUN: "The controller is in ... mode" | This version shows its frames in Standard mode only. Select Standard in Arena Studio, then run again. |
-| **THE ARENA MAY STILL SHOW LIGHT** | The script could not confirm that its display stopped. Send Stop from Arena Studio, or switch the arena's power off and on. Then check the USB cable and run again. |
+| **THE ARENA MAY STILL SHOW LIGHT** | The script could not confirm that its display stopped. Switch the arena's power off and on. Then check the USB cable and run again. (A Studio page can send Stop only when it speaks the command frame. Arena Studio of this branch does not.) |
 | A display check fails: "answered Stop with an error" | The display is dark, and Analog Out did not answer the controller. Restart the controller and run again. Report it if it stays. |
 | Supply power is CHECK: "No USB-C contract" | The arena runs without a contract. The summary names what the supply advertises without one (3 A, 1.5 A or the default USB current), as the controller read it; the script does not limit the arena to that. It also says whether Power Delivery is on and how many Power Delivery messages the controller got since it started. After errors on the bus to the controller's USB-C chip the summary says that the reading may be old. A supply that does not speak USB Power Delivery gives no contract: that is not a fault. If the supply does speak it, switch the arena's power off and on and run again; report it with the `bringup.json` if it stays. |
 | A display check is NOT RUN or fails: "the USB-C chip of the power input" | The controller could not talk to its own USB-C chip before or after the display, or counted errors on the bus to it during the display, so a reset of the supply is not ruled out. No later check shows light. Switch the arena's power off and on and run again. Report it with the `bringup.json` if it stays. |
 | Supply power or a display check: "contradicts itself" | The power input record names a contract, a Power Delivery flag and a state that do not fit together. A display check then shows nothing more. Run again. Report it with the `bringup.json` if it stays. |
-| Supply power fails: "Earlier in this run" | A display check found a fault of the power input before or after it showed light (a bus error to the USB-C chip, a record that contradicts itself, a count that is full, errors on the bus during the display), and no display was shown after that. Supply power fails for it also when its own reading is good. Switch the arena's power off and on and run again. |
+| Supply power fails: "Earlier in this run" | A display check found a fault of the power input before or after it showed light (a power-good drop, a hard reset of the supply, a bus error to the USB-C chip, a record that contradicts itself, a count that is full, errors on the bus during the display), or the power input counted such an event between two displays or after the last one. No display was shown after that. Supply power fails for it also when its own reading is good. Switch the arena's power off and on and run again. |
 | Supply power fails: "cannot talk to the USB-C chip" | The controller lost the connection to its own USB-C chip, so nothing it says about the supply can be trusted. Switch the arena's power off and on and run again. Report it with the `bringup.json` if it stays. |
+| A display check fails: "Before the next display of this check" | The check shows more than one display. Before each one but the first it reads the power input. That reading was not good (the supply not good, no answer from the USB-C chip, a record that contradicts itself, a refused read, or a counted event). The next display was not sent, and no later check shows light, also when the next reading is good again. Read "Supply power" in the report. |
+| A display check is NOT RUN: "does not list its record (feature bit 16)" | The board is a 10-10 v2, and its firmware does not give the power input record. A drop of the supply during a display could not be seen, so nothing is shown. Install the current controller firmware. |
+| Panel identity fails: **ANALOG OUT MAY STILL BE ON** | The controller turns its outputs off before it scans the panels. Analog Out did not answer, so the controller did not start the scan. The script did not set Analog Out and sent nothing more. Check what Analog Out drives. Switch the arena's power off and on if you are not sure. |
 | A display check is NOT RUN: "does not report a good supply" | The power input does not answer, or says the supply is not good. Read "Supply power" in the report, fix the supply, run again. |
 | A display check is CHECK: "could not be read at every step" or "for every frame" | A reading of the supply current was missing, so the current proves nothing. Run again. Report it with the `bringup.json` if it stays. |
 | A display check is NOT RUN: "Nothing more is shown in this run" | The controller restarted during an earlier display check, or its power input reported a fault. Read that check first. |
@@ -624,7 +649,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). Each request goes out as one frame of host link version 2, and what comes back is split into frames by the frame parser of `arena_interface` (`arena_interface.frame`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
 | `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). It also puts the frame around the page's model, which still speaks the form before the frame: request numbers, the check sum, block reads of up to 4096 bytes, feature bit 20. |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
-| `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`, which runs the file with no option: the sections one after another, each in a process of its own (about 15 minutes). To run it by itself, at the repository root: `pixi run python tests/test-rig-bringup.py`, with `--list` to name the sections and `--section NAME` to run one. `--jobs 8` runs 8 sections at a time (about 3 minutes). Every failure counts, however the sections run. Some checks time this computer, so with `--jobs` a check can fail with no fault when the computer is busy; the run then names, for each failed section, the command that runs it alone. |
+| `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`, which runs the file with no option: the sections one after another, each in a process of its own (about 15 minutes). To run it by itself, at the repository root: `pixi run python tests/test-rig-bringup.py`, with `--list` to name the sections and `--section NAME` to run one. `--jobs 8` runs 8 sections at a time (about 10 minutes). Every failure counts, however the sections run. Some checks time this computer; the seven sections that hold them run after the others, one at a time. When other programs keep the computer busy, such a check can still fail with no fault; the run then names, for each failed section, the command that runs it alone. |
 | `bringup/patfile.py` | Reads a pattern file and checks every byte of it. |
 | `bringup/patterns/` | The test patterns for the SD card and the script that makes them. |
 | `tests/test-rig-bringup-patterns.py` (repository root) | The tests of the patterns. No hardware. |
@@ -725,9 +750,11 @@ Rules:
   - A frame that has begun when the line is looked at (before a request, at the end of a
     run) gets 0.3 s to end, and is then judged as a whole frame. When it does not end, the
     request is not written.
-  - The look at the line before a request takes 0.5 s at most. A debug build whose text
-    comes so fast that the line never becomes empty in that time cannot be tested: a reply
-    may wait behind the text, so the request is not written.
+  - The look at the line before a request takes 0.5 s at most, all in all: every look again
+    and every wait for a frame to end are inside that one limit, because the last Stop of a
+    run waits behind it. A debug build whose text comes so fast that the line never becomes
+    empty in that time cannot be tested: a reply may wait behind the text, so the request
+    is not written.
   - What is on the line before a request is written cannot answer it, whatever its number.
     `request()` then writes nothing (`NotSent`): something else talks to the controller. When
     a command that would start a display or drive an output was not written, `Context.ask`
@@ -749,9 +776,21 @@ Rules:
   - After a write that did not end (Ctrl-C, a port error, fewer bytes written than asked)
     the next request is written at once. The marker of its frame starts a frame, always, and
     the controller gives up the frame it had begun. No rule of the frame has a time in it.
-  - A late reply that arrives after the look at the line and before the reply has another
-    request number, so it cannot pass for the reply. A real run still stops after any lost
-    reply: what the controller did with that request is not known.
+  - A late reply that arrives after the look at the line and before the reply has, as a
+    rule, another request number, and then does not pass for the reply. A request number is
+    one of 255, so this is not proof: a frame of another program can carry the number of a
+    request of this run. The port is opened for this program alone, a real run stops after
+    any lost reply (what the controller did with that request is not known), and traffic
+    that nobody waited for takes back what a last resort confirmed.
+  - A frame that has begun when the line is looked at gets 0.3 s to end. When it ends as
+    text, the line is looked at again: a reply can wait right behind its last byte.
+  - The wait for a quiet line keeps what the parser holds and judges it like what comes
+    then. The start of a frame that never ends is thrown away and counted as traffic that
+    nobody waited for. One place does that (`_Link._forget`), whenever the bytes came:
+    before a request, in the wait for a reply that then times out, or in the wait for a
+    quiet line. So what a last resort confirmed stops counting in each of the three cases.
+    The port's buffer is not emptied: what comes after the last read is seen by the look
+    before the next request.
 - There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
   simulated controller does not give gets that reply added there. For now three things the
   display checks need are added in `sim_server.js` instead (a trial that plays and ends with

@@ -443,6 +443,12 @@ class Context:
                 done["error"] = entry["error"]
             if entry.get("sent") is False:
                 done["sent"] = False
+            else:
+                # The request number the frame carried. A reply "for another request" names
+                # two numbers; with this one in every row the trace shows whose they were.
+                number = getattr(self.link, "number", None)
+                if isinstance(number, int) and number:
+                    entry["rn"] = done["rn"] = number
             self._log(done)
 
     def _lacking(self, request) -> str:
@@ -594,6 +600,9 @@ class Context:
         done = {"n": n, "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
         if "error" in entry:
             done["error"] = entry["error"]
+        number = getattr(self.link, "number", None)
+        if isinstance(number, int) and number and getattr(self.link, "wrote", True):
+            entry["rn"] = done["rn"] = number  # the request number the frame carried
         self._log(done)
         return r
 
@@ -795,6 +804,16 @@ def check_connect(ctx: Context) -> Result:
         )
     if info is None:
         return Result("connect", FAIL, "The controller answered, but its info record does not decode.")
+    if not records.has_feature(info, records.FEATURE["framed_link"]):
+        # Firmware that speaks the frame lists it. A controller that answers a frame and does
+        # not list it (bit 20 not set, or no feature list at all) is not a build this script
+        # knows: nothing more is asked of it.
+        return Result(
+            "connect",
+            FAIL,
+            "The controller answered in the command frame, but its feature list does not name the frame (feature bit 20). "
+            "This script knows no such firmware, so it asks nothing more. Install the current controller firmware, then run again.",
+        )
     ctx.state["info"] = info
     # 0xCB came with the health record. Firmware without it shows an error on the arena when
     # it gets a command it does not know, so the build is asked for only when capability
@@ -1263,9 +1282,23 @@ def check_panel_identity(ctx: Context) -> Result:
     if earlier["running"]:
         return Result("panel-identity", NOT_RUN, "An identity sweep is running already: the controller's own sweep after a start, or another program. Wait a minute, close other programs, then run again.")
     r = ctx.ask(m.panel_inventory_scan(m.PanelScan.IDENTITY), "start the identity sweep", timeout=10.0)
+    # for the report: whether the scan (and the outputs-off before it) happened
+    ctx.state["panel_scan"] = "started" if r["ok"] else "analog out" if "analog out" in _refused(r).lower() else "refused"
     if r["status"] == STATUS_DISPLAY_ACTIVE:
         ctx.fault("a display is running on this arena (the controller refused the identity sweep)")
         return Result("panel-identity", NOT_RUN, "A display is running, and this check needs it stopped. Stop the display, then run again.")
+    if not r["ok"] and "analog out" in _refused(r).lower():
+        # Before the scan the controller turns its outputs off, as Stop does. It answers
+        # this when Analog Out could not be switched off (its converter did not answer).
+        # The script did not set Analog Out, so it does not claim it: it says what is not known.
+        ctx.fault("the controller did not start the identity sweep (" + _refused(r) + "): Analog Out may still be on")
+        return Result(
+            "panel-identity",
+            FAIL,
+            "The controller did not start the identity sweep: it could not switch Analog Out off first (" + _refused(r) + "). "
+            "ANALOG OUT MAY STILL BE ON, at the level another program set. The script did not set it and sent nothing more. "
+            "Check what Analog Out drives; switch the arena's power off and on if you are not sure.",
+        )
     if not r["ok"]:
         # for example a file transfer that is going on: the arena is not idle
         ctx.fault("the controller refused the identity sweep (" + _refused(r) + "): the arena is not idle")
@@ -1600,7 +1633,6 @@ def check_panel_replies(ctx: Context) -> Result:
             # (firmware README, panel reply check). The summary names no panel for them.
             parts.append(f"{stored} bad replies after a frame from panel memory (PSRAM)")
         head = " and ".join(parts) + "."
-        fw = ctx.state.get("fw")
         rows_named = ctx.answers.get("rows")
         scanned = bool(inv and inv["flags"] & records.INVENTORY_FLAGS["presence_valid"])
         no_panel = {e["panel"] for e in inv["entries"] if e["status"] == ABSENT} if scanned else set()
@@ -1774,7 +1806,7 @@ def display_commands(trace: list[dict]) -> int:
 NO_SUPPLY = "The supply current could not be read (this board or firmware has no reading, or too few of its samples were fresh)."
 DISPLAY_LEFT_ON = (
     "The script could not confirm that its own display stopped. THE ARENA MAY STILL SHOW LIGHT. "
-    "Send Stop from Arena Studio, or switch the arena's power off and on."
+    "Switch the arena's power off and on."
 )
 BRIGHTEST_ALL_ON_RANGE = 2  # a brighter all-on releases more load at once than a USB-C PD supply takes (bench, 2026-12-30)
 TEST_FRAME_RANGE = records.RANGE_MAX  # the dimmest
@@ -1821,6 +1853,13 @@ def _no_display(ctx: Context, cid: str) -> Result | None:
     if not ctx.state.get("board_verified"):
         return Result(cid, NOT_RUN, "The board check did not pass (see Board id). Nothing is shown until the firmware is known to be the build for the board you named.")
     rec = ctx.state.get("mode")
+    if rec is not None and rec["board_id"] in records.BOARDS_WITH_POWER_INPUT and not ctx.has(records.FEATURE["power_input"]):
+        return Result(
+            cid,
+            NOT_RUN,
+            f"The {rec['board_name']} has a USB-C power input, and this firmware does not list its record (feature bit 16). "
+            "Without it a drop of the supply during a display could not be seen. Nothing is shown. Install the current controller firmware, then run again.",
+        )
     if rec is None:
         return Result(cid, NOT_RUN, "The operating mode was not read, so the script does not know how the arena would show a frame.")
     if rec["custom"] or rec["mode"] != records.MODES[0]["value"]:
@@ -1898,8 +1937,27 @@ def _dark_ma(ctx: Context) -> float | None:
     return _supply_ma(ctx, "dark")
 
 
+class _Refused(Exception):
+    """A frame of a sequence or a command of a kit check was refused: the check ends with
+    this text."""
+
+
+class _PowerHeld(_Refused):
+    """The power input reported a fault between two display commands of one check: the next
+    one was not sent, and the check ends with this text."""
+
+
 def _show(ctx: Context, frame: m.Request, what: str) -> dict:
-    """Send a command that starts or changes the script's own display (see Context.ask)."""
+    """Send a command that starts or changes the script's own display (see Context.ask).
+
+    A check can show more than one display (the steps of the range, a second trial, the
+    frames of the banks). Before each one but the first the power input is read: what it
+    counted at the display before must not be followed by another load."""
+    if ctx.state.get("shows_in_check"):
+        held = _power_step(ctx, f"before: {what}")
+        if held:
+            raise _PowerHeld(f"Before the next display of this check ({what}): {held} It was not shown.")
+    ctx.state["shows_in_check"] = ctx.state.get("shows_in_check", 0) + 1
     return ctx.ask(frame, what, starts_display=True)
 
 
@@ -1949,7 +2007,10 @@ def _guard_start(ctx: Context) -> tuple:
     """The controller's up-time and its power input, before a display. Raises LinkError when
     the up-time cannot be read: then nothing is shown."""
     ctx.state.pop("stop_problem", None)  # of an earlier check
-    return _uptime_ms(ctx), _power_now(ctx, "before the display")
+    ctx.state["shows_in_check"] = 0  # see _show
+    up, power = _uptime_ms(ctx), _power_now(ctx, "before the display")
+    _power_between(ctx, power, "since the reading before it (after the display before, or at a step of it)")
+    return up, power
 
 
 def _supply_not_ready(ctx: Context, start: tuple) -> str:
@@ -2037,6 +2098,8 @@ def _shown(ctx: Context, cid: str, body) -> Result:
     fault_before = ctx.state.get("link_failed")
     try:
         res = body()
+    except _PowerHeld as e:
+        res = Result(cid, FAIL, str(e))  # the display is stopped below, as after every body
     except BaseException as e:
         _end_display(ctx)
         if isinstance(e, Exception):
@@ -2072,40 +2135,112 @@ def _power_now(ctx: Context, what: str) -> dict | None:
     return ctx.read(records.decode_power_input, m.get_power_input(), f"power input ({what})")
 
 
+def _power_between(ctx: Context, rec: dict | None, since: str) -> str:
+    """The watch of the power input over the whole run. Every record the run reads outside
+    the two readings of one display comes here: before a display, before each brighter step
+    of a display, and at Supply power. It is compared with the record the run read last. An
+    event the power input counted between the two (a power-good drop, a hard reset, errors
+    on the bus to the USB-C chip) happened while no check compared: it keeps every later
+    check from showing light, and Supply power fails for it. '' when nothing was counted."""
+    if rec is None:
+        return ""
+    last, ctx.state["power_last"] = ctx.state.get("power_last"), rec
+    if last is None or ctx.state.get("restarted"):
+        return ""  # the first record of the run; or counts of another start of the controller
+    events = []
+    if rec["power_good_drops"] != last["power_good_drops"]:
+        events.append("a power-good drop (the supply dropped out)")
+    if rec["hard_resets"] != last["hard_resets"]:
+        events.append("a hard reset of the USB-C supply")
+    if rec["i2c_errors"] > last["i2c_errors"]:
+        least = "at least " if rec["i2c_errors"] >= records.I2C_ERRORS_FULL else ""
+        events.append(f"{least}{rec['i2c_errors'] - last['i2c_errors']} errors on the bus to the USB-C chip, so a reset of the supply is not ruled out")
+    elif rec["i2c_errors"] < last["i2c_errors"]:
+        events.append("a count of errors on the bus to the USB-C chip that went back")
+    if not events:
+        return ""
+    text = f"The power input counted {' and '.join(events)} {since}."
+    ctx.state.setdefault("power_fault_seen", f"{text} No display was shown after that.")
+    _no_more_display(ctx, f"{text} (See Supply power.)")
+    return text
+
+
 def _power_problem(ctx: Context, before: dict | None, after: dict | None) -> str:
-    """What the power input says went wrong between two readings; '' when nothing did. On a
-    board with a power input both readings are needed: a missing one is not a pass."""
+    """What the power input says went wrong between the two readings of one display; ''
+    when nothing did. On a board with a power input both readings are needed: a missing one
+    is not a pass. Every fault found is kept for Supply power, which fails for it at the
+    end of the run also when its own reading is good again; the first one is the text of
+    the check, and the others follow it."""
     if not ctx.has(records.FEATURE["power_input"]):
         return ""
+    if after:
+        ctx.state["power_last"] = after  # the watch of the whole run goes on from here
     if not before or not after:
-        return "The power input could not be read before and after the display, so a drop of the supply is not ruled out."
+        problems = ["The power input could not be read before and after the display, so a drop of the supply is not ruled out."]
+    else:
+        problems = _power_problems(before, after)
+    if not problems:
+        return ""
+    ctx.state.setdefault("power_fault_seen", f"At a display: {' '.join(problems)} No display was shown after that.")
+    return problems[0] + (" Also: " + " ".join(problems[1:]) if len(problems) > 1 else "")
+
+
+def _power_problems(before: dict, after: dict) -> list[str]:
+    """Every fault between the two readings of one display, the plainest first."""
+    problems = []
     if not after["chip"]:
-        return "The power input chip did not answer after the display, so a drop of the supply is not ruled out."
+        problems.append("The power input chip did not answer after the display, so a drop of the supply is not ruled out.")
     if not after["power_good"]:
-        return "The power input reports that the supply is not good after the display ended."
+        problems.append("The power input reports that the supply is not good after the display ended.")
     if after["power_good_drops"] != before["power_good_drops"]:
-        return "The supply dropped out during this check (the power input counted a power-good drop)."
+        problems.append("The supply dropped out during this check (the power input counted a power-good drop).")
     if after["hard_resets"] != before["hard_resets"]:
-        return "The USB-C supply was reset during this check (the power input counted a hard reset)."
+        problems.append("The USB-C supply was reset during this check (the power input counted a hard reset).")
     # The controller hears of a reset of the supply through its USB-C chip. When the record
     # after the display cannot be trusted, or the bus to the chip had errors during the
     # display, a reset is not ruled out. The counts stop at their limits: a display is not
     # started on a full count (see _supply_not_ready), so a count that is the same before
     # and after says that nothing was counted.
-    # Each of these is kept for Supply power, which fails for it at the end of the run also
-    # when its own reading is good again.
     fault = _power_record_fault(after)
     if fault:
-        problem = f"After the display: {fault} So a reset of the supply is not ruled out."
+        problems.append(f"After the display: {fault} So a reset of the supply is not ruled out.")
     elif after["i2c_errors"] > before["i2c_errors"]:
         least = "at least " if after["i2c_errors"] >= records.I2C_ERRORS_FULL else ""
-        problem = f"The controller counted {least}{after['i2c_errors'] - before['i2c_errors']} errors on the bus to the USB-C chip of its power input during this check, so a reset of the supply is not ruled out."
+        problems.append(f"The controller counted {least}{after['i2c_errors'] - before['i2c_errors']} errors on the bus to the USB-C chip of its power input during this check, so a reset of the supply is not ruled out.")
     elif after["i2c_errors"] < before["i2c_errors"]:
-        problem = "The count of errors on the bus to the USB-C chip of the power input went back during this check, so a loss of contact with the chip could not be seen."
-    else:
+        problems.append("The count of errors on the bus to the USB-C chip of the power input went back during this check, so a loss of contact with the chip could not be seen.")
+    return problems
+
+
+def _power_held(ctx: Context, text: str) -> str:
+    """A fault of the power input seen at one reading between two displays of one check. It
+    is kept for the whole run, also when the next reading is good again: no later check
+    shows light, and Supply power fails for it. Returns `text`."""
+    ctx.state.setdefault("power_fault_seen", f"Between two displays of one check: {text} No display was shown after that.")
+    _no_more_display(ctx, f"{text} (See Supply power.)")
+    return text
+
+
+def _power_step(ctx: Context, what: str) -> str:
+    """Inside a check that shows more than one display: the power input before the next
+    one (see _show). '' when it is as good as at the display before; else why the next one
+    is not shown. Whatever is found here keeps every later check from showing light."""
+    if not ctx.has(records.FEATURE["power_input"]):
         return ""
-    ctx.state.setdefault("power_fault_seen", f"At a display: {problem} No display was shown after that.")
-    return problem
+    rec = _power_now(ctx, what)
+    if rec is None:
+        return _power_held(ctx, "The power input could not be read while a display of this check was on, so a drop of the supply is not ruled out.")
+    counted = _power_between(ctx, rec, "since the display before, in the same check")
+    if counted:
+        return counted
+    fault = _power_record_fault(rec) or _power_counts_full(rec)
+    if fault:
+        return _power_held(ctx, fault)
+    if not rec["chip"]:
+        return _power_held(ctx, "The power input chip did not answer while a display of this check was on, so a drop of the supply is not ruled out.")
+    if not rec["power_good"]:
+        return _power_held(ctx, "The power input reports that the supply is not good while a display of this check is on.")
+    return ""
 
 
 def _ma(value: float | None) -> str:
@@ -2362,10 +2497,6 @@ def check_colors_gray(ctx: Context) -> Result:
     return _shown(ctx, cid, body)
 
 
-class _Refused(Exception):
-    """A frame of a sequence was refused: the check ends with this text."""
-
-
 def check_range(ctx: Context) -> Result:
     cid = "range"
     no = _no_display(ctx, cid)
@@ -2379,6 +2510,8 @@ def check_range(ctx: Context) -> Result:
             return Result(cid, NOT_RUN, NO_SUPPLY + " The light sensor part of this check is not built yet, so there is nothing to judge.")
         values: list[float] = []
         for rng in steps:
+            # Each step is a larger load than the one before. What the power input counted
+            # at the last step must not be followed by a brighter one: _show reads it.
             r = _show(ctx, m.all_on(rng), f"all-on at range {rng}")
             if not r["ok"]:
                 return Result(cid, FAIL, f"The controller refused all-on at range {rng} ({_refused(r)}).")
@@ -2890,10 +3023,12 @@ def check_power_input(ctx: Context) -> Result:
         # Type-C level it read: neither says anything about the supply now.
         advice = "What the supply offers cannot be read. Switch the arena's power off and on and run again; report it with the bringup.json if it stays." if rec["pd_state"] == records.PD_STATE_BUS_ERROR else "Run again; report it with the bringup.json if it stays."
         return Result("power-input", FAIL, f"{fault} {advice}", details)
+    _power_between(ctx, rec, "since the last display")
     seen = ctx.state.get("power_fault_seen")
     if seen:
-        # A display check found this before it showed anything, and showed nothing. Those
-        # checks are NOT RUN, so the fault must fail here, also when the record is good now.
+        # A display check found this, or the power input counted it between two displays or
+        # after the last one. The checks after it are NOT RUN, so the fault must fail here,
+        # also when the record is good now.
         return Result("power-input", FAIL, f"Earlier in this run. {seen} Switch the arena's power off and on and run again; report it with the bringup.json if it stays.", details)
     if not rec["contract"]:
         return Result("power-input", CHECK, _no_contract_text(rec), details)

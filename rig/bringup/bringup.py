@@ -436,7 +436,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rigs-dir", type=Path, default=DEFAULT_RIGS_DIR, help=f"where rig folders live (default {DEFAULT_RIGS_DIR})")
     ap.add_argument("--yes", action="store_true", help="ask no questions; use the flags and the defaults. With --port this is your statement that the arena is idle: no display, no LED scan, no upload or download, no other program on the port")
     ap.add_argument("--no-open", action="store_true", help="do not open the report in the browser when the run ends")
-    ap.add_argument("--panel-query", action="store_true", help="allow the panel identity query (a panel with old firmware shows the code PE04)")
+    ap.add_argument("--panel-query", action="store_true", help="allow the panel identity query (a panel with old firmware shows the code PE04). Before its scan the controller turns its outputs off, as Stop does: a level on Analog Out, an Analog Out table and PWM end")
     ap.add_argument("--display", action="store_true", help="allow the checks that show light: all-on at a dim range, test frames, a test pattern from the card. The script ends each display it starts; the panel reply counters are cleared. Two of these checks also change the operating mode and the refresh rate for a moment (not stored) and select Standard again")
     ap.add_argument(
         "--kit",
@@ -534,6 +534,11 @@ def run(args, cat: dict, answers: dict, link, last: dict | None = None) -> int:
         "have": answers["have"],
         "script": script_version(),
         "interface": interface_version(),
+        # What a row of the trace holds. 2: `tx` and `rx` are a command and a reply without
+        # the frame (opcode first; a reply's status second), and `rn` is the request number
+        # the frame carried. Before the frame (no mark): the bytes of the old link form.
+        # The first line of trace.jsonl carries the same mark.
+        "trace_format": 2,
     }
     rig_dir = args.rigs_dir.expanduser() / meta["rig"]
     run_dir = make_run_dir(rig_dir, now.strftime("%Y-%m-%d_%H%M%S"))
@@ -551,6 +556,8 @@ def run(args, cat: dict, answers: dict, link, last: dict | None = None) -> int:
         print("It drives no other output and changes no stored setting, calibration or file.")
     else:
         print("This run shows no frame, drives no output and changes no setting, calibration or file on an arena that is idle.")
+    if answers.get("panel_query") and not link.simulated:
+        print("You allowed the panel identity query: before its scan the controller turns its outputs off, as Stop does.")
     print()
 
     def show(check: dict, res: checks.Result) -> None:
@@ -562,6 +569,10 @@ def run(args, cat: dict, answers: dict, link, last: dict | None = None) -> int:
         ctx.person = ask_look
     # Every command goes to trace.jsonl as it is sent: a run that is stopped still leaves it.
     with open(run_dir / "trace.jsonl", "w", encoding="utf-8") as trace_file:
+        # The first line says what the rows hold: a run that is stopped leaves this file
+        # and no bringup.json, and the rows of the old link form look the same.
+        trace_file.write(json.dumps({"trace_format": meta["trace_format"], "run": meta["run"], "script": meta["script"], "interface": meta["interface"]}) + "\n")
+        trace_file.flush()
         ctx.trace_file = trace_file
         try:
             results = checks.run_checks(ctx, cat, on_result=show)
@@ -602,6 +613,7 @@ def run(args, cat: dict, answers: dict, link, last: dict | None = None) -> int:
     refused = False
     meta["failed"] = [r.id for r in results.values() if r.status == checks.FAIL]
     meta["display"] = bool(answers.get("display"))
+    meta["panel_query"] = bool(answers.get("panel_query"))
     meta["display_commands"] = checks.display_commands(ctx.trace)
     meta["kit"] = answers.get("kit") or ""
     if ctx.state.get("trace_lost"):

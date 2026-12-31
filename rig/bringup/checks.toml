@@ -224,7 +224,7 @@ commands = "0xD0 (action 2), 0xDE"
 firmware = "in the build"
 needs_bits = [0, 11]
 built = true
-what = "Each panel has a chip id that never changes, and it stores its own settings. The bring-up reads them from every panel and records them, so a swapped panel shows up in the next run."
+what = "Each panel has a chip id that never changes, and it stores its own settings. The bring-up reads them from every panel and records them, so a swapped panel shows up in the next run. Before the scan the controller turns its outputs off, as Stop does."
 means = "A panel that does not answer either runs panel firmware older than this query (it needs a panel firmware update) or has a bad connection. A panel that was found at start-up and not in this scan (or the reverse) has a bad connection. The check runs only after Board id has passed."
 
 [[check]]

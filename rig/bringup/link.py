@@ -61,8 +61,9 @@ RESYNC_QUIET_S = 0.3
 RESYNC_MAX_S = 3.0
 READ_MAX = 4096  # bytes taken from the port in one read: bad bytes are found after this many at most
 BEFORE_READS = 64  # reads of what is on the line before a request (a debug build may have printed for minutes)
-BEFORE_MAX_S = 0.5  # and the longest that look takes: the last Stop of a run waits behind it
-HELD_FRAME_S = 0.3  # a frame that has begun when the line is looked at gets this long to end
+BEFORE_MAX_S = 0.5  # and the longest that look takes, all in all: the last Stop of a run waits behind it
+HELD_FRAME_S = 0.3  # a frame that has begun when the line is looked at gets this long to end (inside BEFORE_MAX_S)
+BEFORE_LOOKS = 4  # and after it ended as text the line is looked at again, this often at most
 SHOWN_BYTES = 16  # how many bytes of a fault a message shows
 NEEDS_LIBRARY = (
     "The bring-up needs the Python package arena_interface (and pyserial). "
@@ -84,8 +85,8 @@ def _shown(data: bytes, total: int | None = None) -> str:
 
 
 class _Link:
-    """One exchange at a time over a port object: `in_waiting`, read, write,
-    reset_input_buffer, close (a pyserial port, or the pipes of the simulated controller)."""
+    """One exchange at a time over a port object: `in_waiting`, read, write, close (a
+    pyserial port, or the pipes of the simulated controller)."""
 
     name = "link"
     simulated = False
@@ -125,11 +126,19 @@ class _Link:
     def _lost(self, exc: Exception) -> str:
         return f"the link failed: {exc}"
 
-    def _forget(self) -> None:
-        """Throw away what the parser holds (the start of a frame). The parser reports those
-        bytes as skipped; they are not a fault that a later look must find."""
+    def _forget(self) -> bytes:
+        """Throw away what the parser holds (the start of a frame that did not end) and
+        return it. The one place where such bytes leave: they are counted in `unasked`,
+        whenever they came (before a request, in the wait for a reply, in resync). Nobody
+        knows whose frame it was, so what a last resort confirmed before no longer counts
+        (Context._unasked). The parser reports those bytes as skipped; they are not a fault
+        that a later look must find again."""
+        held = bytes(self._reader.held)
         self._reader.clear()
         self._junk, self._junk_count = bytearray(), 0
+        if held:
+            self.unasked += 1
+        return held
 
     def _read_some(self) -> bytes:
         try:
@@ -165,15 +174,30 @@ class _Link:
         line, so the request after this one can start clean. A frame that has begun gets
         HELD_FRAME_S to end, and is then judged as a whole one: only its request number says
         whether it is text or a reply. One that does not end is not a clean line, and is
-        thrown away.
+        thrown away. After one that ended as an unasked frame the line is looked at again:
+        a reply can wait right behind it.
 
-        The look has a bound in reads and in time. When the line is not empty at that bound,
-        the look has seen only a part of what waits there, also when all of it was text: a
-        reply may wait behind it. That is not a clean line."""
+        The look has a bound in reads and in time (BEFORE_MAX_S for all of it, also for
+        every look again and every wait for a frame to end: a Stop waits behind it). When
+        the line is not empty at that bound, the look has seen only a part of what waits
+        there, also when all of it was text: a reply may wait behind it. That is not a
+        clean line."""
+        end = time.monotonic() + BEFORE_MAX_S
+        for _ in range(BEFORE_LOOKS):
+            found = self._look(when, end)
+            if found is not None:
+                return found
+            if time.monotonic() >= end:
+                break
+        return f"text kept coming {when}, and the line did not become empty: what waits behind it was not seen"
+
+    def _look(self, when: str, end: float) -> str | None:
+        """One look of _before: what was found, '' for a clean line, or None when a frame
+        that had begun ended as an unasked frame. Then the line is looked at again: a reply
+        can wait right behind the last byte of that frame. `end`: when _before ends."""
         problem = ""
         frames, first = 0, b""
         empty = False
-        end = time.monotonic() + BEFORE_MAX_S
         try:
             for _ in range(BEFORE_READS):
                 waiting = self._port.in_waiting
@@ -204,21 +228,24 @@ class _Link:
             return problem
         if not empty:
             return f"text kept coming {when}, and the line did not become empty: what waits behind it was not seen"
-        end = time.monotonic() + HELD_FRAME_S
+        if not len(self._reader):
+            return ""
+        hold = time.monotonic() + HELD_FRAME_S
         try:
-            while len(self._reader) and time.monotonic() < end:
+            while len(self._reader) and time.monotonic() < min(hold, end):
                 self._reader.feed(self._read_some())
                 if (frame := self._next_frame()) is not None:
                     self.unasked += 1
                     return f"a reply came {when} ({_shown(frame.encoded)})"
         except LinkError as e:
             return f"{when}, {e}"
+        if len(self._reader) and hold > end:
+            # the time of the whole look ran out before this frame had its own time to end:
+            # it stays with the parser, and nothing is said about whose it is
+            return f"text kept coming {when}, and the line did not become empty: what waits behind it was not seen"
         if len(self._reader):
-            held = self._reader.held
-            self._forget()
-            self.unasked += 1
-            return f"the start of a frame came {when} and did not end ({_shown(held)})"
-        return ""
+            return f"the start of a frame came {when} and did not end ({_shown(self._forget())})"
+        return None  # it ended as an unasked frame: look again
 
     def _with_reply(self) -> str:
         """What the parser holds right after a reply was taken, without a read: '' when
@@ -299,11 +326,10 @@ class _Link:
                 if reply is not None:
                     break
                 if time.monotonic() >= end:
-                    held = self._reader.held
+                    held = self._forget()  # counted: see _forget
                     text = "the controller did not answer in time"
                     if held:
                         text += f"; {len(held)} byte(s) that did not end as a frame came ({_shown(held)})"
-                        self._forget()
                     raise LinkError(text)
                 self._reader.feed(self._read_some())
             except LinkError as e:
@@ -325,11 +351,16 @@ class _Link:
         way, so the next request starts on a line with no reply on it. True when the line
         became quiet: nothing but whole unasked frames for RESYNC_QUIET_S (a debug build may
         print all the time). False when other bytes kept coming for RESYNC_MAX_S, or the
-        port cannot be read."""
+        port cannot be read. What is thrown away and was not an unasked frame is counted in
+        `unasked`, also the start of a frame that the parser held when this began."""
         if self._port is None:
             return False
         f = self._f
-        self._forget()
+        # What the parser holds is kept and judged like what comes now: the start of a frame
+        # that came with a reply is evidence of other traffic, and must not be lost here.
+        if self._junk_count:
+            self._junk, self._junk_count = bytearray(), 0
+            self.unasked += 1
         start = time.monotonic()
         quiet_since = last_byte = start
         seen = 0  # whole frames read so far
@@ -363,7 +394,7 @@ class _Link:
                     if not len(self._reader):
                         break
                     if not data and now - last_byte >= RESYNC_QUIET_S:
-                        self._forget()  # the start of a frame that never ended
+                        self._forget()  # the start of a frame that never ended: nobody knows whose (counted there)
                         break
                     # A frame has begun and bytes still come. A debug build prints all the
                     # time, and a read can end inside a frame: when the frame that was begun
@@ -374,8 +405,8 @@ class _Link:
                         break
                 if now - start >= RESYNC_MAX_S:
                     return False
-            if not len(self._reader):
-                self._port.reset_input_buffer()
+            # The port's buffer is not emptied here: what came after the last read is for
+            # the look before the next request, which counts it.
         except Exception:
             return False  # the next request reports a dead port
         return True
@@ -401,7 +432,7 @@ def find_node() -> str | None:
 
 class _PipePort:
     """The pipes of a child process as a port object: `timeout`, `in_waiting`, read, write,
-    reset_input_buffer, close. A read waits `timeout` seconds at most for the first byte. A
+    close. A read waits `timeout` seconds at most for the first byte. A
     child that has stopped is an OSError, as a failed serial port is."""
 
     def __init__(self, proc: subprocess.Popen) -> None:
@@ -470,10 +501,6 @@ class _PipePort:
         stdin.write(bytes(data))
         stdin.flush()
         return len(data)
-
-    def reset_input_buffer(self) -> None:
-        self._take(block=False)
-        self._buf.clear()
 
     def close(self) -> None:
         proc = self._proc
