@@ -726,6 +726,167 @@ async function main() {
         await flush();
         t.answer(STOP_OK);
         check('Connect on the same port works again', arr(await r), STOP_OK);
+
+        // A write the port does not take (a stalled USB write). Before, the request
+        // timed out as "no reply", the next command was written behind it, and both
+        // went to the controller when the port took bytes again (review of 2026-12-31).
+        // The port here holds each write until the test lets it go; an abort of the
+        // writer drops what is held (as a serial port does), and what is let go after
+        // an abort does not reach the device. The reader's cancel can be held too.
+        const taken = t.writer.write.bind(t.writer);
+        const hold = () => {
+            const h = { held: [], aborts: 0, closes: 0, delivered: 0, cancel: null };
+            t.writer.write = (bytes) =>
+                new Promise((resolve, reject) =>
+                    h.held.push({
+                        // the request number of the frame the link handed over
+                        reqNo: Frame.reader(Frame.MAX_N_TO_CONTROLLER).feed(bytes)[0].frame.reqNo,
+                        go: () => {
+                            if (h.aborts) return reject(new Error('aborted'));
+                            h.delivered++;
+                            resolve(taken(bytes));
+                        },
+                        fail: (err) => reject(err)
+                    })
+                );
+            t.writer.abort = async () => {
+                h.aborts++;
+                h.held.forEach((w) => w.fail(new Error('aborted')));
+            };
+            const close = t.port.close;
+            t.port.close = async () => {
+                h.closes++;
+            };
+            h.undo = () => {
+                delete t.writer.write;
+                delete t.writer.abort;
+                t.port.close = close;
+            };
+            return h;
+        };
+        let h = hold();
+        // the reader's cancel does not settle (a port that is slow to let go)
+        let letCancel = null;
+        const cancel0 = t.reader.cancel.bind(t.reader);
+        t.reader.cancel = () => new Promise((resolve) => (letCancel = () => resolve(cancel0())));
+        const lost0 = t.lost.length;
+        const s1 = t.link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 60 });
+        const s2 = t.link.send([2, 0xff, 3], { timeoutMs: 60 }); // all on, queued behind it
+        s1.catch(() => {});
+        s2.catch(() => {});
+        await rejects(
+            'a command the port does not take in time fails as a stalled write, not as "no reply"',
+            s1,
+            /did not take the command.*not known/,
+            'ARENA_WRITE_STALLED'
+        );
+        await rejects(
+            'the command queued behind it is rejected as not sent',
+            s2,
+            null,
+            'ARENA_NOT_SENT'
+        );
+        check(
+            "the writer is aborted at once, while the reader's cancel has not settled",
+            [h.aborts, typeof letCancel, h.closes],
+            [1, 'function', 0]
+        );
+        checkBool(
+            'the connection ended and was reported as lost',
+            !t.link.connected && t.lost.length === lost0 + 1,
+            [t.link.connected, t.lost.length - lost0]
+        );
+        check('the queued command was never handed to the port', h.held.length, 1);
+        h.held.forEach((w) => w.go()); // the port takes bytes again
+        await flush(10);
+        check('what the port let go after that did not reach the device', h.delivered, 0);
+        await rejects(
+            'and a send after it is refused',
+            t.link.send(Wire.encodeStop()),
+            /not connected/,
+            'ARENA_NOT_SENT'
+        );
+        letCancel();
+        await flush(20);
+        check('the port is closed once the reader has let go', h.closes, 1);
+        h.undo();
+
+        // A reply that is read before the port reports the write as done is the answer
+        // when the report follows within the time limit, and the connection stays.
+        await t.link.connect();
+        h = hold();
+        const s3 = t.link.send(Wire.encodeStop(), { timeoutMs: 80 });
+        const s3b = t.link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 80 });
+        s3b.catch(() => {});
+        await flush();
+        const w3 = h.held[0];
+        t.state.reader.push(Frame.replyToWire(STOP_OK, w3.reqNo));
+        await flush(15);
+        check('until then the next request is not written', h.held.length, 1);
+        w3.go();
+        check(
+            'a reply that comes before the write is reported done is taken once it is',
+            arr(await s3),
+            STOP_OK
+        );
+        await flush(5);
+        check('and the next request is written after it', h.held.length, 2);
+        h.held[1].go();
+        await flush();
+        t.answer(INFO_OK);
+        check('and answered', arr(await s3b), INFO_OK);
+        checkBool('the connection stays', t.link.connected && h.aborts === 0);
+
+        // A reply with the number of a command the port never reports as written is not
+        // its answer (the second copy of an old reply, after the numbers came round):
+        // the request fails, the writer is aborted, nothing is written behind it.
+        const lost1 = t.lost.length;
+        const s4 = t.link.send(Wire.encodeStop(), { timeoutMs: 60 });
+        const s5 = t.link.send([2, 0xff, 3], { timeoutMs: 60 });
+        s4.catch(() => {});
+        s5.catch(() => {});
+        await flush();
+        t.state.reader.push(Frame.replyToWire(STOP_OK, h.held[2].reqNo));
+        await rejects(
+            'a reply for a command the port does not report as written is not taken',
+            s4,
+            /a reply came.*did not report the command as written.*not known/,
+            'ARENA_WRITE_STALLED'
+        );
+        await rejects('the command queued behind it is not sent', s5, null, 'ARENA_NOT_SENT');
+        check(
+            'the writer is aborted, the queued command never reached the port, the loss is reported',
+            [h.aborts, h.held.length, t.lost.length - lost1, t.link.connected],
+            [1, 3, 1, false]
+        );
+        await flush(20);
+        h.undo();
+
+        // A write the port reports as failed: part of the command may have gone out, so
+        // it is not "not sent", and the connection ends.
+        await t.link.connect();
+        h = hold();
+        const lost2 = t.lost.length;
+        const s6 = t.link.send(Wire.encodeStop(), { timeoutMs: 60 });
+        const s7 = t.link.send([2, 0xff, 3], { timeoutMs: 60 });
+        s6.catch(() => {});
+        s7.catch(() => {});
+        await flush();
+        h.held[0].fail(new Error('device gone'));
+        await rejects(
+            'a write the port reports as failed is not "not sent"',
+            s6,
+            /the write failed \(device gone\).*not known/,
+            'ARENA_WRITE_FAILED'
+        );
+        await rejects('the command queued behind it is not sent', s7, null, 'ARENA_NOT_SENT');
+        check(
+            'the connection ended, the loss is reported, the queued command never reached the port',
+            [t.link.connected, t.lost.length - lost2, h.held.length],
+            [false, 1, 1]
+        );
+        await flush(20);
+        h.undo();
         await t.link.close();
     }
 

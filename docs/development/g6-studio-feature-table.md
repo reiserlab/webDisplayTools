@@ -1429,7 +1429,7 @@ command's; every other frame is dropped.
 | Structured replies: the frame file gives every reply as its fields (status, opcode, payload of any length up to the reply limit), and a request sent with `{ structured: true }` gets them. Without it a request gets the reply form as before, and a reply above 253 payload bytes is rejected | `js/g6-studio-frame.js` (`replyFromFrame`), `js/g6-studio-link.js` (generated) | `tests/test-g6-studio-link.js` (a 492-byte payload, the 16-bit length on the wire, a refusal with its text, a long reply with another number or opcode) |
 | G6 Studio's own block reader (`GW.readFileBlocks`): a file in blocks of `GW.BLOCK_BYTES` = 480 (the most a request may ask for is `GW.BLOCK_BYTES_LIMIT` = 4096; the reply limit of the reader stays 4110), each reply checked for its index, its offset and the card's generation. A size limit that is checked on the first block, before any memory is taken; a question before every request and after every reply whether the read is still wanted; a time limit a request | `js/g6-studio-wire.js` | `tests/test-g6-studio.js` (whole files at 480 and 4096 against the simulated controller through the frame file both ways; the limit, the cancel, a wrong index, a wrong offset, a changed card, a short block, a refusal, no reply) |
 | The page: a pattern preview is read with that reader on every computer, and only when the controller's feature list has the block read (bit 13). It is limited to 1 MiB, and a click on another pattern ends the read of the first at its next block. A notice when the controller does not answer in this form, and nothing else is sent then | `g6_studio.html`, `js/g6-studio-core.js` | `tests/test-g6-studio.js`, browser smoke |
-| The hardware pass: the request numbers on the controller's side are the bridge's. A page request is written with the bridge's next number (1 to 127), and its reply goes back to the page with the page's own number. The bridge's own reads for the output rule have the numbers 128 to 255, each one once with one opcode in a pass. The guard takes the page's block read in both lengths of the command form (8: a block of at most 255 bytes; 9: the 16-bit length), and a reply of 492 bytes goes to the page whole | `g6_studio_hw_bridge.py`, `g6_studio_hw_guard.py` | `tests/test-g6-studio-hw-bridge.py` |
+| The hardware pass: the request numbers on the controller's side are the bridge's. A page request is written with the bridge's next number (1 to 127), and its reply goes back to the page with the page's own number. The bridge's own reads for the output rule, every request of the script, and Stop and a trial of the page have the numbers 128 to 255, each one once with one opcode in a pass. The guard takes the page's block read in both lengths of the command form (8: a block of at most 255 bytes; 9: the 16-bit length), and a reply of 492 bytes goes to the page whole | `g6_studio_hw_bridge.py`, `g6_studio_hw_guard.py` | `tests/test-g6-studio-hw-bridge.py` |
 
 Checked on 2026-12-31 (the last full run: 14:03 to 14:14, on the tree with the block reader), **without hardware**. The bench build is in today's form; the firmware session
 ran its new-frame build (`a67f2ce`) on the bench for its own tests from 12:24 to 12:28 and flashed
@@ -1508,10 +1508,53 @@ frame. Same board and firmware `5f83de0` (the controller had not restarted since
 Digital IO 1 was an output (`out_programmable`) when the pass began, as in run 11, and is one now, at LOW;
 its level before the pass was not read. For that reason the second pass (`--d34`) was not run: the pass
 does not make Digital IO 3 / 4 outputs while 1 or 2 is an output on the same cable, so it would have
-skipped that part. It waits for a controller whose Digital IO 1 is an input (after the next restart).
+skipped that part. (Run 13 below: Digital IO 1 is an output after a restart too.)
 Record: `g6-studio-hw-10-10-2026-12-31-run12-dio-frame-v2` in the planning notes folder. What it does not
 show: Digital IO 3 / 4 as outputs and PWM on the frame; the rule under faults (every reply came, in
 order); Chrome's own Web Serial path.
+
+**Hardware run 13** (2026-12-31 18:05:16 to 18:06:23; nobody at the arena as far as this session was
+told, no `--attended`): the `--d34` pass, on firmware `9884f90` (flashed 17:55; the same wire format),
+with the working tree after the link and frame fixes of the fourth review. Options: `--range 3 --strict
+--no-trigger --d34 --expect-build arena-10-10-v2 --expect-sha 9884f90`. **74 passed, 3 failed, 3
+skipped; the pass ended early.** Digital IO 3 / 4 were not driven and no PWM ran.
+
+| Failure | What it is |
+|---|---|
+| "the controller gave no panel list" | On `9884f90` the panel inventory says `unknown` for all 40 positions (20 present on `5f83de0`). The panels work: displays drew current as before, temperatures of positions 1 to 20 were under 2 s old, reply counts were clean for 1 to 15 and 17 to 20. A firmware finding, passed on (`frame-findings-2026-12-31.md`, 18:10). The page shows "0 of 40 panels" and reads no identity |
+| "Digital IO 1 and 2 are not known to be inputs or off" | Digital IO 1 was found as an output (`out_programmable`) again, 591 s after a restart. The pass does not make 3 / 4 outputs against it on the loop cable, and it does not change the role of 1. The `--d34` check needs Digital IO 1 as an input or off first |
+| "the pass ended early" | A fault of the pass script: with no cell of the panel grid marked present, the step that opens one panel clicked nothing. Fixed (it notes "none was opened") |
+
+Everything before these passed, on Chrome's side through the changed link: Connect, modes, all on, a
+pattern from the card, streamed frames, Stop (3793 reads and 23 other requests, none without a reply,
+no reply that answered no open request, no stray byte). Left: the script's own Stop acknowledged, no
+display running, Analog Out 0 V (not set), roles and direction as found, all-on range in force 3 (found
+6, a session value), no restart. Record: `g6-studio-hw-10-10-2026-12-31-run13-d34-frame-v2`.
+
+**Hardware run 14** (2026-12-31 18:27:39 to 18:29:05; the planning session's order of 18:14, relaying
+Michael: "let other sessions use the bench", with "Digital IO 1 set to input or off first and put back";
+no `--attended`): the same pass with the new option `--d34-free`, after the firmware session's rescan of
+the panels (18:14). Firmware `9884f90`, no restart since run 13. **107 passed, 0 failed, 4 skipped** (not
+asked for: Qwiic, Analog Out, Digital IO 1 / 2 as outputs, window tables). **The first Digital IO 3 / 4
+as outputs and the first PWM on the frame.**
+
+| What | Read |
+|---|---|
+| Digital IO 1 | Found as an output. Set to off through the page on a grant (a read, made then, that 3 / 4 are inputs); off confirmed by a read; the grant is taken back while 3 / 4 are driven |
+| Digital IO 3 / 4 | Outputs accepted; PWM on Digital IO 3 read back from the controller: 25.0 % at 500 Hz (the period set, 2000 us); PWM off again and the period back at the 1000 us found; direction back to inputs |
+| Digital IO 1, after | Granted again on a new read of 3 / 4, set back to the output it was, the role confirmed by a read. Its level was not read by the pass, before or after (LOW before, by the firmware session's read at 18:22) |
+| The bridge's own reads | 5: the other end of the cable, right before each request that makes a port an output or drives it |
+| On the wire | 4832 reads and 35 other requests of the page. No request without a reply, no reply that answered no open request, no byte that was not part of a frame, no unasked frame |
+| Panels | 20 of 40 in the list; reply counts at the start and after the displays: no mismatch, no bad reply from a present panel in 218,000 matched; panel 16 has 95 bad replies from before, none new |
+| Displays | 6 x all on, 4 x pattern, 3 x streamed frame, none brighter than range 3; no late or skipped frame |
+| End | The script's own Stop acknowledged; no display running; no PWM, period as found; roles and direction as found; Analog Out 0 V (not set); the controller did not restart |
+
+`--d34-free` (`g6_studio_hw.py`): with `--d34`, a Digital IO 1 or 2 that is an output is set to off for
+the check and put back after it. It uses the pass's grants as `--dio` does (the role found is noted before
+the change, so the end of the pass puts it back too), and it never makes 1 / 2 an output while 3 / 4 may
+be one. Shown first on the simulated controller with Digital IO 1 as an output (`G6_SIM_DIO1_OUT=1`: 106
+passed, 0 failed, 4 skipped). Record: `g6-studio-hw-10-10-2026-12-31-run14-d34-free-frame-v2`. What it
+does not show: Chrome's own Web Serial path; window tables and Qwiic on the frame; the rule under faults.
 
 What the page's side of the frame does not do, each a limit that is named, not a fault found in a test:
 
@@ -1533,6 +1576,17 @@ What the page's side of the frame does not do, each a limit that is named, not a
 - **The hardware pass does not show how Chrome hands over a reply in pieces.** The bridge reads the
   controller's bytes itself and gives the page whole replies. The link's own tests feed a reply a byte at
   a time; a real USB port in Chrome is the open check.
+- **The next request is never written before the port has said what became of the one before**
+  (since the third and fourth reviews). Three cases end the connection, and the page then shows a lost
+  connection:
+  the time limit of a request comes before the port reports its write done (`ARENA_WRITE_STALLED`); a
+  reply is read and the port still does not report the write within the time limit (the same code: the
+  reply is not taken as the answer); the port reports the write as failed (`ARENA_WRITE_FAILED`, not
+  "not sent", because part of the command may have gone out). In the first two the writer is aborted in
+  the same step, before the teardown waits for the reader, so the port drops the bytes it still holds.
+  What is shown: the link's tests, with a fake port that holds a write, counts aborts and closes, and
+  lets the write go afterwards (it does not reach the device). What is NOT shown: Chrome's own port in
+  any of the three cases, and that Connect works again after them on a real port.
 - **The link is generated from the shared link's text**, not written against an interface of the shared
   session. The second review asks for an explicit transport interface; that is a change of the shared
   session and was not made (no shared module is changed on this branch).
@@ -1551,9 +1605,24 @@ carries the number of its request, and the bridge uses it:
   request of the page is read as a frame, written again with the bridge's next number, and the page's
   own number is kept with it and put back into the reply. So a number of the page can never be the
   number of a request of the script.
-- **A read for the rule has a number that was never used.** The requests of the page and of the script
+- **A read for the rule has a number that was never used.** The ordinary requests of the page
   get 1 to 127, one up a request. The bridge's own reads of the other side get 128 to 255, and no number
-  twice with one opcode in a pass. (With one sequence of 255 numbers the 256th request had the number of
+  twice with one opcode in a pass. Since the third review (17:20) the same holds for every request of
+  the script itself (the Stop at the end, the read of the mode record that confirms it, what is put
+  back) and for Stop and a trial of the page; since the fourth (17:45) also for a frame position of
+  the page and for the one read of the mode record the pass is armed on (`Bridge.protect`; the guard
+  arms only on a record read that way). For THESE requests a second copy of an old reply cannot be the
+  answer, however many requests lie between. Of Stop's 128 numbers the last 32 are the script's: a
+  Stop of the page beyond its 96 is still written, with a number of the page's sequence, the guard
+  does not count its acknowledgment, and the pass ends there with the script's own Stop, which has a
+  number of its own. Any other such request with none left is not written.
+  **What the request number does not rule out:** every other request of the page (the status reads
+  above all, about 50 a second) goes round 1 to 127. If the controller sent a reply twice, or an old
+  one late, with the real one missing, the copy would be read as the answer to a later request with the
+  same number and opcode. The guard reads role, direction and PWM records from such replies. No pass has
+  seen such a copy (every run counts 0 replies that answer no open request). The number has 8 bits in
+  the wire format, so a host cannot close this for all requests; the doubt is with the firmware session
+  (`frame-findings-2026-12-31.md`, 18:10). (With one sequence of 255 numbers the 256th request had the number of
   the first again, and a second copy of an old "inputs" reply could be read as the answer to a new read:
   the blocking finding of the second review.) After 128 such reads with one opcode the next output
   request is held back; a pass makes a few dozen. A reply that carries the number of an earlier read of
@@ -1611,10 +1680,47 @@ Two Codex reviews of the working tree ran on 2026-12-31 (the 1a state, and the v
 | The recovery tests; whole replies from the bridge; the generated link | Open, named above |
 | Keep a person at the arena for digital outputs | Kept until 15:14, then Michael's yes to outputs with nobody there (below) |
 
-**Codex reviews are on hold since 13:10** (Michael, for every session). The fixes above were made after
-the second review and have had no review, and the block reader with structured replies was written
-after it and has had none at all. Both commits are local and are listed in `CODEX-OWED.md` (shared
-notes folder); they are not pushed.
+Codex reviews were on hold from 13:10 to 17:17 (Michael, for every session). The fixes above, the block
+reader with structured replies, run 11's record and the open gate were committed in that time without a
+review.
+
+**The third review** (17:20, after Michael's "codex reviews are back") covered the whole branch,
+`2b891d6...ae5556c`, in one run. The standard pass ended with "request changes"; the adversarial pass
+gave no review (the provider's content filter ended it). Its findings and what was done:
+
+| Finding | Done |
+|---|---|
+| The bridge's numbers 1 to 127 come round: with the real answer missing, a second copy of an answer from 127 requests before is taken. Shown with the fake controller for the end's "no display is running" after a Stop that did nothing, and for a trial's acknowledgment that let a frame position through (blocking) | Fixed: numbers of their own (128 to 255, once with one opcode in a pass) for every request of the script and for Stop and a trial of the page. A second copy of an answered one puts replies out of step. Tests at 127 and 254 requests, the trial case, 128 Stops and the 129th |
+| An upload of the old form that also fits the command form goes out as another command: a pattern upload of 123 bytes as opcode `0x01`, a reset (significant) | Fixed in both codecs: the three old forms are recognized by their own length fields first, and refused also when both fit. The page has no upload, so the case did not occur |
+| A write the port does not take: the request timed out, the next command was written behind it, and both went out when the port took bytes again (significant; inherited from the shared link) | Fixed in G6 Studio's link: the request fails with `ARENA_WRITE_STALLED`, the connection ends, queued requests are rejected, the port is closed. The shared link is not changed (follow-up) |
+| A command body of 254 bytes was refused on the reading side (minor) | Fixed (the length byte counts the opcode and the body) |
+| A comment about a raw download above the method that refuses it (minor) | Fixed in the generator |
+
+Hardware run 12 ran while that review was still running, on the code before these fixes. On its wire
+record every request was answered once and in order, so none of the cases occurred in it.
+
+**The fourth review** (17:45, both passes ran) covered those fixes: the one further round the planning
+session allowed. Both passes ended with "request changes"; the adversarial one would block a merge. No
+round ended with "approve", so the branch is not pushed. Findings and what was done, with no further
+round on it:
+
+| Finding | Done |
+|---|---|
+| Frame positions and the read the pass is armed on still had numbers that come round: an old acknowledgment, or an old "stopped" record, could be taken with the real reply missing (blocking, standard pass) | Fixed for these two: a frame position has a number of its own (128 a pass); the arming read is given one (`Bridge.protect`), and the guard arms only on a record read that way. NOT fixed for the page's other requests: see "What the request number does not rule out" above. The adversarial pass says a rule by opcode is the wrong axis and asks for a wider number or a connection number in the wire format; passed to the firmware session |
+| After 128 Stops the next one put replies out of step, so the end's own Stop and what it puts back were blocked; the guard counted the acknowledgment of such a Stop | Fixed: 32 of Stop's numbers are the script's; a Stop of the page beyond its 96 ends the pass and is not counted |
+| The stalled write: the teardown aborted nothing while the reader's cancel was pending, so the command could still go out; a reply read before the write's report let the next request be written behind it | Fixed in G6 Studio's link (see "The next request is never written…" above). The tests now let the held write go and count aborts and closes |
+| A write the port reports as failed was "not sent" and left the connection usable | Fixed: `ARENA_WRITE_FAILED`, the connection ends |
+| An old-form upload cut short (124 bytes less its last byte) is no whole old form and went out as command `0x01` | Fixed in both codecs: every command that starts with `0x83`, `0x85` or `0xE0` is refused. An ordinary command with 131, 133 or 224 bytes after its length byte is refused with it; the page builds none |
+| The feature table said more than was shown (reconnect after a stalled write, "cannot be the answer however many requests lie between") | Rewritten |
+| Stale comments about one number sequence | Fixed |
+| Cost: the generated link is becoming a second transport, and the numbering state is spread over many fields | Not changed. An explicit transport interface is a change of the shared session (open since the second review) |
+
+Checks on the tree with these fixes (2026-12-31 18:40, no hardware): link test 132 / 132, frame test
+349 / 349, unit test 535 / 535, bridge test 763 / 763, browser smoke 197 / 197, `pixi run test` 89 of 89
+files. The pass against the simulated controller: every option 116 passed, 0 failed, 0 skipped; `--d34`
+alone 104 / 0 / 4; `--d34 --d34-free` with Digital IO 1 started as an output 106 / 0 / 4. On hardware:
+runs 13 and 14 below. Not rerun on this tree: the page stack against the firmware's own simulator.
+These fixes have had no review.
 
 ### `--dio` and `--d34` with nobody at the arena
 

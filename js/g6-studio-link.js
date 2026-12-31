@@ -45,6 +45,17 @@
  *     file's.
  *   - A command that the wire format does not have (a retired opcode, an old raw form) is
  *     refused before anything is written (ARENA_NOT_SENT).
+ *   - A WRITE THE PORT DOES NOT TAKE ENDS THE CONNECTION: when the time limit of a request
+ *     comes before the port has reported its write done, the request fails with
+ *     ARENA_WRITE_STALLED, the writer is aborted at once (the port drops what it still
+ *     holds) and the connection is closed (queued requests are rejected as not sent). A
+ *     reply that is read before that report is taken only when the report follows within
+ *     the time limit; without it the result is the same ARENA_WRITE_STALLED. A write the
+ *     port reports as FAILED ends the connection too (ARENA_WRITE_FAILED, not "not
+ *     sent": part of the command may have gone out). The next request is never written
+ *     before the port has said what became of the one before. The shared link goes on in
+ *     all three cases: there the command can be written later, after its caller was told
+ *     "no reply" and other commands went out.
  *   - The class is exported as `window.G6StudioLink` (CommonJS: module.exports).
  * What the callers see is unchanged: `send(bytes)` takes a command in the form the wire
  * encoders build ([length, opcode, ...]; a streamed frame [0x32, lo, hi, ...]) and
@@ -645,20 +656,11 @@ const G6StudioLink = (function () {
         }
 
         /**
-         * Send a request and receive the raw bulk data that the firmware streams
-         * after its standard response header. Designed for 0x84 get-pattern-file:
-         * the firmware sends [length, 0, echo, size_b0..b7] as a normal response
-         * frame, then writes `size` raw bytes directly to the transport without
-         * framing. This method handles both the framed header and the raw bytes,
-         * returning a Promise<Uint8Array> that resolves to the complete file data.
-         *
-         * @param {Uint8Array|number[]} bytes request frame
-         * @param {object} [opts]
-         * @param {number} [opts.timeoutMs=30000] applies to both header and data phases
-         * @param {number} [opts.idleTimeoutMs=5000] data phase: reject when no byte
-         *   arrives for this long (the stream lost bytes) instead of waiting out timeoutMs
-         * @param {boolean} [opts.background=false] queue in the background lane (see send)
-         * @returns {Promise<Uint8Array>}
+         * The shared link's raw download (a reply header, then the file's bytes with
+         * no frame around them). This wire format has no raw stream: 0x84 and 0x8A are
+         * retired, and a file is read in blocks (GW.readFileBlocks). Kept so that a
+         * caller of the shared link's method gets a refusal, and nothing is written.
+         * @returns {Promise<never>} always rejected, with ARENA_NOT_SENT
          */
         sendBulkRead() {
             // This wire format has no raw stream (0x84 and 0x8A are retired).
@@ -830,9 +832,17 @@ const G6StudioLink = (function () {
                 entry = {
                     expectedCmd,
                     reqNo,
-                    resolve,
+                    resolve: (v) => {
+                        entry.answered = true;
+                        resolve(v);
+                    },
                     reject,
                     timer: null,
+                    deadline: Date.now() + timeoutMs,
+                    taken: false, // the port has reported the whole command as written
+                    answered: false, // a reply was taken as the answer
+                    writeErr: null, // the port's write failed: its error
+                    stalled: null, // the time limit came first: the error of that
                     quiet: !!(opts && opts.quiet),
                     structured: !!(opts && opts.structured)
                 };
@@ -842,6 +852,27 @@ const G6StudioLink = (function () {
                     // (The shared link empties its receive buffer here. This link has
                     // none: a late reply is dropped by its request number.)
                     this._rxBuf = new Uint8Array(0);
+                    if (!entry.taken) {
+                        // The port has not taken the command (a stalled USB write). Its
+                        // bytes are still in the port's queue and could reach the
+                        // controller later, after this request was given up and others
+                        // were sent. So the queue of the port is dropped NOW (the
+                        // teardown closes the port only after the reader's cancel, which
+                        // can take long) and the connection ends.
+                        const stalled = new Error(
+                            'the port did not take the command within ' +
+                                timeoutMs +
+                                ' ms (cmd 0x' +
+                                (expectedCmd === undefined ? '??' : expectedCmd.toString(16)) +
+                                '): whether it reaches the controller is not known'
+                        );
+                        stalled.code = 'ARENA_WRITE_STALLED';
+                        entry.stalled = stalled;
+                        reject(stalled);
+                        this._dropQueuedWrite(stalled);
+                        this._failConnection(stalled, true);
+                        return;
+                    }
                     reject(
                         new Error(
                             'response timeout after ' +
@@ -857,24 +888,94 @@ const G6StudioLink = (function () {
 
             if (!entry.quiet) this._log('->', hexDump(payload));
             // The deadline covers the WRITE too: a stalled USB write (host stack
-            // wedged, device half-gone) used to leave the caller pending forever
-            // while the response timer fired into the void. Race the write against
-            // the response promise — if the timer wins, the write is abandoned and
-            // the caller sees the ordinary timeout rejection.
+            // wedged, device half-gone) must not leave the caller pending forever. The
+            // write is raced against the response promise. When the time limit comes
+            // before the port has reported the command as written, the request fails
+            // with ARENA_WRITE_STALLED and the CONNECTION ENDS (in the timer above): the
+            // bytes are still in the port's queue, and without that they could be
+            // written later, after the caller was told "no reply" and other commands
+            // went out. The writer is aborted at once, which drops them; every queued
+            // request is rejected. The next request is never written before the port
+            // has said what became of this one.
             const settled = respPromise.then(
                 () => undefined,
                 () => undefined
             );
-            try {
-                await Promise.race([this._writer.write(wire), settled]);
-            } catch (err) {
+            // The port's own word on the write: written, or failed.
+            const written = this._writer.write(wire).then(
+                () => {
+                    entry.taken = true;
+                },
+                (err) => {
+                    entry.writeErr = err || new Error('write failed');
+                }
+            );
+            await Promise.race([written, settled]);
+            // The request has failed already (its time limit came before the write, or
+            // the connection ended): that error stands.
+            if (!entry.answered && this._inflight !== entry) return respPromise;
+            if (entry.answered && !entry.taken && !entry.writeErr) {
+                // A reply was read before the port reported the write as done. On a
+                // fast port that is the usual order, and the report follows at once. The
+                // port gets the rest of the time limit for it. Without the report the
+                // reply is not this command's answer (the command may still be in the
+                // port's queue), and the next request must not be written behind it.
+                let wait = null;
+                await Promise.race([
+                    written,
+                    new Promise((resolve) => {
+                        wait = setTimeout(resolve, Math.max(0, entry.deadline - Date.now()));
+                    })
+                ]);
+                clearTimeout(wait);
+                if (!entry.taken && !entry.writeErr && this._usable() && gen === this._gen) {
+                    const early = new Error(
+                        'a reply came for the command (cmd 0x' +
+                            (expectedCmd === undefined ? '??' : expectedCmd.toString(16)) +
+                            '), but the port did not report the command as written within ' +
+                            timeoutMs +
+                            ' ms: the reply is not taken as its answer, and whether the ' +
+                            'command reaches the controller is not known'
+                    );
+                    early.code = 'ARENA_WRITE_STALLED';
+                    this._dropQueuedWrite(early);
+                    this._failConnection(early, true);
+                    throw early;
+                }
+            }
+            if (entry.writeErr) {
+                // The write failed. Part of the command may have gone out, so this is
+                // not "not sent", and nothing more is written on this connection.
                 if (this._inflight === entry) {
                     clearTimeout(entry.timer);
                     this._inflight = null;
                 }
-                throw notSent((err && err.message) || String(err), err); // the write failed
+                const cause = entry.writeErr;
+                const failed = new Error(
+                    'the write failed (' +
+                        ((cause && cause.message) || String(cause)) +
+                        '): whether part of the command reached the controller is not known'
+                );
+                failed.code = 'ARENA_WRITE_FAILED';
+                failed.cause = cause;
+                this._failConnection(failed, true);
+                throw failed;
             }
             return respPromise;
+        }
+
+        // What the port still holds of a command must not go out later: abort the
+        // writer, which drops the port's queue. The teardown releases the writer and
+        // closes the port, but only after the reader's cancel has settled.
+        _dropQueuedWrite(why) {
+            const writer = this._writer;
+            try {
+                const done =
+                    writer && typeof writer.abort === 'function' ? writer.abort(why) : null;
+                if (done && typeof done.catch === 'function') done.catch(() => {});
+            } catch (_) {
+                /* a writer that cannot be aborted: the close of the port drops the bytes */
+            }
         }
 
         /**

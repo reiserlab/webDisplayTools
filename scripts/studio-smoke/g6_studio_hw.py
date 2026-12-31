@@ -344,6 +344,10 @@ async def run(args, flags=None):
     alone = bool(args.dio or args.d34) and not args.attended
     guard = Guard(args.range, ao=bool(args.ao or args.tee), dio=[c for c in args.dio if c in '12'], d34=args.d34, windows=args.windows,
                   qwiic=bool(args.qwiic or args.expect_qwiic), need_frame=alone)
+    if args.d34 and args.d34_free:
+        # The role of Digital IO 1 / 2 may change for the check of 3 / 4: to off, and back to
+        # the output that was found. Each change needs a grant on a read made then, as for --dio.
+        guard.dio = guard.dio | frozenset((1, 2))
     obs['outputs'] = {'attended': bool(args.attended), 'wire_form': wire.FORM, 'output_rule': OUTPUT_RULE, 'controller_must_say_frame': alone}
     # Only the page of this run may use the bridge: its origin, and a token in the address.
     token = secrets.token_hex(16)
@@ -714,10 +718,14 @@ async def run(args, flags=None):
         # changes through only from this moment, and the pass ends with the script's Stop.
         # The guard arms only on a mode record it read on the wire itself, just now.
         await settled(0x1E)
-        seen0 = guard.mode_n  # only a reply that comes after this point arms the pass
+        seen0, proof0 = guard.mode_n, guard.mode_proof_n  # only a reply that comes after this point arms the pass
+        # This read gets a request number that no read of the mode record has had in this
+        # pass: the reply taken as its answer cannot be a second copy of an old record
+        # (the page's ordinary numbers come round after 127 requests).
+        bridge.protect(0x1E)
         await mode_rec()
         await settled(0x1E)
-        why_not = guard.arm(displays=show_ok, since=seen0)
+        why_not = guard.arm(displays=show_ok, since=seen0, proof_since=proof0)
         if not rep.check(why_not is None, 'the script itself has read on the wire that no display is running, and has seen none run since Connect', why_not):
             raise RuntimeError('the pass is not armed: it changes nothing on this controller')
         trace.line('--', 'the pass is armed: the display is stopped, changes go through from here, and the pass ends with the script\'s Stop')
@@ -1270,6 +1278,36 @@ async def run(args, flags=None):
         else:
             rep.skip('Digital IO 1 and 2', 'not asked for (--dio 1, --dio 2 or --dio 12)', optional=True)
         if args.d34:
+            # --d34-free: a Digital IO 1 or 2 that is an output (as the bench controller of
+            # 2026-12-31 had Digital IO 1) is set to off for this check, and put back after
+            # it. Off drives nothing, so the cable to 3 / 4 then has one output at most. The
+            # role found is noted before the change: the end of the pass puts it back too.
+            freed = []  # (port, the role found, the page's selector before)
+            if args.d34_free:
+                io0 = await dio_fresh()
+                for n in (1, 2):
+                    role = io0['roles'][n - 1] if io0['roles'] else None
+                    if not (isinstance(role, str) and role.startswith('out')):
+                        continue
+                    sel_before = await p.js(f"document.getElementById('d{n}Role').value")
+                    await settled(0xAF)
+                    seen0 = guard.d34_n  # only a reply that comes after this point grants the port
+                    at = await dio_fresh()
+                    await settled(0xAF)
+                    why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']), since=seen0)
+                    if why:
+                        rep.skip(f'Digital IO {n} off for the Digital IO 3 / 4 check', why)
+                        continue
+                    fl['roles'][n] = io0['codes'][n - 1]  # before the change: the end puts it back
+                    await note_found_soon(out, fl)
+                    n0 = await log_len()
+                    done = await set_value(f'#d{n}Role', 'off')
+                    await asyncio.sleep(0.6)
+                    now = await dio_fresh()
+                    guard.revoke_dio(n)  # while 3 / 4 are driven, 1 / 2 may not become outputs again
+                    if rep.check(bool(done) and bool(now['roles']) and now['roles'][n - 1] == 'off' and not refused(await log_since(n0)),
+                                 f'Digital IO {n} was an output ("{role}") and is off for the Digital IO 3 / 4 check (--d34-free)', now['roles']):
+                        freed.append((n, role, sel_before))
             io1 = await dio_fresh()
             pwm0 = await pwm_wire() if has_pwm else None  # the record as the script read it on the wire, just now
             roles = io1['roles']
@@ -1362,6 +1400,19 @@ async def run(args, flags=None):
                             elif now['d34'] == found34:
                                 rep.note('edge recording of Digital IO 3 / 4', 'the page set it off with the direction (found 0x%02X, now 0x%02X): the script sets it again after its Stop' % (io1['edges'], now['edges'] or 0))
                         await put_back(d34_back(), 'Digital IO 3 / 4 are put back to the direction the pass found')
+            for n, role, sel_before in freed:
+                # Back to the output it was: granted again on a read, made now, that says
+                # 3 / 4 are inputs. Not granted (3 / 4 still outputs): the end of the pass
+                # puts the role back with the script's own request, after its Stop.
+                await settled(0xAF)
+                seen0 = guard.d34_n
+                at = await dio_fresh()
+                await settled(0xAF)
+                why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']), since=seen0)
+                if why:
+                    rep.note(f'Digital IO {n}', 'not put back through the page (%s): the script puts it back after its Stop' % why)
+                    continue
+                await put_back(role_back(n, role, sel_before), f'Digital IO {n} is put back to the role the pass found')
         else:
             rep.skip('Digital IO 3 and 4, PWM', 'not asked for (--d34)', optional=True)
 
@@ -1412,9 +1463,13 @@ async def run(args, flags=None):
             if g.get('replyCheck'):
                 rep.check(any('Panel replies:' in ln for ln in lines or []), 'the page shows a line for the panel reply counts', lines)
             if cells:
-                await p.js("document.querySelector('#panelGrid .pcell:not(.absent)').click(); true")
-                await asyncio.sleep(0.3)
-                rep.note('one panel', await text('#panelDetail'))
+                # (A controller whose panel list names no panel as present leaves no cell to open:
+                # hardware run 13, where the scan at start had judged no position.)
+                if await p.js("(()=>{const c=document.querySelector('#panelGrid .pcell:not(.absent)'); if(!c) return false; c.click(); return true;})()"):
+                    await asyncio.sleep(0.3)
+                    rep.note('one panel', await text('#panelDetail'))
+                else:
+                    rep.note('one panel', 'no cell of the grid is marked present: none was opened')
             await shot('hw-05-panels.jpg')
             if args.windows:
                 first = await p.js(f'(()=>{{const x={ST}.panels.find(q=>q && q.identity); return x ? x.panel : null;}})()')
@@ -1630,6 +1685,9 @@ async def run(args, flags=None):
             body_task.result()
         elif gone_task in done:
             rep.check(False, 'the serial device was lost during the pass, which ends here', repr(bridge.lost))
+        elif refused_task in done and bridge.stops_spent is not None and not guard.refused:
+            rep.check(False, 'the page sent more Stops than this pass has request numbers for. The Stop was written; the pass ends here, with the script\'s own Stop',
+                      bridge.stops_spent)
         elif refused_task in done:
             rep.check(False, 'the page sent a request this pass does not allow. It was NOT forwarded to the controller, and the pass ends here',
                       '; '.join('%s [%s]' % x for x in guard.refused[:3]))
@@ -1790,6 +1848,8 @@ def main():
     ap.add_argument('--dio-loop', action='store_true', help='Digital IO 1 is cabled to 3 and 2 to 4: check the level on the input (with --dio)')
     ap.add_argument('--max-power', type=float, default=0.25, help='do not play a pattern above this fraction of full arena power (default 0.25)')
     ap.add_argument('--d34', action='store_true', help='switch Digital IO 3 / 4 to outputs and set PWM (off by default)')
+    ap.add_argument('--d34-free', action='store_true', help='with --d34: a Digital IO 1 or 2 that is an output is set to off for the check and put back after it '
+                                                            '(the loop cables of the bench: without it the check is skipped when 1 or 2 is an output)')
     ap.add_argument('--attended', action='store_true', help='somebody is at the arena and can pull a cable. Without it, --dio and --d34 on a real controller run only on the '
                     'command frame (replies with a request number) and a controller that says it speaks it')
     ap.add_argument('--windows', action='store_true', help='apply and revert a session-only window table on one panel (off by default)')

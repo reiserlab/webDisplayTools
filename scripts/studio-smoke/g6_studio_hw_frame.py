@@ -62,6 +62,7 @@ MAX_N_TO_CONTROLLER = 8125   # a 16-level frame of 40 panels
 MAX_N_COMMAND = 255          # every command but a streamed frame and an upload chunk (also the most the command form holds)
 MAX_N_REPLY = 4110           # a block read of 4096 bytes
 RETIRED = (0x84, 0x8A, 0x85, 0xE0)
+OPCODE_FIRST_FORMS = (0x83, 0x85, 0xE0)  # old forms that start with their opcode
 
 Span = collections.namedtuple('Span', 'n opcode stream')
 Frame = collections.namedtuple('Frame', 'used req_no opcode body')
@@ -167,6 +168,24 @@ def is_stream(command):
     return len(command) >= 3 and command[0] == STREAM_FRAME and len(command) == 3 + (command[1] | (command[2] << 8))
 
 
+def old_form(command):
+    """Do these bytes read as one of the old forms that start with their opcode? Each
+    carries its own length: [0x83, index u16, name length, name], [0x85, index u16, file
+    length u64, file], [0xE0, file length u64, file]. Asked BEFORE the command form: an
+    upload of 123 bytes ([0x85, 1, 0, 123, …], 134 bytes) also fits "a length byte and 133
+    bytes that follow" and would go out as command 0x01, a reset."""
+    c = bytes(command)
+    if not c:
+        return False
+    if c[0] == 0x83:
+        return len(c) >= 4 and len(c) == 4 + c[3]
+    if c[0] == 0x85:
+        return len(c) >= 11 and len(c) == 11 + int.from_bytes(c[3:11], 'little')
+    if c[0] == 0xE0:
+        return len(c) >= 9 and len(c) == 9 + int.from_bytes(c[1:9], 'little')
+    return False
+
+
 def opcode_of(command):
     """The opcode of a command in the command form."""
     return STREAM_FRAME if is_stream(command) else command[1]
@@ -178,6 +197,17 @@ def _fields(command):
     c = bytes(command)
     if len(c) < 2:
         raise ValueError('a command has a length and an opcode at least')
+    if old_form(c):
+        # Also when the bytes fit the command form as well: which of the two was meant is
+        # not known, and one of them is an upload.
+        raise ValueError('command 0x%02X in its old form: it is not sent on this wire form' % c[0])
+    if c[0] in OPCODE_FIRST_FORMS:
+        # Not a whole old form, but it starts like one: an old form cut short or damaged (an
+        # upload of 124 bytes less its last byte fits "a length byte 0x85 and 133 bytes that
+        # follow"), or an ordinary command with 131, 133 or 224 bytes after its length byte.
+        # The bytes do not say which, and no command of G6 Studio has such a length.
+        raise ValueError('a command that starts with 0x%02X: the old form of that command cut short, or a command with %d bytes '
+                         'after its length byte, which the bytes do not tell apart. It is not sent on this wire form' % (c[0], c[0]))
     if is_stream(c):
         opcode, body = STREAM_FRAME, c[3:]
     elif len(c) == 1 + c[0]:
@@ -249,7 +279,7 @@ def command_from_frame(got):
     else:
         if got.opcode == BLOCK_READ and len(body) == 8 and body[7] == 0:
             body = body[:7]  # length u16 → u8, when it fits
-        if len(body) > 253:
+        if len(body) > MAX_N_COMMAND - 1:  # the length byte counts the opcode and the body
             raise BadFrame('a command of %d bytes has no command form' % len(body))
         out = Command(bytes([1 + len(body), got.opcode]) + body)
     if got.req_no == UNASKED:

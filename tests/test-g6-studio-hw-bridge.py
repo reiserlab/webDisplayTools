@@ -547,6 +547,48 @@ def frame_tests():
         except ValueError:
             pass
     check(not refusals, 'not written: the retired commands, an upload of the old form, a command that is not whole', refusals)
+    # An upload of the old form whose size also fits the command form: [0x85, index 1, 123 as
+    # u64, 123 bytes] is 134 bytes, "a length byte 0x85 and 133 bytes that follow", and its
+    # second byte would be the opcode: 0x01, a reset (review of 2026-12-31).
+    upload123 = bytes([0x85, 1, 0]) + (123).to_bytes(8, 'little') + bytes(123)
+    fw216 = bytes([0xE0]) + (216).to_bytes(8, 'little') + bytes(216)
+    name128 = bytes([0x83, 1, 0, 128]) + bytes(128)
+    refusals = []
+    for name, cmd in (('a pattern upload of 123 bytes', upload123), ('a firmware upload of 216 bytes', fw216), ('a pattern name of 128 characters', name128)):
+        try:
+            wire.command_to_wire(cmd, 1)
+            refusals.append(name)
+        except ValueError as e:
+            if 'old form' not in str(e):
+                refusals.append('%s: %s' % (name, e))
+    check(not refusals and all(len(c) == 1 + c[0] for c in (upload123, fw216, name128)) and upload123[1] == 0x01 and wire.old_form(upload123)
+          and not wire.old_form(hw.STOP) and not wire.old_form(bytes([0x85, 0xB1, 0x29, 64]) + bytes(130)),
+          'an upload of the old form that also fits the command form (its second byte would be the opcode: 0x01, a reset) is refused as the upload it is', refusals)
+    # An old form cut short is no whole old form and can fit the command form (an upload of
+    # 124 bytes less its last byte: 134 bytes, second byte 0x01). Every command that starts
+    # with 0x83, 0x85 or 0xE0 is refused: the bytes do not say what was meant.
+    cut124 = (bytes([0x85, 1, 0]) + (124).to_bytes(8, 'little') + bytes([7]) * 124)[:-1]
+    refusals = []
+    for name, cmd in (('an upload of 124 bytes less its last byte', cut124),
+                      ('a command with 131 bytes after its length byte', bytes([0x83, 0xB1, 0x29, 64]) + bytes(128)),
+                      ('a command with 133 bytes after its length byte', bytes([0x85, 0xB1, 0x29, 64]) + bytes(130)),
+                      ('a command with 224 bytes after its length byte', bytes([0xE0, 0xB1, 0x29, 64]) + bytes(221))):
+        try:
+            wire.command_to_wire(cmd, 1)
+            refusals.append(name)
+        except ValueError as e:
+            if 'cut short' not in str(e):
+                refusals.append('%s: %s' % (name, e))
+    check(not refusals and len(cut124) == 1 + cut124[0] and cut124[1] == 0x01 and not wire.old_form(cut124)
+          and len(wire.command_to_wire(bytes([0x84, 0xB1, 0x29, 64]) + bytes(129), 1)) > 0,
+          'a command that starts like an old form (an upload cut short fits the command form, opcode 0x01) is refused; one byte longer or shorter is written', refusals)
+    long254 = bytes([255, 0xB1]) + bytes(254)
+    try:
+        back = wire.command_from_wire(wire.command_to_wire(long254, 9))
+    except ValueError as e:
+        back = e
+    check(isinstance(back, bytes) and bytes(back) == long254 and back.req_no == 9,
+          'a command with a body of 254 bytes is read back as the same command (the length byte counts the opcode and the body)', back)
     check(len(wire.command_to_wire(bytes([255, 0xB1]) + bytes(254), 1)) == 255 + 6 and wire.MAX_N_COMMAND == 255,
           'a command of 255 bytes is the longest one (the limit of the wire format, and the most the command form holds)')
     long_i2c = bytes([0x32, 0xB1, 0x29, 46]) + bytes(46) + bytes([0])  # an I2C write of 46 bytes: 50 bytes follow the length byte, which is 0x32
@@ -2368,15 +2410,15 @@ async def end_tests():
     for answers in (False, True):
         arena = Arena()
         dev, g, bridge = setup(arena if answers else None)
-        bridge.next_no = 101  # the number the script's first request gets
-        half, rest = half_and_rest(101)
+        bridge.own_from = 201 - hw.Bridge.ORDINARY_MAX - 1  # the number the script's first request gets: 201
+        half, rest = half_and_rest(201)
         dev.say(half)
         await asyncio.sleep(0.02)
         loop = asyncio.get_running_loop()
         loop.call_later(1.60, dev.on_data, rest, None)
         res = await hw.leave_dark(bridge, dict(fl0))
         if not answers:
-            check(dev.numbers[:1] == [101] and bridge.resynced and not res['stop'] and bridge.noise > 0,
+            check(dev.numbers[:1] == [201] and bridge.resynced and not res['stop'] and bridge.noise > 0,
                   'the late rest of an old reply that reads as an acknowledgment of Stop, with the number of the script\'s Stop, is not taken as proof of it: it comes with bytes that are no frame '
                   '(the rest of the outer reply), and Stop stays unacknowledged', res)
         else:
@@ -2797,7 +2839,9 @@ async def main():
     await ws.close()
     await page
     # The page gets each answer with the number the page gave its request, whatever number
-    # the request had on the device's side; the device's numbers are one sequence.
+    # the request had on the device's side. On that side the page's ordinary requests go
+    # round 1 to 127, and Stop, a trial, a frame position, the bridge's own reads and the
+    # script's requests have numbers above (once per opcode in a pass).
     arena = loop_arena()
     dev = FakeDevice(arena)
     g = armed()
@@ -2815,7 +2859,8 @@ async def main():
     await bridge.take()
     ok1, _, _ = await bridge.direct(hw.GET_MODE, 'the script reads the mode record')
     ok2, _, _ = await bridge.direct(hw.GET_MODE, 'and again')
-    check(ok1 and ok2 and dev.numbers[-2:] == [5, 6], 'the script\'s own requests go on in the same sequence', dev.numbers)
+    check(ok1 and ok2 and min(dev.numbers[-2:]) > hw.Bridge.ORDINARY_MAX and dev.numbers[-1] != dev.numbers[-2] and bridge.upcoming_no() == 5,
+          'the script\'s own requests have numbers of their own (above 127, no number twice with one opcode), and the page\'s sequence is where it was', dev.numbers)
     await page
     # The numbers of the bridge's own reads of the other side: above 127, and none twice
     # with one opcode in a pass, however many requests lie between. (With one sequence of
@@ -2852,7 +2897,7 @@ async def main():
     await asyncio.sleep(0.15)
     second = own_nos(dev, GET_D34)
     check(told and dev.writes[n_w:] == [GET_D34] and arena.roles.get(1) != 2 and len(second) == 2 and second[1] != second[0]
-          and 'read of the other side the bridge made earlier' in (bridge.order_lost or '') and not g.may_drive,
+          and 'a second reply came with the number of a request that was already answered' in (bridge.order_lost or '') and not g.may_drive,
           'after more than 255 requests the old "inputs" reply of the bridge\'s first read comes again, 85 ms before the real answer ("outputs"): the new read has another number, '
           'the old reply puts replies out of step, and the role is NOT written', (second, dev.writes[n_w:], bridge.order_lost, g.closed))
     await ws.close()
@@ -3631,12 +3676,12 @@ async def main():
     dev = FakeDevice(arena)
     g = armed()
     bridge = hw.Bridge(dev, FakeTrace(), g)
-    bridge.next_no = 101  # the script's requests get the numbers 101, 102, …
+    bridge.own_from = 201 - hw.Bridge.ORDINARY_MAX - 1  # the script's Stops get the numbers 201, 202, …
     dev.say(STOP_OK, after=0.3, no=7)     # while the script's first Stop is open
     dev.say(stale_mode, after=0.6, no=9)
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
-    check(dev.numbers[:2] == [101, 102] and dev.writes[:2] == [hw.STOP, hw.STOP] and bridge.stale == 2,
+    check(dev.numbers[:2] == [201, 202] and dev.writes[:2] == [hw.STOP, hw.STOP] and bridge.stale == 2,
           'an old acknowledgment of Stop that comes while the script\'s own Stop is open is not its answer (another request number): the Stop the controller never got is sent again',
           (dev.numbers[:3], dev.writes[:3], bridge.stale))
     check(left['stop'] and left['twice'] and left['stopped'] is True and arena.running is False and rep.count('fail') == 0,
@@ -3702,16 +3747,16 @@ async def main():
     # answers Stop. The reply is read to its end: it is one reply to another request.
     dev = FakeDevice(None)
     bridge = hw.Bridge(dev, FakeTrace(), armed())
-    bridge.next_no = 101  # the number the script's Stop gets
+    bridge.own_from = 201 - hw.Bridge.ORDINARY_MAX - 1  # the number the script's Stop gets: 201
     ws = FakeWS()
     page = asyncio.create_task(bridge.handler(ws))
     await asyncio.sleep(0.01)
-    half, rest = half_and_rest(101)
+    half, rest = half_and_rest(201)
     dev.say(half)
     dev.say(rest, after=0.32)
     await asyncio.sleep(0.02)
     ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.6)
-    check(not ok and dev.numbers == [101] and bridge.stale == 1 and not bridge.resynced,
+    check(not ok and dev.numbers == [201] and bridge.stale == 1 and not bridge.resynced,
           'the late last bytes of another reply, which hold a whole acknowledgment of Stop with the number of the script\'s Stop, do not acknowledge it: they are the payload of that reply, and it is dropped whole',
           (seen, bridge.stale, bridge.resynced))
     await page
@@ -3828,8 +3873,9 @@ async def main():
     # once more, with its old number, in front of the real one. `gap` requests lie between
     # the page's read and the end's read: 1 and 60 (the old number is one of the last
     # answered ones: a second reply, replies are out of step) and 100 (the number is no
-    # longer known: the reply is dropped). The requests have ONE number sequence, so the
-    # old number never is the number of the end's own read.
+    # longer known: the reply is dropped). The page's read had one of the numbers 1 to 127
+    # and the end's own read has one above, so the old number never is the number of the
+    # end's own read.
     class Replayed(Arena):
         dev, old, end = None, None, False
 
@@ -3865,6 +3911,192 @@ async def main():
               'the page read "stopped" %d requests before the end, a display runs at the end, and the old answer comes once more with its old number in front of the real one: '
               'the end does NOT say that no display is running (%s)' % (gap, 'a second reply: replies are out of step' if gap <= 60 else 'the old reply is dropped'),
               (left['stopped'], bridge.lose_count, bridge.stale, mode_nos[:4], rows))
+
+    # The same at the distances where a sequence of 127 numbers has come round (review of
+    # 2026-12-31): with ONE sequence, the end's read of the mode record would have had the
+    # number of the page's read of 127 or 254 requests before. Here the controller does not
+    # answer the end's read at all and sends the old "stopped" answer, with its old number,
+    # in its place. The script's requests have numbers of their own (128 to 255, no number
+    # twice with one opcode), so the old answer is the answer to nothing.
+    class ReplayedOnly(Arena):
+        dev, old, end = None, None, False
+
+        def __call__(self, fr_):
+            back = super().__call__(fr_)
+            if fr_[1] == 0x1E and self.end:
+                self.dev.say(Arena(running=False)(hw.GET_MODE), no=self.old)
+                return None  # no answer of its own
+            return back
+    for gap in (127, 254):
+        arena = ReplayedOnly(running=False, stop_works=False)
+        arena.dev = dev = FakeDevice(arena)
+        g = hw.Guard(3)
+        bridge = hw.Bridge(dev, FakeTrace(), g)
+        bridge.next_no = 1
+        ws = FakeWS()
+        page = asyncio.create_task(bridge.handler(ws))
+        await asks(ws, dev, hw.GET_MODE, lambda: g.reads)
+        arena.old = dev.numbers[-1]
+        for _ in range(gap - 2):
+            await asks(ws, dev, GET_FW)
+        await asyncio.sleep(0.05)
+        one_sequence = (bridge.upcoming_no() % hw.Bridge.ORDINARY_MAX) + 1  # the number the read after the Stop had with one sequence
+        armed_ok = g.arm() is None
+        arena.running, arena.end = True, True
+        rep = quiet_report()
+        left = await hw.own_stop(bridge, g, dict(FL0), rep)
+        rows = report_rows(rep)
+        await ws.close()
+        await page
+        end_nos = [n for n, w in zip(dev.numbers, dev.writes) if w in (hw.GET_MODE, hw.STOP)][1:]
+        check(armed_ok and arena.old == 1 and one_sequence == 1 and min(end_nos, default=0) > hw.Bridge.ORDINARY_MAX and arena.running and left['stopped'] is not True
+              and rep.count('fail') >= 1 and bridge.stale >= 1,
+              'the page read "stopped" %d requests before the end (with one sequence of 127 numbers the end\'s read had that number again), a display runs, and the controller '
+              'answers the end\'s read with that old answer only: the Stop and the read of the script have numbers above 127, the old answer is dropped, and the end does NOT '
+              'say that no display is running' % gap, (left['stopped'], one_sequence, end_nos[:4], bridge.stale, rows))
+
+    if fr is not None:
+        # The acknowledgment of a trial comes a second time, in place of the answer to the
+        # NEXT trial request, after a Stop and 126 more requests (review of 2026-12-31:
+        # with one sequence of 127 numbers the second trial had the first one's number,
+        # the old acknowledgment made a trial that the controller does not have, and a
+        # frame position went through). A trial has a number of its own.
+        TRIAL, POS = bytes.fromhex(fr['trialHold']), bytes([0x03, 0x70, 0x03, 0x00])
+        dev, g, bridge, ws, page = await paged(lambda r: frame(0, r[1]))
+        bridge.next_no = 1
+        await asks(ws, dev, TRIAL, lambda: g.reads + g.writes + (g.trial == 'live'))
+        live1 = await until(lambda: g.trial == 'live')
+        old = dev.numbers[-1]
+        await asks(ws, dev, hw.STOP, lambda: g.stop_ok)
+        for _ in range(125):
+            await asks(ws, dev, GET_FW)
+        dev.answer = lambda r: b'' if r[1] == 0x08 else frame(0, r[1])  # the controller does not answer the second trial
+        n_w = len(dev.writes)
+        await ws.q.put(TRIAL)
+        await until(lambda: len(dev.writes) > n_w)
+        new = dev.numbers[-1]
+        dev.say(frame(0, 0x08), no=old)  # the first trial's acknowledgment, once more
+        lost = await until(lambda: bridge.order_lost is not None, 1.0)
+        n_w = len(dev.writes)
+        await ws.q.put(POS)
+        told = await until(bridge.violation.is_set, 1.0)
+        check(live1 and len(dev.writes) > 127 and old > hw.Bridge.ORDINARY_MAX and new > hw.Bridge.ORDINARY_MAX and new != old and lost and g.trial != 'live' and told
+              and POS not in dev.writes[n_w:] and 'already answered' in (bridge.order_lost or ''),
+              'a trial, Stop, 125 requests, a second trial that gets no answer, and the first trial\'s acknowledgment once more: the trials have numbers of their own, the old '
+              'acknowledgment is a second reply (replies are out of step), no trial is live, and the frame position is held back',
+              (old, new, g.trial, bridge.order_lost, dev.writes[n_w:]))
+        await ws.close()
+        await page
+
+    # Stop has a number of its own each time. Of its 128 numbers in a pass the last 32 are
+    # the script's: the Stop at the end, and with it what the end reads and puts back. A
+    # Stop of the page beyond its 96 still goes out (Stop is never held back), with a number
+    # of the page's sequence. The guard does not count its acknowledgment, the pass ends
+    # (`violation`), and replies stay in step: the script's own Stop then has a number no
+    # Stop has had, and is acknowledged. (Before, the 129th Stop put replies out of step and
+    # the end could neither confirm its Stop nor put anything back: review of 2026-12-31.)
+    page_stops = hw.Bridge.OWN_NUMBERS - hw.Bridge.STOP_RESERVE
+    dev, g, bridge, ws, page = await paged(lambda r: frame(0, r[1]))
+    for _ in range(page_stops):
+        await asks(ws, dev, hw.STOP, lambda: g.stop_ok)
+    stop_nos = [n for n, w in zip(dev.numbers, dev.writes) if w == hw.STOP]
+    before = (bridge.order_lost, bridge.violation.is_set(), g.stop_ok)
+    await asks(ws, dev, hw.STOP)
+    await until(lambda: not bridge.asked, 1.0)
+    await asyncio.sleep(0.02)
+    check(len(set(stop_nos)) == page_stops == 96 and min(stop_nos) > hw.Bridge.ORDINARY_MAX and before == (None, False, page_stops)
+          and dev.writes[-1] == hw.STOP and dev.numbers[-1] <= hw.Bridge.ORDINARY_MAX and g.stop_ok == page_stops
+          and bridge.violation.is_set() and 'kept for the script' in (bridge.stops_spent or '') and bridge.order_lost is None,
+          '96 Stops of the page have 96 different numbers above 127; the 97th is still written, with a number of the page\'s sequence: the guard does not count its '
+          'acknowledgment, the pass ends, and replies stay in step',
+          (len(set(stop_nos)), before, dev.numbers[-1], g.stop_ok, bridge.stops_spent, bridge.order_lost))
+    await bridge.take()
+    n_w = len(dev.writes)
+    ok, _, seen = await bridge.direct_stop()
+    check(ok and dev.writes[n_w:] == [hw.STOP] and dev.numbers[-1] > hw.Bridge.ORDINARY_MAX and dev.numbers[-1] not in stop_nos and bridge.order_lost is None,
+          'the script\'s own Stop after that has a number no Stop has had in this pass, and is acknowledged', (ok, seen, dev.numbers[-1]))
+    bridge.own_used[0x30] = hw.Bridge.OWN_NUMBERS  # the script's share used up too
+    await bridge.direct_stop()
+    check(dev.writes[-1] == hw.STOP and dev.numbers[-1] <= hw.Bridge.ORDINARY_MAX and 'none is left' in (bridge.order_lost or ''),
+          'with every number of Stop used, a Stop of the script is still written, with a number of the page\'s sequence, and replies count as out of step',
+          (dev.numbers[-1], bridge.order_lost))
+    await ws.close()
+    await page
+
+    # A frame position of the page has a number of its own too: a refused one ends the trial,
+    # and an old acknowledgment in its place would keep it live. With none left it is not written.
+    bridge = hw.Bridge(FakeDevice(lambda r: frame(0, r[1])), FakeTrace(), armed())
+    pos_nos, held = [], None
+    for _ in range(3):
+        async with bridge.lock:
+            pos_nos.append((await bridge._write(bytes([0x03, 0x70, 0x01, 0x00]))).req_no)
+    bridge.own_used[0x70] = hw.Bridge.OWN_NUMBERS
+    try:
+        async with bridge.lock:
+            await bridge._write(bytes([0x03, 0x70, 0x02, 0x00]))
+    except hw.HeldBack as e:
+        held = str(e)
+    check(len(set(pos_nos)) == 3 and min(pos_nos) > hw.Bridge.ORDINARY_MAX and held is not None and 'none is left' in held and len(bridge.dev.writes) == 3,
+          'a frame position has a request number of its own each time; with none left it is not written', (pos_nos, held))
+
+    # The read the pass is armed on. A mode record whose request had a number of the page's
+    # sequence does not arm a pass that asks for proof; the next read after `protect` has a
+    # number of its own, and its record arms. The read after that is an ordinary one again.
+    def says_stopped(r):
+        return frame(0, r[1], mode_record()) if r[1] == 0x1E else frame(0, r[1])
+    dev, g = FakeDevice(says_stopped), hw.Guard(3)
+    bridge, ws = hw.Bridge(dev, FakeTrace(), g), FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    n0, p0 = g.mode_n, g.mode_proof_n
+    await asks(ws, dev, hw.GET_MODE, lambda: g.mode_n)
+    plain = (dev.numbers[-1], g.mode_proof_n - p0, g.arm(since=n0, proof_since=p0))
+    bridge.protect(0x1E)
+    await asks(ws, dev, hw.GET_MODE, lambda: g.mode_n)
+    own_no, why = dev.numbers[-1], g.arm(since=n0, proof_since=p0)
+    await asks(ws, dev, hw.GET_MODE, lambda: g.mode_n)
+    check(plain[0] <= hw.Bridge.ORDINARY_MAX and plain[1] == 0 and 'number of its own' in (plain[2] or '') and own_no > hw.Bridge.ORDINARY_MAX
+          and why is None and g.armed and dev.numbers[-1] <= hw.Bridge.ORDINARY_MAX,
+          'a mode record read with a number of the page\'s sequence does not arm the pass; the read after protect() has a number of its own and arms it; the next read is ordinary again',
+          (plain, own_no, why, dev.numbers[-1]))
+    await ws.close()
+    await page
+    # The counterexample of the review: a display runs, the real answer to the arming read
+    # does not come, and the controller sends an old "stopped" record once more, with the
+    # number of the read that got it. The arming read has a number of its own, so the copy
+    # is not its answer, and the pass is not armed.
+    seen_1e = []
+
+    def old_copy(r):
+        if r[1] != 0x1E:
+            return frame(0, r[1])
+        seen_1e.append(dev.numbers[-1])
+        if len(seen_1e) == 1:
+            return frame(0, 0x1E, mode_record(running=False))
+        dev.say(frame(0, 0x1E, mode_record(running=False)), no=seen_1e[0])
+        return b''
+    dev, g = FakeDevice(old_copy), hw.Guard(3)
+    bridge, ws = hw.Bridge(dev, FakeTrace(), g), FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    await asks(ws, dev, hw.GET_MODE, lambda: g.mode_n)
+    n0, p0 = g.mode_n, g.mode_proof_n
+    bridge.protect(0x1E)
+    await asks(ws, dev, hw.GET_MODE)
+    await asyncio.sleep(0.1)
+    why = g.arm(since=n0, proof_since=p0)
+    check(seen_1e[0] <= hw.Bridge.ORDINARY_MAX < seen_1e[1] and why is not None and not g.armed and g.mode_proof_n == p0,
+          'an old "stopped" record sent once more in place of the answer to the arming read is not that read\'s answer: the pass is not armed', (seen_1e, why, bridge.order_lost))
+    await ws.close()
+    await page
+
+    bridge = hw.Bridge(FakeDevice(lambda r: frame(0, r[1])), FakeTrace(), armed())
+    bridge.own_used[0x08] = hw.Bridge.OWN_NUMBERS
+    held = None
+    try:
+        async with bridge.lock:
+            await bridge._write(bytes([0x02, 0x08, 0x00]))
+    except hw.HeldBack as e:
+        held = str(e)
+    check(held is not None and 'none is left' in held and bridge.dev.writes == [], 'a trial with no number of its own left is not written', held)
 
     # The mode record says "no display is running", and replies go out of step right after
     # it was read (a write that failed, here said by hand 85 ms after the read): the reading
@@ -4128,7 +4360,7 @@ async def main():
     dev.on_hold = waiting.append
     await ws.q.put(hold)
     await until(lambda: waiting)
-    dev.say(frame(0, 0x08), no=bridge.upcoming_no())  # the device has not taken a byte of the trial
+    dev.say(frame(0, 0x08), no=bridge.upcoming_no(0x08))  # the device has not taken a byte of the trial (a trial has a number of its own)
     await asyncio.sleep(0.4)
     check(hold in dev.writes and g.trial != 'live' and bridge.stale == 1 and bridge.order_lost is None and g.judge(pos)[0] is not None,
           'an acknowledgment of a trial that comes before the device has taken the trial request, with the number of that request, makes no trial: it is dropped, and no frame position goes through',
@@ -4975,7 +5207,7 @@ def model_tests():
         # The model can tell numbers that come again: with ONE sequence of 255 numbers for
         # every request (as it was), the old reply is taken for the answer.
         real_no = (hw.Bridge.upcoming_no, hw.Bridge._number_used, hw.Bridge._own_had)
-        hw.Bridge.upcoming_no = lambda self, own=None: self.next_no
+        hw.Bridge.upcoming_no = lambda self, own=None, page=False: self.next_no
         hw.Bridge._number_used = lambda self, op, req_no, own: setattr(self, 'next_no', req_no % 255 + 1)
         hw.Bridge._own_had = lambda self, op, no: False
         try:

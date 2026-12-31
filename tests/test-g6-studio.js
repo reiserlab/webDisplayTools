@@ -2595,11 +2595,19 @@ console.log('\n=== one firmware build per board ===');
         ) &&
             hw.indexOf('io_pre = await dio_fresh()') > 0 &&
             hw.indexOf('io_pre = await dio_fresh()') <
-                hw.indexOf('guard.arm(displays=show_ok, since=seen0)') &&
+                hw.indexOf('guard.arm(displays=show_ok, since=seen0, proof_since=proof0)') &&
             (hw.match(/guard\.arm\(/g) || []).length === 1 &&
+            // the read it is armed on has a request number of its own (asked of the bridge)
+            inOrder(hw, [
+                'seen0, proof0 = guard.mode_n, guard.mode_proof_n',
+                'bridge.protect(0x1E)',
+                'await mode_rec()',
+                'guard.arm(displays=show_ok, since=seen0, proof_since=proof0)'
+            ]) &&
+            (hw.match(/bridge\.protect\(/g) || []).length === 1 &&
             hw.indexOf("raise RuntimeError('a display is running on the controller") > 0 &&
             hw.indexOf("raise RuntimeError('a display is running on the controller") <
-                hw.indexOf('guard.arm(displays=show_ok, since=seen0)') &&
+                hw.indexOf('guard.arm(displays=show_ok, since=seen0, proof_since=proof0)') &&
             // the one bridge of the pass has that guard (a bridge without one forwards everything)
             /\n    bridge = Bridge\(dev, trace, guard, token=token\)\n/.test(hw) &&
             (hw.match(/\bBridge\(/g) || []).length === 1 &&
@@ -2775,7 +2783,7 @@ console.log('\n=== one firmware build per board ===');
             'the hardware pass keeps the PWM period it read on the wire before it changes it, and does not make the ports inputs when the period could not be put back',
             inOrder(hw, [
                 "raise RuntimeError('a PWM runs on Digital IO 3 / 4",
-                'why_not = guard.arm(displays=show_ok, since=seen0)',
+                'why_not = guard.arm(displays=show_ok, since=seen0, proof_since=proof0)',
                 'pwm0 = await pwm_wire() if has_pwm else None',
                 "fl['pwm'] = pwm0['period']",
                 "await act('#btnPwmSet', 'PWM')",
@@ -2784,6 +2792,24 @@ console.log('\n=== one firmware build per board ===');
                 "raise RuntimeError('the PWM period of Digital IO 3 / 4 could not be put back",
                 'async def d34_back():'
             ]) && (hw.match(/act\('#btnPwmSet'/g) || []).length === 1
+        );
+        checkBool(
+            'the hardware pass sets a Digital IO 1 / 2 output to off for the check of 3 / 4 only with a grant, notes the role first, and takes the grant back before 3 / 4 may be outputs',
+            inOrder(hw, [
+                'if args.d34_free:',
+                "why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']), since=seen0)",
+                "fl['roles'][n] = io0['codes'][n - 1]  # before the change: the end puts it back",
+                "done = await set_value(f'#d{n}Role', 'off')",
+                'guard.revoke_dio(n)  # while 3 / 4 are driven',
+                'why34 = guard.grant_d34(since=seen0)',
+                'for n, role, sel_before in freed:',
+                "why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']), since=seen0)",
+                'await put_back(role_back(n, role, sel_before), '
+            ]) &&
+                /if args\.d34 and args\.d34_free:\n(\s+#.*\n)+\s+guard\.dio = guard\.dio \| frozenset\(\(1, 2\)\)/.test(
+                    hw
+                ) &&
+                (hw.match(/'off'\)/g) || []).length === 1
         );
         checkBool(
             'the end of the hardware pass reads the PWM record and the panel table again, the PWM before the direction of the ports',

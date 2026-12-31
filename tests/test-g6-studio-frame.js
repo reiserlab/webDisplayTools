@@ -155,8 +155,8 @@ console.log('=== the frames of the test vectors ===');
                 );
             } else {
                 checkBool(
-                    'no command form only above 253 bytes: ' + f.name,
-                    body.length > 253 && f.opcode !== Frame.STREAM_FRAME
+                    'no command form only above 254 bytes: ' + f.name,
+                    body.length > 254 && f.opcode !== Frame.STREAM_FRAME
                 );
             }
         } else if (f.request === Frame.UNASKED) {
@@ -446,6 +446,70 @@ console.log('=== what the wire format does not have, and the limits ===');
         () => Frame.commandToWire([0x83, 9, 9, 9, 9], 1),
         /old form/
     );
+    // An upload of the old form whose size also fits the command form: [0x85, index 1,
+    // 123 as u64, 123 bytes] is 134 bytes, "a length byte 0x85 and 133 bytes that follow",
+    // and its second byte would be the opcode: 0x01, a reset (review of 2026-12-31).
+    const upload123 = Wire.encodeSetPatternFile(1, new Uint8Array(123));
+    check(
+        'a pattern upload of 123 bytes also fits the command form, with the opcode 0x01',
+        [upload123.length, upload123[0], 1 + upload123[0], upload123[1]],
+        [134, 0x85, 134, 0x01]
+    );
+    throws(
+        'it is refused as the upload it is',
+        () => Frame.commandToWire(upload123, 1),
+        /0x85 in its old form/
+    );
+    const fw216 = Wire.encodeSetFirmwareFile(new Uint8Array(216));
+    check(
+        'a firmware upload of 216 bytes also fits the command form',
+        [fw216.length, 1 + fw216[0], fw216[1]],
+        [225, 225, 216]
+    );
+    throws('it is refused too', () => Frame.commandToWire(fw216, 1), /0xe0 in its old form/);
+    const name128 = [0x83, 1, 0, 128, ...new Array(128).fill(0x41)];
+    check(
+        'a pattern name of the old form with 128 characters fits it as well',
+        name128.length,
+        1 + 0x83
+    );
+    throws('and is refused', () => Frame.commandToWire(name128, 1), /0x83 in its old form/);
+    for (const size of [0, 1, 122, 124, 200, 5000])
+        throws(
+            'an upload of ' + size + ' bytes is refused',
+            () => Frame.commandToWire(Wire.encodeSetPatternFile(1, new Uint8Array(size)), 1),
+            /old form/
+        );
+    // An old form that was cut short is no whole old form, and can fit the command form:
+    // an upload of 124 bytes less its last byte is 134 bytes, "a length byte 0x85 and
+    // 133 bytes that follow", second byte 0x01. The bytes do not say what was meant, so
+    // every command that starts with 0x83, 0x85 or 0xE0 is refused (review of 2026-12-31).
+    const cut124 = Wire.encodeSetPatternFile(1, new Uint8Array(124).fill(7)).slice(0, -1);
+    check(
+        'an upload of 124 bytes less its last byte fits the command form, opcode 0x01',
+        [cut124.length, cut124[0], cut124[1]],
+        [134, 0x85, 0x01]
+    );
+    throws('it is refused', () => Frame.commandToWire(cut124, 1), /0x85: the old form.*cut short/);
+    const cutFw = Wire.encodeSetFirmwareFile(new Uint8Array(217).fill(7)).slice(0, -1);
+    checkBool(
+        'a firmware upload less its last byte fits the command form too',
+        cutFw.length === 1 + cutFw[0] && cutFw[0] === 0xe0
+    );
+    throws('and is refused', () => Frame.commandToWire(cutFw, 1), /0xe0: the old form.*cut short/);
+    for (const n of [0x83, 0x85, 0xe0])
+        throws(
+            'a command with ' +
+                n +
+                ' bytes after its length byte is refused: it starts like an old form',
+            () => Frame.commandToWire([n, 0xb1, 0x29, 64, ...new Array(n - 3).fill(1)], 1),
+            /does not send it on this wire form/
+        );
+    for (const n of [0x82, 0x84, 0x86, 0xdf, 0xe1])
+        checkBool(
+            'a command with ' + n + ' bytes after its length byte is written',
+            Frame.commandToWire([n, 0xb1, 0x29, 64, ...new Array(n - 3).fill(1)], 1).length > 0
+        );
     throws(
         'a command whose length byte is wrong',
         () => Frame.commandToWire([5, 0xac], 1),
@@ -471,6 +535,19 @@ console.log('=== what the wire format does not have, and the limits ===');
         'a command of 255 bytes is the longest',
         events([Frame.commandToWire(ok255, 1)], TO).out[0].frame.body.length,
         254
+    );
+    const back255 = Frame.commandFromFrame(
+        events([Frame.commandToWire(ok255, 1)], TO).out[0].frame
+    );
+    check(
+        'and the controller side reads it back as the same command (a body of 254 bytes)',
+        back255 && [back255.length, hex(back255) === hex(Uint8Array.from(ok255))],
+        [256, true]
+    );
+    check(
+        'a body of 255 bytes has no command form',
+        Frame.commandFromFrame({ reqNo: 1, opcode: 0x89, body: new Uint8Array(255) }),
+        null
     );
     checkBool(
         'the longest I2C write of the shared encoder (64 bytes) fits',

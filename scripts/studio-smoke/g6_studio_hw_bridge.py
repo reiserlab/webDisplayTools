@@ -33,6 +33,8 @@ const Sim = require(path.join(root, 'js/g6-studio-sim.js'));
 const absent = [];
 for (let n = 21; n <= 40; n++) absent.push(n);
 const ctl = Sim.createController({ rows: 4, cols: 10, patterns: Sim.defaultPatterns(PatEncoder, 4, 10), absent, tee: true, dioLoop: true });
+// For a test of the pass's --d34-free: Digital IO 1 found as an output (the bench controller of 2026-12-31).
+if (process.env.G6_SIM_DIO1_OUT === '1') ctl.state.dioRole[0] = 2;
 // The wire form is the simulated controller's business (js/g6-studio-frame.js), not this script's.
 const stream = Sim.byteStream(ctl);
 process.stdin.on('data', (chunk) => {
@@ -433,10 +435,11 @@ class Asked:
     request number and its opcode are both this request's (the controller answers in the
     order it is asked, so it is the oldest open one) and its first byte came after
     `rx_at`."""
-    __slots__ = ('op', 'req_no', 'page_no', 'rx_at', 'reply')
+    __slots__ = ('op', 'req_no', 'page_no', 'rx_at', 'reply', 'proof')
 
     def __init__(self, op, req_no, page_no=None):
         self.op, self.req_no, self.page_no, self.rx_at, self.reply = op, req_no, page_no, None, None
+        self.proof = False  # its number was no earlier request's with this opcode in this pass (`Bridge._write`)
 
 
 # How the bridge tells the answer to its own read of the other side (`Bridge._gate`):
@@ -474,10 +477,11 @@ class Bridge:
     Every request to the device goes out through `_write`, in one order, each with a
     request number, and the bridge keeps that order (`asked`). The numbers on the
     device's side are the bridge's, not the page's: 1 to 127, one more for each
-    request, from a random start, for the requests of the page and of the script; and
-    128 to 255 for the reads of the other side the bridge makes itself for the output
-    rule, each number once with one opcode in a pass (see ORDINARY_MAX). The page's own
-    number is put back into the reply the page gets. A request is open from the moment
+    request, from a random start, for the ordinary requests of the page; and 128 to 255,
+    each number once with one opcode in a pass, for the requests whose answer the pass
+    rests on (see ORDINARY_MAX and ONCE_OPS: the reads of the other side the bridge
+    makes itself for the output rule, every request of the script, and Stop and a trial
+    of the page). The page's own number is put back into the reply the page gets. A request is open from the moment
     the device has taken its last byte. A reply is the answer to a request when it
     carries that request's number AND its opcode, the request is the oldest open one
     (the controller answers in the order it is asked, one reply a request), and its
@@ -510,14 +514,37 @@ class Bridge:
     GATE_SETTLE = 0.05  # s without a byte before that read, and after its reply (the controller answers within a few ms)
     PAGE_WAIT = 0.4    # s after a request of the page came in within which the output rule lets it reach the device (the page gives a request up after 0.5 s)
     GONE = 'the page closed its port'        # for an output request of the page that still waited: it is dropped, not held back
-    # Request numbers. Every request but the bridge's own reads of the other side
-    # (`_gate`) gets one of 1 to ORDINARY_MAX, one up a request. Such a read gets one of
-    # the numbers above, and no number twice with one opcode in a pass: a reply that is
-    # taken as its answer cannot be the answer to any earlier request, however many
-    # requests lie between (with one sequence of 255 numbers, the 256th request had the
-    # number of the first again). With none left, the read is not made.
+    # Request numbers. An ordinary request of the page gets one of 1 to ORDINARY_MAX, one
+    # up a request, so the 128th has the number of the first again. A request whose answer
+    # the pass rests on gets one of the numbers above, and no number twice with one opcode
+    # in a pass: a reply that is taken as its answer cannot be the answer to any earlier
+    # request, however many requests lie between, and not a second copy of an earlier
+    # answer either (with one sequence the 128th request had the number of the first
+    # again: an old "no display is running", or an old acknowledgment of a trial, with
+    # that number read as the answer when the real one did not come; review of
+    # 2026-12-31). These are: the bridge's own reads of the other side (`_gate`), every
+    # request of the script itself (`direct`: the Stop at the end and the reads that
+    # confirm it, what is put back), and of the page's requests those in ONCE_OPS. With
+    # none left the request is not written. Stop alone still is, with an ordinary number,
+    # and its acknowledgment then proves nothing: the guard does not count it.
+    # The last STOP_RESERVE numbers of Stop are the script's: the page cannot use them
+    # up, so the Stop at the end of the pass, and what the end reads and puts back after
+    # it, always has a number of its own. A Stop of the page beyond its share goes out
+    # with an ordinary number and ENDS THE PASS (`stops_spent`, `violation`); replies stay
+    # in step, so the end can do its work. Only when the script itself has no number
+    # left do replies count as out of step.
+    # `protect(op)`: the next request of the page with that opcode gets a number of its
+    # own too (the read of the mode record the pass is armed on).
+    # What stays as it is: every other request of the page (the status reads above all)
+    # goes round 1 to 127. A second copy of an old reply to one of those, with the real
+    # one missing, would be read as the answer. The wire format has 8 bits for the
+    # number; see the feature table, "what the request number does not rule out".
     ORDINARY_MAX = 127
     OWN_NUMBERS = 255 - ORDINARY_MAX
+    STOP_RESERVE = 32
+    # Stop; a trial (a frame position may follow its acknowledgment); a frame position (a
+    # refused one ends the trial, so an old acknowledgment in its place would keep it live)
+    ONCE_OPS = frozenset((0x30, 0x08, 0x70))
     INBOX_MAX = 64     # messages of the page that may wait for the device (the page sends one request and waits for its reply)
     MSG_MAX = 16       # requests in one message of the page (the page writes one a message)
 
@@ -537,12 +564,16 @@ class Bridge:
         self.write_failed = None
         self.last_rx = time.monotonic()
         self.rx = Frames()
-        self.next_no = random.randrange(1, self.ORDINARY_MAX + 1)  # the request number the next request to the device gets (not a read of the bridge's own)
-        self.own_from = random.randrange(self.OWN_NUMBERS)  # where the numbers of the bridge's own reads start
-        self.own_used = {}      # opcode → how many numbers reads of the bridge's own with this opcode have used up
+        self.next_no = random.randrange(1, self.ORDINARY_MAX + 1)  # the number the next ORDINARY request of the page gets (1 to ORDINARY_MAX, round and round)
+        self.own_from = random.randrange(self.OWN_NUMBERS)  # where the numbers above ORDINARY_MAX start (the same place for every opcode)
+        self.own_used = {}      # opcode → how many numbers of their own requests with this opcode have used up (bridge reads, script requests, ONCE_OPS, protected)
         self.no_reply = 0       # requests that got no reply: the controller answered a later one
         self.last_no = None     # the request number of the last request written to the device
-        self.answered = collections.deque(maxlen=64)  # the numbers of the last requests that got their reply
+        self.answered = collections.deque(maxlen=64)  # the numbers (1 to ORDINARY_MAX) of the last requests that got their reply
+        self.own_answered = set()  # (opcode, number) of every request with a number of its own that got its reply
+        self.gate_nos = set()      # (opcode, number) of every read of the other side the bridge made itself
+        self.protected = set()     # opcodes whose next request of the page gets a number of its own (`protect`)
+        self.stops_spent = None    # why, when the page has sent more Stops than it has numbers for: the pass ends
         self.stale = 0          # replies dropped because they answer no open request (another number, or another opcode)
         self.noise = 0          # bytes of the controller that were no frame, as far as they were traced
         self.unasked = 0        # frames the controller sent unasked (request number 0: debug text): traced, and no reply
@@ -582,15 +613,17 @@ class Bridge:
         # whole (a frame that began before that was not caused by it, whatever its number).
         # A frame that answers nothing is dropped here (wire format, section 2): it is
         # proof of nothing. The guard, the output rule and the script see the answers only.
-        got, to_page, gone = [], b'', []
+        got, to_page, gone, weak = [], b'', [], set()
         for reply in self.rx.feed(data):
             echo, first = reply[1], self.asked[0] if self.asked else None
             mine = first is not None and first.op == echo and first.req_no == reply.req_no
             later = None if mine else next((t for t in self.asked if t.op == echo and t.req_no == reply.req_no), None)
             if mine and base + reply.at >= first.rx_at:
                 self.asked.popleft().reply = reply
-                self.answered.append(reply.req_no)
+                self._answered(echo, reply.req_no)
                 got.append(reply)
+                if not first.proof:
+                    weak.add(len(got) - 1)
                 if first.page_no is not None:
                     to_page += wire.reply_to_wire(reply[0], echo, reply[2], first.page_no)  # with the number the page gave its request
             elif mine:
@@ -616,22 +649,28 @@ class Bridge:
                     if lost.page_no is not None:
                         gone.append((len(got), lost.op))  # for the guard, in the order of the wire
                 self.asked.popleft().reply = reply
-                self.answered.append(reply.req_no)
+                self._answered(echo, reply.req_no)
                 got.append(reply)
+                if not later.proof:
+                    weak.add(len(got) - 1)
                 if later.page_no is not None:
                     to_page += wire.reply_to_wire(reply[0], echo, reply[2], later.page_no)
             elif later is not None:
                 self._lose_order('a reply (request number %d, opcode 0x%02X) has the number of an open request that is not the oldest one (0x%02X), and its first byte '
                                  'came before the device had taken that request' % (reply.req_no, echo, self.asked[0].op))
-            elif reply.req_no in self.answered:
+            elif self._was_answered(echo, reply.req_no):
                 # Two replies with one request number: one of them is not the controller's
-                # answer to that request, and the first one was taken.
+                # answer to that request, and the first one was taken. (A number of 128
+                # and above belongs to one request with this opcode in the whole pass, so
+                # a second copy of its answer is known as one however late it comes.)
                 self._lose_order('a second reply came with the number of a request that was already answered (request number %d, opcode 0x%02X): '
                                  'which of the two is the answer is not known' % (reply.req_no, echo))
             elif self._own_had(echo, reply.req_no):
                 # A number the bridge used for a read of the other side, and that read is
-                # not open: its answer was taken, or it was given up. Whatever this is, a
-                # reply about the other side is on the wire that nobody asked for now.
+                # not open: it was given up. Whatever this is, a reply about the other
+                # side is on the wire that nobody asked for now. (The late answer to a
+                # request of the script or of the page that was given up is dropped
+                # below, as the wire format says: it is the answer to nothing open.)
                 self._lose_order('a reply came with the number of a read of the other side the bridge made earlier in this pass (request number %d, opcode 0x%02X), '
                                  'and that read is not open: what it is the answer to is not known' % (reply.req_no, echo))
             else:
@@ -654,7 +693,7 @@ class Bridge:
             for k, (status, echo, payload) in enumerate(got):
                 for _, op in (g for g in gone if g[0] == k):
                     self.guard.no_reply(op)
-                self.guard.reply(status, echo, payload)
+                self.guard.reply(status, echo, payload, proof=k not in weak)
             for _, op in (g for g in gone if g[0] >= len(got)):
                 self.guard.no_reply(op)
         if self.own is not None:
@@ -668,26 +707,49 @@ class Bridge:
             # unasked), each as a frame of its own, never a part of one.
             asyncio.ensure_future(self._send(to_page))
 
-    def upcoming_no(self, own=None):
-        """The request number the next request written to the device gets. `own` = an
-        opcode: the number the bridge's next read of its own with that opcode gets
-        (`_gate`), or None when none is left for it in this pass."""
+    def upcoming_no(self, own=None, page=False):
+        """The request number the next ordinary request written to the device gets.
+        `own` = an opcode: the number the next request with that opcode gets that has a
+        number of its own (a read of the bridge's own, a request of the script, an
+        opcode in ONCE_OPS), or None when none is left for it in this pass. `page`: the
+        request is the page's; of Stop's numbers the last STOP_RESERVE are not for it."""
         if own is None:
             return self.next_no
         used = self.own_used.get(own, 0)
-        return None if used >= self.OWN_NUMBERS else self.ORDINARY_MAX + 1 + (self.own_from + used) % self.OWN_NUMBERS
+        most = self.OWN_NUMBERS - (self.STOP_RESERVE if page and own == 0x30 else 0)
+        return None if used >= most else self.ORDINARY_MAX + 1 + (self.own_from + used) % self.OWN_NUMBERS
+
+    def protect(self, op):
+        """The next request of the page with this opcode gets a request number of its own
+        (no request with that opcode has had it in this pass), so the reply that is taken
+        as its answer cannot be a second copy of an earlier one. With none left it is not
+        written, which ends the pass."""
+        self.protected.add(op)
 
     def _number_used(self, op, req_no, own):
         """A byte of a request with this number may be out: the number is not given again
-        (to a read of the bridge's own with this opcode: never in this pass)."""
+        (a number of its own: never again with this opcode in this pass)."""
         if own:
             self.own_used[op] = self.own_used.get(op, 0) + 1
         else:
             self.next_no = req_no % self.ORDINARY_MAX + 1
 
     def _own_had(self, op, no):
-        """Did a read of the bridge's own with this opcode use this number before?"""
-        return no > self.ORDINARY_MAX and (no - self.ORDINARY_MAX - 1 - self.own_from) % self.OWN_NUMBERS < self.own_used.get(op, 0)
+        """Did a read of the other side the bridge made itself have this number?"""
+        return (op, no) in self.gate_nos
+
+    def _answered(self, op, no):
+        """The request with this opcode and number got its reply."""
+        if no > self.ORDINARY_MAX:
+            self.own_answered.add((op, no))
+        else:
+            self.answered.append(no)
+
+    def _was_answered(self, op, no):
+        """Did a request with this number get its reply before? 1 to ORDINARY_MAX: one of
+        the last 64 answered (the number comes round again). Above: THE request that had
+        this number with this opcode, at any time in the pass."""
+        return (op, no) in self.own_answered if no > self.ORDINARY_MAX else no in self.answered
 
     def _lose_order(self, why):
         """Replies are not in step with requests. The guard keeps its own count of the
@@ -713,7 +775,7 @@ class Bridge:
             self.order_lost = why
             self.trace.line('!!', 'replies can no longer be matched to requests: ' + why)
 
-    async def _write(self, frame, recheck=None, own=False):
+    async def _write(self, frame, recheck=None, own=False, once=False):
         """One request to the device: the only place the bridge writes one. The caller
         holds `lock`. Its command is open (`asked`: the controller answers in order) from
         the moment the device has taken its last byte; until then what the controller
@@ -733,24 +795,50 @@ class Bridge:
 
         → the request's ticket (`Asked`): the reply that answers it is put there."""
         op = wire.opcode_of(frame)
-        # The request number is the bridge's, one sequence for every request the device
-        # gets, whoever asked. (The page's own numbers and numbers of the bridge side by
-        # side could meet: a request of the bridge with the number of a page request
-        # of a moment ago, whose late reply would then read as its answer.) The page's
-        # number is kept on the ticket, for the reply the page gets. The number is used
-        # up as soon as a byte of the request may be out. `own`: a read of the other side
-        # the bridge makes itself. It gets a number no request with its opcode has had in
-        # this pass (see ORDINARY_MAX); with none left it is not written.
-        req_no = self.upcoming_no(op if own else None)
+        # The request number is the bridge's, whoever asked. (The page's own numbers and
+        # numbers of the bridge side by side could meet: a request of the bridge with the
+        # number of a page request of a moment ago, whose late reply would then read as
+        # its answer.) The page's number is kept on the ticket, for the reply the page
+        # gets. The number is used up as soon as a byte of the request may be out.
+        # `own`: a read of the other side the bridge makes itself. `once`: a request of
+        # the script. Both, and the page's Stop and trial (ONCE_OPS), get a number no
+        # request with that opcode has had in this pass (see ORDINARY_MAX); with none
+        # left the request is not written.
+        gate = own  # a read of the other side: a late answer to one that was given up puts replies out of step
+        page = not (own or once)  # a request of the page (not the bridge's own read, not the script's)
+        own = own or once or op in self.ONCE_OPS or op in self.protected
+        if page:
+            self.protected.discard(op)
+        req_no = self.upcoming_no(op if own else None, page=page)
+        if req_no is None and op == 0x30:
+            # Stop is never held back. It goes out with an ordinary number, which an
+            # earlier request has had: its acknowledgment is proof of nothing (the guard
+            # does not count it: `Asked.proof`).
+            own, req_no = False, self.upcoming_no()
+            if page:
+                # The page's share is used up. The numbers that are left are the script's,
+                # for the end of the pass, which comes now.
+                if self.stops_spent is None:
+                    self.stops_spent = ('the page has sent Stop %d times in this pass, each with a request number of its own; the %d numbers that are left '
+                                        'are kept for the script\'s own Stop at the end. This Stop is written, with a number that earlier requests have had'
+                                        % (self.own_used.get(op, 0), self.OWN_NUMBERS - self.own_used.get(op, 0)))
+                    self.trace.line('!!', self.stops_spent)
+                    self.violation.set()
+            else:
+                self._lose_order('Stop has been sent %d times in this pass, each with a request number of its own, and none is left: this one has a number '
+                                 'that earlier requests have had' % self.own_used[op])
         if req_no is None:
-            raise HeldBack('the bridge has made %d reads of the other side with the command 0x%02X in this pass, and each one has a request number of its own: '
-                           'none is left' % (self.own_used[op], op))
+            raise HeldBack('%d requests with the command 0x%02X had a request number of their own in this pass (the bridge\'s reads of the other side, the '
+                           'script\'s requests, Stop and trials of the page): none is left' % (self.own_used[op], op))
 
         def used_up(done=[]):  # noqa: B006 — once for this request, whoever calls first
             if not done:
                 done.append(True)
                 self._number_used(op, req_no, own)
+                if gate:
+                    self.gate_nos.add((op, req_no))
         ticket = Asked(op, req_no, getattr(frame, 'req_no', None))
+        ticket.proof = req_no > self.ORDINARY_MAX  # a number no request with this opcode had before in this pass
         on_wire = wire.command_to_wire(frame, req_no)
         rule = None
         if self.guard is not None and self.guard.output_side(frame) is not None:
@@ -1248,7 +1336,7 @@ class Bridge:
                     if why:
                         raise HeldBack(self.HELD + why)
                     before = self.rx_bytes  # (nothing can come between the pass of `_gate` and the write: `_write` asks)
-                    ticket = await self._write(frame)  # `frames` starts afresh at the moment it is out
+                    ticket = await self._write(frame, once=True)  # `frames` starts afresh at the moment it is out; a number no request with this opcode has had
             except HeldBack as e:
                 self.trace.line('!!', 'NOT WRITTEN, %s: %s' % (e, frame[:32].hex(' ')))
                 self.direct_state = 'held'

@@ -89,6 +89,25 @@
     const RETIRED = [0x84, 0x8a, 0x85, 0xe0];
     const OPCODE_FIRST_FORMS = [0x83, 0x85, 0xe0]; // old forms that start with their opcode
 
+    /**
+     * Do these bytes read as one of the old forms that start with their opcode? Each
+     * carries its own length: [0x83, index u16, name length, name], [0x85, index u16,
+     * file length u64, file], [0xE0, file length u64, file]. Asked BEFORE the command
+     * form: an upload of 123 bytes ([0x85, 1, 0, 123, …], 134 bytes) also fits "a
+     * length byte and 133 bytes that follow" and would go out as command 0x01, a reset.
+     */
+    function oldFormOf(c) {
+        const u64 = (at) => {
+            let v = 0;
+            for (let i = 7; i >= 0; i--) v = v * 256 + c[at + i];
+            return v;
+        };
+        if (c[0] === 0x83) return c.length >= 4 && c.length === 4 + c[3];
+        if (c[0] === 0x85) return c.length >= 11 && c.length === 11 + u64(3);
+        if (c[0] === 0xe0) return c.length >= 9 && c.length === 9 + u64(1);
+        return false;
+    }
+
     const bytesOf = (b) => (b instanceof Uint8Array ? b : Uint8Array.from(b));
     const hex2 = (n) => '0x' + n.toString(16).padStart(2, '0');
 
@@ -265,7 +284,34 @@
         if (c.length < 2) throw new Error('a command has a length and an opcode at least');
         let opcode;
         let body;
-        if (c[0] === STREAM_FRAME && c.length >= 3 && c.length === 3 + (c[1] | (c[2] << 8))) {
+        if (oldFormOf(c)) {
+            // Also when the bytes fit the command form as well: which of the two the
+            // caller meant is not known, and one of them is an upload.
+            throw new Error(
+                'command ' +
+                    hex2(c[0]) +
+                    ' in its old form: G6 Studio does not send it on this wire form'
+            );
+        } else if (OPCODE_FIRST_FORMS.includes(c[0])) {
+            // Not a whole old form, but it starts like one: an old form that was cut
+            // short or damaged (an upload of 124 bytes less its last byte is 134 bytes
+            // and fits "a length byte 0x85 and 133 bytes that follow"), or an ordinary
+            // command with 131, 133 or 224 bytes after its length byte. The bytes do
+            // not say which. No command G6 Studio builds has such a length, so every
+            // command that starts with one of the three is refused.
+            throw new Error(
+                'a command that starts with ' +
+                    hex2(c[0]) +
+                    ': the old form of that command cut short, or a command with ' +
+                    c[0] +
+                    ' bytes after its length byte, which the bytes do not tell apart. ' +
+                    'G6 Studio does not send it on this wire form'
+            );
+        } else if (
+            c[0] === STREAM_FRAME &&
+            c.length >= 3 &&
+            c.length === 3 + (c[1] | (c[2] << 8))
+        ) {
             // (An ordinary command of 50 bytes that follow also starts with 0x32. It is told
             // apart by its length: only [0x32, 0x30, 0, 48 bytes] fits both, and Stop takes
             // no arguments.)
@@ -274,12 +320,6 @@
         } else if (c.length === 1 + c[0]) {
             opcode = c[1];
             body = c.subarray(2);
-        } else if (OPCODE_FIRST_FORMS.includes(c[0])) {
-            throw new Error(
-                'command ' +
-                    hex2(c[0]) +
-                    ' in its old form: G6 Studio does not send it on this wire form'
-            );
         } else {
             throw new Error('a command whose length does not match its bytes');
         }
@@ -402,7 +442,8 @@
 
     /**
      * A frame a host wrote ({ reqNo, opcode, body }) → its command in the command form,
-     * or null when it has none (a body of more than 253 bytes that is no streamed frame).
+     * or null when it has none (a body of more than 254 bytes that is no streamed frame:
+     * the length byte of the command form counts the opcode and the body, 255 at most).
      */
     function commandFromFrame(frame) {
         let body = frame.body;
@@ -416,7 +457,7 @@
         }
         if (frame.opcode === BLOCK_READ && body.length === 8 && body[7] === 0)
             body = body.subarray(0, 7); // length u16 → u8, when it fits
-        if (body.length > 253) return null;
+        if (body.length > MAX_N_COMMAND - 1) return null;
         const command = new Uint8Array(2 + body.length);
         command[0] = 1 + body.length;
         command[1] = frame.opcode;

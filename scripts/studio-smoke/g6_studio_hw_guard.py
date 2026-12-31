@@ -154,6 +154,8 @@ class Guard:
         # refusal). "A reply after this point": the caller takes the count before its read
         # and gives it as `since`; a read that got no answer then grants nothing.
         self.mode_n = self.roles_n = self.d34_n = 0
+        self.mode_proof_n = 0   # mode records whose request had a number of its own (see `reply`)
+        self.mode_proof = None  # the last of them
         # Reads of these three records that the page asked, that were written to the
         # device and have no reply yet. The bridge gives the guard only the reply that
         # carries the number and the opcode of the oldest open request. While a read of
@@ -193,12 +195,16 @@ class Guard:
     def _fresh(self, seen, now):
         return seen is not None and (time.monotonic() if now is None else now) - seen[0] <= self.FRESH
 
-    def arm(self, displays=True, since=None, now=None):
+    def arm(self, displays=True, since=None, now=None, proof_since=None):
         """From here the pass changes things on the controller, and it ends with Stop.
         → None, or the reason the pass may not be armed: the script itself must have read
         on the wire, in the last seconds, a mode record of the controller that says that
         no display is running, and none before it that said one was. `since` = a value of
-        `mode_n` taken before a read: only a reply that came after it counts."""
+        `mode_n` taken before a read: only a reply that came after it counts.
+        `proof_since` = a value of `mode_proof_n` taken before a read that was given a
+        request number of its own (`Bridge.protect`): the pass is armed only when such a
+        record came after it and says the same. A record read with a number of the page's
+        sequence could be a second copy of an old one (the numbers come round)."""
         if self.framing_lost:
             return 'the replies of the controller did not read as frames at some point: what it said is not known'
         if self.found_running:
@@ -214,6 +220,12 @@ class Guard:
             return 'the last mode record on the wire did not read as one'
         if rec['running']:
             return 'the last mode record on the wire says that a display is running'
+        if proof_since is not None:
+            if self.mode_proof_n <= proof_since:
+                return ('no mode record came whose request had a request number of its own: one with a number of the page\'s sequence '
+                        'could be a second copy of an old record')
+            if self.mode_proof is None or self.mode_proof['running']:
+                return 'the mode record read with a request number of its own does not say that the display is stopped'
         self.displays = bool(displays)
         self.armed = True
         return None
@@ -370,8 +382,11 @@ class Guard:
     def revoke_table(self):
         self.may_table, self.may_tables = None, ()
 
-    def reply(self, status, echo, payload=b'', now=None):
-        """A reply frame of the controller, as the bridge reads it.
+    def reply(self, status, echo, payload=b'', now=None, proof=True):
+        """A reply frame of the controller, as the bridge reads it. `proof`: its request
+        had a request number that no request with this opcode had before in this pass (the
+        bridge says so), so the reply cannot be a second copy of an earlier answer. Without
+        it an acknowledged Stop is not counted and a mode record does not arm the pass.
 
         What the controller said last about a record replaces what it said before, also
         when it refused or the reply does not read as the record: the older one is no
@@ -408,6 +423,9 @@ class Guard:
             self.mode_n += 1
             rec = read_mode_record(payload) if ok else None
             self.mode_seen = (now, rec)
+            if proof:
+                self.mode_proof_n += 1
+                self.mode_proof = rec
             if rec and rec['running'] and not self.armed:
                 self.found_running = True
         elif echo == 0xAD:  # [role 1, level 1, role 2, level 2]
@@ -456,7 +474,7 @@ class Guard:
             # read of the card, a command it does not know).
             self.trial = 'none'
             self.trial_cut += 1
-        elif echo == 0x30:
+        elif echo == 0x30 and proof:
             self.stop_ok += 1
         if echo == 0x08:
             # The answer to the oldest trial request that was WRITTEN (`sent`). A trial
