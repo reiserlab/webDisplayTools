@@ -1022,7 +1022,7 @@ and 10), on the bench controller (10-10 v2, build
 `arena-10-10-v2` of `4e666984`, 20 of 40 panels): `--range 3 --strict --tee --no-trigger --expect-build
 arena-10-10-v2 --expect-sha 4e66698 --pattern 6 --expect-qwiic AS7343`. **107 passed, 0 failed, 3 skipped**
 (digital outputs, Digital IO 3 / 4 with PWM, the window-table test: not asked for), the same counts as
-run 2 of that night with the script before the rebuild. 5,150 reads and 476 other requests on the wire,
+run 2 of that night with the script before the rebuild. 5,150 reads and 476 other requests of the page before the reconnect check,
 none brighter than range 3 (6 all on, 4 patterns, 3 streamed frames); no line in the wire log about
 replies out of step, a held request or a doubt. As left: Stop acknowledged, no display, Analog Out 0 V,
 mode, range and roles as found (Digital IO 1 and 2 `in_trigger`, 3 / 4 inputs); the controller did not
@@ -1034,7 +1034,7 @@ the fault cases of the reviews. Record: `g6-studio-hw-10-10-2026-12-31-run6-rule
 Run 7 (06:30): the same pass with the final page of that night (the hold mark, the source check, the
 retry), after the firmware session had flashed the controller: build `arena-10-10-v2` of `eea938a9`
 (2026-12-31), `--expect-sha eea938a`. **107 passed, 0 failed, 3 skipped**, the same checks as run 6;
-5,137 reads and 429 other requests, none brighter than range 3; holding and stepping a frame from the
+5,137 reads and 429 other requests of the page before the reconnect check, none brighter than range 3; holding and stepping a frame from the
 card is in it; no line about replies out of step. As left: as after run 6. Record:
 `g6-studio-hw-10-10-2026-12-31-run7-eea938a` (`report.md` `cb129920fc8998b5…`, `wire.log`
 `c76b9d56e2239076…`).
@@ -1071,7 +1071,11 @@ was given on purpose. Nobody measured the light. What this
 shows: the output rule lets the ordinary sequence through on hardware, ten requests under it in two
 passes, and reads the other end of the cable before each request that makes a digital port an output or
 drives it (not before a request that makes a port an input, switches PWM off or changes the period
-alone). What it does not show: that the rule keeps two outputs off one cable. None of the fault cases
+alone). PWM off does not release the pins: with a duty of 0 Digital IO 3 / 4 stay outputs and drive
+LOW until their direction is changed. In run 9 that was about 0.3 s (PWM off at 75.63 s, direction to
+inputs at 75.94 s in its wire log). The script's own put-back at the end of the pass had nothing to do
+in either run (`put_back` is empty in both `observations.json`: the page had put everything back), so
+putting outputs back after a pass that was interrupted has no evidence on hardware. What it does not show: that the rule keeps two outputs off one cable. None of the fault cases
 of the reviews was in these passes (a reply out of step, a restart, a port changed behind the pass), and
 the five open points of round 8 stay open. The firmware's own README at `eea938a9` ("Replies, and what
 ends a pattern upload") says that a reply can be lost when the host does not read. The measurement behind it was made on
