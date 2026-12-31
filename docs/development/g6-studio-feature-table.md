@@ -10,8 +10,10 @@ off one loop cable (Digital IO 1 to 3, 2 to 4) is now one path in the bridge, fo
 for the script's own. It was built and checked against the simulated controller and a model of the bench.
 Two plain hardware passes ran with it (2026-12-31: one on the build of `4e66698`, one on the build of
 `eea938a` with the final page; each 107 passed, 0 failed, the three opt-ins skipped: no digital port was
-made an output, so the rule itself gave no pass on hardware). `--dio` and `--d34` have
-not run with it and still need `--attended` on a real controller. **Eight
+made an output, so the rule itself gave no pass on hardware). `--dio` and `--d34` ran with it once
+each on the morning of 2026-12-31 with Michael at the arena, on the build of `eea938a` (118 and 117
+passed, 0 failed; the ordinary path only, see "Runs 8 and 9"); both still need `--attended` on a real
+controller. **Eight
 Codex reviews of it all ended with "request changes"; what each found is fixed with a test as far as
 "Revision 13" says, and what stays open is listed there. The rule is made on the host from replies
 that carry no request number: it narrows the risk and does not close it.** See "Revision 13".
@@ -738,8 +740,10 @@ revision 12; what revision 13 did with each is at the end of "Revision 13"):
 Asked for through the planning session (01:28: "rebuilding the hardware pass's output rule is work on your
 own script on your own branch ... do it tonight if you judge it the right fix"). Only the script of the
 hardware pass and its test changed (commit `9acc469`); the page's change of the same night is another
-commit and has its own section below. The simulated controller only for the output rule: no hardware run
-with `--dio` or `--d34`. Two plain passes ran on the bench controller afterwards (below).
+commit and has its own section below. That night the output rule was checked against the simulated
+controller only. Two plain passes ran on the bench controller afterwards without a request under the
+rule; runs 8 and 9 the next morning, with Michael at the arena, had such requests on hardware, `--dio`
+and `--d34` each in its own pass (all below).
 
 **The rule.** Digital IO 1 may be cabled to 3, and 2 to 4. Two outputs on one cable drive against each
 other. Until revision 12 the rule "a port becomes an output only on the controller's word about the other
@@ -802,7 +806,7 @@ The grants of the pass (`grant_dio`, `grant_d34`) stay. A grant says when the pa
 the write asks for it again. A grant is not the rule: the rule holds also with every grant given.
 
 **What the rule rests on.** (a) The controller answers each request once, in order, and sends nothing by
-itself. In the five hardware wire logs of 2026-12-31 that held for all 29,364 requests: every reply was the
+itself. In the five hardware wire logs of runs 1 to 5 of 2026-12-31 that held for all 29,364 requests: every reply was the
 answer to the oldest open request, the queue was never longer than 1, nothing came unasked. (b) Only three
 requests make a digital port an output (read in the firmware at `2852a17`: `0xAC`, `0xAA` on a port with
 the role "off", `0xAE`), and Stop changes no role and no direction.
@@ -1035,10 +1039,54 @@ card is in it; no line about replies out of step. As left: as after run 6. Recor
 `g6-studio-hw-10-10-2026-12-31-run7-eea938a` (`report.md` `cb129920fc8998b5…`, `wire.log`
 `c76b9d56e2239076…`).
 
+**Runs 8 and 9 (2026-12-31, 09:19 to 09:23, Michael at the arena, `--attended`).** The same script and
+page (`4eb357f`), the same build (`arena-10-10-v2` of `eea938a9`) and the options of run 7, each with one
+opt-in. The cabling was as on 2026-12-30 (Digital IO 1 to 3, 2 to 4, the tee, the AS7343), with the
+board's jumper from Digital IO 2 to the panels' trigger line in place.
+
+| Run | Opt-in | Result | What it did |
+|---|---|---|---|
+| 8 | `--dio 12 --dio-loop` | 118 passed, 0 failed, 2 skipped | Digital IO 1, then 2, as output: HIGH, then LOW, accepted and read back; Digital IO 3 and 4 (inputs) followed through the cables; both roles back to `in_trigger`. The bridge made 6 reads of its own (the other end of the cable, before each request that makes a port an output or drives it). The page sent 6,176 reads and 682 other requests. |
+| 9 | `--d34` | 117 passed, 0 failed, 2 skipped | Digital IO 3 / 4 as outputs; Digital IO 3 HIGH, then LOW; then PWM 25 % at 500 Hz on Digital IO 3 (the port cabled to Digital IO 1) and Digital IO 4 LOW, as the controller's PWM record reports them: the waveform was not measured at a connector. PWM off again with the period as found (1000 us); direction back to inputs. The bridge made 4 reads of its own. The page sent 5,789 reads and 580 other requests. |
+
+The request counts in this table are the page's requests, from the guard's final counters in
+`observations.json` (reconnect check included). They are not all requests on the wire: the bridge's own
+reads (6 and 4) and the script's requests after it took the port (its Stop and the reads of the end
+check) are not in them. Counted in the wire logs by the review, the totals are 6,183 reads and 683
+other requests in run 8, and 5,795 and 581 in run 9. The report's own check line is written before the
+reconnect check and is 49 reads lower than the page's final count (6,127 and 5,740). The figures given
+above for runs 6 and 7 are of that earlier kind: the page's final counts are 5,198 and 5,187 reads (476
+and 429 other requests), and the wire totals 5,199 and 477, and 5,188 and 430.
+
+In both: no display request on the wire was brighter than range 3, no line in the wire log about
+replies out of step, a held request or a doubt, the controller did not restart, and at the end Stop was acknowledged, Analog Out
+was at 0 V and the mode, the all-on range (6, as the bring-up session had left it) and the roles were as
+found. All on in 2P imaging with the jumper in place and nothing connected to give a trigger (Digital
+IO 2 and its cable partner Digital IO 4 were both inputs): the median of the sampled supply current,
+after settling, was within the pass's limit above the stopped level. The limit was 254 mA in run 8 and
+256 mA in run 9 (the running display's share plus 15 % of the LEDs' share plus 20 mA); these are the
+limits, the report of a passed check does not give the measured rise. The check bounds that median, not
+a short rise, and the pass does not record edges on the trigger line, so "no trigger" means that none
+was given on purpose. Nobody measured the light. What this
+shows: the output rule lets the ordinary sequence through on hardware, ten requests under it in two
+passes, and reads the other end of the cable before each request that makes a digital port an output or
+drives it (not before a request that makes a port an input, switches PWM off or changes the period
+alone). What it does not show: that the rule keeps two outputs off one cable. None of the fault cases
+of the reviews was in these passes (a reply out of step, a restart, a port changed behind the pass), and
+the five open points of round 8 stay open. The firmware's own README at `eea938a9` ("Replies, and what
+ends a pattern upload") says that a reply can be lost when the host does not read. The measurement behind it was made on
+this controller on 2026-12-31 with the build of `4e666984` and a flood of queries written in one piece,
+which is not the traffic of these passes: it shows that the limit is real, not how often it occurs
+here. That bears on (a) under "What the rule rests on" more than another pass
+without a fault does. Records in the notes folder:
+`g6-studio-hw-10-10-2026-12-31-run8-dio-eea938a` (`report.md` SHA-256 `648d371d88b2d3fb…`, `wire.log`
+`2cce452095b7093d…`) and `-run9-d34-eea938a` (`b2e80c482b949446…`, `62bc6ef1673f0d2a…`).
+
 **Which pass ran on which build.** 2026-12-30 ("Bench runs of 2026-12-30"): the firmware of that day,
-named there. 2026-12-31 runs 1 to 6: `arena-10-10-v2` of `4e666984`. Run 7: `arena-10-10-v2` of
+named there. 2026-12-31 runs 1 to 6: `arena-10-10-v2` of `4e666984`. Runs 7 to 9: `arena-10-10-v2` of
 `eea938a9`, whose one change is that an LED scan is refused during the start-up panel scan; the page
-offers no LED scan. With `--dio`, `--d34` or `--windows`, nothing has run on `eea938a`.
+offers no LED scan. With `--windows`, and with `--dio` and `--d34` in one pass, nothing has run on
+`eea938a`.
 
 **Review.** Codex reviewed the working tree (standard and adversarial). Round 1 was on the first version
 of the one path: "request changes" in both, with two cases reproduced against a fake serial device in
@@ -1193,8 +1241,9 @@ answer for the night of 2026-12-31 allowed digital outputs with nobody at the ar
 session left it to this session whether the script is safe enough for that. It is not: the first, the
 second, the fourth, the sixth and the eighth round of review each found a way to two outputs on one cable, the
 third, the fifth and the seventh found more faults around it, and the rule cannot rule that out from the host (see above). `--dio` and `--d34` were not run that
-night. The rule of this revision has not run on hardware with them (the plain passes of 05:54 and 06:30 sent
-no request under the rule).
+night (the plain passes of 05:54 and 06:30 sent no request under the rule). They ran once each the next
+morning with Michael at the arena (runs 8 and 9 above), which is the first time the rule had requests
+to pass on hardware.
 
 **What became of "Left open" items 11 to 17 of revision 12.**
 
