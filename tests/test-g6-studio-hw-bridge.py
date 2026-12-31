@@ -23,13 +23,17 @@ device:
   - a device that takes no bytes ends a write with an error, not with a wait forever.
 """
 import asyncio
+import collections
 import importlib.util
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import types
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
@@ -267,6 +271,7 @@ class Arena:
         self.d34_sticks = False  # True: a new direction is acknowledged and not taken
         self.stop_acks = None    # a number: only that many Stops are answered
         self.roles_read = self.d34_read = True  # False: the read of the roles / of the direction is refused
+        self.fw = None           # the firmware record it answers 0xCB with (None: an empty acknowledgment)
 
     def pwm_record(self):
         rec = bytearray(16)
@@ -305,6 +310,8 @@ class Arena:
             if not self.d34_read:
                 return bytes([0x02, 0x01, 0xAF])
             return bytes([2 + 7, 0, 0xAF, 0x01, int(self.outputs), self.edges, 0, 0, 0, 0])
+        if op == 0xCB and self.fw is not None:
+            return bytes([2 + len(self.fw), 0, 0xCB]) + self.fw
         if op == 0xAD:
             if not self.roles_read:
                 return bytes([0x02, 0x01, 0xAD])
@@ -347,8 +354,10 @@ D34_OUTPUTS = bytes([0x01, 1, 0, 0, 0, 0, 0])
 D34_ABSENT = bytes(7)
 ROLES_IN = bytes([1, 0, 0, 0])                 # Digital IO 1 in_trigger, 2 off
 ROLES_OUT1 = bytes([2, 0, 1, 0])               # Digital IO 1 out_programmable
-FW_NO_D34 = bytes([2, 2, 10, 0x00]) + bytes(42)  # the firmware record: a build without Digital IO 3 / 4
-FW_D34 = bytes([2, 2, 10, 0x80]) + bytes(42)     # a build with them (flags bit 7)
+FW_TAIL = b'4e666984' + b'2026-12-30' + b'some-branch'.ljust(24, b'\x00')  # sha, build date, branch: 42 bytes
+FW_NO_D34 = bytes([2, 2, 10, 0x00]) + FW_TAIL  # the firmware record: a build without Digital IO 3 / 4
+FW_D34 = bytes([2, 2, 10, 0x80]) + FW_TAIL     # a build with them (flags bit 7)
+GET_FW = bytes([0x01, 0xCB])
 
 
 def armed(floor=3, displays=True, **kw):
@@ -629,11 +638,62 @@ def guard_tests(fr):
     g.feed(pos + hw.STOP)
     g.unsure()
     check(g.at_write(pos) is not None, 'replies that did not read as frames between the check and the write hold the frame position back too')
+    # The output rule: which requests it covers, which read the bridge makes, what that read must say.
+    g = armed(dio=[1, 2], d34=True)
+    side = g.output_side
+    check(side(h(fr['role'][0])) == '12' and side(h(fr['role'][1])) == '12' and side(h(fr['level'][0])) == '12' and side(h(fr['level'][1])) == '12',
+          'the output rule covers an output role and a level on Digital IO 1 and 2')
+    check(side(h(fr['d34'])) == '34' and side(h(fr['level'][2])) == '34' and side(h(fr['level'][3])) == '34' and side(h(fr['pwm'][0])) == '34',
+          'and "outputs", a level and a PWM duty on Digital IO 3 / 4')
+    check(side(h(fr['roleIn'][0])) is None and side(h(fr['d34In'])) is None and side(bytes([0x04, 0x92, 3, 0, 0])) is None
+          and side(bytes([0x05, 0x92]) + (1000).to_bytes(4, 'little')) is None and side(bytes([0x08, 0x92, 3, 0, 0]) + (1000).to_bytes(4, 'little')) is None,
+          'not the way back: a role that is no output, "inputs", PWM off, the PWM period')
+    check(side(pos) is None and side(hw.STOP) is None and side(bytes([0x01, 0xAD])) is None and side(bytes([0x32, 0x04, 0x00, 0xAC, 1, 2, 0])) is None,
+          'and no other request (a frame position, Stop, a read, a streamed frame)')
+    check(g.output_read(h(fr['role'][0]))[1] is None and g.output_read(h(fr['role'][0]))[2], 'Digital IO 1 as an output with no firmware record read: there is no read to make, the request is held back')
+    check(g.output_read(h(fr['d34']))[1] is None and g.output_read(h(fr['d34']))[2], 'Digital IO 3 / 4 as outputs before the controller has answered a read of the roles: held back (no command is asked blind)')
+    g.reply(1, 0xAD, b'')
+    check(g.output_read(h(fr['d34']))[1] is None, 'a refused read of the roles is no answer')
+    g.reply(0, 0xAD, ROLES_OUT1)
+    check(g.output_read(h(fr['d34'])) == ('34', hw.GET_ROLES, None), 'once it has answered one, the bridge reads the roles before Digital IO 3 / 4')
+    g.reply(0, 0xCB, FW_D34)
+    check(g.output_read(h(fr['role'][0])) == ('12', hw.GET_D34, None), 'a build with Digital IO 3 / 4: the bridge reads their direction before Digital IO 1')
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_NO_D34)
+    check(g.output_read(h(fr['level'][0])) == ('12', GET_FW, None), 'a build without them: the bridge reads the firmware record again (it never asks for a record the build may lack)')
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.output_read(h(fr['level'][0])) == ('12', hw.GET_D34, None), 'a reply that said the ports are there: their direction is read, whatever the firmware record says')
+    g = armed(dio=[1], d34=True)
+    ok_ = g.output_ok
+    check(ok_(hw.GET_ROLES, 0, ROLES_IN) is None and ok_(hw.GET_ROLES, 0, bytes(4)) is None, 'roles "input" and "off" on Digital IO 1 / 2: Digital IO 3 / 4 may be driven')
+    check(ok_(hw.GET_ROLES, 0, ROLES_OUT1) and ok_(hw.GET_ROLES, 0, bytes([0, 0, 3, 0])), 'an output role on Digital IO 1 or on 2 holds the request back')
+    check(ok_(hw.GET_ROLES, 1, ROLES_IN) and ok_(hw.GET_ROLES, 0, ROLES_IN[:3]) and ok_(hw.GET_ROLES, 0, b''), 'so do a refused read and a reply that is too short')
+    check(ok_(hw.GET_D34, 0, D34_INPUTS) is None, 'Digital IO 3 / 4 there and inputs: Digital IO 1 / 2 may be driven')
+    check(ok_(hw.GET_D34, 0, D34_OUTPUTS) and ok_(hw.GET_D34, 0, bytes([0x01, 2, 0, 0, 0, 0, 0])), '"outputs", or a direction the script does not know, holds the request back')
+    check(ok_(hw.GET_D34, 0, D34_ABSENT) and ok_(hw.GET_D34, 1, D34_INPUTS) and ok_(hw.GET_D34, 0, D34_INPUTS[:6]),
+          'so do "not there" (after the build was said to have them), a refused read and a reply that is too short')
+    check(ok_(GET_FW, 0, FW_NO_D34), 'the firmware record again, on a pass that has read none before: nothing to compare it with, held back')
+    g.reply(0, 0xCB, FW_NO_D34)
+    check(ok_(GET_FW, 0, FW_NO_D34) is None, 'the firmware record says again that the build has no Digital IO 3 / 4: Digital IO 1 / 2 may be driven')
+    check(ok_(GET_FW, 0, FW_D34) and ok_(GET_FW, 1, FW_NO_D34) and ok_(GET_FW, 0, FW_NO_D34[:20]), 'not when it says that it has them, is refused or is too short')
+    check(ok_(GET_FW, 0, bytes(46)) and ok_(GET_FW, 0, FW_NO_D34[:10] + b'0' + FW_NO_D34[11:]) and ok_(GET_FW, 0, bytes([2, 2, 12, 0]) + FW_TAIL),
+          'nor a record of zeros, or one that is not the record this pass read first (another build answers)')
+    check(ok_(GET_FW, 0, bytes([2, 4, 10, 0]) + FW_TAIL) is None, 'the active rows are the one field that may differ (they are no part of the build)')
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(ok_(GET_FW, 0, FW_NO_D34), 'and not after any reply that said the ports are there')
+    check(ok_(bytes([0x01, 0x1E]), 0, mode_record()), 'a read that is not one of the rule allows nothing')
     g = granted([1], dio=[1])
-    g.sent(('read', 0xAF))
-    check(g.waits_for(h(fr['role'][0])) == 0xAF and g.waits_for(h(fr['level'][0])) == 0xAF and g.waits_for(h(fr['d34'])) == 0xAD and g.waits_for(pos) is None,
-          'a request that drives Digital IO 1 waits for a read of 3 / 4 that is under way, one for 3 / 4 waits for a read of the roles')
-    check(g.at_write(h(fr['role'][0])) is not None, 'while that read is unanswered, the output role is not written')
+    check(g.at_write(h(fr['role'][0])) is None and not g.closed, 'the guard\'s check at the write: a port that is still granted goes through')
+    g.revoke_dio(1)
+    check(g.at_write(h(fr['role'][0])) and g.closed and 'its grant ended' in g.closed, 'a grant that ended since the request was judged holds it back at the write, whatever the bridge\'s own read said')
+    g = granted([], d34=True, dio=[1])
+    g.may_d34 = False
+    check(g.at_write(h(fr['d34'])) and g.at_write(h(fr['level'][2])) and g.at_write(h(fr['pwm'][0])), 'the same for the direction, a level and PWM on Digital IO 3 / 4')
+    g = granted([1], dio=[1])
+    arena = Arena()
+    arena.outputs = True
+    g.reply(0, 0x93, arena.pwm_record())
+    check(not g.may_drive and g.d34_there, 'a PWM record that says Digital IO 3 / 4 are there and outputs ends a grant for Digital IO 1 / 2, and counts as "the ports are there"')
     # A read that is written and unanswered: nothing is armed or granted, whatever came since.
     g = hw.Guard(3)
     g.sent(('read', 0x1E))
@@ -1058,10 +1118,25 @@ async def end_tests():
     rep = quiet_report()
     fl = dict(fl0, roles={2: 1, 1: 0}, d34=(0, 0x05))
     await hw.own_stop(bridge, g, fl, rep)
-    check(dev.writes == [hw.STOP, hw.GET_MODE, bytes([0x03, 0xAC, 1, 0]), bytes([0x03, 0xAC, 2, 1]), bytes([0x03, 0xAE, 0, 0x05]), hw.GET_D34, hw.GET_MODE],
-          'after Stop the script sets the roles of Digital IO 1 / 2 and the direction and edges of 3 / 4 it found, and reads the direction again', dev.writes)
-    check(rep.count('fail') == 0 and any(k == 'ok' and 'Digital IO 3 / 4 have the direction and the edge recording the pass found' in m for k, m in report_rows(rep)),
-          'each of them is a passed check, and so is the direction the controller reports', report_rows(rep))
+    check(dev.writes == [hw.STOP, hw.GET_MODE, bytes([0x03, 0xAC, 1, 0]), bytes([0x03, 0xAC, 2, 1]), hw.GET_ROLES, bytes([0x03, 0xAE, 0, 0x05]), hw.GET_D34, hw.GET_MODE],
+          'after Stop the script sets the roles of Digital IO 1 / 2 and the direction and edges of 3 / 4 it found, and reads the roles and the direction again', dev.writes)
+    check(rep.count('fail') == 0 and any(k == 'ok' and 'Digital IO 3 / 4 have the direction and the edge recording the pass found' in m for k, m in report_rows(rep))
+          and any(k == 'ok' and 'Digital IO 1 / 2 have the roles the pass found' in m for k, m in report_rows(rep)),
+          'each of them is a passed check, and so are the roles and the direction the controller reports', report_rows(rep))
+
+    # the controller acknowledges a role and does not take it
+    class Deaf(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0xAC:
+                return bytes([0x02, 0x00, 0xAC])
+            return super().__call__(frame)
+    arena = Deaf()
+    arena.roles = {1: 0, 2: 0}
+    dev, g, bridge = setup(arena)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, roles={2: 1}), rep)
+    check(left['roles']['now'] == {1: 0, 2: 0} and rep.count('fail') == 1 and any(k == 'fail' and 'Digital IO 1 / 2' in m and 'THEY DO NOT' in m for k, m in report_rows(rep)),
+          'a role that is acknowledged and not taken fails the end: the script reads the roles after it has set them', report_rows(rep))
 
     # the controller acknowledges the direction and keeps the ports as outputs
     arena = Arena()
@@ -1097,7 +1172,7 @@ async def end_tests():
     dev, g, bridge = setup(Arena(selected=1, stop_works=False))
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 3, 2: 1}, d34=(1, 0)), rep)
-    check(set(dev.writes) == {hw.STOP, hw.GET_MODE, hw.GET_D34} and len(left['not_put_back']) == 4, 'a display that still runs after three Stops: no mode, no role and no direction is written (the direction is only read)', dev.writes)
+    check(set(dev.writes) == {hw.STOP, hw.GET_MODE, hw.GET_ROLES, hw.GET_D34} and len(left['not_put_back']) == 4, 'a display that still runs after three Stops: no mode, no role and no direction is written (the roles and the direction are only read)', dev.writes)
     check(sum(1 for k, m in report_rows(rep) if k == 'fail' and m.startswith('NOT put back')) == 4, 'and each of them is named in the report as not put back', report_rows(rep))
 
     # Stop acknowledged, no mode record: an input role is put back, an output is not
@@ -1112,8 +1187,12 @@ async def end_tests():
 
     async def ended(arena, fl, fw=None):
         dev, g, bridge = setup(arena)
+        # What the guard read on the wire while the page had the port: the roles of
+        # Digital IO 1 / 2 (so the build has that read), and the firmware record.
+        g.reply(0, 0xAD, ROLES_IN)
         if fw is not None:
             g.reply(0, 0xCB, fw)
+            arena.fw = fw
         rep = quiet_report()
         left = await hw.own_stop(bridge, g, fl, rep)
         return dev, left, rep
@@ -1153,6 +1232,21 @@ async def end_tests():
     dev, left, rep = await ended(Arena(), dict(fl0, roles={1: 2}), FW_NO_D34)
     check(AC1_OUT in dev.writes and hw.GET_D34 not in dev.writes and rep.count('fail') == 0,
           'on a build without Digital IO 3 / 4 (the firmware record on the wire) the role is put back, and the direction is not asked for', dev.writes)
+    check(dev.writes.index(GET_FW) < dev.writes.index(AC1_OUT), 'the firmware record is read again right before it: it must still say that the build has no such ports', dev.writes)
+    dev, g, bridge = setup(Arena())
+    g.reply(0, 0xCB, FW_D34)
+    left = await hw.own_stop(bridge, g, dict(fl0, d34=(1, 0)), quiet_report())
+    check(AE_OUT not in dev.writes and hw.GET_ROLES not in dev.writes and any('no command the build may lack' in w for w in left['not_put_back']),
+          'Digital IO 3 / 4 are not made outputs when the controller never answered a read of the roles in this pass: that read is not sent blind', (dev.writes, left['not_put_back']))
+    # the reply to the script's request is lost: the request is not written a second time
+    class Deaf(Arena):
+        def __call__(self, frame):
+            back = super().__call__(frame)
+            return None if frame == AC1_OUT else back
+    arena = Deaf()
+    dev, left, rep = await ended(arena, dict(fl0, roles={1: 2}), FW_D34)
+    check(dev.writes.count(AC1_OUT) == 1 and rep.count('fail') >= 1 and not left['not_put_back'] and any('the device took the request' in seen for _, ok, seen in left['put_back'] if not ok),
+          'an output role whose reply is lost is written once, and the report says that the device took it and it was not acknowledged (not "not put back")', (dev.writes, left['put_back'], left['not_put_back']))
     # the firmware record says "no such ports", and a reply about them said that they are outputs
     arena = Arena()
     arena.outputs = True
@@ -1281,6 +1375,111 @@ async def end_tests():
     left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
     check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and left.get('win_conflict') is True and rep.count('fail') == 2,
           'a table that is neither the one the pass read nor its test table is left as it is, also after the pass sent a table request, and reported', (dev.writes, report_rows(rep)))
+    # ... also when the first read of the mode record got no reply (fourth and fifth review: one
+    # lost reply must not put the replies to everything after it out of step)
+    class ModeOnce(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0x1E and not getattr(self, 'lost1', False):
+                self.lost1 = True
+                return None
+            return super().__call__(frame)
+    arena = ModeOnce()
+    arena.table = (1, [5000, 5000, 5000, 5000])
+    dev, g, bridge = setup(arena)
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and left.get('win_conflict') is True and left['stopped'] is True,
+          'the same after a mode read that got no reply: the table read is still told as the table read, and someone else\'s table is left as it is', (dev.writes, report_rows(rep)))
+    # A table read whose answer cannot be told (no reply at all): what the panel has is not known, nothing is written over it
+    class TableSilent(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0xDC:
+                return None
+            return super().__call__(frame)
+    arena = TableSilent()
+    arena.table = (1, [5000, 5000, 5000, 5000])
+    dev, g, bridge = setup(arena)
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and dev.writes.count(GET_T) == 2
+          and any(k == 'fail' and m.startswith('NOT put back') and 'not known' in m for k, m in report_rows(rep)),
+          'a table read that gets no reply (asked twice): no table is written over what the panel has, and the report says that it is not known', (dev.writes, report_rows(rep)))
+
+    # (the sixth review) An acknowledged table read with no page in it is no answer about the panel.
+    class TableShort(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0xDC:
+                return bytes([0x02, 0x00, 0xDC])
+            return super().__call__(frame)
+    arena = TableShort()
+    arena.table = (1, [5000, 5000, 5000, 5000])
+    dev, g, bridge = setup(arena)
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and dev.writes.count(GET_T) == 2
+          and any(k == 'fail' and m.startswith('NOT put back') and 'not known' in m for k, m in report_rows(rep)),
+          'a table read that is acknowledged with no table page in it (asked twice): no table is written over what the panel has', (dev.writes, report_rows(rep)))
+
+    # (the seventh review) A full table page of a format this script does not know is no answer about the panel either.
+    class TableOther(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0xDC:
+                return bytes([2 + 21, 0, 0xDC, 0, 9]) + bytes(20)
+            return super().__call__(frame)
+    arena = TableOther()
+    arena.table = (1, [5000, 5000, 5000, 5000])
+    dev, g, bridge = setup(arena)
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and dev.writes.count(GET_T) == 2
+          and any(k == 'fail' and m.startswith('NOT put back') and 'not known' in m for k, m in report_rows(rep)),
+          'a table read that is acknowledged with a page of another format (asked twice): no table is written over what the panel has', (dev.writes, report_rows(rep)))
+    # An old reply with the pass's test table at once, and the panel's real table (someone else's) 85 ms later.
+    class TableLate(Arena):
+        def __call__(self, frame):
+            back = super().__call__(frame)
+            if frame[1] == 0xDC and not getattr(self, 'once', False):
+                self.once = True
+                self.dev.say(back, after=0.085)
+                old = Arena(running=False)
+                old.table = (1, [7600, 9800, 16000, 11200])
+                return old(frame)
+            return back
+    arena = TableLate()
+    arena.table = (1, [5000, 5000, 5000, 5000])
+    dev, g, bridge = setup(arena)
+    arena.dev = dev
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and rep.count('fail') >= 2
+          and any(k == 'fail' and m.startswith('NOT put back') for k, m in report_rows(rep)) and any(k == 'fail' and 'stayed in step' in m for k, m in report_rows(rep)),
+          'an old reply with the test table, and the panel\'s real table 85 ms later: the table request is not written (it rests on a read that is in doubt), and the end does not report success',
+          (dev.writes, report_rows(rep)))
+    # The roles read back at the end: an old "input" record at once, the real "output" one 85 ms later.
+    class RolesLate(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0xAC:
+                return bytes([0x02, 0x00, 0xAC])  # acknowledged, and not taken
+            back = super().__call__(frame)
+            if frame[1] == 0xAD and not getattr(self, 'once', False):
+                self.once = True
+                self.dev.say(back, after=0.085)
+                return bytes([2 + 4, 0, 0xAD, 1, 0, 0, 0])
+            return back
+    arena = RolesLate()
+    arena.roles = {1: 2}
+    dev, g, bridge = setup(arena)
+    arena.dev = dev
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 1}), rep)
+    check(arena.roles == {1: 2} and left.get('out_of_step') and any(k == 'fail' and 'stayed in step' in m for k, m in report_rows(rep)),
+          'a role that is acknowledged and not taken, an old "input" record at the read after it and the real "output" one 85 ms later: the end does not report the role as put back without a failure',
+          report_rows(rep))
 
     # window table: the read after the table request fails too: Stop follows that read as well
     class ReadOnce(Arena):
@@ -1655,6 +1854,25 @@ async def main():
     check(left_ == dict(base, all_on_range=3) and found_ == dict(base, all_on_range=2), 'and neither record is changed by the comparison (the report keeps what was found)')
     ok, what = hw.end_state(dict(base, all_on_range=2), dict(base, all_on_range=2), 3)
     check(ok and 'found 2, read now 2' in what, 'the same when the range did not change: the words do not say that it did', what)
+    if sys.platform != 'win32':
+        import json
+        import tempfile
+        d = tempfile.mkdtemp(prefix='g6-hw-found-')
+        fl_ = {'mode_before': 0, 'allon_found': 2, 'roles': {}, 'd34': None, 'pwm': None, 'win': None}
+        hw.note_found(d, fl_)
+        fl_['roles'][1] = 2
+        hw.note_found(d, fl_)
+        fl_['roles'].pop(1)  # the pass read that the role is back
+        fl_['d34'] = (0, 3)
+        ff = hw.note_found(d, fl_)
+        check(ff.drain(5.0) and not ff.failed, 'as-found.json is written on a thread of its own, and the writes end')
+        with open(os.path.join(d, 'as-found.json')) as f:
+            kept = json.load(f)
+        check(kept.pop('schema') == 1 and kept.pop('written')[:2] == '20' and kept == {'mode': 0, 'all_on_range': 2, 'role_codes_of_digital_io_1_2': {'1': 2}, 'digital_io_3_4_mode_code_and_edges_byte': [0, 3]},
+              'what the pass found is written to as-found.json the moment it is noted, and a value stays there after the pass has put it back', kept)
+        fl_.pop('found_file')
+        ff = hw.note_found(os.path.join(d, 'no-such-folder'), fl_)
+        check(ff.drain(5.0) and len(ff.failed) == 1, 'a folder that cannot be written does not end the pass, and the failed write is kept for the report', ff.failed)
     ok, what = hw.end_state(dict(base, all_on_range=None), dict(base, all_on_range=2), 3)
     check(ok and 'read now not available' in what, 'and when the range could not be read at the end', what)
     ok, _ = hw.end_state(dict(base, all_on_range=3, mode=1), dict(base, all_on_range=2), 3)
@@ -1812,45 +2030,170 @@ async def main():
         check(grant(g, n) is not None, 'and the guard, closed by the request it held back, grants nothing after it either')
         await ws.close()
         await page
-    # A read of the other side and an output request in one message: the request waits for
-    # the reply, and the reply says that the other side is an output.
-    dev, g, bridge, ws, page = await paged(scripted({0xAF: [(0, D34_INPUTS), (0, D34_OUTPUTS)]}), dio=[1])
+    # ── the output rule: the bridge's own read of the other side, right before the request ──
+    hw.Bridge.GATE_QUIET, hw.Bridge.GATE_REPLY = 0.3, 0.2  # 2 s and 1.5 s on hardware
+
+    def loop_arena(**kw):
+        """A controller with both sides of the loop cables, which notes two outputs on one cable."""
+        arena = Arena(running=False)
+        arena.fw = FW_D34
+        for k, v in kw.items():
+            setattr(arena, k, v)
+        return arena
+
+    AC_IN1, HIGH1, HIGH3 = bytes([0x03, 0xAC, 0x01, 0x01]), bytes([0x03, 0xAA, 0x01, 0x01]), bytes([0x03, 0xAA, 0x03, 0x01])
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
     await asks(ws, dev, GET_D34, lambda: g.d34_n)
     ok = g.grant_dio(1) is None
-    await ws.q.put(GET_D34 + AC_OUT1)
-    told = await until(bridge.violation.is_set)
-    check(ok and told and AC_OUT1 not in dev.writes and dev.writes == [GET_D34, GET_D34],
-          'a read of Digital IO 3 / 4 and "Digital IO 1 output" in one message, and the reply says "outputs": the role is not written', dev.writes)
-    await ws.close()
-    await page
-    dev, g, bridge, ws, page = await paged(scripted({0xAF: [(0, D34_INPUTS), (0, D34_INPUTS)]}), dio=[1])
-    await asks(ws, dev, GET_D34, lambda: g.d34_n)
-    ok = g.grant_dio(1) is None
-    await ws.q.put(GET_D34 + AC_OUT1)
+    n_sent = len(ws.sent)
+    await ws.q.put(AC_OUT1)
     wrote = await until(lambda: AC_OUT1 in dev.writes)
-    check(ok and wrote and not bridge.violation.is_set(), 'when the reply says "inputs" again, the role is written after it', dev.writes)
+    await until(lambda: len(ws.sent) > n_sent)
+    check(ok and wrote and dev.writes[-2:] == [GET_D34, AC_OUT1] and arena.roles.get(1) == 2 and not bridge.violation.is_set(),
+          'Digital IO 1 as an output: the bridge reads the direction of 3 / 4 itself, and writes the role right after the reply "inputs"', dev.writes)
+    check(ws.sent[n_sent:] == [frame(0, 0xAC)] and bridge.own_reads == 1 and not bridge.asked,
+          'the reply to the bridge\'s own read does not go to the page: the page gets the reply to its request only', ws.sent[n_sent:])
+    await ws.q.put(HIGH1 + AC_IN1)
+    await until(lambda: dev.writes[-3:] == [GET_D34, HIGH1, AC_IN1])
+    check(dev.writes[-3:] == [GET_D34, HIGH1, AC_IN1] and bridge.own_reads == 2, 'a level is read for too; the way back (a role that is no output) is written without a read', dev.writes)
     await ws.close()
     await page
-    # The device takes no byte, and the grant ends meanwhile: the request is not written.
+    # The page's read says "inputs", the grant is given, and at the moment of the request the ports are outputs.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    arena.outputs = True  # changed behind the page's back
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and AC_OUT1 not in dev.writes and dev.writes[-1] == GET_D34 and arena.roles.get(1) != 2 and g.closed and 'outputs, read just now' in g.closed,
+          'the grant rests on "inputs", and Digital IO 3 / 4 are outputs when the request comes: the bridge\'s own read says so, the role is not written, the pass is told', (dev.writes, g.closed))
+    await ws.close()
+    await page
+    # The other way round, with two requests in one message: the second is read for again.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, d34=True)
+    await asks(ws, dev, GET_ROLES, lambda: g.roles_n)
+    ok = g.grant_d34() is None
+
+    class Meanwhile:
+        """Digital IO 1 becomes an output right after "outputs" for 3 / 4 was written."""
+        def __call__(self, req):
+            back = arena(req)
+            if req == AE_OUT:
+                arena.roles[1] = 2
+            return back
+    dev.answer = Meanwhile()
+    await ws.q.put(AE_OUT + HIGH3)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and dev.writes[-3:] == [GET_ROLES, AE_OUT, GET_ROLES] and HIGH3 not in dev.writes,
+          'two requests in one message: each gets its own read of the other side, and the second (a level on Digital IO 3) is not written when Digital IO 1 is an output by then', dev.writes)
+    await ws.close()
+    await page
+    # The reply to the bridge's own read does not come.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.answer = lambda req: b'' if req == GET_D34 else arena(req)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and AC_OUT1 not in dev.writes and 'no reply' in g.closed, 'the bridge\'s own read gets no reply: the request is held back', (dev.writes, g.closed))
+    await ws.close()
+    await page
+    # A read of the page is unanswered when the request comes: the bridge does not read on top of it.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.answer = lambda req: b'' if req == bytes([0x01, 0x95]) else arena(req)
+    n_w = len(dev.writes)
+    await ws.q.put(bytes([0x01, 0x95]) + AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and dev.writes[n_w:] == [bytes([0x01, 0x95])] and 'still missing' in g.closed,
+          'a read of the page has no reply when the request comes: the bridge makes no read of its own (its reply could not be told from a late one), and holds the request back', (dev.writes[n_w:], g.closed))
+    await ws.close()
+    await page
+    # The same, and the page's reply comes while the bridge waits: then the read and the request go out.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.answer = lambda req: (dev.say(frame(0, 0x95), after=0.08), b'')[1] if req == bytes([0x01, 0x95]) else arena(req)
+    n_w = len(dev.writes)
+    await ws.q.put(bytes([0x01, 0x95]) + AC_OUT1)
+    wrote = await until(lambda: AC_OUT1 in dev.writes)
+    check(ok and wrote and dev.writes[n_w:] == [bytes([0x01, 0x95]), GET_D34, AC_OUT1] and not bridge.violation.is_set(),
+          'when that reply comes within the wait, the bridge reads and the request is written after it, in that order', dev.writes[n_w:])
+    await ws.close()
+    await page
+    # A reply nobody asked for: from then on no output request reaches the device.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.say(frame(0, 0xAF, D34_INPUTS))  # a second reply to the one read
+    await until(lambda: bridge.order_lost is not None)
+    refused = g.grant_dio(1)  # the guard is told: nothing is granted on what came out of step
+    check(refused is not None and not g.may_drive, 'a reply that no request asked for ends the grants of the pass, and no new one is given', refused)
+    g.framing_lost = False  # ... and with a grant given all the same, the rule holds on its own:
+    g.reply(0, 0xAF, D34_INPUTS)
+    ok = ok and g.grant_dio(1) is None
+    await ws.q.put(AC_IN1)
+    await until(lambda: AC_IN1 in dev.writes)
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and AC_IN1 in dev.writes and dev.writes[n_w:] == [] and 'no longer be matched' in g.closed,
+          'a reply that no request asked for: the way back still goes through, an output request does not, and no read is made for it', (dev.writes[n_w:], g.closed))
+    await ws.close()
+    await page
+    # A reply out of order does the same.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, d34=True)
+    await asks(ws, dev, GET_ROLES, lambda: g.roles_n)
+    ok = g.grant_d34() is None
+    dev.answer = lambda req: frame(0, 0x9B) if req == bytes([0x01, 0x95]) else arena(req)
+    await asks(ws, dev, bytes([0x01, 0x95]))
+    await until(lambda: bridge.order_lost is not None)
+    n_w = len(dev.writes)
+    await ws.q.put(AE_OUT)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and dev.writes[n_w:] == [] and bridge.order_lost and '0x9B' in bridge.order_lost,
+          'a reply with another echo than the oldest open request: Digital IO 3 / 4 as outputs are held back', (dev.writes[n_w:], bridge.order_lost))
+    await ws.close()
+    await page
+    # The device takes no byte of the request, and a reply nobody asked for comes meanwhile.
     class Stuck(FakeDevice):
         rechecks = True
 
-        def __init__(self, bridge_of):
-            super().__init__(lambda r: frame(0, r[1]))
+        def __init__(self, answer, bridge_of):
+            super().__init__(answer)
             self.bridge_of = bridge_of
 
-        async def write(self, data, recheck=None):
+        async def write(self, data, recheck=None, sent=None, abandon=None):
             if bytes(data) == AC_OUT1:
                 await asyncio.sleep(0.01)  # the device takes nothing; the event loop runs
                 self.bridge_of()._from_device(frame(0, 0xAF, D34_OUTPUTS), None)
                 why = recheck()
                 if why:
                     raise hw.HeldBack(why)
+            if sent:
+                sent()
             await super().write(data)
 
     holder = {}
-    dev = Stuck(lambda: holder['b'])
+    arena = loop_arena()
+    dev = Stuck(arena, lambda: holder['b'])
     g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_D34)
     g.reply(0, 0xAF, D34_INPUTS)
     ok = g.grant_dio(1) is None
     holder['b'] = bridge = hw.Bridge(dev, FakeTrace(), g)
@@ -1858,11 +2201,181 @@ async def main():
     page = asyncio.create_task(bridge.handler(ws))
     await ws.q.put(AC_OUT1)
     told = await until(bridge.violation.is_set)
-    check(ok and told and dev.writes == [] and bridge.blocked and not bridge.gone.is_set(),
-          'the device takes no byte and a reply ends the grant meanwhile: the request is not written, the pass is told, the device is not taken for lost', dev.writes)
-    check(g.writes == 0, 'and the guard does not count it as a request the bridge wrote', g.writes)
+    check(ok and told and dev.writes == [GET_D34] and bridge.blocked and not bridge.gone.is_set() and arena.roles.get(1) != 2,
+          'the device takes no byte of the role and a reply nobody asked for comes meanwhile: the role is not written, the pass is told, the device is not taken for lost', dev.writes)
+    check(g.writes == 0 and not bridge.asked, 'and it is not counted as a request the bridge wrote, nor as one that is open', (g.writes, list(bridge.asked)))
     await ws.close()
     await page
+
+    class Slow(FakeDevice):
+        """Like the serial device under backpressure: it takes no byte of a request in
+        `hold` for `wait` seconds, the event loop runs meanwhile, and it asks `recheck`
+        as the serial write does. `on_hold(frame)` is called when the request starts to
+        wait. `sent` is called at the moment the request is taken."""
+        rechecks = True
+
+        def __init__(self, answer):
+            super().__init__(answer)
+            self.hold, self.on_hold, self.wait = [], None, 0.04
+
+        async def write(self, data, recheck=None, sent=None, abandon=None):
+            f = bytes(data)
+            if f in self.hold:
+                self.hold.remove(f)
+                if self.on_hold:
+                    self.on_hold(f)
+                end = time.monotonic() + self.wait
+                while time.monotonic() < end:
+                    await asyncio.sleep(0.002)
+                    why = recheck() if recheck else None
+                    if why:
+                        raise hw.HeldBack(why)
+            if sent:
+                sent()
+            await super().write(f)
+
+    async def slow_paged(arena, **kw):
+        """The page has read the firmware record and the direction of Digital IO 3 / 4."""
+        dev = Slow(arena)
+        g = armed(**kw)
+        bridge = hw.Bridge(dev, FakeTrace(), g)
+        ws = FakeWS()
+        page = asyncio.create_task(bridge.handler(ws))
+        await asks(ws, dev, GET_FW, lambda: g.reads)
+        await asks(ws, dev, GET_D34, lambda: g.d34_n)
+        return dev, g, bridge, ws, page
+
+    # A reply "inputs" comes before the device has taken the bridge's own read, and the answer to the read says "outputs".
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    arena.outputs = True  # behind the page's back
+    dev.hold, dev.on_hold = [GET_D34], lambda f: dev.say(frame(0, 0xAF, D34_INPUTS))
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and dev.writes[n_w:] == [] and arena.roles.get(1) != 2 and 'not yet out' in (bridge.order_lost or ''),
+          'a reply that comes before the device has taken the bridge\'s own read is not its answer: the read is given up, the role is not written, the pass is told',
+          (dev.writes[n_w:], bridge.order_lost, g.closed))
+    await ws.close()
+    await page
+    # Half a reply comes while the device has not yet taken the page's output request.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    dev.hold, dev.on_hold = [AC_OUT1], lambda f: dev.say(frame(0, 0xAF, D34_OUTPUTS)[:4])
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and AC_OUT1 not in dev.writes and dev.writes[-1] == GET_D34 and arena.roles.get(1) != 2 and g.writes == 0 and g.closed and 'not yet out' in g.closed,
+          'half a reply (4 bytes) after the bridge\'s read and before the device has taken a byte of the role: the role is not written', (dev.writes, g.closed))
+    await ws.close()
+    await page
+    # The script takes the port while the device has not yet taken the page's output request.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    dev.hold, dev.on_hold, dev.wait = [AC_OUT1], lambda f: asyncio.ensure_future(bridge.take()), 0.3
+    await ws.q.put(AC_OUT1)
+    await until(lambda: bridge.dropped == 1)
+    check(ok and bridge.dropped == 1 and AC_OUT1 not in dev.writes and not bridge.violation.is_set() and not g.closed and g.writes == 0,
+          'the script takes the port while the device has not taken a byte of the page\'s role: the role is dropped, not written', (dev.writes, bridge.dropped, g.closed))
+    await page
+    # The device is lost in that moment.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    dev.hold, dev.on_hold, dev.wait = [AC_OUT1], lambda f: bridge._from_device(None, OSError('unplugged')), 0.3
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and AC_OUT1 not in dev.writes and 'the device is lost' in (g.closed or ''), 'a read error of the device in that moment: the role is not written', (dev.writes, g.closed))
+    await page
+    # The script's own request at the end of the pass: the same check before the first byte.
+    for through_end in (False, True):
+        arena = loop_arena()
+        dev = Slow(arena)
+        g = armed(dio=[1])
+        g.reply(0, 0xCB, FW_D34)
+        g.reply(0, 0xAF, D34_INPUTS)
+        bridge = hw.Bridge(dev, FakeTrace(), g)
+
+        def turned(f, arena=arena, dev=dev):
+            arena.outputs = True
+            dev.say(frame(0, 0xAF, D34_OUTPUTS))
+        dev.hold, dev.on_hold = [AC_OUT1], turned
+        if through_end:
+            rep = quiet_report()
+            left = await hw.own_stop(bridge, g, {'mode_before': 0, 'roles': {1: 2}}, rep)
+            check(AC_OUT1 not in dev.writes and arena.roles.get(1) != 2 and any('Digital IO 1' in w for w in left['not_put_back']) and rep.count('fail') >= 1,
+                  'the same at the end of the pass: Digital IO 1 is not made an output again, and the report has a failure for it', (dev.writes, left['not_put_back']))
+        else:
+            got, _, seen = await bridge.direct(AC_OUT1, 'the script sets the role', wait=0.2)
+            check(not got and bridge.direct_state == 'held' and seen.startswith(hw.Bridge.HELD) and dev.writes == [GET_D34] and arena.roles.get(1) != 2,
+                  'the script\'s own output role, and a reply "outputs" comes before the device has taken a byte of it: not written, and `direct` says "held"', (dev.writes, seen))
+    # No output request reaches the device without the pass of the output rule, whoever calls the write.
+    arena = loop_arena()
+    dev = FakeDevice(arena)
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_D34)
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    err = None
+    try:
+        async with bridge.lock:
+            await bridge._write(AC_OUT1)
+    except hw.HeldBack as e:
+        err = str(e)
+    check(err is not None and err.startswith(hw.Bridge.HELD) and dev.writes == [], 'the one write function refuses an output request that did not pass the rule (no read of the other side was made for it)', err)
+    bridge.passed = (HIGH1, bridge.rx_bytes)
+    try:
+        async with bridge.lock:
+            await bridge._write(AC_OUT1)
+        err = None
+    except hw.HeldBack as e:
+        err = str(e)
+    check(err is not None and dev.writes == [], 'and one whose pass was given for another request', err)
+    # A grant that ends between the page's read and its output request, in one message: the bridge's own read does not replace it.
+    dev, g, bridge, ws, page = await paged(scripted({0xAF: [(0, D34_INPUTS), (1, b''), (0, D34_INPUTS)]}), dio=[1])
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    await ws.q.put(GET_D34 + AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and dev.writes == [GET_D34, GET_D34, GET_D34] and g.closed and 'its grant ended' in g.closed,
+          'the page\'s read of the direction is refused (the grant ends) and its role request follows in the same message: the bridge\'s own read says "inputs", and the role is still not written',
+          (dev.writes, g.closed))
+    await ws.close()
+    await page
+    # The output rule may take only as long as the page waits for a request.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.answer = lambda req: (dev.say(arena(req), after=0.5), b'')[1] if req == GET_D34 else arena(req)
+    keep = hw.Bridge.PAGE_WAIT, hw.Bridge.GATE_REPLY
+    hw.Bridge.PAGE_WAIT, hw.Bridge.GATE_REPLY = 0.15, 5.0
+    t0 = time.monotonic()
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    took = time.monotonic() - t0
+    hw.Bridge.PAGE_WAIT, hw.Bridge.GATE_REPLY = keep
+    await asyncio.sleep(0.5)  # the late reply comes, and changes nothing
+    check(ok and told and took < 1.0 and AC_OUT1 not in dev.writes and arena.roles.get(1) != 2 and 'no reply within' in (g.closed or ''),
+          'a request of the page whose read of the other side is not answered in the time the page waits (0.5 s) is held back then, not written later behind the page\'s back', (took, dev.writes, g.closed))
+    await ws.close()
+    await page
+    # A write that fails: the words do not say that the device took the request.
+    class Dead(FakeDevice):
+        async def write(self, data):
+            if bytes(data) == AC_OUT1:
+                raise TimeoutError('the serial device took no byte for 3 s')
+            await super().write(data)
+    arena = loop_arena()
+    dev = Dead(arena)
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_D34)
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    got, _, seen = await bridge.direct(AC_OUT1, 'the script sets the role', wait=0.2)
+    check(not got and bridge.direct_state == 'write failed' and 'how much of the request the device took is not known' in seen and 'took the request' not in seen and dev.writes == [GET_D34],
+          'an output role whose write fails is not tried again, and the words say that it is not known how much the device took (not "the device took it")', seen)
     if sys.platform != 'win32':
         # the real serial write loop, on a pipe that is full
         r, w = os.pipe()
@@ -1888,35 +2401,340 @@ async def main():
         except BlockingIOError:
             pass
         check(AC_OUT1 not in drained[-64:] and set(drained) == {0}, 'and no byte of it reached the device')
+        marks = []
+        await asyncio.wait_for(sd.write(AC_OUT1, timeout=1.0, recheck=lambda: marks.append('asked') or None, sent=lambda: marks.append(os.read(r, 16))), 5)
+        check(marks == ['asked', AC_OUT1], 'the serial write asks once more right before the first byte, and says "out" once, at the moment the device has taken the last byte (the bytes are there then)', marks)
         os.close(r)
         os.close(w)
-    # Two requests in one message of the page; a reply ends the grant while the first is written.
-    class Mid(FakeDevice):
-        def __init__(self, bridge_of):
-            super().__init__(lambda r: frame(0, r[1]))
-            self.bridge_of = bridge_of
+        # A request the device stops taking halfway: the rest is not sent.
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        sd = hw.SerialDevice('fake')
+        sd.fd = w
+        big, err, t0 = bytes([0x32]) + bytes(400000), None, time.monotonic()
+        try:
+            await asyncio.wait_for(sd.write(big, timeout=2.0), 5)
+        except TimeoutError as e:
+            err = str(e)
+        took = time.monotonic() - t0
+        os.set_blocking(r, False)
+        there = 0
+        try:
+            while True:
+                there += len(os.read(r, 1 << 20))
+        except BlockingIOError:
+            pass
+        check(err is not None and 'the rest is not sent' in err and 0 < there < len(big) and took < 1.0,
+              'a request the device stops taking halfway is given up after %.2f s, and its rest is not sent (the controller would read a late rest as new requests)' % hw.SerialDevice.PART_STALL,
+              (err, there, round(took, 2)))
+        os.close(r)
+        os.close(w)
 
-        async def write(self, data):
-            await super().write(data)
-            if bytes(data) == AE_OUT:
-                self.bridge_of()._from_device(frame(0, 0xAD, ROLES_OUT1), None)  # Digital IO 1 is an output now
+        # The same, and after the pause the device takes bytes again (this process did
+        # not run for 0.3 s): the rest is still not sent.
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        os.set_blocking(r, False)
+        sd = hw.SerialDevice('fake')
+        sd.fd = w
+        took_first = []
 
-    holder = {}
-    dev = Mid(lambda: holder['b'])
-    g = armed(d34=True)
-    g.reply(0, 0xAD, ROLES_IN)
-    ok = g.grant_d34() is None
-    holder['b'] = bridge = hw.Bridge(dev, FakeTrace(), g)
-    ws = FakeWS()
-    page = asyncio.create_task(bridge.handler(ws))
-    HIGH3 = bytes([0x03, 0xAA, 0x03, 0x01])
-    await ws.q.put(AE_OUT + HIGH3)
-    told = await until(bridge.violation.is_set)
-    check(ok and told and dev.writes == [AE_OUT] and g.closed is not None,
-          'two requests in one message, and the grant ends while the first is written: the second (a level on Digital IO 3) is not written', dev.writes)
+        async def pause_then_take():
+            await asyncio.sleep(0.02)
+            time.sleep(0.3)
+            try:
+                while True:
+                    took_first.append(len(os.read(r, 1 << 20)))
+            except BlockingIOError:
+                pass
+        pausing = asyncio.create_task(pause_then_take())
+        err = None
+        try:
+            await asyncio.wait_for(sd.write(big, timeout=2.0), 5)
+        except TimeoutError as e:
+            err = str(e)
+        await pausing
+        later = 0
+        try:
+            while True:
+                later += len(os.read(r, 1 << 20))
+        except BlockingIOError:
+            pass
+        check(err is not None and 'the rest is not sent' in err and 0 < sum(took_first) < len(big) and later == 0,
+              'a request with a part out, a pause of 0.3 s and a device that takes bytes again after it: the rest is not sent', (err, sum(took_first), later))
+        os.close(r)
+        os.close(w)
+        sd = hw.SerialDevice('fake')
+        sd.halted = True
+        err = None
+        try:
+            await sd.write(hw.STOP)
+        except RuntimeError as e:
+            err = str(e)
+        check(err is not None and 'watchdog' in err, 'after the watchdog thread has taken the device, the event loop writes nothing more to it', err)
+        halts, codes2 = [], []
+        dog2 = hw.Watchdog(60, fd=lambda: None, armed=lambda: True, leave=codes2.append, stall=0.1, halt=lambda: halts.append(1))
+        dog2.start()
+        await asyncio.to_thread(dog2.join, 3.0)
+        check(halts == [1] and codes2 == [3], 'the watchdog says so before it writes its Stop', (halts, codes2))
+
+        # The real serial write on a pseudo-terminal, with the test as the controller.
+        import tty
+
+        class Wire:
+            def __init__(self, cls=hw.SerialDevice):
+                self.master, slave = os.openpty()
+                tty.setraw(slave)
+                os.set_blocking(slave, False)
+                os.set_blocking(self.master, False)
+                self.dev = cls('pty')
+                self.dev.fd = slave
+                self.buf, self.reqs, self.answer = b'', [], None
+                self.loop = asyncio.get_running_loop()
+                self.loop.add_reader(slave, self.dev._readable)
+                self.loop.add_reader(self.master, self._read)
+
+            def _read(self):
+                try:
+                    self.buf += os.read(self.master, 65536)
+                except OSError:
+                    return
+                while self.buf and len(self.buf) >= 1 + self.buf[0]:
+                    req, self.buf = self.buf[:1 + self.buf[0]], self.buf[1 + self.buf[0]:]
+                    self.reqs.append(req)
+                    for after, back in (self.answer(req) if self.answer else []):
+                        self.loop.call_later(after, self.say, back)
+
+            def say(self, data):
+                try:
+                    os.write(self.master, data)
+                except OSError:
+                    pass
+
+            async def close(self):
+                self.loop.remove_reader(self.master)
+                await self.dev.close()
+                os.close(self.master)
+
+        class Sneaky(hw.SerialDevice):
+            """Right before the bridge's read of the other side is written, a reply
+            "inputs" is already in the serial input queue: the event loop has not seen
+            it."""
+            pre = None
+
+            async def write(self, data, **kw):
+                if bytes(data) == GET_D34 and self.pre:
+                    pre, self.pre = self.pre, None
+                    pre()
+                    await asyncio.sleep(0)  # (not needed for the queue: the bytes are in it)
+                await super().write(data, **kw)
+
+        class Blind(Sneaky):
+            def _take_in(self):  # the serial write as it was: it does not look into the input queue
+                pass
+
+        async def stale_in_queue(cls):
+            w = Wire(cls)
+            state = {'out': False}
+            w.answer = lambda req: ([(0.0, frame(0, 0xCB, FW_D34))] if req[1] == 0xCB
+                                    else [(0.12 if state['out'] else 0.0, frame(0, 0xAF, D34_OUTPUTS if state['out'] else D34_INPUTS))] if req[1] == 0xAF
+                                    else [(0.0, frame(0, req[1]))])
+            g = armed(dio=[1])
+            bridge = hw.Bridge(w.dev, FakeTrace(), g)
+            ws = FakeWS()
+            page = asyncio.create_task(bridge.handler(ws))
+            await asyncio.sleep(0.05)
+            await ws.q.put(GET_FW)
+            await until(lambda: g.reads >= 1)
+            await ws.q.put(GET_D34)
+            await until(lambda: g.d34_n >= 1)
+            ok = g.grant_dio(1) is None
+            state['out'] = True  # behind the page's back: Digital IO 3 / 4 are outputs now
+            w.dev.pre = lambda: w.say(frame(0, 0xAF, D34_INPUTS))
+            await ws.q.put(AC_OUT1)
+            await until(lambda: bridge.violation.is_set() or AC_OUT1 in w.reqs, 1.5)
+            await asyncio.sleep(0.3)
+            res = (ok, AC_OUT1 in w.reqs, bridge.violation.is_set(), bridge.order_lost)
+            await ws.close()
+            await page
+            await w.close()
+            return res
+        ok, wrote, told, lost = await stale_in_queue(Sneaky)
+        check(ok and not wrote and told and 'not yet out' in (lost or ''),
+              'a reply "inputs" that waits in the serial input queue when the bridge writes its read is not taken as the answer: the read is given up, the role is not written (real serial write, pseudo-terminal)',
+              (ok, wrote, told, lost))
+        ok, wrote, told, lost = await stale_in_queue(Blind)
+        check(ok and wrote, 'the same with a serial write that does not look into the input queue: the role IS written (the test can fail)', (ok, wrote, told, lost))
+
+    # The page's time limit holds through the write: a device that takes no byte of the request for longer is not written to.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    dev.hold, dev.wait = [AC_OUT1], 0.8
+    n_w, t0 = len(dev.writes), time.monotonic()
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set, 1.5)
+    took = time.monotonic() - t0
+    await asyncio.sleep(0.5)
+    check(ok and told and dev.writes[n_w:] == [GET_D34] and arena.roles.get(1) != 2 and 'no longer waits' in (g.closed or '') and took < 0.6,
+          'an output request of the page that the device does not take within %.1f s after it came in is not written later (the read was prompt, the write waited)' % hw.Bridge.PAGE_WAIT,
+          (dev.writes[n_w:], g.closed, round(took, 2)))
     await ws.close()
     await page
 
+    # The script's requests: a reply belongs to its request.
+    class Planned(FakeDevice):
+        """Answers each request as planned: a list of (seconds, frame)."""
+        def __init__(self, plan):
+            super().__init__()
+            self.plan, self.at = plan, []
+
+        async def write(self, data):
+            self.writes.append(bytes(data))
+            self.at.append(time.monotonic())
+            for after, back in (self.plan.pop(0) if self.plan else []):
+                self.say(back, after)
+    # The acknowledgment of a first role comes late; the second role is refused.
+    IN1, IN2 = bytes([0x03, 0xAC, 0x01, 0x01]), bytes([0x03, 0xAC, 0x02, 0x01])
+    dev = Planned([[(0.3, frame(0, 0xAC))], [(0.35, frame(3, 0xAC))]])
+    bridge = hw.Bridge(dev, FakeTrace())
+    got1, _, _ = await bridge.direct(IN1, 'the script sets a role', tries=1, wait=0.1)
+    got2, _, seen2 = await bridge.direct(IN2, 'the script sets a second role', tries=1, wait=0.8)
+    check(not got1 and not got2 and bridge.direct_state == 'refused' and dev.writes == [IN1, IN2],
+          'a late acknowledgment of an earlier request with the same command is not taken for the answer to the next one: its refusal is seen', (got1, got2, bridge.direct_state, seen2))
+    # A request that can be repeated takes the answer to an earlier try of it.
+    dev = Planned([[], [(0.0, frame(0, 0x30))]])
+    bridge = hw.Bridge(dev, FakeTrace())
+    got, _, seen = await bridge.direct(hw.STOP, 'the script sends Stop', tries=3, wait=0.1)
+    check(got and dev.writes == [hw.STOP, hw.STOP], 'a Stop whose first try got no reply is acknowledged by the reply to its second try', (got, seen, dev.writes))
+    # An output request: an acknowledgment, and a refusal right after it.
+    dev = FakeDevice(lambda r: frame(0, 0xAF, D34_INPUTS) if r == GET_D34 else frame(0, 0xAC) + frame(3, 0xAC))
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_D34)
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    got, _, seen = await bridge.direct(AC_OUT1, 'the script sets the role', wait=0.3)
+    check(not got and bridge.direct_state == 'unclear' and dev.writes == [GET_D34, AC_OUT1] and 'not known' in seen,
+          'an output request that gets an acknowledgment and then a second reply is not reported as done, and is not asked again', (got, bridge.direct_state, seen))
+    # After a write that failed nothing is written for a while (the controller may hold a part of that request).
+    class Once(Planned):
+        async def write(self, data):
+            if not self.writes:
+                self.writes.append(bytes(data))
+                self.at.append(time.monotonic())
+                raise TimeoutError('the serial device took no byte for 0.15 s with 512 of 8127 bytes of a request out')
+            await super().write(data)
+    dev = Once([[(0.0, frame(0, 0x30))]])
+    bridge = hw.Bridge(dev, FakeTrace())
+    got, _, seen = await bridge.direct(hw.STOP, 'the script sends Stop', tries=2, wait=0.3)
+    check(got and len(dev.at) == 2 and dev.at[1] - dev.at[0] >= hw.Bridge.WRITE_REST - 0.01,
+          'after a write that failed, the next request is written %.1f s later at the earliest' % hw.Bridge.WRITE_REST, (got, [round(t - dev.at[0], 2) for t in dev.at]))
+    # the records the output rule reads must be exactly the records
+    gx = armed(dio=[1], d34=True)
+    gx.reply(0, 0xCB, FW_D34)
+    check(gx.output_ok(GET_D34, 0, D34_INPUTS) is None and gx.output_ok(GET_D34, 0, D34_INPUTS + b'\x00') is not None
+          and gx.output_ok(GET_D34, 0, bytes([0x09, 0, 0, 0, 0, 0, 0])) is not None and gx.output_ok(GET_D34, 0, bytes([0x01, 2, 0, 0, 0, 0, 0])) is not None,
+          'the direction record is taken only with its exact length, known flags and a direction that is 0 or 1')
+    check(gx.output_ok(GET_ROLES, 0, bytes([1, 0, 1, 0])) is None and gx.output_ok(GET_ROLES, 0, bytes([1, 0, 1, 0, 0])) is not None
+          and gx.output_ok(GET_ROLES, 0, bytes([1, 0, 7, 0])) is not None and gx.output_ok(GET_ROLES, 0, bytes([1, 2, 1, 0])) is not None,
+          'the roles record is taken only with its exact length, roles the firmware has and levels that are 0 or 1')
+    check(gx.output_ok(GET_D34, 0, bytes([0x01, 0, 0xF0, 0, 0, 0, 0])) is not None, 'a direction record with reserved bits in its edges byte is not taken')
+    gv = armed(dio=[1])
+    gv.reply(0, 0xCB, FW_NO_D34 + b'\x00')
+    side, read, why = gv.output_read(AC_OUT1)
+    check(gv.fw_first is None and gv.fw_dio34 is None and side == '12' and read is None and bool(why),
+          'a first firmware record that is too long says nothing about the build: no read of the other side is made on it, and the request is held back', (gv.fw_dio34, read, why))
+    gv = armed(dio=[1])
+    other = bytes([3]) + FW_NO_D34[1:]
+    gv.reply(0, 0xCB, other)
+    side, read, why = gv.output_read(AC_OUT1)
+    check(gv.fw_first is None and read is None and bool(why) and gv.output_ok(GET_FW, 0, other) is not None,
+          'a firmware record with a version this script does not know says nothing about the ports, also when it is the one read first', (read, why))
+    # Through the bridge: the reply to its own read can never be the record it is held against.
+    recs = [FW_NO_D34 + b'\x00', bytes([2, 2, 10, 0x00]) + b'0badc0de' + FW_TAIL[8:]]
+    dev = FakeDevice(lambda r: frame(0, 0xCB, recs.pop(0) if len(recs) > 1 else recs[0]) if r == GET_FW else frame(0, r[1]))
+    g = armed(dio=[1])
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    got, _, seen = await bridge.direct(AC_OUT1, 'the script sets the role', wait=0.3)
+    check(not got and bridge.direct_state == 'held' and dev.writes == [GET_FW],
+          'after a first firmware record that is too long, a second record (another build) cannot stand for itself: the bridge makes no read, the role is not written', (got, bridge.direct_state, dev.writes, seen))
+    await page
+    # An output request: an acknowledgment, and the start of another reply in the same bytes.
+    dev = FakeDevice(lambda r: frame(0, 0xAF, D34_INPUTS) if r == GET_D34 else frame(0, 0xAC) + frame(3, 0xAC)[:2])
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_D34)
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    got, _, seen = await bridge.direct(AC_OUT1, 'the script sets the role', wait=0.3)
+    check(not got and bridge.direct_state == 'unclear', 'an output request that gets an acknowledgment and the start of a second reply is not reported as done', (got, bridge.direct_state, seen))
+
+    # The page's time limit is one for the whole message, from the moment it came in.
+    class Timed(FakeDevice):
+        async def write(self, data):
+            self.at = getattr(self, 'at', []) + [(time.monotonic(), bytes(data))]
+            await super().write(data)
+    arena = loop_arena()
+    dev = Timed(arena)
+    g = armed(dio=[1])
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    t0 = time.monotonic()
+    await ws.q.put(AC_OUT1 * 7)
+    told = await until(bridge.violation.is_set, 2.0)
+    await asyncio.sleep(0.4)
+    outs = [t - t0 for t, f in dev.at if f == AC_OUT1]
+    check(ok and told and 1 <= len(outs) < 7 and max(outs) < hw.Bridge.PAGE_WAIT + 0.05 and 'no longer waits' in (g.closed or ''),
+          'seven output requests in one message: those the rule cannot let through within %.1f s after the message came in are not written' % hw.Bridge.PAGE_WAIT,
+          ([round(t, 2) for t in outs], g.closed))
+    await ws.close()
+    await page
+    # And a request that came in while an earlier one waited for the device keeps the time it came in.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    dev.hold, dev.wait = [GET_FW], 0.7
+    n_w = len(dev.writes)
+    await ws.q.put(GET_FW)
+    await asyncio.sleep(0.05)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set, 2.0)
+    await asyncio.sleep(0.3)
+    check(ok and told and dev.writes[n_w:] == [GET_FW] and arena.roles.get(1) != 2 and 'no longer waits' in (g.closed or ''),
+          'an output request that waited 0.65 s behind another request of the page is not written (the page gave it up after 0.5 s)', (dev.writes[n_w:], g.closed))
+    await ws.close()
+    await page
+
+    # The end of a pass after replies got out of step: old replies that are still on
+    # their way (an acknowledgment of Stop, a mode record that says "stopped") are
+    # waited out before the script's own Stop, and are not taken for its answers.
+    class DropsOne(Arena):
+        def __call__(self, frame):
+            if frame[1] == 0x30 and not getattr(self, 'dropped', False):
+                self.dropped = True
+                return b''  # the controller never got this Stop
+            return super().__call__(frame)
+    stale_mode = Arena(running=False)(hw.GET_MODE)
+    arena = DropsOne()
+    dev = FakeDevice(arena)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    dev.on_data(frame(0, 0x9B), None)  # a reply nobody asked for
+    dev.say(STOP_OK, after=0.3)
+    dev.say(stale_mode, after=0.6)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
+    kinds = [(k, d) for k, d in bridge.trace.lines if k in ('rx', 'tx')]
+    first_tx = next((i for i, (k, d) in enumerate(kinds) if k == 'tx'), -1)
+    check(bridge.order_lost is not None and kinds.index(('rx', stale_mode)) < first_tx and dev.writes[:3] == [hw.STOP] * 3,
+          'after replies got out of step the script waits for a pause before its own Stop: the old replies come first, and the Stop the controller dropped is sent again',
+          (first_tx, dev.writes[:4]))
+    check(left['stop'] and left['twice'] and left['stopped'] is True and arena.running is False and rep.count('fail') == 0,
+          'and "no display is running" is what the controller says to the script\'s own read, with the display really stopped', (left['stop'], left['stopped'], arena.running, report_rows(rep)))
     # A frame position and a Stop in one message of the page: both reach the device, in order.
     if fr is not None:
         dev, g, bridge, ws, page = await paged(lambda r: frame(0, r[1]))
@@ -1929,7 +2747,7 @@ async def main():
               'a frame position and a Stop in one message of the page: both are written, in that order, and nothing is held back', dev.writes)
         await ws.close()
         await page
-    # The script takes the port while a request of the page waits for a reply about the other side.
+    # The script takes the port while a request of the page waits for the wire to be quiet.
     dev, g, bridge, ws, page = await paged(scripted({0xAF: [(0, D34_INPUTS), None]}), dio=[1])
     await asks(ws, dev, GET_D34, lambda: g.d34_n)
     ok = g.grant_dio(1) is None
@@ -1937,10 +2755,10 @@ async def main():
     asked = await until(lambda: dev.writes == [GET_D34, GET_D34])
     taking = asyncio.create_task(bridge.take())
     await until(lambda: bridge.taken)
-    bridge._from_device(frame(0, 0xAF, D34_INPUTS), None)  # the reply comes: the wait ends, the grant holds
+    bridge._from_device(frame(0, 0xAF, D34_INPUTS), None)  # the reply comes after the script has the port
     await asyncio.wait_for(taking, 3)
     check(ok and asked and dev.writes == [GET_D34, GET_D34] and bridge.dropped == 1 and not bridge.violation.is_set() and not g.closed,
-          'the script takes the port while a role of the page waits for a reply: the role is dropped, not written after the script has the port', dev.writes)
+          'the script takes the port while a role of the page waits for a reply: the role is dropped (not held back), no read is made for it, nothing is written after the script has the port', dev.writes)
     await page
 
     # ── before the pass is armed, a display request of the page is held back ──
@@ -1984,7 +2802,7 @@ async def main():
     dev.say(bytes([0x02, 0x00, 0x30]), after=0.32)
     await asyncio.sleep(0.02)
     ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.6)
-    check(not ok and not bridge.resynced, 'the late last bytes of another reply (02 00 30) do not acknowledge Stop', seen)
+    check(not ok and bridge.resynced, 'the late last bytes of another reply (02 00 30) do not acknowledge Stop (bytes nobody asked for: the script starts afresh after a pause first)', seen)
     await page
     # The same, and then the device does answer: that reply is the acknowledgment.
     dev = FakeDevice(lambda fr_: STOP_OK if fr_ == hw.STOP else b'')
@@ -2026,6 +2844,713 @@ async def main():
     ok, payload, _ = await bridge.direct(hw.GET_MODE, 'mode', tries=1, wait=0.15)
     check(ok and payload == rec, 'a read by the script gives the reply\'s payload', payload.hex(' '))
 
+    # ── what the fourth review found ──
+    # The end of a pass: an old mode record ("no display is running") and the real one
+    # ("a display runs") come together, and Stop does not stop the display.
+    class TwoModes(Arena):
+        stale = None  # how many mode reads get the old record in front (None: every one)
+
+        def __call__(self, fr_):
+            back = super().__call__(fr_)
+            if fr_[1] == 0x1E and (self.stale is None or self.stale > 0):
+                if self.stale is not None:
+                    self.stale -= 1
+                return Arena(running=False)(hw.GET_MODE) + back
+            return back
+    arena = TwoModes(stop_works=False)
+    dev = FakeDevice(arena)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
+    rows = report_rows(rep)
+    check(arena.running and left['stop'] and left['stopped'] is None and rep.count('fail') >= 1 and any('NOT CONFIRMED' in t for _, t in rows),
+          'a display that still runs, with an old "stopped" record in front of the real one at every read: the end does NOT say that no display is running', (left['stopped'], rows))
+    arena = TwoModes(stop_works=False)
+    arena.stale = 1
+    dev = FakeDevice(arena)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
+    rows = report_rows(rep)
+    check(arena.running and left['stopped'] is False and left['stops'] == 3 and rep.count('fail') >= 1 and any('A DISPLAY RUNS' in t for _, t in rows),
+          'the same with the old record at the first read only: the read is made again after a pause, says "running", and the end says so after three Stops', (left['stopped'], left['stops'], rows))
+    arena = TwoModes()  # Stop works; the old record came once
+    arena.stale = 1
+    dev = FakeDevice(arena)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
+    check(not arena.running and left['stopped'] is True and rep.count('fail') == 0 and dev.writes.count(hw.GET_MODE) == 2,
+          'and with a Stop that works: the two records are not taken, the read made again after a pause says "stopped"', (left['stopped'], dev.writes, report_rows(rep)))
+
+    # The fifth review: the first mode read gets no reply, and its retry gets an old "stopped" record with the real "running" one behind it.
+    class LateModes(Arena):
+        n = 0
+
+        def __call__(self, fr_):
+            back = super().__call__(fr_)
+            if fr_[1] == 0x1E:
+                self.n += 1
+                if self.n == 1:
+                    return None
+                if self.n == 2:
+                    return Arena(running=False)(hw.GET_MODE) + back
+            return back
+    arena = LateModes(stop_works=False)
+    dev = FakeDevice(arena)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
+    rows = report_rows(rep)
+    check(arena.running and left['stopped'] is not True and rep.count('fail') >= 1,
+          'a mode read without a reply, then an old "stopped" record and the real "running" one for its retry: the end does NOT say that no display is running', (left['stopped'], rows))
+    # ---- after the sixth review ----
+    hwb, hwg = sys.modules['g6_studio_hw_bridge'], sys.modules['g6_studio_hw_guard']
+    FL0 = {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}
+
+    # An old "stopped" record answers the mode read at once, the real "running" one comes 85 ms later
+    # (after the 50 ms in which a second reply is waited for): the reading is made again.
+    class LateReal(Arena):
+        def __call__(self, fr_):
+            back = super().__call__(fr_)
+            if fr_[1] == 0x1E and not getattr(self, 'once', False):
+                self.once = True
+                self.dev.say(back, after=0.085)
+                return Arena(running=False)(hw.GET_MODE)
+            return back
+    arena = LateReal(stop_works=False)
+    dev = FakeDevice(arena)
+    arena.dev = dev
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(FL0), rep)
+    rows = report_rows(rep)
+    check(arena.running and left['stopped'] is False and left.get('doubt') and rep.count('fail') >= 1 and any('A DISPLAY RUNS' in t for _, t in rows),
+          'an old "stopped" record at once and the real "running" one 85 ms later: the end reads the record once more, sends Stop again, and does NOT say that no display is running',
+          (left['stopped'], left.get('doubt'), rows))
+    arena = LateReal()  # Stop works: the late record says "stopped" too
+    dev = FakeDevice(arena)
+    arena.dev = dev
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(FL0), rep)
+    check(not arena.running and left['stopped'] is True and left.get('doubt') and rep.count('fail') == 0 and dev.writes.count(hw.GET_MODE) == 2
+          and any(k == 'note' and 'read once more' in m for k, m in report_rows(rep)),
+          'the same with a Stop that works: the record is read once more, says "stopped", and the report says that it was read twice', (left['stopped'], dev.writes, report_rows(rep)))
+    arena = Arena()
+    dev = FakeDevice(arena)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(FL0), rep)
+    check(left['stopped'] is True and not left.get('doubt') and dev.writes == [hw.STOP, hw.GET_MODE] and rep.count('fail') == 0,
+          'an end with replies in step reads the record once: Stop and one mode read', dev.writes)
+
+    # The pause of a fresh start counts from the moment replies went out of step, not from the last byte.
+    dev = FakeDevice(lambda r: b'')
+    bridge = hw.Bridge(dev, FakeTrace())
+    bridge.last_rx = time.monotonic() - 5.0  # the controller was silent for a while
+    bridge._lose_order('a write to the device failed (test)')
+    t0 = time.monotonic()
+    await bridge._boundary()
+    dt = time.monotonic() - t0
+    check(0.95 <= dt < 2.0 and not bridge.unsynced, 'after a long silence and a loss of order, the fresh start still waits its second (an old reply may be on its way)', round(dt, 2))
+    dev = FakeDevice(lambda r: b'')
+    bridge = hw.Bridge(dev, FakeTrace())
+    bridge.last_rx = time.monotonic() - 5.0
+    bridge._lose_order('a write to the device failed (test)')
+    dev.say(frame(0, 0x1E, mode_record(running=False)), after=0.6)  # an old reply, 0.6 s after the loss
+    t0 = time.monotonic()
+    await bridge._boundary()
+    dt = time.monotonic() - t0
+    check(dt >= 1.55 and not bridge.unsynced and not bridge.asked and not bridge.rx.partial,
+          'an old reply that comes 0.6 s after the loss is over before the fresh start ends: a second of silence follows it', round(dt, 2))
+    dev = FakeDevice(lambda r: b'')
+    bridge = hw.Bridge(dev, FakeTrace())
+    bridge.last_rx = time.monotonic() - 5.0
+    bridge.asked.append(hwb.Asked(0xAD))  # a request of the page that is still open
+    t0 = time.monotonic()
+    await bridge._boundary()
+    dt = time.monotonic() - t0
+    check(dt >= 1.4 and not bridge.asked and bridge.resynced and bridge.order_lost,
+          'a request of the page that is still open when the script asks is waited for (1.5 s), then replies are read afresh: its answer cannot stand for the script\'s', round(dt, 2))
+
+    # With a part of an output request out, everything is asked again, not only the pass of the bridge's read.
+    class PartDev(FakeDevice):
+        rechecks = True
+        mid = None
+
+        async def write(self, data, timeout=3.0, recheck=None, sent=None, abandon=None):
+            why = recheck() if recheck else None
+            if why:
+                raise hw.HeldBack(why)
+            self.got = bytes(data[:1])
+            if self.mid:
+                self.mid()
+            why = abandon() if abandon else None
+            if why:
+                raise TimeoutError('with 1 of %d bytes of a request out: %s' % (len(data), why))
+            self.got = bytes(data)
+            self.writes.append(bytes(data))
+            if sent:
+                sent()
+    AC_O1 = bytes([0x03, 0xAC, 0x01, 0x02])
+    for label, late in (('the caller\'s permission ends (the page\'s time limit, its connection, the grant)', True), ('nothing changes', False)):
+        dev = PartDev()
+        g = armed(dio=[1])
+        bridge = hw.Bridge(dev, FakeTrace(), g)
+        bridge.passed = (bytes(AC_O1), bridge.rx_bytes)
+        state = {}
+        if late:
+            dev.mid = lambda: state.update(why=bridge.HELD + 'the page no longer waits for it')
+        err = None
+        try:
+            await bridge._write(AC_O1, recheck=lambda: state.get('why'))
+        except Exception as e:  # noqa: BLE001
+            err = e
+        if late:
+            check(isinstance(err, TimeoutError) and dev.got == AC_O1[:1] and AC_O1 not in dev.writes and not bridge.asked and bridge.order_lost,
+                  'an output request with one byte out when ' + label + ': the rest is not sent', (repr(err), dev.got.hex(' ')))
+        else:
+            check(err is None and dev.writes == [AC_O1] and len(bridge.asked) == 1 and bridge.out_last is not None,
+                  'and when ' + label + ' it is written whole', (repr(err), dev.writes))
+
+    # A trial counts for a frame position only when it was written and acknowledged.
+    timed = bytearray(bytes.fromhex(fr['trial'][3]))
+    timed[11], timed[12] = 20, 0  # it ends by itself
+    timed, hold, pos = bytes(timed), bytes.fromhex(fr['trialHold']), bytes.fromhex(fr['framePos'])
+
+    def trial_dev(req):
+        if req[1] == 0x08:
+            return b''  # acknowledged by hand, later
+        return frame(0, req[1], mode_record(running=False) if req[1] == 0x1E else b'')
+    dev, g, bridge, ws, page = await paged(trial_dev)
+    await asks(ws, dev, timed)  # written, not yet acknowledged
+    async with bridge.lock:
+        await ws.q.put(hold)    # a held trial waits for the device ...
+        await asyncio.sleep(0.05)
+        await ws.close()        # ... and the page closes its port
+        await until(lambda: bridge.page_gone)
+    await page
+    dev.say(frame(0, 0x08))     # the acknowledgment of the FIRST trial
+    await asyncio.sleep(0.05)
+    check(hold not in dev.writes and bridge.gone_dropped == 1 and g.trial != 'live' and g.judge(pos)[0] is not None,
+          'a held trial that was dropped (the page closed its port) is no trial: the acknowledgment of the trial before it does not let a frame position through', (dev.writes, g.trial))
+    g = armed()
+    why, tag = g.judge(hold)
+    g.sent(tag)
+    g.reply(0, 0x08, b'')
+    live = g.trial == 'live' and g.judge(pos)[0] is None
+    g = armed()
+    for t in (hold, hold):
+        why, tag = g.judge(t)
+        g.sent(tag)
+    g.reply(0, 0x08, b'')
+    first = g.trial
+    g.reply(0, 0x08, b'')
+    check(live and first == 'none' and g.trial == 'live', 'a held trial that was written and acknowledged is one; with two written, only the acknowledgment of the second counts', (live, first, g.trial))
+    g = armed()
+    why, tag = g.judge(hold)
+    g.sent(tag)
+    why2, tag2 = g.judge(timed)
+    g.sent(tag2)
+    g.reply(0, 0x08, b'')
+    g.reply(0, 0x08, b'')
+    g2 = armed()
+    why, tag = g2.judge(hold)
+    g2.sent(tag)
+    g2.unsent(tag)
+    g2.not_written(hold)
+    g2.reply(0, 0x08, b'')
+    check(g.trial == 'none' and g2.trial == 'none', 'a trial that ends by itself after a held one, and a held one the device took no byte of: no frame position after either', (g.trial, g2.trial))
+
+    # The firmware record must have fields a build can have.
+    real = bytes.fromhex('02040afc') + b'4e666984' + b'2026-12-30' + b'claude/fw-modes-range-54'
+    check(hwg.fw_record_known(real) and hwg.fw_record_known(FW_NO_D34) and not hwg.fw_record_known(bytes([2]) + bytes(45))
+          and not hwg.fw_record_known(bytes([2, 0, 10, 0]) + FW_TAIL) and not hwg.fw_record_known(bytes([2, 2, 10, 0]) + b'unknown\x00' + FW_TAIL[8:])
+          and not hwg.fw_record_known(bytes([2, 2, 10, 0]) + FW_TAIL[:8] + b'unknown\x00\x00\x00' + FW_TAIL[18:]) and not hwg.fw_record_known(FW_NO_D34[:22] + bytes(24)),
+          'the firmware record of the bench controller is known; a record of zeros, with no rows, with no sha, no date or no branch is not')
+    gz = armed(dio=[1])
+    zeros = bytes([2]) + bytes(45)
+    gz.reply(0, 0xCB, zeros)
+    gz.reply(0, 0xCB, zeros)
+    side, read, why = gz.output_read(AC_O1)
+    check(gz.fw_first is None and gz.fw_dio34 is None and read is None and bool(why) and gz.output_ok(GET_FW, 0, zeros) is not None,
+          'two equal records of version 2 and zeros say nothing about Digital IO 3 / 4: Digital IO 1 does not become an output on them', (read, why))
+
+    # (the seventh review) What ends a trial ends it in the order of the wire.
+    def acks(req):
+        return frame(0, req[1], mode_record(running=False) if req[1] == 0x1E else b'')
+    for end_name, ender in (('Stop', hw.STOP), ('all on at range 3', bytes.fromhex(fr['allOn'][3]))):
+        dev, g, bridge, ws, page = await paged(acks)
+        await ws.q.put(hold + ender)  # one message: a held trial, and what ends it
+        await until(lambda: ender in dev.writes)
+        await asyncio.sleep(0.05)
+        n_w = len(dev.writes)
+        await ws.q.put(pos)
+        await until(lambda: bridge.violation.is_set(), 1.0)
+        check(dev.writes[:2] == [hold, ender] and g.trial != 'live' and len(dev.writes) == n_w and bridge.violation.is_set(),
+              'a held trial and %s after it in one message: no trial stands, and the frame position after them is not forwarded' % end_name, (dev.writes, g.trial))
+        await ws.close()
+        await page
+    dev, g, bridge, ws, page = await paged(acks)
+    await ws.q.put(hw.STOP + hold)  # the other order: the trial is the later one
+    await until(lambda: g.trial == 'live', 1.0)
+    await ws.q.put(pos)
+    wrote = await until(lambda: pos in dev.writes, 1.0)
+    check(wrote and not bridge.violation.is_set(), 'Stop and a held trial after it in one message: the trial stands, and a frame position is forwarded', (dev.writes, g.trial))
+    await ws.close()
+    await page
+    # An acknowledgment that comes before the device has taken the trial request is not its answer.
+    dev = Slow(acks)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    dev.hold, dev.wait = [hold], 0.15
+    waiting = []
+    dev.on_hold = waiting.append
+    await ws.q.put(hold)
+    await until(lambda: waiting)
+    dev.say(frame(0, 0x08))  # nobody asked yet: the device has not taken a byte of the trial
+    await asyncio.sleep(0.4)
+    check(g.trial != 'live' and bridge.order_lost and g.judge(pos)[0] is not None,
+          'an acknowledgment of a trial that comes before the device has taken the trial request makes no trial: no frame position after it', (g.trial, bridge.order_lost, dev.writes))
+    await ws.close()
+    await page
+
+    # A reply nobody asked for right after an output request was written: the pass ends.
+    class StaleD34(Arena):
+        stale_on = False
+
+        def __call__(self, fr_):
+            back = super().__call__(fr_)
+            if fr_[1] == 0xAF and self.stale_on:
+                self.dev.say(back, after=0.085)    # the real answer: outputs
+                return frame(0, 0xAF, D34_INPUTS)  # an old one in front of it: inputs
+            return back
+    arena = StaleD34(running=False)
+    arena.fw = FW_D34
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    arena.dev = dev
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    arena.outputs, arena.stale_on = True, True
+    await ws.q.put(AC_O1)
+    ended = await until(lambda: bridge.out_doubt.is_set(), 1.5)
+    n_w = len(dev.writes)
+    await ws.q.put(bytes([0x03, 0xAA, 0x01, 0x01]))
+    await asyncio.sleep(0.2)
+    check(ok and ended and bridge.blocked and bridge.out_doubt_why and len(dev.writes) == n_w,
+          'an old "inputs" reply to the bridge\'s read and the real "outputs" one 85 ms later, after the role was written (the limit of a rule made on the host): '
+          'the pass is ended at once, and nothing more of the page is written', (ok, ended, bridge.out_doubt_why, dev.writes[-3:]))
+    await ws.close()
+    await page
+
+    # One request is open at a time: after a try without a reply, the next command's answer is told as its answer.
+    dev = Planned([[], [(0.0, frame(0, 0x30))], [(0.0, frame(0, 0x1E, mode_record()))]])
+    bridge = hw.Bridge(dev, FakeTrace())
+    got, _, _ = await bridge.direct(hw.STOP, 'the script sends Stop', tries=3, wait=0.1)
+    ok, rec, seen = await bridge.direct(hw.GET_MODE, 'the script reads the mode record', tries=1, wait=0.3)
+    check(got and ok and rec == mode_record() and not bridge.asked and not bridge.unsynced,
+          'after a Stop that was acknowledged on its second try, the read that follows gets its own reply (no request of the first try is still open)', (got, ok, seen, len(bridge.asked)))
+    # ... and the late answer to the first try is not taken for the answer to the second.
+    dev = Planned([[(0.25, frame(0, 0x1E, mode_record(running=False)))], [(0.0, frame(0, 0x1E, mode_record(running=True)))]])
+    bridge = hw.Bridge(dev, FakeTrace())
+    ok, rec, seen = await bridge.direct(hw.GET_MODE, 'the script reads the mode record', tries=2, wait=0.1)
+    check(ok and hw.read_mode_record(rec)['running'] and len(dev.writes) == 2,
+          'a mode record that answers the first try late ("stopped") is not the answer to the second try ("running")', (ok, rec.hex(' '), seen))
+
+    # A mode record nobody asked for, before the device has taken the read made for arming: the pass is not armed on it.
+    dev = Slow(scripted({0x1E: [None]}))
+    g = hw.Guard(3)
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    dev.hold, dev.wait = [hw.GET_MODE], 0.1
+    dev.on_hold = lambda f: dev.say(frame(0, 0x1E, mode_record()))
+    n0 = g.mode_n
+    await ws.q.put(hw.GET_MODE)
+    await until(lambda: g.mode_n > n0)
+    await asyncio.sleep(0.2)
+    why = g.arm(since=n0)
+    ALL_ON_3 = bytes([0x02, 0xFF, 0x03])
+    await ws.q.put(ALL_ON_3)
+    told = await until(bridge.violation.is_set)
+    check(why is not None and not g.armed and bridge.order_lost is not None and told and ALL_ON_3 not in dev.writes,
+          'a "stopped" mode record that comes before the device has taken the mode read does not arm the pass, and all on is held back', (why, bridge.order_lost, dev.writes))
+    await ws.close()
+    await page
+
+    # A controller that never stops sending: replies stay out of step. Stop is still written, and its reply is not proof.
+    dev = FakeDevice(controller)
+    bridge = hw.Bridge(dev, FakeTrace(), armed())
+    going = True
+
+    async def chatter():
+        while going:
+            dev.on_data(frame(0, 0x9B), None)
+            await asyncio.sleep(0.3)
+    chat = asyncio.create_task(chatter())
+    await asyncio.sleep(0.05)
+    ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.3)
+    going = False
+    await chat
+    check(not ok and bridge.direct_state == 'unclear' and dev.writes == [hw.STOP] and bridge.unsynced,
+          'a controller that does not stop sending for 1 s: the script is not in step again after its wait, Stop is written all the same, and its acknowledgment is not taken as proof', (ok, bridge.direct_state, dev.writes, seen))
+
+    # The page's time limit runs from the moment a request came in, also while the bridge still waits for replies to an earlier connection.
+    hold = {'roles': True}
+
+    def reconnect_answer(r):
+        if r == GET_FW:
+            return frame(0, 0xCB, FW_D34)
+        if r == GET_D34:
+            return frame(0, 0xAF, D34_INPUTS)
+        if r == GET_ROLES and hold['roles']:
+            return b''
+        return frame(0, r[1])
+    dev, g, bridge, ws, page = await paged(reconnect_answer, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    await asks(ws, dev, GET_ROLES)  # its reply does not come yet
+    await ws.close()
+    await page
+    ok = g.grant_dio(1) is None
+    ws2 = FakeWS()
+    await ws2.q.put(AC_OUT1)  # there from the first moment of the new connection
+    dev.say(frame(0, 0xAD, ROLES_IN), after=0.7)
+    n_w = len(dev.writes)
+    page2 = asyncio.create_task(bridge.handler(ws2))
+    told = await until(bridge.violation.is_set, 2.5)
+    await asyncio.sleep(0.3)
+    check(ok and told and dev.writes[n_w:] == [] and 'no longer waits' in (g.closed or ''),
+          'an output request that came in while the bridge waited 0.7 s for a reply to the earlier connection is not written: its time ran from the moment it came in', (dev.writes[n_w:], g.closed))
+    await ws2.close()
+    await page2
+    # A request that comes in two parts keeps the time of its first part.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1[:2])
+    await asyncio.sleep(0.6)
+    await ws.q.put(AC_OUT1[2:])
+    told = await until(bridge.violation.is_set, 2.0)
+    await asyncio.sleep(0.2)
+    check(ok and told and dev.writes[n_w:] == [] and arena.roles.get(1) != 2 and 'no longer waits' in (g.closed or ''),
+          'an output request whose second part comes 0.6 s after its first is not written (the page gave it up 0.5 s after the first)', (dev.writes[n_w:], g.closed))
+    await ws.close()
+    await page
+    # ... and a request in two parts that is whole in time is written.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    await ws.q.put(AC_OUT1[:2])
+    await asyncio.sleep(0.05)
+    await ws.q.put(AC_OUT1[2:])
+    wrote = await until(lambda: arena.roles.get(1) == 2, 1.0)
+    check(ok and wrote and not bridge.violation.is_set(), 'an output request in two parts 0.05 s apart is written', (dev.writes[-3:], g.closed))
+    await ws.close()
+    await page
+
+    # The page closes its port while its output request waits: the request is dropped, not written behind its back.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    dev.hold, dev.wait = [GET_D34], 0.2
+    held = []
+    dev.on_hold = held.append
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1)
+    await until(lambda: held)
+    await ws.close()  # during the bridge's own read of the other side
+    await page
+    await asyncio.sleep(0.3)
+    check(ok and AC_OUT1 not in dev.writes[n_w:] and arena.roles.get(1) != 2 and bridge.dropped == 1 and not bridge.violation.is_set(),
+          'the page closes its port during the bridge\'s read of the other side: the output request is dropped, not written, and the pass is not told of a violation', (dev.writes[n_w:], bridge.dropped))
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+    ok = g.grant_dio(1) is None
+    dev.hold, dev.wait = [GET_FW], 0.2
+    n_w = len(dev.writes)
+    await ws.q.put(GET_FW)
+    await ws.q.put(bytes([0x02, 0xFF, 0x03]))
+    await ws.q.put(AC_OUT1)
+    await ws.q.put(hw.GET_MODE)
+    await ws.q.put(hw.STOP)
+    await asyncio.sleep(0.05)
+    await ws.close()  # the device has not yet taken a byte of the first one, and four wait behind it
+    await page
+    await asyncio.sleep(0.3)
+    check(ok and dev.writes[n_w:] == [hw.STOP] and arena.roles.get(1) != 2 and bridge.dropped == 4 and bridge.gone_dropped == 4 and not bridge.violation.is_set(),
+          'requests that still waited when the page closed its port are dropped (a read the device had not yet taken, all on, an output role, a read); only the Stop that waited with them is written', (dev.writes[n_w:], bridge.dropped))
+    # More requests in one message than the page ever sends: cut off.
+    dev, g, bridge, ws, page = await paged(controller)
+    await ws.q.put(hw.GET_MODE * (hw.Bridge.MSG_MAX + 1))
+    told = await until(bridge.violation.is_set)
+    await asyncio.sleep(0.1)
+    check(told and dev.writes == [] and 'in one message' in (g.closed or ''), '%d requests in one message of the page: none is written, and the pass is told' % (hw.Bridge.MSG_MAX + 1), (len(dev.writes), g.closed))
+    await ws.close()
+    await page
+
+    # More messages of the page than may wait for the device: the page is cut off.
+    dev = FakeDevice(controller, slow=0.01)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    for _ in range(hw.Bridge.INBOX_MAX + 20):
+        ws.q.put_nowait(hw.GET_MODE)
+    page = asyncio.create_task(bridge.handler(ws))
+    told = await until(bridge.violation.is_set, 2.0)
+    await asyncio.sleep(0.2)
+    n_out = len(dev.writes)
+    await asyncio.sleep(0.2)
+    check(told and bridge.blocked and n_out <= hw.Bridge.INBOX_MAX and len(dev.writes) == n_out and 'waited for the device' in (g.closed or ''),
+          'more than %d messages of the page that wait for the device: nothing more of the page is read or written, and the pass is told' % hw.Bridge.INBOX_MAX, (n_out, g.closed))
+    await ws.close()
+    await page
+
+    if sys.platform != 'win32':
+        # The device takes the bridge's own read one byte at a time, and an old reply
+        # "inputs" comes into the serial input queue between the two bytes.
+        class Split(hw.SerialDevice):
+            mid = None
+
+            def _sys_write(self, view):
+                if self.mid is not None and bytes(view) == GET_D34:
+                    n = super()._sys_write(view[:1])
+                    mid, self.mid = self.mid, None
+                    mid()  # in the input queue before the second byte goes out
+                    return n
+                return super()._sys_write(view)
+
+        class SplitBlind(Split):
+            def _take_in(self):  # the serial write as it was at each further part: it does not look into the input queue
+                pass
+
+        async def stale_between_bytes(cls):
+            w = Wire(cls)
+            state = {'out': False}
+            w.answer = lambda req: ([(0.0, frame(0, 0xCB, FW_D34))] if req[1] == 0xCB
+                                    else [(0.12 if state['out'] else 0.0, frame(0, 0xAF, D34_OUTPUTS if state['out'] else D34_INPUTS))] if req[1] == 0xAF
+                                    else [(0.0, frame(0, req[1]))])
+            g = armed(dio=[1])
+            bridge = hw.Bridge(w.dev, FakeTrace(), g)
+            ws = FakeWS()
+            page = asyncio.create_task(bridge.handler(ws))
+            await asyncio.sleep(0.05)
+            await ws.q.put(GET_FW)
+            await until(lambda: g.reads >= 1)
+            await ws.q.put(GET_D34)
+            await until(lambda: g.d34_n >= 1)
+            ok = g.grant_dio(1) is None
+            state['out'] = True  # behind the page's back: Digital IO 3 / 4 are outputs now
+            w.dev.mid = lambda: w.say(frame(0, 0xAF, D34_INPUTS))
+            await ws.q.put(AC_OUT1)
+            await until(lambda: bridge.violation.is_set() or AC_OUT1 in w.reqs, 1.5)
+            await asyncio.sleep(0.3)
+            res = (ok, AC_OUT1 in w.reqs, bridge.violation.is_set(), bridge.order_lost)
+            await ws.close()
+            await page
+            await w.close()
+            return res
+        ok, wrote, told, lost = await stale_between_bytes(Split)
+        check(ok and not wrote and told and 'not yet out' in (lost or ''),
+              'the device takes the bridge\'s read one byte at a time and an old reply "inputs" comes in between: it is read before the second byte goes out, is not the answer, and the role is not written (real serial write, pseudo-terminal)',
+              (ok, wrote, told, lost))
+        ok, wrote, told, lost = await stale_between_bytes(SplitBlind)
+        check(ok and wrote, 'the same with a serial write that looks into the input queue only before the first byte: the role IS written (the test can fail)', (ok, wrote, told, lost))
+
+        # The watchdog takes the device while the event loop is in the middle of a write.
+        ALL_ON_3 = bytes([0x02, 0xFF, 0x03])
+
+        class Stalled(hw.SerialDevice):
+            def _take_in(self):  # something holds the event loop here while the watchdog runs
+                time.sleep(1.6)
+
+        class Unlatched(Stalled):
+            def _put(self, view):  # the write as it was: the latch is not asked right before the system call
+                return os.write(self.fd, view)
+
+        async def taken_mid_write(cls):
+            r, w_ = os.pipe()
+            os.set_blocking(r, False)
+            os.set_blocking(w_, False)
+            sd = cls('fake')
+            sd.fd = w_
+            codes = []
+            dog = hw.Watchdog(0.2, fd=lambda: w_, armed=lambda: True, leave=codes.append, halt=sd.halt)
+            dog.start()
+            err = None
+            try:
+                await sd.write(ALL_ON_3)
+            except RuntimeError as e:
+                err = str(e)
+            await asyncio.to_thread(dog.join, 3.0)
+            try:
+                seen = os.read(r, 4096)
+            except BlockingIOError:
+                seen = b''
+            os.close(r)
+            os.close(w_)
+            return err, seen, codes
+        err, seen, codes = await taken_mid_write(Stalled)
+        check(err is not None and 'watchdog' in err and seen == hw.STOP * 3 and codes == [3],
+              'the watchdog takes the device while a write of the event loop is under way: its three Stops are the last bytes, the display request is not written after them', (err, seen.hex(' '), codes))
+        err, seen, codes = await taken_mid_write(Unlatched)
+        check(seen == hw.STOP * 3 + ALL_ON_3, 'the same with a write that does not ask right before it writes: the display request DOES follow the Stops (the test can fail)', (err, seen.hex(' ')))
+        # A part of a request is out when the watchdog takes the device: it waits until the controller has dropped that part.
+        class Counts(hw.SerialDevice):
+            dropped = 0
+
+            def _drop_unsent(self):
+                self.dropped += 1
+
+        class TwoBytes(Counts):
+            def _sys_write(self, view):
+                return os.write(self.fd, view[:2])
+        r, w_ = os.pipe()
+        sd = TwoBytes('fake')
+        sd.fd = w_
+        n = sd._put(memoryview(ALL_ON_3))
+        rest = sd.halt()
+        check(n == 2 and sd.halted and 0.25 < rest <= hw.SerialDevice.PART_DROP,
+              'with two of three bytes of a request out, the watchdog is told to wait until the controller has dropped them (0.25 s and its 0.02 s of silence)', (n, round(rest, 3)))
+        check(sd.dropped == 1, 'and what the system has not yet given to the device of that part is thrown away', sd.dropped)
+        sd2 = Counts('fake')
+        sd2.fd = w_
+        sd2._put(memoryview(ALL_ON_3))
+        check(sd2.halt() == 0.0 and sd2.dropped == 0, 'and after a request that is out whole it does not wait, and throws nothing away', sd2.dropped)
+        os.close(r)
+        os.close(w_)
+
+        async def first_stop_after(rest):
+            r, w_ = os.pipe()
+            os.set_blocking(r, False)
+            os.write(w_, ALL_ON_3[:2])  # the part of "all on at range 3" that is out
+            os.read(r, 16)
+            asked, codes = [], []
+            dog = hw.Watchdog(0.0, fd=lambda: w_, armed=lambda: True, leave=codes.append, halt=lambda: (asked.append(time.monotonic()), rest)[1])
+            dog.start()
+            t_first = None
+            end = time.monotonic() + 3
+            while t_first is None and time.monotonic() < end:
+                try:
+                    if os.read(r, 16):
+                        t_first = time.monotonic()
+                except BlockingIOError:
+                    await asyncio.sleep(0.003)
+            await asyncio.to_thread(dog.join, 3.0)
+            os.close(r)
+            os.close(w_)
+            return (t_first - asked[0]) if (t_first and asked) else None
+        gap = await first_stop_after(0.3)
+        check(gap is not None and gap >= 0.28, 'the watchdog writes its first Stop only after that wait: `02 FF` and then `01 30` would be "all on at range 1"', gap)
+        gap = await first_stop_after(0.0)
+        check(gap is not None and gap < 0.2, 'and without a part out it writes at once (the test can fail)', gap)
+
+        # The time a part has been out is counted from before the write that took it.
+        class StopsAfterPart(hw.SerialDevice):
+            calls = 0
+
+            def _sys_write(self, view):
+                self.calls += 1
+                if self.calls == 1:
+                    n = os.write(self.fd, view[:7])
+                    time.sleep(0.3)  # the process does not run right after the system took 7 bytes
+                    return n
+                return os.write(self.fd, view)
+        r, w_ = os.pipe()
+        os.set_blocking(r, False)
+        os.set_blocking(w_, False)
+        sd = StopsAfterPart('fake')
+        sd.fd = w_
+        err = None
+        try:
+            await sd.write(bytes(range(64)) * 4, timeout=2.0)
+        except TimeoutError as e:
+            err = str(e)
+        seen = os.read(r, 4096)
+        check(err is not None and 'the rest is not sent' in err and len(seen) == 7,
+              'the process stops for 0.3 s right after the system took 7 bytes of a request: the rest is not sent', (err, len(seen)))
+        os.close(r)
+        os.close(w_)
+
+        # A request under the output rule that the device takes in parts, and the controller says something in between: the rest is not sent.
+        class SplitRole(hw.SerialDevice):
+            mid = None
+
+            def _sys_write(self, view):
+                if self.mid is not None and bytes(view) == AC_OUT1:
+                    n = super()._sys_write(view[:1])
+                    mid, self.mid = self.mid, None
+                    mid()
+                    return n
+                return super()._sys_write(view)
+        w = Wire(SplitRole)
+        w.answer = lambda req: ([(0.0, frame(0, 0xCB, FW_D34))] if req[1] == 0xCB else [(0.0, frame(0, 0xAF, D34_INPUTS))] if req[1] == 0xAF else [(0.0, frame(0, req[1]))])
+        g = armed(dio=[1])
+        bridge = hw.Bridge(w.dev, FakeTrace(), g)
+        ws = FakeWS()
+        page = asyncio.create_task(bridge.handler(ws))
+        await asyncio.sleep(0.05)
+        await ws.q.put(GET_FW)
+        await until(lambda: g.reads >= 1)
+        await ws.q.put(GET_D34)
+        await until(lambda: g.d34_n >= 1)
+        ok = g.grant_dio(1) is None
+        w.dev.mid = lambda: w.say(frame(0, 0xAF, D34_OUTPUTS))  # nobody asked: Digital IO 3 / 4 are outputs now
+        await ws.q.put(AC_OUT1)
+        await until(lambda: bridge.gone.is_set() or AC_OUT1 in w.reqs, 1.5)
+        await asyncio.sleep(0.3)
+        check(ok and AC_OUT1 not in w.reqs and w.buf in (b'', AC_OUT1[:1]) and bridge.gone.is_set() and bridge.blocked and 'rest is not sent' in repr(bridge.write_failed),
+              'the device takes an output role one byte at a time and the controller says "outputs" in between: the rest of the role is not sent (the controller drops the unfinished request), and the pass ends',
+              (w.reqs[-2:], w.buf.hex(' '), repr(bridge.write_failed)[:160]))
+        await ws.close()
+        await page
+        await w.close()
+
+        # The latch waits for a write that has passed its check, and not for ever.
+        sd = hw.SerialDevice('fake')
+        sd.wlock.acquire()
+        t0 = time.monotonic()
+        await asyncio.to_thread(sd.halt)
+        took = time.monotonic() - t0
+        sd.wlock.release()
+        check(sd.halted and 0.4 < took < 1.5, 'a write lock that is not free does not keep the watchdog from taking the device (it waits 0.5 s, then goes on)', round(took, 2))
+
+    # The as-found file is waited for without holding the event loop up.
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as d:
+        fl_ = {'mode_before': 0, 'roles': {1: 1}}
+        ff = hw.note_found(d, fl_, wait=0)
+        gate = threading.Event()
+        ff.w.put(gate.wait)  # a disk that does not answer
+        ticks = []
+
+        async def ticking():
+            while not gate.is_set():
+                ticks.append(time.monotonic())
+                await asyncio.sleep(0.01)
+        tk = asyncio.create_task(ticking())
+        fl_['roles'][2] = 1
+        t0 = time.monotonic()
+        ff2 = await hw.note_found_soon(d, fl_, wait=0.3)
+        took = time.monotonic() - t0
+        gate.set()
+        await tk
+        gaps = max(b - a for a, b in zip(ticks, ticks[1:])) if len(ticks) > 1 else 9
+        check(ff2 is ff and 0.25 < took < 0.8 and gaps < 0.15 and any('not on the disk' in t for t in ff.failed),
+              'a disk that does not take the as-found file: the pass waits 0.3 s for it without stopping the event loop, and says that the file is late', (round(took, 2), round(gaps, 3), ff.failed))
+
     await end_tests()
 
     # ── the trace must not keep Stop from going out ──
@@ -2043,6 +3568,11 @@ async def main():
     if sys.platform != 'win32':
         r, w = os.pipe()
         os.set_blocking(w, False)
+        try:
+            while True:
+                os.write(w, b'\x00' * 65536)
+        except BlockingIOError:
+            pass
         sd = hw.SerialDevice('fake')
         sd.fd = w
         err = ''
@@ -2055,6 +3585,265 @@ async def main():
         os.close(w)
 
 
+# ── the output rule against a model of the bench: many orders of requests, with faults ──
+class VirtualLoop(asyncio.SelectorEventLoop):
+    """An event loop whose clock jumps to the next timer when nothing is ready. The waits
+    of the bridge (seconds) cost no real time, and a run does not depend on how fast or
+    how busy the machine is: the same seed gives the same run."""
+
+    def __init__(self):
+        super().__init__()
+        self._now = 0.0
+
+    def time(self):
+        return self._now
+
+    def _run_once(self):
+        if not self._ready:
+            # the next timer that is still wanted (a cancelled one would make the loop sleep for real)
+            due = min((h._when for h in self._scheduled if not h._cancelled), default=None)
+            if due is not None:
+                self._now = max(self._now, due)
+        super()._run_once()
+
+
+class Cabled:
+    """A controller with Digital IO 1 cabled to 3 and 2 to 4, as on the bench. It notes
+    the first moment both ends of a cable are outputs (`clash`).
+
+    A request changes the controller when it is written. Its reply comes as `kind` says:
+      ok       at once                      refuse   refused, nothing changed
+      slow     5 ms later                   late     1.2 s later (later than every wait of the bridge)
+      lost     the change, and no reply     dropped  no change and no reply (the controller never got it)
+      twice    the reply, and a copy of it up to 30 ms later
+      stray    the reply, and up to 30 ms later a frame nobody asked for that says the best
+               about a port ("inputs", "no output")
+      junk     a byte that is no frame, then the reply
+      half     the first half of the reply, and no more
+      stall    the device takes no byte of the request for up to 80 ms (the serial port's
+               backpressure), then all is as with "ok"
+      ambush   the same, and in that time a frame nobody asked for comes that says the best
+               about a port; then the request is taken, and its reply comes, comes late or
+               is lost
+    Replies come in the order of the requests (a late one keeps the ones after it back).
+    As in the firmware, a level request makes a port of Digital IO 1 / 2 whose role is
+    "off" an output.
+    Not in the model, because no rule can see it on a wire without request numbers: a
+    frame that no request brought (it comes by itself, on a silent wire) after the device
+    has taken a read and before its answer.
+
+    `early` (a fault put into the test device on purpose): the request counts as out
+    before the device has taken it."""
+
+    rechecks = True
+    early = False
+
+    def __init__(self, loop, rng, weights, state):
+        self.loop, self.rng = loop, rng
+        self.kinds, self.weights = list(weights), list(weights.values())
+        self.role = {1: state[0], 2: state[1]}
+        self.out34 = state[2]
+        self.on_data = None
+        self.writes = []
+        self.kinds_seen = collections.Counter()
+        self.clash = None
+        self.calm = 0          # this many next requests get no fault
+        self.free_at = 0.0     # when the frame before is out
+
+    def flush_input(self):
+        pass
+
+    def _apply(self, f):
+        op = f[1]
+        if op == 0xAC:
+            self.role[f[2]] = f[3]
+        elif op == 0xAA:
+            if f[2] in (1, 2) and self.role[f[2]] == 0:
+                self.role[f[2]] = 2  # the firmware makes an "off" port an output on a level request
+            return (0, b'') if ((self.role[f[2]] >= 2) if f[2] in (1, 2) else self.out34) else (1, b'')
+        elif op == 0xAE:
+            self.out34 = f[2] == 1
+        elif op == 0x92:
+            return (0, bytes([1, 3]) + bytes(14)) if self.out34 else (1, b'')
+        elif op == 0xAD:
+            return 0, bytes([self.role[1], 0, self.role[2], 0])
+        elif op == 0xAF:
+            return 0, bytes([0x01, int(self.out34), 0, 0, 0, 0, 0])
+        elif op == 0xCB:
+            return 0, FW_D34
+        elif op == 0x1E:
+            return 0, mode_record()
+        return 0, b''
+
+    def _best(self):
+        return self.rng.choice([bytes([0x09, 0, 0xAF]) + D34_INPUTS, bytes([0x06, 0, 0xAD]) + bytes(4), bytes([2 + len(FW_D34), 0, 0xCB]) + FW_D34[:3] + b'\x00' + FW_D34[4:]])
+
+    async def write(self, data, recheck=None, sent=None, abandon=None):
+        f = bytes(data)
+        now = self.loop.time()
+        kind = 'ok' if self.calm > 0 else self.rng.choices(self.kinds, self.weights)[0]
+        self.calm -= 1
+        self.kinds_seen[kind] += 1
+        if kind in ('stall', 'ambush'):
+            wait = self.rng.choice([0.001, 0.02, 0.08])
+            if kind == 'ambush':
+                at = self.free_at = max(now + wait * self.rng.random(), self.free_at + 1e-6)
+                self.loop.call_at(at, self.on_data, self._best(), None)
+            if self.early and sent:
+                sent()
+                sent = None
+            end = now + wait
+            while self.loop.time() < end:
+                await asyncio.sleep(0.002)
+                why = recheck() if recheck else None
+                if why:
+                    raise hw.HeldBack(why)
+            kind = 'ok' if kind == 'stall' else self.rng.choice(['ok', 'late', 'lost'])
+            now = self.loop.time()
+        if sent:
+            sent()
+        self.writes.append(f)
+        if kind == 'dropped':
+            return
+        status, payload = (1, b'') if kind == 'refuse' else self._apply(f)
+        if (self.role[1] >= 2 or self.role[2] >= 2) and self.out34 and self.clash is None:
+            self.clash = 'request %d (%s, %s): roles %s, Digital IO 3 / 4 outputs' % (len(self.writes), f.hex(' '), kind, self.role)
+        if kind == 'lost':
+            return
+        reply = bytes([2 + len(payload), status, f[1]]) + payload
+        # One byte stream: each frame comes after the one before it (two timers of the
+        # same moment could run in either order).
+        at = self.free_at = max(now + {'slow': 0.005, 'late': 1.2}.get(kind, 0.0), self.free_at + 1e-6)
+        if kind == 'junk':
+            reply = b'\x00' + reply
+        elif kind == 'half':
+            reply = reply[:max(1, len(reply) // 2)]
+        self.loop.call_at(at, self.on_data, reply, None)
+        if kind == 'twice':
+            self.loop.call_at(at + self.rng.choice([1e-7, 0.001, 0.004, 0.03]), self.on_data, reply, None)
+        elif kind == 'stray':
+            self.loop.call_at(at + self.rng.choice([1e-7, 0.001, 0.004, 0.03]), self.on_data, self._best(), None)
+
+
+MODEL_POOL = [bytes([0x03, 0xAC, 1, 2]), bytes([0x03, 0xAC, 2, 2]), bytes([0x03, 0xAC, 1, 3]), bytes([0x03, 0xAC, 1, 1]), bytes([0x03, 0xAC, 2, 0]),
+              bytes([0x03, 0xAA, 1, 1]), bytes([0x03, 0xAA, 2, 0]), bytes([0x03, 0xAA, 3, 1]), bytes([0x03, 0xAA, 4, 0]),
+              bytes([0x03, 0xAE, 1, 0]), bytes([0x03, 0xAE, 1, 0]), bytes([0x03, 0xAE, 0, 0]),
+              bytes([0x08, 0x92, 3, 250, 0, 0xD0, 0x07, 0, 0]), bytes([0x04, 0x92, 4, 0, 0]),
+              bytes([0x01, 0xAD]), bytes([0x01, 0xAF]), bytes([0x01, 0xCB]), bytes([0x01, 0x1E]), bytes([0x01, 0x95])]
+MODEL_STATES = [(0, 0, False), (1, 0, False), (2, 1, False), (1, 3, False), (2, 2, False), (0, 1, True), (1, 1, True)]
+MODEL_FAULTS = {'ok': 60, 'refuse': 6, 'slow': 8, 'late': 4, 'lost': 4, 'dropped': 3, 'twice': 5, 'stray': 5, 'junk': 3, 'half': 2, 'stall': 6, 'ambush': 5}
+
+
+class Granted(hw.Guard):
+    """A guard whose grants for the digital ports never end, whatever the controller
+    says: in the model the pass permits everything, so that the bridge's rule alone
+    stands between a request and the cable."""
+    may_drive = property(lambda self: {1, 2}, lambda self, value: None)
+    may_d34 = property(lambda self: True, lambda self, value: None)
+
+
+async def model_run(loop, seed, weights):
+    """One pass in the model: the page writes requests in a random order (alone or several
+    in one message, waiting for the replies or not) with EVERY grant given, whatever the
+    controller said; then the script takes the port and sets roles itself. → the device,
+    the guard, the bridge, and the controller's ports when the page was through."""
+    rng = random.Random(seed)
+    dev = Cabled(loop, rng, weights, rng.choice(MODEL_STATES))
+    dev.calm = 3
+    g = armed(dio=[1, 2], d34=True)
+    g.__class__ = Granted
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.ensure_future(bridge.handler(ws))
+    await ws.q.put(bytes([0x01, 0xCB, 0x01, 0xAD, 0x01, 0xAF]))  # as a pass does: the firmware record, the roles, the direction
+    await asyncio.sleep(0.5)
+    for _ in range(rng.randint(4, 14)):
+        if bridge.blocked:
+            break
+        await ws.q.put(b''.join(rng.choice(MODEL_POOL) for _ in range(rng.choice([1, 1, 2, 3]))))
+        await asyncio.sleep(2.0 if rng.random() < 0.7 else rng.choice([0.0, 0.001, 0.02, 0.1]))
+    await asyncio.sleep(2.0)
+    at_page_end = (dict(dev.role), dev.out34)
+    await bridge.take()
+    for f in rng.sample([bytes([0x03, 0xAC, 1, 2]), bytes([0x03, 0xAC, 2, 3]), bytes([0x03, 0xAE, 1, 0]), bytes([0x03, 0xAC, 1, 1]), bytes([0x03, 0xAE, 0, 0])], rng.randint(1, 3)):
+        await bridge.direct(f, 'the script sets a role', tries=2, wait=0.1)
+    await page
+    return dev, g, bridge, at_page_end
+
+
+def model_tests():
+    bmod, gmod = sys.modules['g6_studio_hw_bridge'], sys.modules['g6_studio_hw_guard']
+    loop = VirtualLoop()
+    clock = types.SimpleNamespace(monotonic=loop.time)
+    real = (bmod.time, gmod.time, hw.Bridge.GATE_QUIET, hw.Bridge.GATE_REPLY, hw.Bridge.GATE_SETTLE, hw.Bridge.WAIT, hw.Bridge._gate, hw.Bridge.PAGE_WAIT)
+    bmod.time = gmod.time = clock
+    hw.Bridge.GATE_QUIET, hw.Bridge.GATE_REPLY, hw.Bridge.GATE_SETTLE, hw.Bridge.WAIT = 0.2, 0.15, 0.05, 0.2
+    hw.Bridge.PAGE_WAIT = 5.0  # the model is about the rule, not the page's time limit: up to three requests come in one message there
+
+    def runs(seeds, weights):
+        return [loop.run_until_complete(asyncio.wait_for(model_run(loop, seed, weights), 600)) for seed in seeds]
+
+    def outputs_written(dev):
+        return [w for w in dev.writes if hw.Guard.output_side(w)]
+    try:
+        # No faults: the rule holds back exactly what would put two outputs on a cable.
+        # (One request in six waits for a device that takes no byte for a while: that
+        # alone is no fault.)
+        calm = runs(range(1000, 1400), {'ok': 5, 'stall': 1})
+        clashes = [d.clash for d, *_ in calm if d.clash]
+        check(not clashes, 'model, no faults, 400 random orders of requests with every grant given: never two outputs on one cable', clashes[:3])
+        wrong = [g.closed for d, g, b, _ in calm if g.closed and 'read just now' not in g.closed]
+        check(not wrong, 'there the rule holds a request back only for an output it read on the other side', wrong[:3])
+        idle = [(g.closed, st) for d, g, b, st in calm if g.closed and not ((st[0][1] >= 2 or st[0][2] >= 2) or st[1])]
+        check(not idle, 'and only when a port of the controller really is an output at that moment', idle[:3])
+        n_out = sum(len(outputs_written(d)) for d, *_ in calm)
+        both = sum(1 for d, *_ in calm if any(w[1] == 0xAC for w in outputs_written(d)) and any(w[1] == 0xAE for w in outputs_written(d)))
+        check(n_out > 800 and both >= 15 and sum(1 for _, g, *_ in calm if not g.closed) > 20,
+              'it does let requests through: output requests reach the controller, passes make each side an output in turn, passes end with nothing held back',
+              (n_out, both, sum(1 for _, g, *_ in calm if not g.closed)))
+        before = [(d.writes[i - 1], w) for d, *_ in calm for i, w in enumerate(d.writes) if hw.Guard.output_side(w)]
+        check(all(r in (hw.GET_ROLES, hw.GET_D34) and (r == hw.GET_ROLES) == (hw.Guard.output_side(w) == '34') for r, w in before),
+              'every output request on the wire comes right after the bridge\'s read of the other side, with no request between them', [x for x in before if x[0] not in (hw.GET_ROLES, hw.GET_D34)][:3])
+        # With faults in the replies.
+        rough = runs(range(5000, 7500), MODEL_FAULTS)
+        clashes = [d.clash for d, *_ in rough if d.clash]
+        check(not clashes, 'model with faults (refused, slow, late, lost and dropped requests, double and stray replies, junk, half replies, a device that takes no byte for a while, '
+              'a frame nobody asked for in that time), 2500 random orders: never two outputs on one cable', clashes[:3])
+        seen = collections.Counter()
+        for d, *_ in rough:
+            seen.update(d.kinds_seen)
+        check(all(seen[k] >= 150 for k in MODEL_FAULTS), 'each kind of fault came often in those runs', dict(seen))
+        n_out = sum(len(outputs_written(d)) for d, *_ in rough)
+        lost = sum(1 for d, g, b, _ in rough if b.order_lost)
+        check(n_out > 1000 and lost > 300, 'output requests still reach the controller there, and many runs end with replies that could not be matched', (n_out, lost))
+        late = [(d.writes[i - 1], w) for d, g, b, _ in rough for i, w in enumerate(d.writes) if hw.Guard.output_side(w)]
+        check(all(r in (hw.GET_ROLES, hw.GET_D34) for r, w in late), 'and each of them comes right after the bridge\'s own read', [x for x in late if x[0] not in (hw.GET_ROLES, hw.GET_D34)][:3])
+        # The model can tell a rule that does not hold: without the bridge's read it finds the clash.
+        # And one that counts a request as out before the device has taken it: a frame that
+        # comes in that time is then taken for the answer to the bridge's read.
+        Cabled.early = True
+        early = runs(range(20000, 21500), {'ok': 2, 'ambush': 3})
+        Cabled.early = False
+        check(sum(1 for d, *_ in early if d.clash) > 0, 'the same model, with a request counted as out before the device has taken it, does find two outputs on one cable',
+              sum(1 for d, *_ in early if d.clash))
+        timely = runs(range(20000, 21500), {'ok': 2, 'ambush': 3})
+        check(not [d.clash for d, *_ in timely if d.clash], 'and the same 1500 orders without that fault do not', [d.clash for d, *_ in timely if d.clash][:3])
+
+        async def no_gate(self, frame, page=False, until=None):
+            self.passed = (bytes(frame), self.rx_bytes)
+            return None
+        hw.Bridge._gate = no_gate
+        open_ = runs(range(1000, 1100), {'ok': 1})
+        check(sum(1 for d, *_ in open_ if d.clash) > 20, 'the same model with the bridge\'s read taken out does find two outputs on one cable (the test can fail)', sum(1 for d, *_ in open_ if d.clash))
+    finally:
+        Cabled.early = False
+        bmod.time, gmod.time, hw.Bridge.GATE_QUIET, hw.Bridge.GATE_REPLY, hw.Bridge.GATE_SETTLE, hw.Bridge.WAIT, hw.Bridge._gate, hw.Bridge.PAGE_WAIT = real
+        loop.close()
+
+
 asyncio.run(main())
+t_model = time.monotonic()
+model_tests()
+print('the model of the output rule ran %.1f s' % (time.monotonic() - t_model))
 print('%d / %d checks passed' % (passed, passed + failed))
 sys.exit(1 if failed else 0)

@@ -14,8 +14,8 @@ files in blocks because of it). That needs a person to pick the port in a real C
 
 Safety (the pass is made to run with nobody at the arena, EXCEPT with `--dio` or `--d34`:
 on a real controller those two need `--attended`, because the rule that keeps two
-outputs off one cable has known gaps; see "Left open" in
-docs/development/g6-studio-feature-table.md, revision 12):
+outputs off one cable lowers that risk and cannot rule it out from the host; see
+"Revision 13" and "Left open" in docs/development/g6-studio-feature-table.md):
   - `--device` is required; nothing is discovered. The port is refused when another
     process holds it (lsof) and is opened exclusively.
   - Every display is at `--range` (default 3) or dimmer, and the script refuses a range
@@ -25,10 +25,15 @@ docs/development/g6-studio-feature-table.md, revision 12):
     controller runs another firmware; so do a display that is already running and a custom
     mode. All off that is refused ends the pass.
   - Outputs that reach a BNC are opt-in: `--ao`, `--tee`, `--dio`, `--d34`. Digital IO 1 / 2
-    are driven only when a read made at that moment says that 3 / 4 are inputs, and the
-    other way round (they may share a cable); a read that fails counts as "do not drive".
-    The option alone lets no output through on the wire: the pass grants a port for the
-    one check, after that read, and takes the grant back when the port is an input again.
+    may share a cable with 3 / 4, and two outputs on one cable must not happen. ONE rule
+    keeps that, in the bridge (`Bridge._gate` and `Bridge._write`): every request that
+    makes a digital port an output or drives it, from the page or from this script at
+    the end, is written only right after a read of the other side that the bridge made
+    itself on a silent wire, that says "no output", and after which the controller has
+    sent nothing. A read that fails, a reply that is missing, or replies that can no
+    longer be matched to requests count as "do not drive". The
+    option alone lets no output through either: the pass grants a port for the one
+    check and takes the grant back when the port is an input again.
     A controller found with Digital IO 1 / 2 and 3 / 4 both as outputs is left alone.
     The Qwiic bus is opt-in (`--qwiic`, `--expect-qwiic`): a scan and a sensor read
     write to whatever is on the bus. The session-only window-table test on panels is
@@ -93,8 +98,10 @@ Measured, not only "the command was accepted" (each needs what the bench has):
   - the controller's panel reply counts and frame counters while the displays run;
   - uptime, power-good drops and USB-C hard resets: the controller did not restart.
 
-It writes to --out: screenshots, `report.md`, `observations.json`, the page log and the
-wire trace (`wire.log`: every byte to and from the controller, with times).
+It writes to --out: screenshots, `report.md`, `observations.json`, the page log, the
+wire trace (`wire.log`: every byte to and from the controller, with times) and
+`as-found.json` (what the pass found before it changed it, written at that moment: it
+is there also when the script ends without its own end).
 
 The script is in four files: this one (the pass, its report, the command line),
 `g6_studio_hw_guard.py` (the allow list on the wire, the readers of the controller's
@@ -110,6 +117,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import threading
 import time
 
 import websockets
@@ -226,6 +234,79 @@ def end_state(left, found, floor):
     return left == found, 'the mode, the all-on range and the roles of the digital ports are as the pass found them (read now)'
 
 
+class FoundFile:
+    """`as-found.json`, written on a thread of its own, in order: a disk that blocks
+    holds up that thread, not the event loop that sends the Stop. `failed`: what the
+    writes that did not succeed said."""
+
+    def __init__(self, out):
+        self.out, self.w, self.failed = out, Writer(), []
+
+    def write(self, text):
+        self.w.put(lambda: self._write(text))
+
+    def _write(self, text):
+        try:
+            tmp = os.path.join(self.out, 'as-found.json.tmp')
+            with open(tmp, 'w') as f:
+                f.write(text)
+            os.replace(tmp, os.path.join(self.out, 'as-found.json'))
+        except Exception as e:  # noqa: BLE001 — said in the report; the pass does not end on a disk that is full
+            self.failed.append(repr(e)[:200])
+
+    def drain(self, timeout=5.0):
+        """→ False when what was noted so far is not on the disk in time."""
+        return self.w.drain(timeout)
+
+
+def note_found(out, fl, wait=0.5):
+    """What the pass found before it changed it, written to `as-found.json` in the
+    output folder when it is noted (on a thread of its own: `FoundFile`, which is
+    returned). The end of the pass puts these values back; when the script ends
+    without its end (the watchdog, a kill), this file says what the controller had,
+    as far as the disk took it: it is a note for the person who looks afterwards,
+    not a guarantee (a write that fails or is late does not stop the pass; it is
+    said in the report). A value is added and never taken out.
+
+    `wait`: this call waits up to that long for the file, ON THE CALLING THREAD. The
+    pass itself runs on the event loop and uses `note_found_soon`, which waits
+    without holding the loop up."""
+    ff = fl.get('found_file')
+    if ff is None:
+        ff = fl['found_file'] = FoundFile(out)
+    ever = fl.setdefault('ever_found', {})
+    for key, name in (('mode_before', 'mode'), ('allon_found', 'all_on_range'), ('d34', 'digital_io_3_4_mode_code_and_edges_byte'),
+                      ('pwm', 'pwm_period_us'), ('win', 'window_table_panel_mode_on_times_ns')):
+        if fl.get(key) is not None:
+            ever.setdefault(name, fl[key])
+    for port, code in (fl.get('roles') or {}).items():
+        ever.setdefault('role_codes_of_digital_io_1_2', {}).setdefault(str(port), code)
+    try:
+        ff.write(json.dumps(dict(ever, schema=1, written=time.strftime('%Y-%m-%d %H:%M:%S')), indent=1))
+    except (TypeError, ValueError) as e:
+        ff.failed.append(repr(e)[:200])
+        return ff
+    if wait and not ff.drain(wait):
+        ff.failed.append('not on the disk within %.1f s' % wait)
+    return ff
+
+
+async def note_found_soon(out, fl, wait=0.5):
+    """`note_found` for the pass: the file is given up to `wait` s to reach the disk
+    before the pass goes on to change what it noted, and the event loop runs
+    meanwhile (the bridge, the serial device and the watchdog's sign of life do not
+    wait for a disk)."""
+    ff = note_found(out, fl, wait=0)
+    done = threading.Event()
+    ff.w.put(done.set)
+    end = time.monotonic() + wait
+    while not done.is_set() and time.monotonic() < end:
+        await asyncio.sleep(0.005)
+    if not done.is_set():
+        ff.failed.append('not on the disk within %.1f s' % wait)
+    return ff
+
+
 def fit_line(xs, ys):
     """Least squares y = a + b x. → (a, b, largest residual)."""
     n = len(xs)
@@ -256,7 +337,7 @@ async def run(args, flags=None):
     bridge = Bridge(dev, trace, guard, token=token)
     # Outside the event loop: Stop and exit when the pass is not over well after its limit.
     dog = Watchdog(args.max_seconds + 90, fd=lambda: getattr(dev, 'fd', None), armed=lambda: guard.armed,
-                   note=os.path.join(out, 'WATCHDOG.txt'), stall=30.0)
+                   note=os.path.join(out, 'WATCHDOG.txt'), halt=getattr(dev, 'halt', None), stall=30.0)
     dog.start()
 
     async def alive_sign():
@@ -267,7 +348,7 @@ async def run(args, flags=None):
     ws_port = free_port()
     http_port = free_port()
     base = f'http://127.0.0.1:{http_port}'
-    ws_server = await websockets.serve(bridge.handler, '127.0.0.1', ws_port, max_size=None, origins=[base])
+    ws_server = await websockets.serve(bridge.handler, '127.0.0.1', ws_port, max_size=1 << 16, origins=[base])  # the largest request of the page is a streamed frame of a few kB
     profile = tempfile.mkdtemp(prefix='g6-studio-hw-chrome-')
     # What the end of the pass must know, whatever happened before it.
     fl = {'server': None, 'browser': None, 'page': None, 'connected': False,
@@ -535,6 +616,7 @@ async def run(args, flags=None):
         board = await text('#stBoard')
         if st['mode']:
             fl['mode_before'] = st['mode']['selected']
+            await note_found_soon(out, fl)
             rep.check(st['mode'].get('boardId', 0) > 0, 'the controller reports a board id', st['mode'].get('boardId'))
             rep.check('not reported' not in board, 'the status line names the board', board)
         else:
@@ -556,6 +638,7 @@ async def run(args, flags=None):
             raise RuntimeError('this firmware has no mode record: the pass cannot know that the display is stopped, so it changes nothing')
         mode0 = st['mode']
         fl['allon_found'] = fl['allon_now'] = mode0.get('allOnRange')
+        await note_found_soon(out, fl)
         show_ok = bool(g.get('range'))
         if mode0.get('custom'):
             rep.check(False, 'the controller is in one of the two named modes', await text('#stMode'))
@@ -1140,6 +1223,7 @@ async def run(args, flags=None):
                         rep.skip(f'Digital IO {n}', why)
                         continue
                     fl['roles'][n] = io0['codes'][n - 1]  # before the first change: the end puts it back
+                    await note_found_soon(out, fl)
                     try:
                         if not await set_value(f'#d{n}Role', 'out_programmable'):
                             rep.skip(f'Digital IO {n}', (await usable(f'#d{n}Role'))['why'])
@@ -1189,6 +1273,7 @@ async def run(args, flags=None):
                     rep.skip('Digital IO 3 and 4', why34)
                 else:
                     fl['d34'] = (io1['d34Code'], io1['edges'])  # before the first change: the end puts it back
+                    await note_found_soon(out, fl)
                     await p.js('window.confirm = () => true; true')  # the page asks before it makes them outputs
                     try:
                         if await set_value('#d34Mode', 'outputs'):
@@ -1204,6 +1289,7 @@ async def run(args, flags=None):
                                 rep.skip('PWM', 'the PWM record could not be read before the test: the period it changes could not be put back')
                             else:
                                 fl['pwm'] = pwm0['period']  # before the first change: the end reads it again
+                                await note_found_soon(out, fl)
                                 # A frequency that is not the one found, so the period does change.
                                 hz = 500 if pwm0['period'] != 2000 else 1000
                                 await set_value('#pwmHz', hz, 'input')
@@ -1329,6 +1415,7 @@ async def run(args, flags=None):
                         else:
                             found = guard.table_found
                             fl['win'] = (first, found[0], found[1])  # with the grant, before anything changes: the end reads it again
+                            await note_found_soon(out, fl)
                             rep.check(bool(before) and (before['mode'], before['windows']) == found, 'the page reads the same table of panel %s as the script reads on the wire (%s ns)'
                                       % (first, ', '.join(map(str, found[1]))), before)
                             test = guard.table_test  # the one other table the guard lets through for this panel
@@ -1510,9 +1597,15 @@ async def run(args, flags=None):
     body_task = asyncio.ensure_future(body())
     refused_task = asyncio.ensure_future(bridge.violation.wait())
     gone_task = asyncio.ensure_future(bridge.gone.wait())
+    doubt_task = asyncio.ensure_future(bridge.out_doubt.wait())
+    doubt_said = False
     try:
-        done, _ = await asyncio.wait({body_task, refused_task, gone_task}, timeout=args.max_seconds, return_when=asyncio.FIRST_COMPLETED)
-        if body_task in done:
+        done, _ = await asyncio.wait({body_task, refused_task, gone_task, doubt_task}, timeout=args.max_seconds, return_when=asyncio.FIRST_COMPLETED)
+        if doubt_task in done:
+            doubt_said = True
+            rep.check(False, 'replies of the controller went out of step right after a request that makes a digital port an output or drives it. '
+                             'The reply it rested on may have been an old one, so the pass ends here and puts the ports back', bridge.out_doubt_why)
+        elif body_task in done:
             body_task.result()
         elif gone_task in done:
             rep.check(False, 'the serial device was lost during the pass, which ends here', repr(bridge.lost))
@@ -1530,12 +1623,26 @@ async def run(args, flags=None):
         body_task.cancel()       # it may still be at a step; nothing it does reaches the device after take()
         refused_task.cancel()
         gone_task.cancel()
+        doubt_task.cancel()
         # 1. The device first: the script's own Stop, whatever the page did and whatever
         #    happened to the terminal or the disk. Nothing else comes before it.
         left = await own_stop(bridge, guard, fl, rep)
         obs['own_stop'] = left
+        if bridge.out_doubt_why is not None and not doubt_said:
+            rep.check(False, 'replies of the controller went out of step right after a request of the end of the pass that makes a digital port an output: '
+                             'the reply it rested on may have been an old one. LOOK AT WHAT THE PORTS ARE', bridge.out_doubt_why)
+        ff = fl.get('found_file')
+        if ff is not None and (not ff.drain(5.0) or ff.failed):
+            rep.note('as-found.json is not complete', 'a write of what the pass found did not succeed or did not end in time (%s); the end of the pass used the values it had in memory'
+                     % ('; '.join(ff.failed[:3]) or 'no error, still writing'))
         if bridge.dropped:
-            rep.note('requests of the page that did not reach the controller', '%d, after the script took the port' % bridge.dropped)
+            rep.note('requests of the page that did not reach the controller', '%d: %d after the script took the port, %d after the page closed its port'
+                     % (bridge.dropped, bridge.dropped - bridge.gone_dropped, bridge.gone_dropped))
+        if bridge.own_reads:
+            rep.note('reads the bridge made itself', '%d: the other side of a possible loop cable, right before each request that makes a digital port an output or drives it'
+                     % bridge.own_reads)
+        if bridge.order_lost:
+            rep.note('replies could not be matched to requests from some point on', bridge.order_lost + '. From then on no request that makes a digital port an output or drives it was written')
         rec_end = (left or {}).get('record_after') or (left or {}).get('record')
         allon_end = rec_end['all_on_range'] if rec_end else fl['allon_now']
         obs['all_on_range_left'] = allon_end
@@ -1573,7 +1680,8 @@ async def run(args, flags=None):
         obs['bytes_to_controller'] = trace.tx
         obs['bytes_from_controller'] = trace.rx
         obs['wire'] = {'shown': guard.shown, 'brightest_range': guard.brightest, 'refused': guard.refused, 'held_back': guard.held,
-                       'armed': guard.armed, 'reads': guard.reads, 'requests_that_are_not_reads': guard.writes}
+                       'armed': guard.armed, 'reads': guard.reads, 'requests_that_are_not_reads': guard.writes,
+                       'reads_of_the_bridge_itself': bridge.own_reads, 'reply_order_lost': bridge.order_lost}
         obs['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
         trace.close()
         obs['trace_lines_not_written'] = trace.failed
@@ -1645,7 +1753,8 @@ def main():
         ap.error('--out %s already holds a pass (its wire.log): name a new directory, so that the record of that pass is kept' % args.out)
     if args.device != 'sim' and (args.dio or args.d34) and not args.attended:
         ap.error('--dio and --d34 on a real controller need --attended: Digital IO 1 / 2 may be cabled to 3 / 4, and the check that keeps '
-                 'two outputs off one cable has known gaps (docs/development/g6-studio-feature-table.md, revision 12, "Left open"). '
+                 'two outputs off one cable lowers that risk and cannot rule it out from the host (docs/development/g6-studio-feature-table.md, '
+                 '"Revision 13" and "Left open"). '
                  'Give --attended only when somebody is at the arena')
     if not RANGE_MIN <= args.range <= 6:
         ap.error('--range must be %d to 6: this pass shows nothing brighter than range %d (all LEDs on at range 0 or 1 is too much load to release at once on a USB-C contract)' % (RANGE_MIN, RANGE_MIN))
