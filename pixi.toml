@@ -65,4 +65,4 @@ pyserial = ">=3.5"   # arena bring-up (rig/bringup): the controller's USB serial
 # Will Dickson's library). The bring-up (rig/bringup) talks to the controller through it.
 # Pinned to a commit, not to a branch: a later commit of the fork does not change what runs here.
 [pypi-dependencies]
-arena-interface = { git = "https://github.com/reiserlab/arena-interface.git", rev = "3ae7dd017a89a99c0dc6c3ddc8767571f99048ba" }
+arena-interface = { git = "https://github.com/reiserlab/arena-interface.git", rev = "e7e6f5e241aa06fc290d148954ed945ed02e97ba" }
