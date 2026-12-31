@@ -8,15 +8,18 @@ pass: 111 checks passed, 0 failed (see "Bench runs of 2026-12-30"). What was che
 Revision 12 closes the three points that were left open after the bench runs and need no hardware: the
 window-table test can put a table back after a failed read or request (row 21), the hardware pass compares
 the PWM period and the panel table at its end, and the script of the pass is in four files. It was built
-and checked against the simulated controller. **One hardware pass ran afterwards (2026-12-31, 104 passed,
-0 failed), without the digital outputs and without the window-table test: those parts of revision 12 have
-not run on hardware.** See "Revision 12".
+and checked against the simulated controller. **Five hardware passes ran afterwards (2026-12-31, 0 failed
+in each). Three changed no digital port (they read the roles and the direction only), one of them with
+the window-table test on one panel. One drove Digital IO 1 and 2 through the loop cables, and one made
+Digital IO 3 / 4 outputs with PWM. They show the ordinary path only; `--dio` and `--d34` still need
+somebody at the arena, each on its own.** See "Revision 12".
 
 Revision 11 is the hardware pass run on the bench (three runs), what it found, and a stricter guard on the
 wire after a fourth and a fifth Codex review. One page fault was found and fixed: every Qwiic transfer wrote
 a line to the log. **The changes after the fifth review (commit after `0456218`) are checked against the
 simulated controller only:** the bench controller was no longer connected when they were ready. (That was
-the state on 2026-12-30. On 2026-12-31 a pass without the digital outputs ran on the bench: "Revision 12".)
+the state on 2026-12-30. On 2026-12-31 five passes ran on the bench, two of them with somebody at the
+arena and requests to the digital ports: "Revision 12".)
 
 Revision 10 follows the one-build-per-board firmware (`arena-10-10-v2` of `4e66698`, feature bits 18 and
 19) and makes the hardware pass safe to run with nobody at the arena, with checks that measure (supply
@@ -479,7 +482,7 @@ table requests). Both pass against the simulated controller. No firmware fault w
 `0456218`. The later changes (arming and grants on replies read by the script, block reads forced, the
 writer thread, the stricter checks) pass every simulated run and failure case; the next bench run is the
 check that the real controller's replies arm the guard in time. (As of 2026-12-30. That bench run was
-made on 2026-12-31, without the digital outputs: the guard armed. See "Revision 12".)
+made on 2026-12-31: the guard armed, in each of five passes. See "Revision 12".)
 
 **What a pass cannot show, and a person must:** Chrome's own Web Serial path (the port chooser, and on macOS
 the block reads the page makes because of Chrome's serial input queue), and how the display looks (which
@@ -595,8 +598,8 @@ window-table test). The record (`report.md`, `observations.json`, `wire.log`, se
 the folder `g6-studio-hw-10-10-2026-12-31` of the planning session's notes, outside the repository: the
 numbers below are copied from it by hand. The pass was not pinned to a firmware commit (`--expect-sha`)
 or a pattern (`--pattern`); the controller reported `4e666984`, and the pass chose card pattern 6,
-`bringup_06_bank_cycle_4f.pat` (4 frames, stored range 3). The 104 checks are not the 111 of run 3: that
-run also had `--dio 12 --dio-loop` and Qwiic.
+`bringup_06_bank_cycle_4f.pat` (4 frames, stored range 3). The 104 checks are not the 111 of run 3 on
+2026-12-30: that run also had `--dio 12 --dio-loop` and Qwiic.
 
 - On the wire: 5,473 reads and 33 other requests of the page, every one on the allow list; no display
   request brighter than range 3 (6 all on, 4 patterns, 3 streamed frames). Counted in the wire log: no
@@ -620,11 +623,50 @@ run also had `--dio 12 --dio-loop` and Qwiic.
   on that names no range uses it. The check "the mode, the all-on range and the roles are as the pass
   found them" passes in that case by design, and its wording does not say so (not changed here).
 
-**Still not run on hardware:** `--dio`, `--d34` and `--windows` with the script as it is now (`--dio` last
-ran at `0456218`; `--d34` and `--windows` never have: the bench hand-over note forbids panel table requests
-on that arena). So the output grants of point 4, the end-of-pass comparison of the PWM period and the
-panel table, and row 21's Apply and Revert are checked against the simulated controller and fake devices
-only.
+**Four more passes on 2026-12-31** (Michael: "You can keep running on hw now"; he answered that somebody
+is at the arena, and that the window-table test may send panel table requests; later: "run the Digital
+IO 3 / 4 and PWM check too". That was his word for these passes, not a standing permission for panel
+tables or outputs on this arena). All at commit `90cfb6b` (the script is the one of `59c8d9c`), with
+`--expect-sha 4e66698`, `--expect-qwiic AS7343` and `--pattern 6` added to the options of the first pass.
+`--pattern` asks for a card index; each run reports the file it played, `bringup_06_bank_cycle_4f.pat`:
+
+| Run | Added option | Result | Hardware coverage with revision 12 |
+|---|---|---|---|
+| 2 | none | 107 passed, 0 failed, 3 skipped | The Qwiic scan and the AS7343 (1 scan, 392 transfers on the wire). |
+| 3 | `--dio 12 --dio-loop --attended` | 113 passed, 0 failed, 2 skipped | Digital IO 1 and 2 as outputs under the stricter grants of point 4: each port was granted on a reply "Digital IO 3 / 4 are inputs" that came after the read made for it (by the order of replies on the wire; a reply carries no request number). On the wire, 4 role requests (`0xAC`) and 4 levels (`0xAA`); HIGH and LOW were read on Digital IO 3 and 4 through the loop cables; both roles are back as found. No direction or PWM request (`0xAE`, `0x92`: none). |
+| 4 | `--windows` | 114 passed, 0 failed, 2 skipped | Row 21 for the first time on hardware. Panel 1: the page and the script read the same table (7700, 9900, 16100, 11300 ns); Apply set the test table (7600, 9800, 16000, 11200 ns) and the panel reported it; Revert set the earlier table and the panel reported it; at the end the script read the table itself and it is the one found. On the wire: 2 table requests (`0xDD`, panel 1 only, session-only) and 5 table reads (`0xDC`). Nothing was stored on a panel. |
+| 5 | `--d34 --attended` | 112 passed, 0 failed, 2 skipped | Digital IO 3 / 4 as outputs and PWM for the first time on hardware. Before the pass, one role request outside it (`03 AC 01 01`, sent with the script's own serial device after reading that Digital IO 3 / 4 are inputs) made Digital IO 1 an input: it was `out_programmable` on the loop cable, and the pass does not grant 3 / 4 then. On the wire in the pass: direction to outputs (`03 AE 01 00`), Digital IO 3 HIGH and LOW, PWM 25 % at 500 Hz on Digital IO 3 (the controller reported 25.0 % and 2000 us), PWM off with the period found (1000 us), direction back to inputs (`03 AE 00 00`). At its end the script read the PWM record itself: the period is the one found, no PWM runs. No role request (`0xAC`: none). **Left changed: Digital IO 1 is `in_trigger` until the controller's next start.** |
+
+Records: the folders `g6-studio-hw-10-10-2026-12-31-run2`, `-run3-dio`, `-run4-windows` and `-run5-d34`
+beside the first one (outside the repository; the numbers here are copied by hand). In every run the script's own Stop was acknowledged, the mode record read after it says that
+no display is running, and the controller did not restart.
+
+| Record folder | `report.md` (SHA-256, first 16) | `wire.log` (SHA-256, first 16) |
+|---|---|---|
+| `g6-studio-hw-10-10-2026-12-31` | `3b10680ece9cfb80` | `c1f57b358ffbc29f` |
+| `…-run2` | `fc7c11b08c58593e` | `a461e9cf6d2d6a3c` |
+| `…-run3-dio` | `2cdba76ef7163368` | `45160afed5f848da` |
+| `…-run4-windows` | `edf384df39a27b87` | `53ddf814e3a67bb5` |
+| `…-run5-d34` | `14c72fabccffab24` | `88e63c412022a373` |
+
+**State left on the bench after the five runs** (session values, back at the controller's next start):
+the remembered all-on range is 3 (found 2); Digital IO 1 is `in_trigger` (found `out_programmable`, LOW).
+Everything else is as found: Standard mode, Digital IO 2 `in_trigger`, Digital IO 3 / 4 inputs, PWM off
+with a period of 1000 us, Analog Out 0 V, panel 1 with the window table it had, the card untouched,
+nothing stored on a panel or in the controller.
+
+What these runs show is the ordinary path. They do not show what the reviews found: an interrupted
+pass, a lost reply during Apply, a late or contradicting reply, two outputs on one cable. None of that
+was seen in these runs. In run 3 the page sent no direction request, and in run 5 no role request; that is what was
+observed on the wire, not a proof that the other side could not have become an output. The window-table
+test ran on one panel; Apply on many panels, with one that fails, has not run on hardware.
+
+**`--dio` and `--d34` each need `--attended` on a real controller, also when used alone.** A pass with
+only one of them can still put an output back at its end, and that step has the gap of item 11 below.
+
+**Still not run on hardware:** `--dio` and `--d34` in one pass, and the window-table test on more than
+one panel. `--d34` runs only when Digital IO 1 and 2 are inputs or off; this controller starts with
+Digital IO 1 as `out_programmable`.
 
 **Left open (found by the reviews, not fixed):**
 
