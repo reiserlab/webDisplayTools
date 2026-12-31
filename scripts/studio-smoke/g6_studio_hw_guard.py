@@ -1,0 +1,536 @@
+"""G6 Studio hardware pass: what goes on the wire, and what may.
+
+The requests the script sends itself, the readers of the controller's records, the
+reply-frame reader (`Frames`) and the allow list between the page and the controller
+(`Guard`). No device, no browser and no file is touched here. The pass is
+`g6_studio_hw.py`; its header says what the guard is for.
+"""
+import time
+
+STOP = bytes([0x01, 0x30])
+GET_MODE = bytes([0x01, 0x1E])  # the mode record: byte 7 bit 0 = a display is running
+GET_PWM = bytes([0x01, 0x93])   # the PWM record of Digital IO 3 / 4
+GET_D34 = bytes([0x01, 0xAF])   # their direction and edge recording
+RANGE_MIN = 2  # nothing in this pass is brighter (range 0 = full light)
+RANGE_MAX = 6
+
+
+class Frames:
+    """The controller's byte stream as reply frames [len, status, echo, payload…].
+
+    One instance reads EVERY byte from the moment the page opens the port, so a reply that
+    is half sent when the script takes the port is still finished as that reply: its last
+    bytes are never read as the start of another one. `suspect` says that the bytes did
+    not read as frames at some point (or a raw stream was asked for): then a frame start
+    is known again only after a pause in the stream (`reset`)."""
+
+    def __init__(self):
+        self.buf = bytearray()
+        self.suspect = False
+
+    def feed(self, data):
+        """→ the frames that `data` completes, as (status, echo, payload)."""
+        self.buf += data
+        out = []
+        while self.buf:
+            n = self.buf[0]
+            if n < 2:  # a reply has a status and an echo at least
+                self.suspect = True
+                del self.buf[0]
+                continue
+            if len(self.buf) < 1 + n:
+                break
+            out.append((self.buf[1], self.buf[2], bytes(self.buf[3:1 + n])))
+            del self.buf[:1 + n]
+        return out
+
+    @property
+    def partial(self):
+        return len(self.buf)
+
+    def reset(self):
+        self.buf.clear()
+        self.suspect = False
+
+
+class Guard:
+    """What the page may write to the controller in this pass, read on the wire.
+
+    The page is what the pass tests, so the pass does not trust it with the arena: every
+    request of the page is read here BEFORE it goes to the device. This is an allow
+    list: a request goes through only when its command, its length and its arguments are
+    ones this pass uses. Everything else is held back, whatever it is (a write to the SD
+    card, panel programming, a stored setting, a command this script has never heard of).
+
+    Two phases. Until the pass calls `arm()` only reads go through. After it, also:
+    Stop, All off, all on / a pattern / a streamed frame with a range named in the
+    request and no brighter than `floor`, the mode, and the panel identity read.
+
+    Some requests are safe only after others, so the guard keeps state:
+      - a frame position (0x70) shows a frame of the open pattern. Inside a trial it has
+        the trial's range; after All off, Stop or all on it has the range STORED IN THE
+        FILE, which this pass does not control. So it goes through only while a trial
+        that named a range, has no end time and was acknowledged by the controller is
+        the display in force;
+      - Digital IO 1 / 2 may be cabled to 3 / 4. A port is made an output or driven only
+        while the pass has granted it (`grant_dio`, `grant_d34`: after a read, made at
+        that moment, that the other side is an input), and never both sides at once;
+      - a session-only window table goes to ONE panel, the one the pass has granted
+        (`grant_table`: after the script read that panel's table on the wire, so it is
+        known what to set again), and never to a range of panels;
+      - the Qwiic bus, Analog Out, the digital ports and the window table go through
+        only with their option.
+
+    The first request that is held back closes the guard for good: nothing the page
+    writes after it reaches the device."""
+
+    # Reads: command -> the length bytes it may have. They change nothing on the controller.
+    READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,),
+             0x93: (1,), 0xA1: (1,), 0xAD: (1,), 0xA7: (1,), 0xCA: (1,), 0x80: (1,), 0x82: (3,), 0x97: (6,),
+             0xD4: (1,), 0x88: (3,), 0x8C: (8,), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,)}
+    # Not a read of this pass: a pattern file as a raw stream (0x84). Its answer is not
+    # reply frames, and the guard reads the replies. The page is told to read pattern
+    # files in blocks (0x8C); on firmware without them the pass ends at the first file.
+    RAW = ()
+    FRESH = 3.0  # seconds for which a reply read on the wire counts as "read at this moment"
+    # Changes of an armed pass: command -> the length bytes it may have.
+    CHANGES = {0x30: (1,), 0x00: (1,), 0xFF: (2,), 0x08: (13,), 0x1D: (2,), 0x70: (3,), 0xD0: (2,)}
+    ENDS_TRIAL = (0x30, 0x00, 0xFF, 0x1D, 0xD0, 0xDD)  # after these a frame position has no trial behind it
+    QWIIC = {0xB0: (1,), 0xB1: tuple(range(4, 4 + 65))}
+    AO = {0xA0: (3,)}
+    DIO = {0xAC: (3,), 0xAA: (3,)}
+    D34 = {0xAE: (3,), 0x92: (4, 8)}
+    WINDOWS = {0xDD: (13,)}
+    BLOCKS = (203, 53)  # bytes of one panel in a streamed frame, at 16 and at 2 levels
+    PANELS_MAX = 48
+
+    def __init__(self, floor, ao=False, dio=(), d34=False, windows=False, qwiic=False):
+        self.floor = floor
+        self.dio = frozenset(int(x) for x in dio)
+        self.d34 = bool(d34)
+        self.may_drive = set()  # of Digital IO 1 / 2: granted by the pass for one check
+        self.may_d34 = False    # Digital IO 3 / 4 may be outputs: granted by the pass for one check
+        self.may_table = None   # the one panel that may get a session-only window table
+        self.table_found = None  # (mode, on-times) of that panel, read on the wire before the grant
+        self.trial = 'none'     # 'asked': a trial a frame position may follow was forwarded; 'live': acknowledged
+        self.allow = dict(self.CHANGES)
+        if qwiic:
+            self.allow.update(self.QWIIC)
+        if ao:
+            self.allow.update(self.AO)
+        if self.dio or self.d34:
+            self.allow.update(self.DIO)
+        if self.d34:
+            self.allow.update(self.D34)
+        if windows:
+            self.allow.update(self.WINDOWS)
+        self.armed = False
+        self.displays = True    # False: this firmware has no ranges, so no display request goes through
+        # What the controller itself said, read on the wire by this script (not by the page):
+        self.mode_seen = None   # (time, mode record or None) of the last 0x1E reply
+        self.roles_seen = None  # (time, (role of Digital IO 1, of 2)) of the last 0xAD reply
+        self.d34_seen = None    # (time, 'inputs' | 'outputs' | 'none' | 'unknown') of the last 0xAF reply
+        self.features = None    # the feature bits of the last 0xC2 reply (None: it reported none)
+        self.pwm_seen = None    # (time, PWM record or None) of the last 0x93 reply
+        self.pwm_n = 0          # replies to 0x93 so far (also a refusal): "a reply after this point"
+        self.table_asked = None  # the panel of the last table read (0xDC) that went to the device
+        self.table_seen = None  # (time, panel, (mode, on-times) or None) of the last 0xDC reply
+        self.table_n = 0        # replies to 0xDC so far
+        self.table_open = 0     # table reads that went out and have no reply yet
+        self.table_test = None  # the test table of the granted panel (on-times)
+        self.may_tables = ()    # the (mode, on-times) a table request for the granted panel may carry
+        self.set_n = 0          # replies to a table request (0xDD) so far
+        self.table_sent = 0     # table requests (0xDD) the bridge wrote to the device
+        self.stop_ok = 0        # acknowledged Stops (status 0, echo 0x30) so far
+        self.set_seen = None    # the payload of the last one with status 0, None after a refusal
+        self.table_mixed = False  # two were open at once: whose reply is whose is not known
+        self.found_running = False  # a mode record before the pass was armed said "a display runs"
+        self.framing_lost = False   # the replies did not read as frames at some point
+        self.closed = None  # the reason the guard closed, once it has
+        self.buf = bytearray()
+        self.reads = 0
+        self.writes = 0     # forwarded requests that are not reads
+        self.raw = False    # a raw stream was asked for
+        self.shown = {'all on': 0, 'pattern': 0, 'streamed frame': 0}
+        self.brightest = None
+        self.refused = []   # (reason, first bytes), the first 20
+        self.held = 0       # requests and writes of the page that were held back
+
+    def _fresh(self, seen, now):
+        return seen is not None and (time.monotonic() if now is None else now) - seen[0] <= self.FRESH
+
+    def arm(self, displays=True, now=None):
+        """From here the pass changes things on the controller, and it ends with Stop.
+        → None, or the reason the pass may not be armed: the script itself must have read
+        on the wire, in the last seconds, a mode record of the controller that says that
+        no display is running, and none before it that said one was."""
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point: what it said is not known'
+        if self.found_running:
+            return 'a mode record of the controller, read on the wire before this point, said that a display was running'
+        if not self._fresh(self.mode_seen, now):
+            return 'no mode record of the controller was read on the wire in the last %.0f s' % self.FRESH
+        rec = self.mode_seen[1]
+        if rec is None:
+            return 'the last mode record on the wire did not read as one'
+        if rec['running']:
+            return 'the last mode record on the wire says that a display is running'
+        self.displays = bool(displays)
+        self.armed = True
+        return None
+
+    def outputs_seen(self, now=None):
+        """→ (roles of Digital IO 1 / 2 or None, direction of 3 / 4 or None): what the
+        controller said in the last seconds, None for what it did not say."""
+        return (self.roles_seen[1] if self._fresh(self.roles_seen, now) else None,
+                self.d34_seen[1] if self._fresh(self.d34_seen, now) else None)
+
+    def grant_dio(self, port, d34_absent=False, now=None):
+        """`port` (1 or 2) may be an output until `revoke_dio`. → None, or the reason it is
+        not granted. Needed: a reply of the controller, read on the wire in the last
+        seconds, that Digital IO 3 / 4 are inputs or not there. `d34_absent`: the firmware
+        record says that this build has no such ports, so the page does not ask for them."""
+        if port not in self.dio:
+            return 'Digital IO %d was not asked for' % port
+        if self.may_d34:
+            return 'Digital IO 3 / 4 may be outputs at this moment'
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point'
+        if self._fresh(self.d34_seen, now):
+            if self.d34_seen[1] not in ('inputs', 'none'):
+                return 'the controller\'s last reply says that Digital IO 3 / 4 are %s' % self.d34_seen[1]
+        elif not d34_absent:
+            return 'no reply of the controller about Digital IO 3 / 4 was read on the wire in the last %.0f s' % self.FRESH
+        self.may_drive.add(port)
+        return None
+
+    def revoke_dio(self, port):
+        self.may_drive.discard(port)
+
+    def grant_d34(self, now=None):
+        """Digital IO 3 / 4 may be outputs until `revoke_d34`. → None, or the reason it is
+        not granted. Needed: a reply of the controller, read on the wire in the last
+        seconds, that Digital IO 1 and 2 are not outputs."""
+        if not self.d34:
+            return 'Digital IO 3 / 4 were not asked for'
+        if self.may_drive:
+            return 'Digital IO %s may be an output at this moment' % ' and '.join(map(str, sorted(self.may_drive)))
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point'
+        if not self._fresh(self.roles_seen, now):
+            return 'no reply of the controller about the roles of Digital IO 1 / 2 was read on the wire in the last %.0f s' % self.FRESH
+        if any(code >= 2 for code in self.roles_seen[1]):
+            return 'the controller\'s last reply says that Digital IO 1 / 2 have the roles %s: an output' % (self.roles_seen[1],)
+        self.may_d34 = True
+        return None
+
+    def revoke_d34(self):
+        self.may_d34 = False
+
+    def pwm_found(self, since=None, now=None):
+        """→ the PWM record of Digital IO 3 / 4 as the controller's LAST reply gave it
+        (period, duties, direction), or None: no reply in the last seconds, a refusal, a
+        reply that does not read as the record. `since` = a value of `pwm_n` taken before
+        a read: only a reply that came after it counts (an older record is no answer)."""
+        if since is not None and self.pwm_n <= since:
+            return None
+        return self.pwm_seen[1] if self._fresh(self.pwm_seen, now) else None
+
+    def table_now(self, panel, since=None, now=None):
+        """→ (mode, on-times) of `panel` as the controller's last table reply gave it, or
+        None: none in the last seconds, not for this panel, not a table the script can
+        set again, or a reply that cannot be told from that of another read (two reads
+        were open at once). `since` = a value of `table_n` taken before a read."""
+        if since is not None and self.table_n <= since:
+            return None
+        seen = self.table_seen
+        return seen[2] if self._fresh(seen, now) and seen[1] == panel else None
+
+    def grant_table(self, panel, since=None, now=None):
+        """`panel` may get a session-only window table until `revoke_table`. → None, or the
+        reason it is not granted. Needed: the table this panel uses, read on the wire in
+        the last seconds, in a form the script can set again. It is kept in `table_found`."""
+        if 0xDD not in self.allow:
+            return 'the window-table test was not asked for'
+        if self.framing_lost:
+            return 'the replies of the controller did not read as frames at some point'
+        table = self.table_now(panel, since, now)
+        if table is None:
+            return ('no table of panel %s that could be set again was read on the wire in the last %.0f s '
+                    '(not read, not the table the scan runs, or outside the limits of a request)' % (panel, self.FRESH))
+        self.may_table, self.table_found = panel, table
+        # The test table is not the panel's own, so Revert has something to give back:
+        # each on-time 100 ns shorter (never longer, so never over a limit). The panel
+        # may get this one and the one it had, and no other.
+        test = [max(0, w - 100) for w in table[1]]
+        self.table_test = [100, 100, 100, 100] if test == list(table[1]) else test
+        self.may_tables = ((table[0], tuple(table[1])), (table[0], tuple(self.table_test)))
+        return None
+
+    def revoke_table(self):
+        self.may_table, self.may_tables = None, ()
+
+    def reply(self, status, echo, payload=b'', now=None):
+        """A reply frame of the controller, as the bridge reads it."""
+        now = time.monotonic() if now is None else now
+        # What the controller said last about the PWM and about a panel's table, also when
+        # it refused: a refusal replaces an older record (the older one is no answer to
+        # the newer question).
+        if echo == 0x93:
+            self.pwm_n += 1
+            self.pwm_seen = (now, read_pwm_record(payload) if status == 0 else None)
+        elif echo == 0xDC:
+            # A table reply carries no panel number. It is the answer to the one read that
+            # is open; with two open at once (the page gave up on one, and its reply may
+            # still come) no reply is taken as a panel's table until all are answered.
+            self.table_n += 1
+            clear = self.table_open == 1 and not self.table_mixed
+            self.table_open = max(0, self.table_open - 1)
+            self.table_seen = (now, self.table_asked, read_panel_table(payload) if status == 0 else None) if clear else None
+            if self.table_open == 0:
+                self.table_mixed = False
+        elif echo == 0xDD:
+            self.set_n += 1
+            self.set_seen = bytes(payload) if status == 0 else None
+        if status != 0:
+            # The firmware shows the error on the arena, and that ends a trial: the range
+            # the trial named is no longer in force (a refused frame position, a failed
+            # read of the card, a command it does not know).
+            self.trial = 'none'
+            return
+        if echo == 0x30:
+            self.stop_ok += 1
+        if echo == 0x08 and self.trial == 'asked':
+            self.trial = 'live'  # a trial counts only once the controller has accepted it
+        elif echo == 0x1E:
+            rec = read_mode_record(payload)
+            self.mode_seen = (now, rec)
+            if rec and rec['running'] and not self.armed:
+                self.found_running = True
+        elif echo == 0xC2:  # [version, capability, MAC (6), N, N feature bytes]
+            n = payload[8] if len(payload) >= 9 else 0
+            self.features = int.from_bytes(payload[9:9 + min(n, 4)], 'little') if n and len(payload) >= 9 + n else None
+        elif echo == 0xAD and len(payload) >= 4:  # [role 1, level 1, role 2, level 2]
+            self.roles_seen = (now, (payload[0], payload[2]))
+        elif echo == 0xAF and len(payload) >= 7:  # [flags (bit 0: the ports are there), direction, edges, …]
+            self.d34_seen = (now, 'none' if not payload[0] & 0x01 else {0: 'inputs', 1: 'outputs'}.get(payload[1], 'unknown'))
+
+    def unsure(self):
+        """The replies did not read as frames: what the controller accepted is not known."""
+        self.trial = 'none'
+        self.framing_lost = True
+
+    def _stream_block(self, n):
+        """Bytes of one panel block in a streamed frame of `n` payload bytes, or None."""
+        body = n - 4
+        return next((b for b in self.BLOCKS if body > 0 and body % b == 0 and body // b <= self.PANELS_MAX), None)
+
+    def _shape(self, n, op):
+        """Is a request of this length byte and command one the pass uses at all?"""
+        lens = self.READS.get(op) or self.allow.get(op)
+        if lens is None:
+            return 'the command 0x%02X is not one this pass uses' % op
+        if n not in lens:
+            return 'the command 0x%02X with a length of %d is not a request this pass uses' % (op, n)
+        if op not in self.READS and not self.armed:
+            return 'the command 0x%02X changes the controller, and the pass has not yet found it stopped and ready' % op
+        return None
+
+    def _range(self, r, what):
+        if not self.floor <= r <= RANGE_MAX:
+            return None, '%s at range %d: this pass shows range %d to %d only' % (what, r, self.floor, RANGE_MAX)
+        return (what, r), None
+
+    def judge(self, frame):
+        """One complete request → (why not, tag). `why not` is None when it may go to the
+        device; then `tag` is given to `sent` at the moment it is written."""
+        if frame[0] == 0x32:  # STREAM_FRAME: 4 bytes, then one block a panel; its last byte is the range
+            if not self.armed:
+                return 'a streamed frame before the pass has found the controller stopped and ready', None
+            if not self.displays:
+                return 'a streamed frame on firmware without ranges: this pass shows nothing on it', None
+            block = self._stream_block(len(frame) - 3)
+            if block is None:
+                return 'a streamed frame of %d bytes: its panel blocks cannot be told' % (len(frame) - 3), None
+            last = [frame[7 + (k + 1) * block - 1] for k in range((len(frame) - 7) // block)]
+            if max(last) > RANGE_MAX:
+                return 'a streamed frame with the byte %d where a range is' % max(last), None
+            tag, why = self._range(min(last), 'streamed frame')
+            if why is None:
+                self.trial = 'none'
+            return why, tag
+        n, op = frame[0], frame[1]
+        why = self._shape(n, op)
+        if why:
+            return why, None
+        if op in self.READS:
+            if op == 0xDC:
+                if self.table_open:
+                    self.table_mixed = True  # the reply of the earlier read may still come
+                self.table_open += 1
+                self.table_asked = frame[2]
+                self.table_seen = None  # until its reply is read
+            return None, ('read', op)
+        tag = ('change', op)
+        if not self.displays and op in (0xFF, 0x08, 0x70):
+            why = 'a display request (0x%02X) on firmware without ranges: this pass shows nothing on it' % op
+        elif op == 0xFF:
+            tag, why = self._range(frame[2], 'all on')
+        elif op == 0x08:  # trial parameters: byte 2 = the mode, 11 and 12 = its end time, 13 = range + 1 (0 = the byte stored in the file)
+            if frame[2] not in (2, 3):
+                why = 'a pattern in mode %d: this pass plays and holds patterns only (modes 2 and 3)' % frame[2]
+            elif frame[13] == 0:
+                why = 'a pattern without a range in the request'
+            else:
+                tag, why = self._range(frame[13] - 1, 'pattern')
+            if why is None:
+                # A frame position may follow only a trial that does not end by itself.
+                self.trial = 'asked' if (frame[11] | frame[12] << 8) == 0 else 'none'
+        elif op == 0x70 and self.trial != 'live':
+            why = ('a frame position with no trial of this pass behind it: the controller would show the frame at the range '
+                   'stored in the pattern file, not at a range this pass named')
+        elif op == 0x1D and frame[2] not in (0, 1):
+            why = 'mode %d: this pass sets Standard and 2P imaging only' % frame[2]
+        elif op == 0xD0 and frame[2] != 2:
+            why = 'a panel scan with the action %d: this pass starts the identity read only' % frame[2]
+        elif op == 0xB1 and (frame[2] > 0x7F or n != 4 + frame[3]):
+            why = 'a Qwiic transfer that does not read as one'
+        elif op == 0xA0 and (frame[2] | frame[3] << 8) > 5000:
+            why = 'Analog Out above 5000 mV'
+        elif op == 0xAC:
+            if frame[2] not in self.dio or frame[3] > 3:
+                why = 'the role of Digital IO %d: this pass may change %s only' % (frame[2], ' and '.join(map(str, sorted(self.dio))) or 'none')
+            elif frame[3] >= 2 and frame[2] not in self.may_drive:
+                why = 'Digital IO %d as an output at a moment the pass has not read that Digital IO 3 / 4 are inputs' % frame[2]
+        elif op == 0xAA:
+            ch = frame[2]
+            if frame[3] > 1 or ch not in (1, 2, 3, 4):
+                why = 'a level on Digital IO %d that does not read as one' % ch
+            elif ch in (1, 2) and ch not in self.may_drive:
+                why = 'a level on Digital IO %d at a moment the pass has not granted it' % ch
+            elif ch in (3, 4) and not self.may_d34:
+                why = 'a level on Digital IO %d at a moment the pass has not granted Digital IO 3 / 4 as outputs' % ch
+        elif op == 0xAE:
+            if frame[2] not in (0, 1):
+                why = 'a direction of Digital IO 3 / 4 that does not read as one'
+            elif frame[2] == 1 and not self.may_d34:
+                why = 'Digital IO 3 / 4 as outputs at a moment the pass has not read that Digital IO 1 / 2 are inputs'
+        elif op == 0x92 and not self.may_d34:
+            why = 'PWM on Digital IO 3 / 4 at a moment the pass has not granted them as outputs'
+        elif op == 0xDD:
+            if frame[4] != 0:
+                why = 'a panel window table that is stored or erased on the panel (action %d)' % frame[4]
+            elif frame[2] != frame[3] or frame[2] != self.may_table:
+                why = ('a window table for panel%s: the pass has granted %s, the one whose table it has read'
+                       % (' %d' % frame[2] if frame[2] == frame[3] else 's %d to %d' % (frame[2], frame[3]),
+                          'none' if self.may_table is None else 'panel %d only' % self.may_table))
+            elif (frame[5], tuple(frame[6 + 2 * i] | frame[7 + 2 * i] << 8 for i in range(4))) not in self.may_tables:
+                why = 'a window table for panel %d that is neither the one it had nor the test table of this pass' % frame[2]
+        if why is None and op in self.ENDS_TRIAL:
+            self.trial = 'none'
+        return why, (None if why else tag)
+
+    def sent(self, tag):
+        """The bridge writes this request to the device now."""
+        if tag[0] == 'read':
+            self.reads += 1
+            if tag[1] in self.RAW:
+                self.raw = True
+            return
+        self.writes += 1
+        if tag == ('change', 0xDD):
+            self.table_sent += 1
+        if tag[0] in self.shown:
+            self.shown[tag[0]] += 1
+            self.brightest = tag[1] if self.brightest is None else min(self.brightest, tag[1])
+
+    def _refuse(self, why, frame):
+        self.closed = self.closed or why
+        self.held += 1
+        if len(self.refused) < 20:
+            self.refused.append((why, bytes(frame[:16]).hex(' ')))
+        self.buf.clear()
+
+    def feed(self, data):
+        """Bytes of the page → [(frame, why not, tag)] for each request that is complete,
+        in order. A request is judged as soon as its length byte and command are there:
+        one this pass does not use is held back without waiting for the rest of it. After
+        the first one that is held back, everything is."""
+        if self.closed:
+            self._refuse('held back, because an earlier request was', data)
+            return [(bytes(data), self.closed, None)]
+        self.buf += data
+        out = []
+        while self.buf:
+            if self.buf[0] == 0x32:
+                if len(self.buf) < 3:
+                    break
+                n = self.buf[1] | (self.buf[2] << 8)
+                total = 3 + n
+                why = None if self._stream_block(n) else 'a streamed frame of %d bytes: its panel blocks cannot be told' % n
+            else:
+                if len(self.buf) < 2:
+                    break
+                total = 1 + self.buf[0]
+                why = 'a request without a command' if self.buf[0] < 1 else self._shape(self.buf[0], self.buf[1])
+            if why is None:
+                if len(self.buf) < total:
+                    break
+                why, tag = self.judge(bytes(self.buf[:total]))
+            frame = bytes(self.buf[:total])
+            if why:
+                self._refuse(why, frame)
+                out.append((frame, why, None))
+                break
+            del self.buf[:total]
+            out.append((frame, None, tag))
+        return out
+
+
+MODE_RECORD_BYTES = 16
+
+
+def read_mode_record(rec):
+    """The payload of the mode record (0x1E) → what the end of the pass needs, or None
+    when it is not that record (exact length, a version this script knows)."""
+    if len(rec) != MODE_RECORD_BYTES or rec[0] not in (1, 2):
+        return None
+    return {'selected': rec[2], 'running': bool(rec[7] & 0x01), 'all_on_range': rec[13]}
+
+
+PWM_RECORD_BYTES = 14
+
+
+def read_pwm_record(rec):
+    """The payload of the PWM record of Digital IO 3 / 4 (0x93) → the shared period, both
+    duties and whether the ports are outputs, or None when it is not that record."""
+    if len(rec) < PWM_RECORD_BYTES or rec[0] != 1:
+        return None
+    if not 100 <= int.from_bytes(rec[6:10], 'little') <= 1000000:
+        return None  # not a period a request could set again
+    return {'present': bool(rec[1] & 0x01), 'outputs': bool(rec[1] & 0x02), 'duty3': rec[2] | rec[3] << 8, 'duty4': rec[4] | rec[5] << 8,
+            'period': int.from_bytes(rec[6:10], 'little')}
+
+
+TABLE_MAX_NS, TABLE_SUM_MAX_NS = 45000, 48000  # the limits of a table request (one on-time, the four together)
+
+
+def read_panel_table(rec):
+    """The payload of one panel's table read (0xDC: the panel's status byte, then page 0)
+    → (mode, four on-times in ns), or None. None also for a table the script could not
+    set again with a request, or that is not what the panel shows with: a panel status
+    other than 0 (the controller counts that as a failed read-back), a page of another
+    format, a table the scan does not run yet (flags bit 0 clear), a mode that is not 0
+    or 1, on-times over the limits of a request."""
+    if len(rec) < 21 or rec[0] != 0 or rec[1] != 1 or not rec[2] & 0x01 or rec[3] not in (0, 1):
+        return None
+    times = [rec[4 + 2 * i] | rec[5 + 2 * i] << 8 for i in range(4)]
+    if max(times) > TABLE_MAX_NS or sum(times) > TABLE_SUM_MAX_NS:
+        return None
+    return rec[3], times
+
+
+def panel_table_frame(panel, mode, times):
+    """[0D DD first last 00 mode 4 x u16]: this table on one panel until it restarts
+    (action 0: nothing is stored on the panel)."""
+    return bytes([0x0D, 0xDD, panel, panel, 0x00, mode]) + b''.join(int(w).to_bytes(2, 'little') for w in times)

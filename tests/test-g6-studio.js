@@ -2348,10 +2348,17 @@ console.log('\n=== one firmware build per board ===');
         'the page shows the reply line after Read panels',
         /Core\.replyLine\(recs, st\.replySum\)/.test(html)
     );
-    const hw = fs.readFileSync(
-        path.join(__dirname, '..', 'scripts', 'studio-smoke', 'g6_studio_hw.py'),
-        'utf8'
-    );
+    // The hardware pass is in four files; the checks read them as one text, in this order.
+    const hw = [
+        'g6_studio_hw_guard.py',
+        'g6_studio_hw_bridge.py',
+        'g6_studio_hw_end.py',
+        'g6_studio_hw.py'
+    ]
+        .map((f) =>
+            fs.readFileSync(path.join(__dirname, '..', 'scripts', 'studio-smoke', f), 'utf8')
+        )
+        .join('\n');
     checkBool(
         'the hardware pass shows nothing brighter than range 2',
         /RANGE_MIN = 2\b/.test(hw) && /if not RANGE_MIN <= args\.range <= 6:/.test(hw)
