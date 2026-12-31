@@ -46,7 +46,8 @@ Pick 1 to see what the bring-up does and what the report looks like. Pick your c
 an arena. The script lists the serial ports of the computer and opens none of them: it opens only
 the one you pick. When the run ends, the report opens in your browser (`--no-open`: it does not).
 
-The first run installs what the script needs (Python, Node.js, pyserial). This takes a minute.
+The first run installs what the script needs (Python, Node.js, pyserial, and the lab's Python
+interface to the controller, `arena_interface`). This takes a minute.
 
 You can also say what to test on the command line:
 
@@ -532,10 +533,11 @@ stored change will ask first.
 | What you see | What to do |
 |---|---|
 | `could not open <port>` | Another program holds the port. Close the Studio tab, then run again. |
-| `A real controller needs pyserial` | Start the script with `pixi run bringup` from the checkout. That environment has pyserial. |
+| `The bring-up needs the Python package arena_interface (and pyserial)` | Start the script with `pixi run bringup` from the checkout. That environment has both. |
 | `The simulated controller needs Node.js` | Start the script with `pixi run bringup` from the checkout. That environment has Node.js. |
 | Controller firmware fails: the commit reads `unknown` | The firmware was built without its Git history. Install a release build. |
 | The list shows no serial port | Plug in the controller's USB cable, wait 10 s, start again. |
+| A check fails with `not sent: a reply came before the request was sent`, or `byte(s) that are not a reply` | Something else talks to the controller, or the USB link lost bytes. The run stops there. When the message starts with `not sent`, the command did not go out. Close every other program that uses the arena (a Studio tab, a terminal), check the cable, then run again. |
 | Connect fails | Check the USB cable. Unplug the controller, plug it in, wait 10 s, run again. |
 | Hardware record is CHECK | You gave `--save-record`, and the rig's record was not replaced. The report says why. The record of the run is in its run folder. |
 | Panel identity is NOT RUN | Allow the panel query, name your board, and stop a running display. The report says which. |
@@ -604,7 +606,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/checks.toml` | The catalog: every check, what it does, what proves it, what it needs. |
 | `bringup/checks.py` | The code of the built checks, and the runner. The limits are at the top. |
 | `bringup/wire.py` | The controller commands in Python: a port of `js/arena-wire-g6.js` and `js/g6-studio-wire.js`. |
-| `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). |
+| `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). What comes back is split into frames and text lines by the frame parser of `arena_interface` (`FrameReader`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
 | `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
 | `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`. |
@@ -617,6 +619,55 @@ Rules:
 - There is one description of the wire: the JavaScript modules. `wire.py` is a port, and the test
   runs both on the same bytes. Change the JavaScript first, then the port. One exception: the
   list of feature bits is the firmware contract's. The pages name only the bits they use.
+- The bring-up uses the lab's Python interface, `arena_interface`
+  (`github.com/reiserlab/arena-interface`), pinned to one commit in the root `pixi.toml`. A newer
+  commit of the library is used only when that line names it. Today the link uses the
+  library's frame parser; the commands of the checks are still built and decoded by `wire.py`,
+  and move next. The report names the library and its commit under "This run".
+- `link.py` does not use the library's `Transport`. The library is made for a program that
+  keeps going after a fault: it skips a reply to another command and waits on, throws away
+  bytes that are no frame, and closes the port after a failed read. A bring-up run is a
+  judgment, and it must be able to send Stop at the end. So the link keeps its own exchange,
+  with these rules. Keep them, also if the library gets a strict mode one day and the link
+  moves onto it.
+  - The reply is the first frame after the request, at once. When it answers another command,
+    `Context.ask` sees that and stops the run.
+  - Bytes that are no frame and no text line are a `LinkError` at the first of them. A good
+    reply inside a broken frame is not taken for the reply. A text line is `0xFF`, printable
+    text (UTF-8, 512 bytes at most), newline; a debug build may print them at any time, and
+    they are no fault.
+  - One request has one reply. A second frame, or bytes that are no text, in the same read
+    as the reply are a `LinkError`. After the last command of a run the line is looked at
+    once more (`Context.last_look`); a frame, other bytes or a text line that does not end
+    make the run not whole. What a last resort confirmed before that (display off, outputs
+    off, Standard) then no longer counts, and the tester is told.
+  - The look at the line before a request takes 0.5 s at most. A debug build whose text
+    lines come so fast that the line never becomes empty in that time cannot be tested: a
+    reply may wait behind the text, so the request is not written.
+  - What is on the line before a request is written cannot answer it. Replies carry no
+    request number, so such a frame would pass for the reply. `request()` then writes nothing
+    (`NotSent`): something else talks to the controller. When a command that would start a
+    display or drive an output was not written, `Context.ask` does not mark the display or
+    the outputs as the script's own, so the last resort sends no Stop for it.
+  - `request_last()` always writes: after a lost reply, on a line that is not clean, after a
+    failed read. Only the three last resorts use it (`Context._send_last`). When the line was
+    not clean it raises after the write and after it read the reply, so a reply of doubtful
+    age confirms nothing. A port that is gone cannot be written to; the run then says that
+    the arena may still show light. What goes wrong in a last resort is a fault of the run
+    (`Context.fault`), also when the read-back after it is good. The wait for a quiet line
+    before a last resort (3 s at most) is made once: on a line that never becomes quiet,
+    Stop goes out without a second wait.
+  - The link counts what was on the line that no request waited for (`unasked`). When that
+    count grows, what a last resort confirmed before no longer counts
+    (`Context._unasked`), and the report does not say that the display ended.
+  - A write of which the port says that no byte went out is `NotSent`.
+  - After a write that did not end (Ctrl-C, a port error, fewer bytes written than asked)
+    the next request waits 0.4 s from the end of that write, then looks at the line, then
+    writes. The firmware drops a command that is not whole after 250 ms; without
+    the wait, the first bytes of Stop would be read as the rest of the cut command.
+  - One hole cannot be closed without request numbers: a late reply with the echo of the new
+    request that arrives after the look at the line and before the reply. This is why a real
+    run stops after any lost reply.
 - There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
   simulated controller does not give gets that reply added there. For now three things the
   display checks need are added in `sim_server.js` instead (a trial that plays and ends with
@@ -637,8 +688,9 @@ Rules:
   after the body. `Context.last_outputs_off` sends the same commands after the link has failed.
   A check that also shows light wraps the two: `_shown(ctx, cid, lambda: _driven(ctx, cid, body))`.
   A new check of the kit uses these and nothing else.
-- A check that changes the mode or the refresh rate sets `state["own_mode"]` before the first
-  change and runs through `_mode_owned`, outside `_shown`:
+- A check that changes the mode or the refresh rate sends each such command with
+  `changes_mode=True` (never sets `state["own_mode"]` itself) and runs through `_mode_owned`,
+  outside `_shown`:
   `_mode_owned(ctx, cid, lambda: _shown(ctx, cid, body))`. Standard is then selected and read
   back after the display ended, on every way out. `Context.last_standard` sends the same after
   the link has failed. A mode that is not confirmed sets `state["mode_left"]`.

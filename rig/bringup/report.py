@@ -303,6 +303,10 @@ def _display_said(meta: dict, state: dict) -> str:
         return "allowed, and the script sent no display command (the display checks say why)"
     left_on = state.get("display_left_on") or state.get("own_display")
     end = "THE END OF THE LAST DISPLAY WAS NOT CONFIRMED" if left_on else "the controller confirmed that the last display ended"
+    if not left_on and state.get("unasked_traffic"):
+        # Replies carry no number. In a run with replies that nobody waited for, the record
+        # that said "no display runs" may have been one of them.
+        end = "a reply said that the last display ended; this run also had replies or bytes that no request waited for, so that reply is not sure"
     return f"allowed: the script sent {n} display commands, and {end}"
 
 
@@ -482,14 +486,17 @@ def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | 
                 ("Display checks", _display_said(meta, state)),
                 ("Test kit checks", _kit_said(meta, state)),
                 ("Script", meta.get("script") or ""),
+                ("Python interface", meta.get("interface") or "not known"),
             ]
         )
     )
-    w(f"<details><summary>Commands sent: {len(trace)} requests and replies (for troubleshooting)</summary><pre>")
+    unsent = sum(1 for t in trace if t.get("sent") is False)
+    not_sent = f" ({unsent} of them not sent)" if unsent else ""
+    w(f"<details><summary>Commands: {len(trace)} requests and replies{not_sent} (for troubleshooting)</summary><pre>")
     i = 0
     while i < len(trace):
         t = trace[i]
-        back = t["rx"] or "(no reply)"
+        back = "(not sent)" if t.get("sent") is False else t["rx"] or "(no reply)"
         if t.get("error"):
             back += f"\n            ! {t['error']}"
         w(esc(f"{t['t']:8.3f} s  {t['what']}\n            > {t['tx']}\n            < {back}"))

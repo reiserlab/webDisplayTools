@@ -241,8 +241,11 @@ class Context:
         # when a person is at the terminal. None: nobody is asked, and a look is not confirmed.
         self.person = None
         self.trace_file = None  # an open text file: every exchange is appended as one JSON line
+        self.confirmed_last: set[str] = set()  # what a last resort confirmed ("display", "outputs", "mode"): see _unasked
+        self._unasked_seen = 0  # the link's count of traffic that nobody waited for, when last looked at
+        self._noisy = False  # the last wait for a quiet line ended without one
 
-    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S, keep: int = 0, judge=None, opcode: int | None = None, starts_display: bool = False, drives_output: bool = False) -> dict:
+    def ask(self, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S, keep: int = 0, judge=None, opcode: int | None = None, starts_display: bool = False, drives_output: bool = False, changes_mode: bool = False) -> dict:
         """Send one request. Returns the decoded reply. Raises LinkError when there is none.
 
         The request goes into the trace before it is sent, so one that gets no reply is still
@@ -261,6 +264,9 @@ class Context:
         refused here, before the port, must not end in a Stop that would stop a display the
         script never started.
 
+        `changes_mode`: the request selects a mode or changes a low-level setting of one. The
+        same rule, for "own_mode" and the Standard that every way out selects again.
+
         `drives_output`: the request makes a port an output or sets a level on one. The same
         rule: the outputs are marked as the script's own ("own_outputs") only when the request
         is really sent, and from then on every way out makes the ports inputs again.
@@ -270,26 +276,57 @@ class Context:
             # Replies carry no request number. After a lost, wrong or unreadable reply on a real
             # port a late one could be taken for the answer to this request, so nothing is sent.
             raise LinkError(f"not sent ({what}): the link failed earlier in this run ({self.state['link_failed']})")
+        claims: list[str] = []  # what becomes the script's own with this request: see `wrote` below
         if starts_display:
             if self.state.get("link_failed") and not self.state.get("own_display"):
                 # also on a simulated controller: after a fault the display may be somebody's
                 raise LinkError(f"not sent ({what}): the run was stopped earlier ({self.state['link_failed']}), so nothing is shown")
-            self.state["own_display"] = True  # from here on a lost reply still ends in Stop
+            claims.append("own_display")  # from here on a lost reply still ends in Stop
         if drives_output:
             if self.state.get("link_failed") and not self.state.get("own_outputs"):
                 raise LinkError(f"not sent ({what}): the run was stopped earlier ({self.state['link_failed']}), so nothing is driven")
-            self.state["own_outputs"] = True  # from here on a lost reply still ends with the ports as inputs
+            claims.append("own_outputs")  # from here on a lost reply still ends with the ports as inputs
+        if changes_mode:
+            claims.append("own_mode")  # until Standard is read back, the mode is not known
         tx = frame.hex(" ") if opcode is None or len(frame) <= 16 else frame[:7].hex(" ") + f" ... and {len(frame) - 7} more bytes"
         entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": tx, "rx": ""}
         self.trace.append(entry)
         self._log({"n": len(self.trace), "t": entry["t"], "what": what, "tx": entry["tx"]})
+        had = {key: self.state.get(key) for key in claims}
         try:
             try:
+                # The display, the outputs and the mode become the script's own here, at the
+                # request, and not before the trace was written. `wrote` is set to False
+                # first, so an interrupt between these lines and the link's own write is
+                # seen below as "nothing written", and not as the write of the request before.
+                if hasattr(self.link, "wrote"):
+                    self.link.wrote = False
+                for key in claims:
+                    self.state[key] = True
                 reply = self.link.request(frame, timeout=timeout)
-            except LinkError as e:
+            except BaseException as e:
+                if getattr(self.link, "wrote", None) is False:
+                    # Nothing was written (the line was not clean, the link is closed, or the
+                    # run was interrupted before the write). The display, the outputs and the
+                    # mode are then not the script's because of THIS command: the last resort
+                    # must not stop a display, switch off outputs or select a mode that
+                    # somebody else set.
+                    entry["sent"] = False
+                    for key in claims:
+                        if not had[key]:
+                            self.state[key] = False
+                if not isinstance(e, LinkError):
+                    if entry.get("sent") is not False:
+                        # Ctrl-C after the write: the reply is still on its way. The run is
+                        # not whole, and the last resort first waits for a quiet line, so
+                        # that reply is not on the line when Stop is confirmed.
+                        entry["error"] = "interrupted before the reply was read"
+                        self.state.setdefault("link_failed", f"{what}: interrupted before the reply was read")
+                    raise
                 entry["error"] = str(e)
                 self.state.setdefault("link_failed", f"{what}: {e}")
-                self.link.resync()
+                self._noisy = self.link.resync() is False
+                self._unasked()
                 raise
             entry["rx"] = reply.hex(" ")
             r = wire.decode_response(reply)
@@ -301,7 +338,8 @@ class Context:
             if problem:
                 entry["error"] = problem
                 self.state.setdefault("link_failed", problem)
-                self.link.resync()
+                self._noisy = self.link.resync() is False
+                self._unasked()
                 raise LinkError(problem)
             self._watch(op, r)
             if keep:
@@ -317,6 +355,8 @@ class Context:
             done = {"n": len(self.trace), "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
             if "error" in entry:
                 done["error"] = entry["error"]
+            if entry.get("sent") is False:
+                done["sent"] = False
             self._log(done)
 
     def read(self, decoder, frame: bytes, what: str, timeout: float = REQUEST_TIMEOUT_S):
@@ -355,11 +395,7 @@ class Context:
             return
 
         send = self._send_last
-        try:
-            if self.state.get("link_failed"):
-                self.link.resync()
-        except Exception:
-            pass
+        self._quiet_last()
         dark = False
         if send(wire.encode_stop(), "Stop (the script's own display, at the end)") is not None:
             rec = wire.decode_operating_mode(send(wire.encode_get_operating_mode(), "operating mode (after that Stop)"))
@@ -367,8 +403,40 @@ class Context:
         if dark:
             self.state["own_display"] = False
             self.state.pop("display_left_on", None)
+            self.confirmed_last.add("display")
         else:
             self.state["display_left_on"] = True
+
+    def _quiet_last(self) -> None:
+        """Before the commands of a last resort, after a fault: wait for a quiet line, so a
+        late reply is not taken for theirs. Once per noisy line: a wait that found no quiet
+        line (3 s) is not repeated, and the commands go out at once."""
+        try:
+            if self.state.get("link_failed") and not self._noisy:
+                self._noisy = self.link.resync() is False
+        except Exception:
+            pass
+        self._unasked()
+
+    def _unasked(self) -> None:
+        """Look at the link's count of traffic that nobody waited for (a frame before a
+        request, a second frame with a reply, bytes that are no frame). Replies carry no
+        number, so when there was such traffic, what a last resort took for its confirmation
+        before may have been one of those frames: the confirmations no longer count, and the
+        tester is told that the display, the outputs or the mode may be left as they were."""
+        n = getattr(self.link, "unasked", 0)
+        if n == self._unasked_seen:
+            return
+        self._unasked_seen = n
+        self.state["unasked_traffic"] = True
+        for what in sorted(self.confirmed_last):
+            if what == "display":
+                self.state["own_display"] = self.state["display_left_on"] = True
+            elif what == "outputs":
+                self.state["own_outputs"] = self.state["outputs_left_on"] = True
+            elif what == "mode":
+                self.state["own_mode"] = self.state["mode_left"] = True
+        self.confirmed_last.clear()
 
     def _send_last(self, frame: bytes, what: str) -> dict | None:
         """One request of the last resort (last_stop, last_outputs_off): sent also after the
@@ -379,13 +447,19 @@ class Context:
         self._log({"n": n, "t": entry["t"], "what": what, "tx": entry["tx"]})
         r = None
         try:
-            reply = self.link.request(frame, timeout=LAST_TIMEOUT_S)
+            # request_last writes in every case; a link without it (a stand-in) has only request
+            reply = getattr(self.link, "request_last", self.link.request)(frame, timeout=LAST_TIMEOUT_S)
             entry["rx"] = reply.hex(" ")
             r = wire.decode_response(reply)
             if not r or r["echo_cmd"] != frame[1]:
                 entry["error"], r = "the reply is not for this command", None
         except Exception as e:  # the link is gone, or the port: nothing more can be sent
             entry["error"] = f"no reply: {e}"
+        if "error" in entry:
+            # A last resort is sent whatever happened before. What goes wrong in it is still
+            # a fault of the run: such a run is not whole, and does not become the rig's record.
+            self.fault(f"{what}: {entry['error']}")
+        self._unasked()
         done = {"n": n, "t": round(time.monotonic() - self.t0, 3), "rx": entry["rx"]}
         if "error" in entry:
             done["error"] = entry["error"]
@@ -401,11 +475,7 @@ class Context:
         "own_outputs" and "outputs_left_on"."""
         if not self.state.get("own_outputs"):
             return
-        try:
-            if self.state.get("link_failed"):
-                self.link.resync()
-        except Exception:
-            pass
+        self._quiet_last()
         end = " (the script's own outputs, at the end)"
         # Seven requests, each with the short wait of the last resort (LAST_TIMEOUT_S). The
         # read-backs are sent also when no command was answered: a reply can be lost while the
@@ -429,6 +499,7 @@ class Context:
         if safe:
             self.state["own_outputs"] = False
             self.state.pop("outputs_left_on", None)
+            self.confirmed_last.add("outputs")
         else:
             # The run ends here: nothing more is shown or driven, and on a real port nothing
             # more is sent (each command would also renew the time limit of a PWM output).
@@ -443,20 +514,37 @@ class Context:
         refuses a mode change while a display runs."""
         if not self.state.get("own_mode"):
             return True
-        try:
-            if self.state.get("link_failed"):
-                self.link.resync()
-        except Exception:
-            pass
+        self._quiet_last()
         end = " (the script changed the mode, at the end)"
         self._send_last(wire.encode_set_operating_mode(wire.MODES[0]["value"]), "select Standard" + end)
         rec = wire.decode_operating_mode(self._send_last(wire.encode_get_operating_mode(), "operating mode (after that)"))
         if rec is not None and _is_standard(rec):
             self.state.pop("own_mode", None)
             self.state.pop("mode_left", None)
+            self.confirmed_last.add("mode")
             return True
         self.state["mode_left"] = True
         return False
+
+    def last_look(self) -> None:
+        """After the last command of a run: look at the line once more. A request looks at
+        the line before it writes, so what came after the last reply (a second reply, bytes
+        that are no frame) would else go unseen, and the run could become the rig's record.
+        Anything but text lines is a fault of the run."""
+        look = getattr(self.link, "leftover", None)
+        if look is None:
+            return
+        try:
+            left = look()
+        except Exception as e:
+            left = f"the line could not be looked at after the last request ({e})"
+        if left:
+            text = f"at the end of the run, {left}"
+            if self.state.get("link_failed"):
+                self.state["link_failed"] += f"; and {text}"  # the first fault stays first
+            self.fault(text)
+            self._unasked_seen = -1  # whatever was left: the confirmations of the last resorts no longer count
+        self._unasked()
 
     def fault(self, text: str) -> None:
         """The run cannot go on as a whole run. Either the link can no longer be trusted (a reply
@@ -1539,6 +1627,8 @@ def display_commands(trace: list[dict]) -> int:
     trial). The report says what was shown, not only what was allowed."""
     n = 0
     for t in trace:
+        if t.get("sent") is False:
+            continue  # the link wrote nothing for this request
         tx = t.get("tx", "").split()
         if tx[:1] == ["32"] and tx[3:5] == ["46", "52"]:
             n += 1  # a streamed frame: 32, length, "FR"
@@ -3059,18 +3149,20 @@ def _kit_safe(ctx: Context) -> str:
     # another program, and its ports are not the script's to change (the rule of Context.ask).
     if ctx.state.get("link_failed") and not ctx.state.get("own_outputs"):
         return f"The run was stopped earlier ({ctx.state['link_failed']}), so no port was changed."
-    ctx.state["own_outputs"] = True
     try:
-        _must(ctx, wire.encode_set_dio34(wire.DIO34_INPUTS), "Digital IO 3 and 4: inputs")
-        _must(ctx, wire.encode_set_dio_role(1, wire.ROLE_IN), "Digital IO 1: input")
-        _must(ctx, wire.encode_set_dio_role(2, wire.ROLE_IN), "Digital IO 2: input")
-        r = ctx.ask(wire.encode_set_ao_voltage(0), "Analog Out 0 mV")
+        # drives=True: "own_outputs" is set when the command is written (Context.ask), not
+        # before. A command that the link did not send changes nothing, and the ports are
+        # then not the script's to take back.
+        _must(ctx, wire.encode_set_dio34(wire.DIO34_INPUTS), "Digital IO 3 and 4: inputs", drives=True)
+        _must(ctx, wire.encode_set_dio_role(1, wire.ROLE_IN), "Digital IO 1: input", drives=True)
+        _must(ctx, wire.encode_set_dio_role(2, wire.ROLE_IN), "Digital IO 2: input", drives=True)
+        r = ctx.ask(wire.encode_set_ao_voltage(0), "Analog Out 0 mV", drives_output=True)
         if not r["ok"] and "frame_number" in wire.refusal_text(r):
             # Another program left Analog Out following the frame number. There is no command
             # to read that mode, so the refusal is how the script learns of it.
             ctx.state["ao_mode_changed"] = True  # before the command: its reply can be lost
-            _must(ctx, wire.encode_set_ao_mode(0), "Analog Out: programmable mode")
-            r = ctx.ask(wire.encode_set_ao_voltage(0), "Analog Out 0 mV")
+            _must(ctx, wire.encode_set_ao_mode(0), "Analog Out: programmable mode", drives=True)
+            r = ctx.ask(wire.encode_set_ao_voltage(0), "Analog Out 0 mV", drives_output=True)
         if not r["ok"]:
             return f"The controller refused to set Analog Out to 0 V ({_refused(r)})."
         pair = _pair(ctx, "read back")
@@ -3091,16 +3183,17 @@ def _kit_safe(ctx: Context) -> str:
     return ""
 
 
-def _kit_end(ctx: Context) -> str:
+def _kit_end(ctx: Context, safe: bool = True) -> str:
     """The end of every check that drives an output. Never raises. '' when the ports are
-    inputs again and Analog Out is at 0 V."""
+    inputs again and Analog Out is at 0 V. `safe` False: the check ended before it wrote its
+    first command, so the safe state is not made again (the ports are not the script's)."""
     problem = ""
     # A display of the script comes first (the Stop check shows light and drives): Stop is one
     # command, it also sets Analog Out to 0 V and the Digital IO levels low, and it must not
     # wait behind the seven requests of the outputs when the link has failed.
     _end_display(ctx)
     try:
-        if not ctx.halted and (ctx.state.get("own_outputs") or not ctx.state.get("link_failed")):
+        if not ctx.halted and (ctx.state.get("own_outputs") or (safe and not ctx.state.get("link_failed"))):
             problem = _kit_safe(ctx)
     except LinkError as e:
         ctx.fault(f"outputs off: {e}")
@@ -3119,8 +3212,15 @@ def _driven(ctx: Context, cid: str, body) -> Result:
         return Result(cid, FAIL, f"The run was stopped before this check drove anything ({ctx.state['link_failed']}). The script changed nothing.")
     if ctx.state.get("no_more_display"):
         return Result(cid, NOT_RUN, f"{ctx.state['no_more_display']} Nothing more is driven either.")
+    untouched = False
     try:
-        problem = _kit_safe(ctx)
+        try:
+            problem = _kit_safe(ctx)
+        except BaseException:
+            # Ctrl-C (or a refused write) before the first command of the safe state went out:
+            # the ports are not the script's, and the end of this check changes none of them.
+            untouched = not ctx.state.get("own_outputs")
+            raise
         if problem:
             return Result(cid, FAIL, f"{problem} The script did not get every port to a safe state, so it drove nothing in this check.")
         time.sleep(AO_SETTLE_S)  # Analog Out may have been above 0 V until now: the 1 ms samples of before must be gone
@@ -3129,7 +3229,7 @@ def _driven(ctx: Context, cid: str, body) -> Result:
         except _Refused as e:
             res = Result(cid, FAIL, str(e))
     finally:
-        end_problem = _kit_end(ctx)
+        end_problem = _kit_end(ctx, safe=not untouched)
     if ctx.state.get("outputs_left_on") or ctx.state.get("own_outputs"):
         return Result(cid, FAIL, OUTPUTS_LEFT_ON, res.details, res.notes, res.table)
     if ctx.state.get("link_failed") and not fault_before and res.status != FAIL:
@@ -4310,8 +4410,8 @@ def check_mode_standard(ctx: Context) -> Result:
     def body() -> Result:
         if ctx.state.get("link_failed"):
             raise LinkError(f"not sent (select Standard): the run was stopped earlier ({ctx.state['link_failed']})")
-        ctx.state["own_mode"] = True  # a mode command is sent: until Standard is read back, the mode is not known
-        r = ctx.ask(wire.encode_set_operating_mode(std["value"]), "select Standard")
+        # changes_mode: until Standard is read back, the mode is not known ("own_mode", set when the command is written)
+        r = ctx.ask(wire.encode_set_operating_mode(std["value"]), "select Standard", changes_mode=True)
         rec = wire.decode_operating_mode(r)
         if rec is None:
             if r["ok"]:  # the rule of Context.read: accepted, and the script cannot read the record
@@ -4364,8 +4464,8 @@ def check_mode_locks(ctx: Context) -> Result:
         r = _show(ctx, wire.encode_all_on(OUT_RANGE), f"all-on at range {OUT_RANGE}")
         if not r["ok"]:
             return Result(cid, FAIL, f"The controller refused all-on at range {OUT_RANGE} ({_refused(r)}).")
-        ctx.state["own_mode"] = True  # from here on every way out selects Standard again
-        r = ctx.ask(wire.encode_set_operating_mode(wire.MODES[1]["value"]), f"select {wire.MODES[1]['label']} while a display runs (must be refused)")
+        # changes_mode: from here on every way out selects Standard again
+        r = ctx.ask(wire.encode_set_operating_mode(wire.MODES[1]["value"]), f"select {wire.MODES[1]['label']} while a display runs (must be refused)", changes_mode=True)
         rec = _mode_now(ctx, "after the refused change")
         if not r["ok"] and "display" not in wire.refusal_text(r).lower():
             unsure.append(f"the change while a display runs was refused, and the answer does not name the display ({_refused(r)})")
@@ -4378,15 +4478,15 @@ def check_mode_locks(ctx: Context) -> Result:
             return Result(cid, FAIL, "The display did not stop, so the other mode rules were not tried.", table={"head": HEAD_LOCKS, "rows": rows})
         if not r["ok"] and _is_standard(rec):
             # 2. a low-level change makes the mode read custom
-            r = ctx.ask(wire.encode_set_refresh_rate(MODE_OTHER_HZ), f"refresh rate {MODE_OTHER_HZ} per second (a low-level change)")
+            r = ctx.ask(wire.encode_set_refresh_rate(MODE_OTHER_HZ), f"refresh rate {MODE_OTHER_HZ} per second (a low-level change)", changes_mode=True)
             rec = _mode_now(ctx, "after the low-level change")
             row(f"Set the refresh rate to {MODE_OTHER_HZ} per second", f"{'taken' if r['ok'] else 'refused (' + _refused(r) + ')'}; the mode reads {rec['label']}, {rec['refresh_hz']} frames per second", r["ok"] and rec["custom"] and rec["refresh_hz"] == MODE_OTHER_HZ)
             # 3. selecting the mode again gives its name back
-            r = ctx.ask(wire.encode_set_operating_mode(std), "select Standard again")
+            r = ctx.ask(wire.encode_set_operating_mode(std), "select Standard again", changes_mode=True)
             rec = _mode_now(ctx, "after Standard was selected again")
             row("Select Standard again", f"the mode reads {rec['label']}, {rec['refresh_hz']} frames per second", r["ok"] and _is_standard(rec))
             # 4. a mode that is not in the table is refused
-            r = ctx.ask(wire.frame(wire.SET_OPERATING_MODE, [len(wire.MODES)]), f"select mode {len(wire.MODES)} (must be refused)")
+            r = ctx.ask(wire.frame(wire.SET_OPERATING_MODE, [len(wire.MODES)]), f"select mode {len(wire.MODES)} (must be refused)", changes_mode=True)
             rec = _mode_now(ctx, "after the refused mode")
             if not r["ok"] and "mode" not in wire.refusal_text(r).lower():
                 unsure.append(f"mode {len(wire.MODES)} was refused, and the answer does not name the mode ({_refused(r)})")

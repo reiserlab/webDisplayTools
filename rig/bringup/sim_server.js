@@ -31,6 +31,12 @@
  *   {"crash":true}           the firmware gives the crash record ("fault": and it holds one)
  *   {"sdCard":false}         the firmware does not give the SD card record
  *
+ * WHAT THIS SERVER CHANGES for every reply: the panel inventory (0xD0, 0xD1) goes out in the
+ * firmware's pages of 32 panels. The page's model gives every panel in one record, which for
+ * 40 positions is a longer frame than the firmware's reply buffer holds; the Python library
+ * (arena_interface) does not take such a frame for a reply. A reply that is still longer than
+ * the firmware's limit ends the server with a message.
+ *
  * WHAT THIS SERVER ADDS for the display checks (rig/bringup/checks.py, section C). The page's
  * simulated controller does not model these, and that file belongs to the Studio page, so
  * they are kept here:
@@ -312,8 +318,7 @@ function lightShare(payload) {
 
 function answer(frame) {
     tick();
-    const stream = frame[0] === 0x32 && frame.length === 3 + (frame[1] | (frame[2] << 8));
-    const cmd = stream ? 0x32 : frame[1];
+    const cmd = opcodeOf(frame);
     if (cmd === 0xd5 && frame[0] === 2) {
         if (frame[2] & 2) {
             st.framesBefore = 0;
@@ -407,6 +412,53 @@ function answer(frame) {
     return reply;
 }
 
+// The firmware sends the panel inventory in pages of 32 panels (src/PanelInventory.h): one
+// reply holds at most 196 payload bytes. The model of the page gives every panel in one
+// record, which for more than 35 panels is a frame no controller sends. Cut it into the
+// firmware's pages: payload [3] = first panel of the page, [4] = entries in the page.
+const INVENTORY_PAGE = 32;
+const INVENTORY_HEAD = 18;
+const REPLY_LENGTH_MAX = 198; // the firmware's reply buffer is 200 bytes
+// A stream frame starts with its opcode, [0x32, length lo, length hi, ...]; its second byte
+// is a length, not a command.
+function isStream(frame) {
+    return frame[0] === 0x32 && frame.length === 3 + (frame[1] | (frame[2] << 8));
+}
+function opcodeOf(frame) {
+    return isStream(frame) ? 0x32 : frame[1];
+}
+function inventoryPage(reply, frame) {
+    const cmd = opcodeOf(frame);
+    if ((cmd !== 0xd0 && cmd !== 0xd1) || reply[1] !== 0 || reply[2] !== cmd) return reply;
+    // A page that the simulated controller cut itself (its first position is not 0) is left as it is.
+    if (reply[3 + 3] !== 0) return reply;
+    const all = reply[3 + 4];
+    const first = cmd === 0xd1 && frame[0] === 2 ? frame[2] : 0;
+    const n = Math.max(0, Math.min(INVENTORY_PAGE, all - first));
+    const head = Array.from(reply.subarray(3, 3 + INVENTORY_HEAD));
+    head[3] = first;
+    head[4] = n;
+    const at = 3 + INVENTORY_HEAD + 5 * first;
+    const entries = Array.from(reply.subarray(at, at + 5 * n));
+    return Uint8Array.from([2 + head.length + entries.length, 0, reply[2], ...head, ...entries]);
+}
+function send(frame) {
+    const reply = inventoryPage(answer(frame), frame);
+    if (reply.length - 1 > REPLY_LENGTH_MAX) {
+        process.stderr.write(
+            'sim_server: the reply to 0x' +
+                opcodeOf(frame).toString(16) +
+                ' has ' +
+                (reply.length - 1) +
+                ' bytes after its length byte; the firmware sends ' +
+                REPLY_LENGTH_MAX +
+                ' at most\n'
+        );
+        process.exit(1);
+    }
+    process.stdout.write(Buffer.from(reply));
+}
+
 process.stdin.on('data', (chunk) => {
     rx = Buffer.concat([rx, chunk]);
     for (;;) {
@@ -421,7 +473,7 @@ process.stdin.on('data', (chunk) => {
         if (rx.length < total) return;
         const frame = Uint8Array.from(rx.subarray(0, total));
         rx = rx.subarray(total);
-        process.stdout.write(Buffer.from(answer(frame)));
+        send(frame);
     }
 });
 process.stdin.on('end', () => process.exit(0));

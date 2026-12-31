@@ -124,6 +124,9 @@ class PatchLink:
     dead: opcodes that get no reply (the request is not passed on).
     late: opcodes whose reply comes too late (the request is passed on, the reply is left on
           the line, and the caller sees a timeout).
+
+    It has no `wrote`: Context.ask then takes every request for written, the careful side.
+    What a link does when it writes nothing is tested through SerialLink on fake ports.
     """
 
     name = "patched simulated controller"
@@ -139,6 +142,12 @@ class PatchLink:
         self.resyncs = 0
 
     def request(self, frame: bytes, timeout: float = 2.0) -> bytes:
+        return self._request(frame, timeout, self.inner.request)
+
+    def request_last(self, frame: bytes, timeout: float = 2.0) -> bytes:
+        return self._request(frame, timeout, self.inner.request_last)
+
+    def _request(self, frame: bytes, timeout: float, send) -> bytes:
         self.sent.append(bytes(frame))
         if frame[1] in self.dead:
             raise LinkError("no answer (test)")
@@ -146,7 +155,7 @@ class PatchLink:
             self.inner._proc.stdin.write(bytes(frame))
             self.inner._proc.stdin.flush()
             raise LinkError("the answer came too late (test)")
-        reply = bytearray(self.inner.request(frame, timeout))
+        reply = bytearray(send(frame, timeout))
         fn = self.patches.get(frame[1])
         if fn:
             payload = bytearray(reply[3:])
@@ -226,6 +235,10 @@ class FakeSerialModule:
         self.opened.append(port)
         self.exclusive = exclusive
         return self
+
+    @property
+    def in_waiting(self) -> int:  # the link asks how much there is before it reads
+        return len(self.rx)
 
     def write(self, data) -> int:
         self.tx += bytes(data)
@@ -2166,6 +2179,14 @@ def main() -> int:
     finally:
         checks.PATTERN_SETS = real_sets
         shutil.rmtree(empty_set, ignore_errors=True)
+    with SimLink({"uniform": True, "rows": 4}) as forty:
+        pages = [wire.decode_panel_inventory(forty.request(wire.encode_get_panel_inventory(first))) for first in (None, 32, 40)]
+        longest = max(len(forty.request(fr)) for fr in (wire.encode_get_panel_inventory(), wire.encode_start_identity_sweep(), wire.encode_get_panel_tail(), wire.encode_get_panel_reply_stats(), wire.encode_get_health()))
+    check(
+        "the simulated controller gives the panel inventory of 40 positions in the firmware's pages of 32 (32, 8, then none), and no reply is longer than the firmware's 199 bytes",
+        [(p_["first"], p_["n"], p_["panel_count"]) for p_ in pages] == [(0, 32, 40), (32, 8, 40), (40, 0, 40)] and longest <= 199,
+        f"{[(p_['first'], p_['n']) for p_ in pages]} {longest}",
+    )
     bad_sim = SimLink({"testPatterns": "no-such-set"})
     try:
         bad_sim.request(wire.encode_get_controller_info())
@@ -5342,30 +5363,903 @@ def main() -> int:
         refused_busy = str(e)
     check("a port that never becomes quiet is refused, closed, and nothing is written to it", "did not become quiet" in refused_busy and chatty.closed and not chatty.tx, refused_busy)
     reply = bytes([4, 0, 0xC2, 1, 0x80])
-    fake = FakeSerialModule()
+    info_request = wire.encode_get_controller_info()
+
+    class AnswerSerial(FakeSerialModule):
+        """Puts the next entry of `answers` on the line when a request is written."""
+
+        def __init__(self, *a, **k) -> None:
+            super().__init__(*a, **k)
+            self.answers: list[bytes] = []
+            self.fail_reads = 0  # this many reads fail, then the port works again
+            self.fail_waiting = 0  # this many looks at what is waiting fail
+            self.most_read = 0  # the largest read that was asked for
+
+        @property
+        def in_waiting(self) -> int:
+            if self.fail_waiting:
+                self.fail_waiting -= 1
+                raise OSError("device not configured (test)")
+            return len(self.rx)
+
+        def write(self, data) -> int:
+            n = super().write(data)
+            if self.answers:
+                self.rx += self.answers.pop(0)
+            return n
+
+        def read(self, n: int = 1) -> bytes:
+            if self.fail_reads:
+                self.fail_reads -= 1
+                raise OSError("device not configured (test)")
+            self.most_read = max(self.most_read, n)
+            return super().read(n)
+
+    def asked(port, link, answer: bytes | None, timeout: float = 0.3, before: bytes = b"", last: bool = False) -> str:
+        """One controller-info request; `before` is on the line already, `answer` comes after the write."""
+        port.rx += before
+        if answer is not None:
+            port.answers.append(answer)
+        try:
+            return "returned " + (link.request_last if last else link.request)(info_request, timeout=timeout).hex(" ")
+        except LinkError as e:
+            return f"{type(e).__name__}: {e}"
+
+    fake = AnswerSerial()
     ser = SerialLink("/dev/fake-port", serial_module=fake)
-    fake.rx += b"\xffboot: hello\n" + reply
-    got = ser.request(wire.encode_get_controller_info(), timeout=0.5)
-    check("a diagnostic text line before a reply is skipped", got == reply and bytes(fake.tx) == bytes([1, 0xC2]) and fake.opened == ["/dev/fake-port"], got.hex(" "))
+    check("opening the port wrote nothing to it", not fake.tx and fake.opened == ["/dev/fake-port"])
     check("the port is opened for this program alone (exclusive)", fake.exclusive is True)
+    said = asked(fake, ser, b"\xffboot: hello\n" + reply)
+    check("a diagnostic text line before a reply is skipped", said == "returned " + reply.hex(" ") and bytes(fake.tx) == bytes([1, 0xC2]) and ser.text_lines == 1, said)
+    said = asked(fake, ser, b"p 2\n" + reply, before=b"\xffloop 1\n\xffloo")
+    check("text lines that are on the line before a request, also one that ends after it, are no fault", said == "returned " + reply.hex(" ") and ser.text_lines == 3, said)
+    late = bytes([3, 0, 0x1E, 7])
+    t0 = time.monotonic()
+    said = asked(fake, ser, late, timeout=5.0)
+    took = time.monotonic() - t0
+    check("a reply to another command comes back as the reply, at once (not after the time limit), so the caller sees it", said == "returned " + late.hex(" ") and took < 1.0, f"{said} after {took:.2f} s")
+    said = asked(fake, ser, late + reply)
+    check(
+        "two frames in one read: one request has one reply, so this is a LinkError that shows the second frame, and the first is not used",
+        said == "LinkError: a second reply came with the reply (04 00 c2 01 80); the reply to this request was read and not used" and not fake.rx,
+        said,
+    )
+    said = asked(fake, ser, reply + b"\x05\x00")
+    check("a reply with the start of another frame in the same read: LinkError", said.startswith("LinkError: more bytes came with the reply (05 00)"), said)
+    ser.resync()
+    said = asked(fake, ser, reply + b"\xffloop 1\n\xfflo")
+    check("a reply with text lines in the same read, also one that has not ended, is a good reply", said == "returned " + reply.hex(" "), said)
+    said = asked(fake, ser, b"op 2\n" + reply)
+    check("and the rest of that line before the next reply is no fault", said == "returned " + reply.hex(" "), said)
+    wrote = len(fake.tx)
+    said = asked(fake, ser, None, before=reply)
+    check(
+        "a frame that is on the line before a request cannot answer it: NotSent that shows it, and nothing is written",
+        said == "NotSent: not sent: a reply came before the request was sent (04 00 c2 01 80)" and len(fake.tx) == wrote and ser.wrote is False and not fake.rx,
+        said,
+    )
+    fake.answers.clear()
+    said = asked(fake, ser, reply)
+    check("that frame was taken off the line, so the request after it is clean", said == "returned " + reply.hex(" ") and ser.wrote is True, said)
+    said = asked(fake, ser, late, timeout=0.1)
+    check("a reply to another command with nothing after it also comes back as the reply, not as 'no answer'", said == "returned " + late.hex(" "), said)
+
+    wrote = len(fake.tx)
+    said = asked(fake, ser, reply, before=late, last=True)
+    check(
+        "the last resort on such a line: the request IS written, its reply is read, and the result is still a LinkError (that reply confirms nothing)",
+        said == "LinkError: a reply came before the request was sent (03 00 1e 07); the reply to this request was read and not used" and bytes(fake.tx[wrote:]) == info_request and not fake.rx,
+        said,
+    )
+    said = asked(fake, ser, reply, before=late + late + late, last=True)
+    check("three old frames on the line: all three are taken off, and the reply is read", "3 replies came before the request was sent" in said and "read and not used" in said and not fake.rx, said)
+    said = asked(fake, ser, reply, last=True)
+    check("the last-resort request after that is clean and returns its own reply", said == "returned " + reply.hex(" "), said)
+
+    def refused(answer: bytes | None, timeout: float = 0.3, before: bytes = b"", last: bool = False) -> str:
+        try:
+            return asked(fake, ser, answer, timeout, before, last)
+        finally:
+            ser.resync()
+            fake.rx.clear()
+            fake.answers.clear()
+
+    said = refused(bytes([200, 0, 0xC2]) + bytes(198) + reply)  # a frame longer than the firmware's reply buffer, then a reply
+    check("a length byte above 198 (the firmware's largest reply) and a good reply after it: a LinkError that shows the byte, not that reply", "byte(s) that are not a reply (c8" in said and "returned" not in said, said)
+    said = refused(bytes([200]) + reply + bytes(190))  # a broken frame with a whole good reply inside it
+    check("a good reply inside a broken frame is not taken for the reply: LinkError", "not a reply (c8)" in said and "returned" not in said, said)
+    said = refused(bytes([0xFF, 0x00, 0xC8, 0x00, 0x10, 0x0A]) + reply)
+    check("bytes between 0xFF and a newline that are not text are not passed over as a text line: LinkError", "6 byte(s) that are not a reply (ff 00 c8 00 10 0a)" in said, said)
+    said = refused(b"\xff" + b"a" * 600 + b"\n" + reply)
+    check("0xFF and 600 letters with no newline in the first 512: not a text line, LinkError (the wait has a bound)", "byte(s) that are not a reply (ff 61 61" in said, said)
+    wrote = len(fake.tx)
+    said = refused(reply, before=bytes([0xFF, 0x00, 0xC8]))
+    check("0xFF and bytes that are not text on the line before a request: NotSent, nothing is written", said.startswith("NotSent: not sent: before the request was sent, the controller sent 3 byte(s) that are not a reply (ff 00 c8)") and len(fake.tx) == wrote, said)
+    fake.most_read = 0
+    fake.answers.append(bytes([0xF0]) * 100_000)
     try:
-        ser.request(wire.encode_get_controller_info(), timeout=0.1)
-        timed_out = False
-    except LinkError:
-        timed_out = True
-    check("no reply in time is a LinkError", timed_out)
+        said = "returned " + ser.request(info_request, timeout=5.0).hex(" ")
+    except LinkError as e:
+        said = str(e)
+    left_unread = len(fake.rx)
+    ser.resync()
+    fake.rx.clear()
+    check(
+        "a flood of 100,000 bytes that are no frame is a LinkError after one read of 4096 bytes at most, not after the flood was read",
+        "not a reply (f0" in said and fake.most_read <= 4096 and left_unread >= 100_000 - 4096,
+        f"{said}; largest read {fake.most_read}, {left_unread} bytes left unread",
+    )
+    said = refused(bytes([0x55, 0x55]), timeout=0.1)
+    check("the start of a frame that never ends: the LinkError says no answer and shows the bytes", "did not answer in time" in said and "2 byte(s) that did not end as a reply came (55 55)" in said, said)
+    wrote = len(fake.tx)
+    said = refused(reply, before=bytes([0x05, 0x00]))
+    check("the start of a frame on the line before the request: NotSent, nothing is written", said == "NotSent: not sent: the start of a reply came before the request was sent (05 00)" and len(fake.tx) == wrote, said)
+    wrote = len(fake.tx)
+    fake.fail_waiting = 1
+    said = refused(reply)
+    check("the line cannot be looked at before the request: NotSent, nothing is written", "NotSent: not sent: the line could not be read before the request was sent" in said and len(fake.tx) == wrote, said)
+    said = refused(None, timeout=0.1)
+    check("no reply in time is a LinkError", said == "LinkError: the controller did not answer in time", said)
+    before_tx = len(fake.tx)
+    said = asked(fake, ser, reply)
+    check("after such faults and a resync the next request is written and answered", said == "returned " + reply.hex(" ") and bytes(fake.tx[before_tx:]) == info_request, said)
     fake.rx += b"\x05\x00"  # the start of a late reply
     ser.resync()
     check("resync throws away what was still on the line", len(fake.rx) == 0)
+    cal_line = b"\xff" + "AI cal: none stored \u2014 nominal \u00b15 V".encode() + b"\n"  # the firmware prints a dash and a plus-minus sign
+    said = asked(fake, ser, cal_line + reply)
+    check("a text line with UTF-8 characters (the firmware prints a dash and a plus-minus sign) is a text line", said == "returned " + reply.hex(" "), said)
+    inside = cal_line.index("\u2014".encode()) + 1  # after the first of the three bytes of the dash
+    said = asked(fake, ser, cal_line[inside:] + reply, before=cal_line[:inside])
+    check("also when the look at the line ends inside one of those characters", said == "returned " + reply.hex(" ") and cal_line[inside - 1] == 0xE2, f"{said} (cut after {cal_line[:inside].hex(' ')})")
+    said = asked(fake, ser, b"\xff\xc3\x28 x\n" + reply)
+    check("0xFF, bytes that are not UTF-8, newline: not a text line", "byte(s) that are not a reply (ff c3 28" in said, said)
+    ser.resync()
+    check("the look after the last request of a run: an empty line is clean", ser.leftover(0) == "", ser.leftover(0))
+    fake.rx += b"\xffloop 9\n"
+    check("text lines there are clean too", ser.leftover(0) == "", ser.leftover(0))
+    fake.rx += b"\xffloo"
+    t0 = time.monotonic()
+    left = ser.leftover(0)
+    took = time.monotonic() - t0
+    check("a text line that has begun and does not end is found (it gets 0.3 s to end)", left == "a text line that did not end was left after the last request (ff 6c 6f 6f)" and 0.25 < took < 1.0, f"{left} after {took:.2f} s")
+    fake.rx += b"p 9\n"
+    check("when its end comes, the line is clean again", ser.leftover(0) == "", ser.leftover(0))
+    fake.rx += b"\xf0"
+    left = ser.leftover(0)
+    check("one byte that is no frame, after the last reply of a run, is found", left == "after the last request, the controller sent 1 byte(s) that are not a reply (f0)", left)
+    fake.rx += late
+    left = ser.leftover(0)
+    check("a frame that nobody asked for, after the last reply of a run, is found", left == "a reply came after the last request (03 00 1e 07)", left)
+    lctx = checks.Context(ser, dict(DISPLAY_ANSWERS))
+    lctx.last_look()
+    clean_look = lctx.state.get("link_failed")
+    fake.rx += b"\xf0"
+    lctx.last_look()
+    check("Context.last_look makes that a fault of the run (the run is then not whole, and not the rig's record); a clean line is none", clean_look is None and "at the end of the run, after the last request, the controller sent 1 byte(s)" in (lctx.state.get("link_failed") or ""), f"{clean_look} / {lctx.state.get('link_failed')}")
+    ser.resync()
+
+    class TalkingSerial(FakeSerialModule):
+        """A debug build that prints text lines without end. The stream is cut into reads of
+        any size, and it starts in the middle of a line."""
+
+        def __init__(self, start: int = 0, other: bytes = b"", text: bytes = b"\xffloop 123 us\n\xffsd read 4 ms\n") -> None:
+            super().__init__()
+            self.at = start
+            self.other = other  # put between two lines, once per round
+            self.text = text
+            self.talking = True
+            self.answer = b""  # put on the line when a request is written
+
+        def write(self, data) -> int:
+            self.rx += self.answer
+            return super().write(data)
+
+        def read(self, n: int = 1) -> bytes:
+            if not self.talking:
+                return super().read(n)
+            stream = self.text + self.other
+            out = bytes(stream[(self.at + i) % len(stream)] for i in range(n))
+            self.at += n
+            return out
+
+    def opens(port) -> str:
+        try:
+            tlink = SerialLink("/dev/fake-port", serial_module=port)
+            lines = tlink.text_lines
+            tlink.close()
+            return f"opened, {lines} lines" if lines else "opened, no lines"
+        except LinkError as e:
+            return str(e)[:60]
+
+    check("a debug build that prints text lines all the time counts as a quiet line: the port opens", opens(TalkingSerial()).startswith("opened, "), opens(TalkingSerial()))
+    check("also when the first read starts in the middle of a line (reads of 256 bytes cut the lines anywhere)", opens(TalkingSerial(start=5)).startswith("opened, "), opens(TalkingSerial(start=5)))
+    eight = TalkingSerial(start=1, text=b"\xffabcdef\n")  # 8 bytes a line: every read of 256 bytes ends between two lines, or inside one
+    check("lines of 8 bytes, first read one byte into a line: the port opens", opens(eight).startswith("opened, "), opens(TalkingSerial(start=1, text=b"\xffabcdef\n")))
+    def after_talk(port, size: int) -> tuple[str, int]:
+        """Open on a port that prints lines of `size` bytes, stop the lines, put the rest of the
+        line that the last read cut on the line, and ask. Returns what the request gave and
+        the byte of a line at which the last read ended."""
+        tlink = None
+        try:
+            tlink = SerialLink("/dev/fake-port", serial_module=port)
+            cut = port.at % size
+            port.talking = False
+            port.rx += port.text[cut:] if cut else b""
+            port.answer = reply
+            try:
+                return "returned " + tlink.request(info_request, timeout=0.3).hex(" "), cut
+            except LinkError as e:
+                return str(e), cut
+        except LinkError as e:
+            return f"not opened: {e}", -1
+        finally:
+            if tlink:
+                tlink.close()
+
+    said, cut = after_talk(TalkingSerial(start=1, text=b"\xffabcdef\n"), 8)
+    check(
+        "lines of 8 bytes, every read ends one byte into a line: the half line is kept, so its rest is read as text and not as a frame, and the next request gets its reply",
+        said == "returned " + reply.hex(" ") and cut == 1,
+        f"{said} (cut at byte {cut} of a line)",
+    )
+    said, cut = after_talk(TalkingSerial(start=3, text=b"\xffabcde\n"), 7)  # 7 bytes a line: the reads end at a different byte each time
+    check("lines of 7 bytes, the reads end anywhere in a line: the port opens and the next request gets its reply", said == "returned " + reply.hex(" ") and cut >= 0, f"{said} (cut at byte {cut} of a line)")
+
+    class ChattySerial(FakeSerialModule):
+        """A debug build that never stops printing: there is always more to read, and a
+        reply comes between two lines."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.out = bytearray(b"op 3\n")  # the first read starts inside a line
+            self.answer = b""
+            self.pending = b""
+            self.reads = 0
+
+        @property
+        def in_waiting(self) -> int:
+            return 64
+
+        def write(self, data) -> int:
+            self.pending = self.answer
+            return super().write(data)
+
+        def read(self, n: int = 1) -> bytes:
+            self.reads += 1
+            while len(self.out) < n:
+                self.out += self.pending + b"\xffloop 123 us\n"
+                self.pending = b""
+            data = bytes(self.out[:n])
+            del self.out[:n]
+            return data
+
+    chatty = ChattySerial()
+    try:
+        clink = SerialLink("/dev/fake-port", serial_module=chatty)
+        chatty.answer = reply
+        t0 = time.monotonic()
+        try:
+            said = "returned " + clink.request(info_request, timeout=1.0).hex(" ")
+        except LinkError as e:
+            said = f"{type(e).__name__}: {e}"
+        took = time.monotonic() - t0
+        clink.close()
+    except LinkError as e:
+        said, took = f"not opened: {e}", 0.0
+    check(
+        "text lines that never stop (the line never becomes empty): a reply may wait behind them, so the request is NOT written, and the look takes about 0.5 s at most",
+        said.startswith("NotSent: not sent: text lines kept coming before the request was sent") and not chatty.tx and took < 1.5,
+        f"{said} after {took:.2f} s",
+    )
+    chatty = ChattySerial()
+    try:
+        clink = SerialLink("/dev/fake-port", serial_module=chatty)
+        chatty.answer = reply
+        try:
+            said = "returned " + clink.request_last(info_request, timeout=1.0).hex(" ")
+        except LinkError as e:
+            said = f"{type(e).__name__}: {e}"
+        clink.close()
+    except LinkError as e:
+        said = f"not opened: {e}"
+    check("a last-resort command on that line is written all the same, and its reply confirms nothing", said.startswith("LinkError: text lines kept coming") and "read and not used" in said and bytes(chatty.tx) == info_request, said)
+    long_line = b"\xff" + b"a" * 600 + b"\n"
+    check("whole lines of 600 letters are not text lines of the firmware (512 bytes at most): the port is refused", "did not become quiet" in opens(TalkingSerial(text=long_line)), "see the check")
+    check("text lines with other bytes between them are not a quiet line: the port is refused", "did not become quiet" in opens(TalkingSerial(other=b"\x05\x00\x1e")), opens(TalkingSerial(other=b"\x05\x00\x1e")))
+
+    # The last resort on a real port, through the real link: every command is written, also
+    # on a line that keeps sending and after a read that failed, and only a whole, fresh mode
+    # record clears the display.
+    class NoisySerial(FakeSerialModule):
+        """Answers nothing; keeps sending bytes that are no frame once `noisy` is set."""
+
+        noisy = False
+
+        @property
+        def in_waiting(self) -> int:
+            return 8 if self.noisy else len(self.rx)
+
+        def read(self, n: int = 1) -> bytes:
+            return b"\xf0" * n if self.noisy else super().read(n)  # 240: no frame can start with it
+
+    with SimLink({"uniform": True}) as sim:
+        idle_mode = sim.request(wire.encode_get_operating_mode())
+    stop_ok = bytes([2, 0, 0x30])
+    want_outputs = b"".join(
+        [
+            wire.encode_set_dio34(wire.DIO34_INPUTS),
+            wire.encode_set_dio_role(1, wire.ROLE_IN),
+            wire.encode_set_dio_role(2, wire.ROLE_IN),
+            wire.encode_set_ao_voltage(0),
+            wire.encode_get_dio34(),
+            wire.encode_get_dio_role(),
+            wire.encode_get_ao_voltage(),
+        ]
+    )
+    want_mode = wire.encode_set_operating_mode(wire.MODES[0]["value"]) + wire.encode_get_operating_mode()
+    real_last = checks.LAST_TIMEOUT_S
+    checks.LAST_TIMEOUT_S = 0.2
+    try:
+
+        def last_resorts(port):
+            """The three last resorts of a run that lit the arena, drove outputs and changed the mode."""
+            llink = SerialLink("/dev/fake-port", serial_module=port)
+            lctx = checks.Context(llink, dict(DISPLAY_ANSWERS))
+            lctx.state.update({"own_display": True, "own_outputs": True, "own_mode": True, "link_failed": "all LEDs on: the controller did not answer in time"})
+            return llink, lctx
+
+        def run_last(lctx, port) -> tuple[bytes, bytes, bytes]:
+            lctx.last_stop()
+            a = len(port.tx)
+            lctx.last_outputs_off()
+            b = len(port.tx)
+            lctx.last_standard()
+            return bytes(port.tx[:a]), bytes(port.tx[a:b]), bytes(port.tx[b:])
+
+        noisy = NoisySerial()
+        nlink, ctx = last_resorts(noisy)
+        noisy.noisy = True
+        wrote_stop, wrote_outputs, wrote_mode = run_last(ctx, noisy)
+        nlink.close()
+        check(
+            "a real port that keeps sending after the script lit the arena: Stop is still WRITTEN to the port, and the arena is reported as lit",
+            wrote_stop == wire.encode_stop() and ctx.state.get("display_left_on") and ctx.state.get("own_display"),
+            wrote_stop.hex(" "),
+        )
+        check(
+            "on that port all seven commands that take the outputs back are written, and the outputs are reported as on",
+            wrote_outputs == want_outputs and ctx.state.get("outputs_left_on") and ctx.state.get("own_outputs"),
+            wrote_outputs.hex(" "),
+        )
+        check("on that port Standard is selected and read back on the wire, and the mode is reported as left", wrote_mode == want_mode and ctx.state.get("mode_left"), wrote_mode.hex(" "))
+        errors = [e.get("error", "") for e in ctx.trace]
+        check("the trace says for each of the ten that there was no reply, with the bytes that came instead", len(errors) == 10 and all("not a reply (f0" in e for e in errors), str(errors[:2]))
+
+        once = AnswerSerial()
+        olink, ctx = last_resorts(once)
+        once.fail_reads = 2  # the wait for a quiet line fails, then the read of the reply to Stop; after that the port works, and nothing answers
+        wrote_stop, wrote_outputs, wrote_mode = run_last(ctx, once)
+        stayed_open = not once.closed
+        olink.close()
+        check(
+            "a real port whose read fails while the reply to Stop is awaited: the port stays open, and the seven output commands and the two mode commands are still written",
+            stayed_open and once.fail_reads == 0 and wrote_stop == wire.encode_stop() and wrote_outputs == want_outputs and wrote_mode == want_mode and "serial port failed" in ctx.trace[0].get("error", ""),
+            (wrote_stop + wrote_outputs + wrote_mode).hex(" ") + " / " + str(ctx.trace[0].get("error")),
+        )
+        check("and with no answer to them the arena is reported as lit, the outputs as on, the mode as left", bool(ctx.state.get("display_left_on") and ctx.state.get("outputs_left_on") and ctx.state.get("mode_left")))
+
+        def stop_with(stop_answer: bytes, mode_answer: bytes, fail_waiting_at_mode: bool = False, before_mode: bytes = b"", after: bytes = b""):
+            """last_stop on a fake port. `before_mode` comes onto the line after the reply to
+            Stop was read and before the mode request is written. `after` comes when both are
+            answered, and then the line is looked at as at the end of a run."""
+            port = AnswerSerial()
+            slink = SerialLink("/dev/fake-port", serial_module=port)
+            sctx = checks.Context(slink, dict(DISPLAY_ANSWERS))
+            sctx.state["own_display"] = True
+            port.answers = [stop_answer, mode_answer]
+            real_request_last = slink.request_last
+
+            def request_last(frame, timeout=2.0):
+                if bytes(frame) == wire.encode_get_operating_mode():
+                    port.rx += before_mode
+                    if fail_waiting_at_mode:
+                        port.fail_waiting = 1  # the look at the line before this request fails
+                return real_request_last(frame, timeout)
+
+            slink.request_last = request_last
+            sctx.last_stop()
+            if after:
+                port.rx += after
+                sctx.last_look()
+            wrote_all = bytes(port.tx)
+            slink.close()
+            return sctx, wrote_all
+
+        both = wire.encode_stop() + wire.encode_get_operating_mode()
+        sctx, wrote_all = stop_with(stop_ok, idle_mode)
+        check("Stop answered and a whole mode record that says no display runs: the display counts as off (the fake port works)", not sctx.state.get("own_display") and not sctx.state.get("display_left_on") and wrote_all == both)
+        sctx, wrote_all = stop_with(stop_ok, idle_mode + idle_mode)
+        check(
+            "two mode records in one read after Stop (one of them is not the script's): the display is NOT confirmed off",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "a second reply came with the reply" in sctx.trace[-1].get("error", ""),
+            str(sctx.trace[-1].get("error")),
+        )
+        sctx, wrote_all = stop_with(stop_ok, idle_mode, after=idle_mode)
+        check(
+            "a second mode record that comes in a later read, after Stop was confirmed: the look at the end of the run finds it, and the confirmation no longer counts (the arena is reported as lit)",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "a reply came after the last request" in (sctx.state.get("link_failed") or ""),
+            str(sctx.state.get("link_failed")),
+        )
+        sctx, wrote_all = stop_with(stop_ok, idle_mode, after=b"\xffloop 1\n")
+        check("a text line there changes nothing: the display stays confirmed off", not sctx.state.get("own_display") and not sctx.state.get("display_left_on") and not sctx.state.get("link_failed"), str(sctx.state.get("link_failed")))
+        sctx, wrote_all = stop_with(stop_ok, bytes([200]) + idle_mode + bytes(180))
+        check(
+            "the same record inside a broken frame (a length byte of 200 before it): the display is NOT confirmed off, and the arena is reported as lit",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "not a reply" in sctx.trace[-1].get("error", ""),
+            str(sctx.trace[-1].get("error")),
+        )
+        sctx, wrote_all = stop_with(stop_ok, bytes([4, 0, 0xC2, 1, 0x80]))
+        check(
+            "a reply to another command in place of that record: the display is NOT confirmed off",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and sctx.trace[-1].get("error") == "the reply is not for this command",
+            str(sctx.trace[-1].get("error")),
+        )
+        sctx, wrote_all = stop_with(stop_ok, bytes([4, 0, 0xC2, 1, 0x80]) + idle_mode)
+        check(
+            "a reply to another command and then that record, in one read: the display is NOT confirmed off (replies carry no number, so the record may be an old one)",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "a second reply came with the reply" in sctx.trace[-1].get("error", ""),
+            str(sctx.trace[-1].get("error")),
+        )
+        sctx, wrote_all = stop_with(stop_ok + idle_mode, b"")
+        check(
+            "a mode record that came WITH the reply to Stop: the display is NOT confirmed off (that record is nobody's reply)",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "a second reply came with the reply" in sctx.trace[-1].get("error", "") and wrote_all == wire.encode_stop(),
+            str(sctx.trace[-1].get("error")),
+        )
+        sctx, wrote_all = stop_with(stop_ok, b"", before_mode=idle_mode)
+        check(
+            "a mode record that came after the reply to Stop and before the mode request, and none after it: the display is NOT confirmed off (that record is older than the request), and both commands were written",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "came before the request was sent" in sctx.trace[-1].get("error", "") and wrote_all == both,
+            str(sctx.trace[-1].get("error")),
+        )
+        sctx, wrote_all = stop_with(stop_ok, b"", fail_waiting_at_mode=True, before_mode=idle_mode)
+        check(
+            "the same, and the look at the line before the mode request fails: the old record is read as the reply, and the display is still NOT confirmed off",
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "could not be read before the request was sent" in sctx.trace[-1].get("error", "") and wrote_all == both,
+            str(sctx.trace[-1].get("error")),
+        )
+
+        # The same through whole checks: the simulated controller behind a fake serial port,
+        # and somebody else's reply on the line just before the first command that changes
+        # something. That command must not go out, and nothing of its kind after it.
+        class SimSerial(FakeSerialModule):
+            """A fake serial port with the simulated controller behind it."""
+
+            def __init__(self, options: dict) -> None:
+                super().__init__()
+                self.sim = SimLink(options)
+
+            def write(self, data) -> int:
+                n = super().write(data)
+                self.rx += self.sim.request(bytes(data), 10.0)
+                return n
+
+            def close(self) -> None:
+                super().close()
+                self.sim.close()
+
+        def run_with_stranger(only: set, before_opcode: int, answers: dict):
+            """run_checks on a real link; just before the first request with `before_opcode`
+            a reply to another program's request is on the line. Then the three last resorts,
+            as bringup.main calls them. Returns the opcodes written from that request on."""
+            sub = copy.deepcopy(cat)
+            for c in sub["checks"]:
+                c["built"] = c["built"] and c["id"] in SHOWN | only
+            port = SimSerial({"upMs": 1000, "uniform": True, "kit": "plain", "tee": True})
+            rlink = SerialLink("/dev/fake-port", serial_module=port)
+            real_exchange = rlink._exchange
+            mark = {"at": None}
+
+            def exchange(frame, timeout, always):
+                if mark["at"] is None and bytes(frame)[1] == before_opcode:
+                    mark["at"] = len(port.tx)
+                    port.rx += idle_mode
+                return real_exchange(frame, timeout, always)
+
+            rlink._exchange = exchange
+            try:
+                rctx = checks.Context(rlink, dict(answers))
+                res = checks.run_checks(rctx, sub)
+                rctx.last_stop()
+                rctx.last_outputs_off()
+                rctx.last_standard()
+            finally:
+                rlink.close()
+            after, at = [], mark["at"] or 0
+            tx = bytes(port.tx)
+            while mark["at"] is not None and at < len(tx):  # only binary requests are written in these runs
+                after.append(tx[at + 1])
+                at += 1 + tx[at]
+            return res, rctx, after, mark["at"] is not None
+
+        res, rctx, after, met = run_with_stranger({"cabling"}, 0xAE, KIT_ANSWERS)
+        check(
+            "Test kit cabling, with a stranger's reply on the line before its first command: that command is not written, and neither the check nor the last resort writes one output command after it",
+            met and res["cabling"].status == checks.FAIL and not set(after) & {0xAE, 0xAC, 0xA0, 0xAA, 0xA3} and not rctx.state.get("own_outputs") and "not sent" in rctx.state.get("link_failed", ""),
+            f"{res['cabling'].status}: {res['cabling'].summary[:160]}; written after it: {[hex(o) for o in after]}",
+        )
+        res, rctx, after, met = run_with_stranger({"mode-standard"}, 0x1D, DISPLAY_ANSWERS)
+        check(
+            "Standard mode, with a stranger's reply on the line before the mode command: it is not written, and the last resort does not select a mode",
+            met and res["mode-standard"].status == checks.FAIL and 0x1D not in after and not rctx.state.get("own_mode") and "not sent" in rctx.state.get("link_failed", ""),
+            f"{res['mode-standard'].status}: {res['mode-standard'].summary[:160]}; written after it: {[hex(o) for o in after]}",
+        )
+
+        # A command that would light the arena or drive an output, on a line that is not clean
+        own = AnswerSerial()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        own.rx += idle_mode  # somebody else's reply is on the line
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            went = "no error"
+        except LinkError as e:
+            went = str(e)
+        wctx.last_stop()
+        check(
+            "All on, on a line that holds somebody else's reply: nothing is written, the display is not the script's, and the last resort sends no Stop",
+            went.startswith("not sent: a reply came before the request was sent") and not own.tx and not wctx.state.get("own_display") and bool(wctx.state.get("link_failed")),
+            f"{went}; wrote {bytes(own.tx).hex(' ')}",
+        )
+        check("that All on is in the trace as not sent, and the report does not count it as a display command", wctx.trace[0].get("sent") is False and checks.display_commands(wctx.trace) == 0, str(wctx.trace[0]))
+        wlink.close()
+
+        # Ctrl-C in the short time between "this display is mine now" and the link's write.
+        class Interrupted(SerialLink):
+            def request(self, frame, timeout=2.0):
+                raise KeyboardInterrupt
+
+        own = AnswerSerial()
+        wlink = Interrupted("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        own.answers.append(reply)
+        SerialLink.request(wlink, info_request, 0.3)  # the request before this one was written: `wrote` is True
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            went = "no error"
+        except KeyboardInterrupt:
+            went = "interrupted"
+        sent_before = len(own.tx)
+        wctx.last_stop()
+        check(
+            "All on, interrupted before the link wrote it (the request before it was written): the display is not the script's, the trace says not sent, and the last resort sends no Stop",
+            went == "interrupted" and not wctx.state.get("own_display") and wctx.trace[0].get("sent") is False and len(own.tx) == sent_before,
+            f"{went}; own_display {wctx.state.get('own_display')}; trace {wctx.trace[0]}; wrote {len(own.tx) - sent_before} byte(s) after it",
+        )
+        wlink.close()
+
+        # Ctrl-C inside the write: two bytes of All on are out. Stop must not follow at once:
+        # the controller would read `02 FF` + `01 30` as All on at range 1.
+        class CutWrite(AnswerSerial):
+            def __init__(self) -> None:
+                super().__init__()
+                self.cut = True
+                self.short = False  # True: the write returns after two bytes; False: Ctrl-C after two bytes
+                self.times: list[float] = []
+
+            def write(self, data) -> int:
+                if self.cut and bytes(data)[1] == wire.ALL_ON:
+                    self.cut = False
+                    time.sleep(0.45)  # a slow write: longer than the wait itself
+                    self.tx += bytes(data)[:2]
+                    self.times.append(time.monotonic())  # the last byte that went out
+                    if self.short:
+                        return 2
+                    raise KeyboardInterrupt
+                self.times.append(time.monotonic())
+                return super().write(data)
+
+        own = CutWrite()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            went = "no error"
+        except KeyboardInterrupt:
+            went = "interrupted"
+        owned = wctx.state.get("own_display")
+        own.fail_reads = 2  # and the line cannot be read afterwards (the resync before Stop fails)
+        own.answers = [stop_ok, idle_mode]
+        wctx.last_stop()
+        gap = own.times[1] - own.times[0] if len(own.times) > 1 else -1.0
+        check(
+            "All on, interrupted inside a slow write (two of its bytes are out), and the reads fail after it: the display is the script's, and Stop is written only 0.4 s after the LAST byte went out (the firmware drops a half command after 250 ms)",
+            went == "interrupted" and owned and bytes(own.tx[2:4]) == wire.encode_stop() and 0.39 <= gap < 1.0,
+            f"{went}; own_display {owned}; wrote {bytes(own.tx).hex(' ')}; Stop came {gap:.2f} s after the cut write",
+        )
+        wlink.close()
+        own = CutWrite()
+        own.short = True
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            went = "no error"
+        except LinkError as e:
+            went = str(e)
+        own.answers = [stop_ok, idle_mode]
+        wctx.last_stop()
+        gap = own.times[1] - own.times[0] if len(own.times) > 1 else -1.0
+        check(
+            "a write that returns after two of the three bytes is a LinkError, and Stop waits the same 0.4 s",
+            went.startswith("only 2 of 3 bytes of the request were written") and wctx.state.get("link_failed") and bytes(own.tx[2:4]) == wire.encode_stop() and 0.39 <= gap < 1.0,
+            f"{went}; wrote {bytes(own.tx).hex(' ')}; Stop came {gap:.2f} s after the short write",
+        )
+        wlink.close()
+
+        # A write of which the port says that no byte went out: nothing was sent.
+        class NoWrite(AnswerSerial):
+            def write(self, data) -> int:
+                return 0 if bytes(data)[1] == wire.ALL_ON else super().write(data)
+
+        own = NoWrite()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            went = "no error"
+        except LinkError as e:
+            went = f"{type(e).__name__}: {e}"
+        wctx.last_stop()
+        check(
+            "All on, and the port takes none of its bytes: not sent, the display is not the script's, it is no display command, and the last resort sends no Stop",
+            went == "NotSent: not sent: the port took none of the request's bytes" and not wctx.state.get("own_display") and wctx.trace[0].get("sent") is False and checks.display_commands(wctx.trace) == 0 and not own.tx,
+            f"{went}; wrote {bytes(own.tx).hex(' ')}",
+        )
+        wlink.close()
+
+        # A last resort that goes wrong is a fault of the run, also when its read-back is good.
+        own = AnswerSerial()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        wctx.state["own_mode"] = True
+        own.answers = [bytes([2, 0, 0x1D]) + late, idle_mode]  # a stranger's reply comes with the reply to "select Standard"
+        back = wctx.last_standard()
+        why = bringup.why_not_promote({}, wctx.state, None)
+        check(
+            "the last resort for the mode: a second reply comes with the reply to 'select Standard', and the read-back says Standard: the run still has a fault, and does not become the rig's record",
+            back is True and "select Standard" in (wctx.state.get("link_failed") or "") and "a second reply came with the reply" in wctx.state["link_failed"] and "the run was not whole" in why,
+            f"{back}; {wctx.state.get('link_failed')}; {why[:80]}",
+        )
+        wlink.close()
+
+        # A reply that nobody asked for, between two last resorts: the wait for a quiet line
+        # of the second throws it away, and what the first confirmed no longer counts.
+        own = AnswerSerial()
+        wlink, wctx = last_resorts(own)
+        wctx.state.pop("own_mode")
+        own.answers = [stop_ok, idle_mode]
+        wctx.last_stop()
+        confirmed = not wctx.state.get("own_display") and not wctx.state.get("display_left_on")
+        own.rx += idle_mode
+        wctx.last_outputs_off()
+        check(
+            "Stop is confirmed by the last resort, then a mode record that nobody asked for arrives, then the outputs' last resort runs: the display is reported as possibly lit again, and the report does not say that the display ended",
+            confirmed and wctx.state.get("own_display") and wctx.state.get("display_left_on") and "NOT CONFIRMED" in report._display_said({"display": True, "display_commands": 1}, wctx.state),
+            f"confirmed first: {confirmed}; own_display {wctx.state.get('own_display')}; {report._display_said({'display': True, 'display_commands': 1}, wctx.state)}",
+        )
+        wlink.close()
+
+        # A line that never becomes quiet: one wait of 3 s after the failed command, and none
+        # more before Stop.
+        class NoisyAfter(NoisySerial):
+            def __init__(self) -> None:
+                super().__init__()
+                self.wrote_at: list[float] = []
+
+            def write(self, data) -> int:
+                self.wrote_at.append(time.monotonic())
+                n = super().write(data)
+                self.noisy = self.noisy or bytes(data)[1] == wire.ALL_ON
+                return n
+
+        own = NoisyAfter()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            went = "no error"
+        except LinkError as e:
+            went = str(e)
+        t0 = time.monotonic()
+        wctx.last_stop()
+        to_stop = own.wrote_at[1] - t0 if len(own.wrote_at) > 1 else -1.0
+        check(
+            "All on, then bytes that never stop: the wait for a quiet line (3 s) is made once, after the failed command; Stop is then written within a second, not after a second wait",
+            "not a reply" in went and bytes(own.tx[3:5]) == wire.encode_stop() and 0 <= to_stop < 1.0 and wctx.state.get("display_left_on"),
+            f"{went}; Stop was written {to_stop:.2f} s after the last resort began; wrote {bytes(own.tx).hex(' ')}",
+        )
+        wlink.close()
+
+        # A reply that arrives while the link waits after a write that failed: the look at
+        # the line comes after the wait, so it is found and cannot answer the next request.
+        class LateAfterFail(AnswerSerial):
+            def __init__(self) -> None:
+                super().__init__()
+                self.failed_at = None
+                self.stale = idle_mode
+
+            @property
+            def in_waiting(self) -> int:
+                if self.failed_at is not None and self.stale and time.monotonic() - self.failed_at > 0.2:
+                    self.rx += self.stale
+                    self.stale = b""
+                return len(self.rx)
+
+            def write(self, data) -> int:
+                if self.failed_at is None:
+                    self.failed_at = time.monotonic()
+                    raise OSError("write timeout (test)")
+                return super().write(data)
+
+        own = LateAfterFail()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        first = asked(own, wlink, None)
+        second = asked(own, wlink, None)
+        check(
+            "a write that failed, and 0.2 s later a reply of before arrives: the next request waits, then looks at the line, finds that reply and is not sent",
+            "while the request was written" in first and second.startswith("NotSent: not sent: a reply came before the request was sent") and not own.tx,
+            f"{first} / {second}",
+        )
+        wlink.close()
+
+        # Ctrl-C while the script waits for the reply to All on. The reply comes while the
+        # script is on its way out; Stop must still be confirmed.
+        class CutWait(AnswerSerial):
+            def __init__(self) -> None:
+                super().__init__()
+                self.cut = False
+
+            def write(self, data) -> int:
+                n = super().write(data)
+                self.cut = self.cut or bytes(data)[1] == wire.ALL_ON
+                return n
+
+            def read(self, n: int = 1) -> bytes:
+                if self.cut:
+                    self.cut = False
+                    self.rx += bytes([2, 0, wire.ALL_ON])
+                    raise KeyboardInterrupt
+                return super().read(n)
+
+        own = CutWait()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            went = "no error"
+        except KeyboardInterrupt:
+            went = "interrupted"
+        failed = wctx.state.get("link_failed")
+        own.answers = [stop_ok, idle_mode]
+        wctx.last_stop()
+        check(
+            "All on, interrupted while its reply was awaited: the run is marked as not whole, the late reply is thrown away first, and Stop is written and CONFIRMED (the arena is not reported as lit)",
+            went == "interrupted" and "interrupted before the reply was read" in (failed or "") and not wctx.state.get("own_display") and not wctx.state.get("display_left_on") and bytes(own.tx) == wire.encode_all_on(wire.RANGE_MAX) + both,
+            f"{went}; {failed}; own_display {wctx.state.get('own_display')}; wrote {bytes(own.tx).hex(' ')}; {wctx.trace[-1].get('error')}",
+        )
+        wlink.close()
+
+        # Ctrl-C before the first command of a kit check was written: the end of the check
+        # changes no port (it used to make the safe state again: seven commands).
+        sub = copy.deepcopy(cat)
+        for c in sub["checks"]:
+            c["built"] = c["built"] and c["id"] in SHOWN | {"cabling"}
+        port = SimSerial({"upMs": 1000, "uniform": True, "kit": "plain", "tee": True})
+        rlink = SerialLink("/dev/fake-port", serial_module=port)
+        real_exchange = rlink._exchange
+        mark = {"at": None}
+
+        def interrupted(frame, timeout, always):
+            if mark["at"] is None and bytes(frame)[1] == 0xAE:
+                mark["at"] = len(port.tx)
+                raise KeyboardInterrupt  # before the link reached its write
+            return real_exchange(frame, timeout, always)
+
+        rlink._exchange = interrupted
+        rctx = checks.Context(rlink, dict(KIT_ANSWERS))
+        try:
+            checks.run_checks(rctx, sub)
+            went = "no interrupt"
+        except KeyboardInterrupt:
+            went = "interrupted"
+        rctx.last_stop()
+        rctx.last_outputs_off()
+        rctx.last_standard()
+        after = bytes(port.tx[mark["at"] or 0 :])
+        rlink.close()
+        check(
+            "Test kit cabling, interrupted before its first command was written: nothing is written after it, by the check's own end or by the last resort",
+            went == "interrupted" and mark["at"] is not None and not after and not rctx.state.get("own_outputs"),
+            f"{went}; written after it: {after.hex(' ')}",
+        )
+        own = AnswerSerial()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        own.rx += idle_mode
+        try:
+            wctx.ask(wire.encode_set_ao_voltage(2500), "Analog Out 2.5 V", drives_output=True)
+            went = "no error"
+        except LinkError as e:
+            went = str(e)
+        wctx.last_outputs_off()
+        check("the same for a command that drives an output: nothing is written, and the last resort sends nothing", went.startswith("not sent:") and not own.tx and not wctx.state.get("own_outputs"), f"{went}; wrote {bytes(own.tx).hex(' ')}")
+        wlink.close()
+        own = AnswerSerial()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        own.rx += idle_mode
+        try:
+            said_safe = checks._kit_safe(wctx)
+        except Exception as e:  # LinkError: the first command was not sent
+            said_safe = f"{type(e).__name__}: {e}"
+        wctx.last_outputs_off()
+        check(
+            "the kit's safe state (all ports inputs, 0 V) on such a line: its first command is not written, the outputs are not the script's, and the last resort writes none of its seven commands",
+            "not sent" in said_safe and not own.tx and not wctx.state.get("own_outputs"),
+            f"{said_safe}; wrote {bytes(own.tx).hex(' ')}",
+        )
+        wlink.close()
+        own = AnswerSerial()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        own.rx += idle_mode
+        try:
+            wctx.ask(wire.encode_set_operating_mode(wire.MODES[1]["value"]), "select another mode", changes_mode=True)
+            went = "no error"
+        except LinkError as e:
+            went = str(e)
+        wctx.last_standard()
+        check("the same for a mode command: nothing is written, the mode is not the script's, and the last resort does not select Standard", went.startswith("not sent:") and not own.tx and not wctx.state.get("own_mode"), f"{went}; wrote {bytes(own.tx).hex(' ')}")
+        wlink.close()
+        own = AnswerSerial()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        try:
+            wctx.ask(wire.encode_set_operating_mode(wire.MODES[1]["value"]), "select another mode", changes_mode=True, timeout=0.1)
+        except LinkError:
+            pass
+        check("a mode command that was written and not answered: the mode IS the script's to set back", wctx.state.get("own_mode") is True and wctx.trace[0].get("sent") is None)
+        wlink.close()
+        own = AnswerSerial()
+        wlink = SerialLink("/dev/fake-port", serial_module=own)
+        wctx = checks.Context(wlink, dict(DISPLAY_ANSWERS))
+        try:
+            wctx.ask(wire.encode_all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True, timeout=0.1)
+            went = "no error"
+        except LinkError as e:
+            went = str(e)
+        check("All on that was written and not answered: the display IS the script's (the old rule holds)", went == "the controller did not answer in time" and bytes(own.tx) == wire.encode_all_on(wire.RANGE_MAX) and wctx.state.get("own_display") is True, went)
+        wlink.close()
+    finally:
+        checks.LAST_TIMEOUT_S = real_last
+
     fake.fail_read = True
     try:
         ser.request(wire.encode_get_controller_info(), timeout=0.1)
         wrapped = False
     except LinkError as e:
         wrapped = "serial port failed" in str(e)
-    check("a port that fails while reading is a LinkError, not a crash", wrapped)
+    check("a port that fails while reading is a LinkError, not a crash, and the port is not closed by it", wrapped and not fake.closed)
     ser.close()
     check("close closes the port", fake.closed)
+    try:
+        ser.request(info_request, timeout=0.1)
+        said = "no error"
+    except LinkError as e:
+        said = f"{type(e).__name__}: {e}"
+    check("a request on a closed link is NotSent", said == "NotSent: not sent: the link is closed", said)
     try:
         SerialLink("/dev/fake-port", serial_module=FakeSerialModule(fail_open=True))
         refused = False

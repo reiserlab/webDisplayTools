@@ -50,7 +50,8 @@ On a terminal the report opens in the browser when the run ends (--no-open: do n
 Exit status: 0 = no check failed and the run was whole, 1 = a check failed, or the run was
 stopped early (the link failed or the arena was found in use), or --save-record was asked and
 the rig's record could not be replaced, 2 = the script could not run.
-Standard library only (a real controller also needs pyserial; `pixi run bringup` has it).
+Needs the lab's Python interface to the controller, arena_interface, and pyserial for a real
+controller; `pixi run bringup` has both. Everything else is the standard library.
 """
 
 from __future__ import annotations
@@ -94,6 +95,23 @@ def script_version() -> str:
     except Exception:
         sha = ""
     return "bring-up, third version" + (f" (webDisplayTools {sha})" if sha else "")
+
+
+def interface_version() -> str:
+    """The Python interface this run talks through: its version and, when it was installed
+    from git, the commit. The report names it, so a record says which library read the bytes."""
+    try:
+        from importlib import metadata
+
+        dist = metadata.distribution("arena-interface")
+        commit = ""
+        try:
+            commit = (json.loads(dist.read_text("direct_url.json") or "{}").get("vcs_info") or {}).get("commit_id") or ""
+        except (ValueError, AttributeError):
+            pass
+        return f"arena_interface {dist.version}" + (f" ({commit})" if commit else "")
+    except Exception:
+        return ""
 
 
 def safe_name(text: str) -> str:
@@ -486,6 +504,7 @@ def run(args, cat: dict, answers: dict, link) -> int:
         "rows": answers["rows"],
         "have": answers["have"],
         "script": script_version(),
+        "interface": interface_version(),
     }
     rig_dir = args.rigs_dir.expanduser() / meta["rig"]
     run_dir = make_run_dir(rig_dir, now.strftime("%Y-%m-%d_%H%M%S"))
@@ -530,6 +549,7 @@ def run(args, cat: dict, answers: dict, link) -> int:
                         ctx.last_outputs_off()
                     finally:
                         ctx.last_standard()
+                ctx.last_look()  # what came after the last reply: a run with stray bytes is not whole
             finally:
                 ctx.trace_file = None
                 link.close()
