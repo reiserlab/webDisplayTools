@@ -1488,6 +1488,31 @@ Record: `g6-studio-hw-10-10-2026-12-31-run11-frame-v2` in the planning notes fol
 show: Chrome's own Web Serial path (the page talks to the pass's bridge), any digital port as an output,
 window tables, Qwiic, an upload, and the link under faults (a lost byte, a restart of the controller).
 
+**Hardware run 12** (2026-12-31 17:21:57 to 17:23:29; Michael at 17:17: "bench is open", his "Yes, allow
+it" of 15:14 for the outputs; nobody at the arena, no `--attended`): the first digital outputs on the
+frame. Same board and firmware `5f83de0` (the controller had not restarted since about 14:03), page at
+`ae5556c`. Options: `--range 3 --strict --no-trigger --dio 12 --dio-loop --expect-build arena-10-10-v2
+--expect-sha 5f83de0`. **106 passed, 0 failed, 4 skipped** (not asked for: Qwiic, Analog Out, Digital IO
+3 / 4 with PWM, window tables).
+
+| What | Read |
+|---|---|
+| The gate | "nobody is at the arena": the feature list the script read on the wire has bit 20, so the outputs rest on the request number of each reply |
+| Digital IO 1 | Output, HIGH then LOW accepted; the page reads back "output, HIGH" and "output, LOW"; Digital IO 3 (input, loop cable) follows HIGH, then LOW; the role is put back as found |
+| Digital IO 2 | the same, with Digital IO 4; the role is put back as found (trigger input) |
+| The bridge's own reads | 7: the other end of the cable, right before each request that makes a port an output or drives it |
+| On the wire | 5079 reads and 35 other requests of the page. No request without a reply, no reply that answered no open request, no byte that was not part of a frame, no unasked frame |
+| Displays | 6 x all on, 4 x pattern, 3 x streamed frame; none brighter than range 3; no late or skipped frame |
+| End | Stop acknowledged; no display running; supply current at the stopped level; Analog Out 0 V (not set); mode, all-on range and roles as found; the controller did not restart; Disconnect and Connect again work |
+
+Digital IO 1 was an output (`out_programmable`) when the pass began, as in run 11, and is one now, at LOW;
+its level before the pass was not read. For that reason the second pass (`--d34`) was not run: the pass
+does not make Digital IO 3 / 4 outputs while 1 or 2 is an output on the same cable, so it would have
+skipped that part. It waits for a controller whose Digital IO 1 is an input (after the next restart).
+Record: `g6-studio-hw-10-10-2026-12-31-run12-dio-frame-v2` in the planning notes folder. What it does not
+show: Digital IO 3 / 4 as outputs and PWM on the frame; the rule under faults (every reply came, in
+order); Chrome's own Web Serial path.
+
 What the page's side of the frame does not do, each a limit that is named, not a fault found in a test:
 
 - **A reply of more than 253 payload bytes** has no place in the reply form that the shared session and
@@ -1603,7 +1628,7 @@ request-number rule, they may run without him, and the pass itself must be the g
 - In the pass, with nobody there, no digital port is granted unless the controller's feature list
   (`C2`), read on the wire by the script, has bit 20 ("speaks the command frame"). The pass checks this
   before it shows anything and ends when it is not so.
-- **The gate is open since 2026-12-31 15:14.** Two points were open. "No pass has run against a controller that speaks the frame" was taken out after hardware run 11. The other: both reviews said that a plain pass does not show the rule under faults (the controller can restart or change state between the read of the other side and the output request), and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael was asked "May the hardware pass drive Digital IO 1 to 4 as outputs through the loop cables with nobody at the arena?" and answered "Yes, allow it". The reviews' point is not disproved; the risk is accepted. `--dio` / `--d34` now run without `--attended` on a controller that says it speaks the frame. `--attended` is still given only when somebody is at the arena. **No pass with a digital port as an output has run on the frame yet.**
+- **The gate is open since 2026-12-31 15:14.** Two points were open. "No pass has run against a controller that speaks the frame" was taken out after hardware run 11. The other: both reviews said that a plain pass does not show the rule under faults (the controller can restart or change state between the read of the other side and the output request), and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael was asked "May the hardware pass drive Digital IO 1 to 4 as outputs through the loop cables with nobody at the arena?" and answered "Yes, allow it". The reviews' point is not disproved; the risk is accepted. `--dio` / `--d34` now run without `--attended` on a controller that says it speaks the frame. `--attended` is still given only when somebody is at the arena. Hardware run 12 (17:21) is the first such pass: Digital IO 1 and 2 as outputs, 106 passed. Digital IO 3 / 4 as outputs have not run on the frame.
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
