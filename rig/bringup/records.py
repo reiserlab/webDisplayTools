@@ -34,7 +34,7 @@ made of it: the trace, the watch for a running display and the check all ask the
 reply, and all get the same record or the same reason, whatever the library does on a
 second call.
 
-A decoder takes a reply ([len, status, echo, payload...], as bytes or already split by
+A decoder takes a reply ([echo, status, payload...], as bytes or already split by
 decode_response) and returns a dict, or None for a reply that is refused or that the
 library does not read (too short, another record version, a value it does not know).
 `reason(decoder, reply)` gives the library's words for a reply that does not decode.
@@ -64,7 +64,7 @@ except ImportError:  # see checks.py: the catalog and the cabling can be shown w
 
 
 class Reply(dict):
-    """A reply frame, split by decode_response. It keeps what each decoder made of it
+    """A reply, split by decode_response. It keeps what each decoder made of it
     (`made`: decoder -> (record or None, reason)), so that everything that reads one reply
     gets one result, and the library runs once for it."""
 
@@ -76,17 +76,14 @@ class Reply(dict):
 
 
 def decode_response(buf: bytes | None) -> Reply | None:
-    """A reply frame -> {length, status, echo_cmd, payload, ok}, or None when it is not whole."""
-    if not buf:
-        return None
-    length = buf[0]
-    if length < 2 or len(buf) < 1 + length:
+    """A reply as the link gives it (the opcode it echoes, its status, its payload) ->
+    {echo_cmd, status, payload, ok}, or None when it has no status byte."""
+    if not buf or len(buf) < 2:
         return None
     return Reply(
-        length=length,
+        echo_cmd=buf[0],
         status=buf[1],
-        echo_cmd=buf[2],
-        payload=bytes(buf[3 : 1 + length]),
+        payload=bytes(buf[2:]),
         ok=buf[1] == 0,
     )
 
@@ -137,7 +134,7 @@ def _record(build):
     def why(resp) -> str:
         r = _as_response(resp)
         if not r:
-            return "the reply is not a whole frame"
+            return "the reply has no status byte"
         if not r["ok"]:
             return f"the controller refused (status {r['status']})"
         return _once(r, build, lambda: build(r["payload"]))[1]
@@ -186,6 +183,7 @@ FEATURE = {
     "larger_pattern": 17,
     "led_scan": 18,
     "panel_raw": 19,
+    "framed_link": 20,
 }
 FEATURE_TEXT = {
     0: "panel inventory",
@@ -208,6 +206,7 @@ FEATURE_TEXT = {
     17: "plays a pattern with more rows than it drives",
     18: "single-LED current scan",
     19: "raw panel message",
+    20: "command frame (host link version 2), files in frames",
 }
 CAP_HEALTH = 0x80  # capability bit 7 of 0xC2: never send 0xCA or 0xCB without it
 CAP_IO_EXT = 0x20  # capability bit 5: the port roles of Digital IO 1 and 2, Analog In
@@ -717,7 +716,7 @@ def decode_panel_tail_table(p: bytes) -> dict:
 
 # Limits the checks plan with. The library has the same numbers (the test compares them).
 RANGE_MAX = 6  # the largest brightness range
-PATTERN_BLOCK_MAX = 184  # the largest block of one reply
+PATTERN_BLOCK_MAX = 4096  # the largest block of one reply
 SAMPLES_MAX = 26  # samples in one reply
 
 
@@ -985,7 +984,7 @@ def decode_sd_info(resp) -> dict | None:
 def _sd_why(resp) -> str:
     r = _as_response(resp)
     if not r:
-        return "the reply is not a whole frame"
+        return "the reply has no status byte"
     if r["status"] not in (0, 1):
         return f"the controller refused (status {r['status']})"
     return _once(r, _sd_info, lambda: _sd_info(r["payload"], r["status"]))[1]

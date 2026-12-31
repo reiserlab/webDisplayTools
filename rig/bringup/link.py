@@ -1,31 +1,38 @@
 """link.py: how the bring-up reaches a controller.
 
-Two links with the same methods: request(frame) -> reply frame, and request_last(frame) for
-the commands of the last resort.
+Two links with the same methods: request(command) -> reply, and request_last(command) for
+the commands of the last resort. A command is its opcode and its arguments; a reply is the
+opcode it echoes, its status, and its payload. Those are the bytes that a frame's length
+counts. The frame around them (marker, length, request number, check sum; host link
+version 2) is made and taken off here, with the frame code of the lab's Python interface,
+`arena_interface.frame`: one place knows the frame.
 
   SimLink     the simulated controller of G6 Studio (js/g6-studio-sim.js), run by Node behind
               sim_server.js. No hardware. This is what the tests and `--sim` use.
   SerialLink  a real controller on a serial port. It opens ONLY the port it is given: nothing
               in this module looks for a port or opens one by itself.
 
-What comes back is split into frames and text lines by the frame parser of the lab's Python
-interface, `arena_interface` (its `FrameReader`): one place knows the firmware's frame limits.
 The exchange itself (write, time limit, which frame is the reply) is this module's, not the
-library's `Transport`. The library is made for a program that keeps going: it skips a reply
-to another command and waits on, throws away bytes that are no frame, and closes the port
-after a failed read. A bring-up run is a judgment of the hardware, and it must be able to
-send Stop at the end, so the rules here are stricter:
+library's `Transport`. The library is made for a program that keeps going: it drops a reply
+to another request and waits on, drops what came before a command, and skips bytes that are
+no frame. A bring-up run is a judgment of the hardware, and it must be able to send Stop at
+the end, so the rules here are stricter:
 
-  - the reply is the FIRST frame after the request, at once, also when it answers another
-    command: the caller sees that and stops the run;
-  - bytes that are no frame and no text line are a fault of the link, at the first of them;
-  - what is on the line BEFORE a request is written cannot answer it. Replies carry no
-    request number, so such a frame would pass for the reply. request() then sends NOTHING
+  - the reply is the FIRST numbered frame after the request, at once. When it carries
+    another request's number, that is a fault of the link here. When it carries this
+    request's number and another opcode, the caller sees that and stops the run;
+  - bytes that are no frame (also a frame with a wrong check sum, and one that did not end
+    before the next began) are a fault of the link, at the first of them;
+  - a numbered frame that is on the line BEFORE a request is written answers a request that
+    this run did not make, or one whose time was over. request() then sends NOTHING
     (NotSent): something else talks to this controller, and a command could disturb it;
   - request_last() ALWAYS writes: after a lost reply, on a line that is not clean, after a
     failed read. It is for Stop, the outputs' way back and Standard. When the line was not
     clean it still raises, after the write and after it read the reply, so that no reply
     of doubtful age confirms anything.
+
+A frame with request number 0 was sent unasked. One kind is defined: text of a debug build.
+Those are counted and passed over, at any place.
 
 Opening a link sends nothing. `arena_interface` and pyserial are imported when a link is
 made, not when this module is imported. A link is used by one thread.
@@ -33,10 +40,10 @@ made, not when this module is imported. A link is used by one thread.
 
 from __future__ import annotations
 
-import codecs
 import json
 import logging
 import queue
+import random
 import shutil
 import subprocess
 import threading
@@ -48,20 +55,14 @@ SIM_SERVER = HERE / "sim_server.js"
 
 
 # After a lost reply: the line counts as quiet after this long with nothing on it but whole
-# text lines of the firmware, and the wait for quiet ends after RESYNC_MAX_S whatever arrives.
+# unasked frames (text of a debug build), and the wait for quiet ends after RESYNC_MAX_S
+# whatever arrives.
 RESYNC_QUIET_S = 0.3
 RESYNC_MAX_S = 3.0
-TEXT_LINE = 0xFF  # a text line of the firmware (a debug build prints them): 0xFF, text, newline
-TEXT_LINE_MAX = 512  # a "line" longer than this is not text
 READ_MAX = 4096  # bytes taken from the port in one read: bad bytes are found after this many at most
 BEFORE_READS = 64  # reads of what is on the line before a request (a debug build may have printed for minutes)
 BEFORE_MAX_S = 0.5  # and the longest that look takes: the last Stop of a run waits behind it
-# The firmware drops a command that is still not whole 250 ms after its last byte
-# (SerialManager.h, partial_cmd_timeout_ms). After a write that did not end (Ctrl-C, a port
-# error) the next request waits this long: its first bytes would else be read as the rest of
-# the cut one. `02 FF` of an All on followed by `01 30` of a Stop is All on at range 1.
-PARTIAL_COMMAND_S = 0.4
-LEFTOVER_LINE_S = 0.3  # at the end of a run, a text line that has begun gets this long to end
+HELD_FRAME_S = 0.3  # a frame that has begun when the line is looked at gets this long to end
 SHOWN_BYTES = 16  # how many bytes of a fault a message shows
 NEEDS_LIBRARY = (
     "The bring-up needs the Python package arena_interface (and pyserial). "
@@ -82,19 +83,6 @@ def _shown(data: bytes, total: int | None = None) -> str:
     return bytes(data[:SHOWN_BYTES]).hex(" ") + (f" ... and {total - SHOWN_BYTES} more" if total > SHOWN_BYTES else "")
 
 
-def _is_text(body: bytes, whole: bool = True) -> bool:
-    """What stands between 0xFF and the newline of a text line: printable text in UTF-8 (the
-    firmware prints a dash and a plus-minus sign), tab, CR. No other control byte. `whole`
-    False: the line has not ended yet, and may stop inside a character of several bytes."""
-    if any((b < 0x20 and b not in (0x09, 0x0D)) or b == 0x7F for b in body):
-        return False
-    try:
-        codecs.getincrementaldecoder("utf-8")().decode(bytes(body), final=whole)
-    except UnicodeDecodeError:
-        return False
-    return True
-
-
 class _Link:
     """One exchange at a time over a port object: `in_waiting`, read, write,
     reset_input_buffer, close (a pyserial port, or the pipes of the simulated controller)."""
@@ -103,26 +91,30 @@ class _Link:
     simulated = False
     _port = None
     wrote = True  # False while a request has written nothing (see request)
-    unasked = 0  # how often something was on the line that was not the awaited reply (frames, other bytes)
+    unasked = 0  # how often something was on the line that was not the awaited reply (numbered frames, other bytes)
+    number = 0  # the request number of the request written last (0: none yet)
 
     def _open(self, port) -> None:
         """Take an open port object. Sends nothing, reads nothing."""
         try:
-            from arena_interface.framing import FrameReader, Response
+            from arena_interface import frame as f
         except ImportError:
             raise LinkError(NEEDS_LIBRARY) from None
-        self._frame_type = Response
-        # The library's parser logs each byte it throws away. The bring-up reports those
-        # itself (a LinkError with the bytes, in the trace of the run), so without a handler
-        # of the caller's these lines go nowhere instead of into the middle of the run's output.
+        self._f = f
+        # The library's parser logs each byte it skips. The bring-up reports those itself
+        # (a LinkError with the bytes, in the trace of the run), so without a handler of the
+        # caller's these lines go nowhere instead of into the middle of the run's output.
         log = logging.getLogger("arena_interface")
         if not log.handlers:
             log.addHandler(logging.NullHandler())
-        self._junk = bytearray()  # the first bytes the parser threw away since the last look
+        self._junk = bytearray()  # the first bytes the parser skipped since the last look
         self._junk_count = 0
-        self._reader = FrameReader(on_drop=self._dropped)
-        self.text_lines = 0  # text lines of the firmware seen so far
-        self._cut_at = None  # when a write began that did not end: a part of a request may be out
+        self._reader = f.FrameReader(on_drop=self._dropped)
+        self.text_lines = 0  # unasked text frames of the firmware seen so far (a debug build)
+        self.unasked_other = 0  # unasked frames of a kind this script does not know: passed over
+        # The first number is drawn, as the library does: a reply still owed to the program
+        # that had the port before then seldom carries the number of a request of this run.
+        self.number = random.randint(f.FIRST_REQUEST, f.LAST_REQUEST)
         self._port = port
 
     def _dropped(self, data: bytes) -> None:
@@ -133,6 +125,12 @@ class _Link:
     def _lost(self, exc: Exception) -> str:
         return f"the link failed: {exc}"
 
+    def _forget(self) -> None:
+        """Throw away what the parser holds (the start of a frame). The parser reports those
+        bytes as skipped; they are not a fault that a later look must find."""
+        self._reader.clear()
+        self._junk, self._junk_count = bytearray(), 0
+
     def _read_some(self) -> bytes:
         try:
             waiting = self._port.in_waiting
@@ -140,37 +138,34 @@ class _Link:
         except Exception as e:  # the port went away (cable, reset). It stays open: a later request may still go out.
             raise LinkError(self._lost(e)) from None
 
-    def _next_frame(self) -> bytes | None:
-        """The next whole frame the parser holds, or None. Text lines are counted and passed
-        over. Bytes that are no frame are a LinkError at once: what follows them cannot be
-        trusted, also when it looks like a reply."""
+    def _next_frame(self):
+        """The next whole numbered frame the parser holds (a reply), or None. Unasked frames
+        are counted and passed over. Bytes that are no frame are a LinkError at once: what
+        follows them cannot be trusted, also when it looks like a reply."""
+        f = self._f
         while True:
-            item = self._reader.next()
+            frame = self._reader.next()
             if self._junk_count:
-                text = f"the controller sent {self._junk_count} byte(s) that are not a reply ({_shown(self._junk, self._junk_count)})"
+                text = f"the controller sent {self._junk_count} byte(s) that are not a frame ({_shown(self._junk, self._junk_count)})"
                 self._junk, self._junk_count = bytearray(), 0
                 self.unasked += 1
                 raise LinkError(text)
-            if item is None:
-                # What the parser holds now is the start of a frame or of a text line. The
-                # library takes anything from 0xFF to the next newline for text, with no
-                # limit, so the start of a "line" is judged here.
-                held = self._reader.take_raw(len(self._reader))
-                if held and held[0] == TEXT_LINE and (len(held) > TEXT_LINE_MAX or not _is_text(held[1:], whole=False)):
-                    raise LinkError(f"the controller sent {len(held)} byte(s) that are not a reply ({_shown(held)})")
-                self._reader.feed(held)
+            if frame is None:
                 return None
-            if isinstance(item, self._frame_type):
-                return item.frame
-            if len(item.raw) > TEXT_LINE_MAX or not _is_text(item.raw[1:-1]):  # 0xFF ... newline, too long or with other bytes between: not a line of the firmware
-                raise LinkError(f"the controller sent {len(item.raw)} byte(s) that are not a reply ({_shown(item.raw)})")
-            self.text_lines += 1
+            if frame.request != f.UNASKED:
+                return frame
+            if frame.opcode == f.UNASKED_TEXT:
+                self.text_lines += 1
+            else:
+                self.unasked_other += 1
 
     def _before(self, when: str = "before the request was sent") -> str:
         """Look at what is on the line before a request is written. '' when nothing is, or
-        only text lines. Else what was found: a frame that is here now would be taken for the
-        reply to the request that is about to go out. Whole frames found here are taken off
-        the line, so the request after this one can start clean.
+        only unasked frames. Else what was found. Whole frames found here are taken off the
+        line, so the request after this one can start clean. A frame that has begun gets
+        HELD_FRAME_S to end, and is then judged as a whole one: only its request number says
+        whether it is text or a reply. One that does not end is not a clean line, and is
+        thrown away.
 
         The look has a bound in reads and in time. When the line is not empty at that bound,
         the look has seen only a part of what waits there, also when all of it was text: a
@@ -187,7 +182,7 @@ class _Link:
                     break
                 self._reader.feed(self._port.read(min(waiting, READ_MAX)))
                 while (frame := self._next_frame()) is not None:
-                    frames, first = frames + 1, first or frame
+                    frames, first = frames + 1, first or frame.encoded
                 if frames or time.monotonic() >= end:
                     break
             if not empty and not frames:
@@ -199,7 +194,7 @@ class _Link:
             problem = f"the line could not be read {when} ({self._lost(e)})"
         try:
             while (frame := self._next_frame()) is not None:
-                frames, first = frames + 1, first or frame
+                frames, first = frames + 1, first or frame.encoded
         except LinkError as e:
             problem = problem or f"{when}, {e}"
         if frames:
@@ -207,98 +202,96 @@ class _Link:
             return ("a reply" if frames == 1 else f"{frames} replies") + f" came {when} ({_shown(first)})"
         if problem:
             return problem
-        held = self._reader.take_raw(len(self._reader))
-        if held and held[0] != TEXT_LINE:
-            self.unasked += 1
-            return f"the start of a reply came {when} ({_shown(held)})"
-        self._reader.feed(held)  # the start of a text line: its end comes before the reply
         if not empty:
-            return f"text lines kept coming {when}, and the line did not become empty: what waits behind them was not seen"
+            return f"text kept coming {when}, and the line did not become empty: what waits behind it was not seen"
+        end = time.monotonic() + HELD_FRAME_S
+        try:
+            while len(self._reader) and time.monotonic() < end:
+                self._reader.feed(self._read_some())
+                if (frame := self._next_frame()) is not None:
+                    self.unasked += 1
+                    return f"a reply came {when} ({_shown(frame.encoded)})"
+        except LinkError as e:
+            return f"{when}, {e}"
+        if len(self._reader):
+            held = self._reader.held
+            self._forget()
+            self.unasked += 1
+            return f"the start of a frame came {when} and did not end ({_shown(held)})"
         return ""
 
     def _with_reply(self) -> str:
         """What the parser holds right after a reply was taken, without a read: '' when
-        nothing, or text. The controller answers one request with one frame, so anything more
-        that came in the same read is another program's reply, or the line is broken."""
+        nothing, or text. The controller answers one request with one frame, so a second
+        numbered frame that came in the same read is another program's reply, or the line
+        is broken."""
         try:
             frame = self._next_frame()
         except LinkError as e:
             return f"with the reply, {e}"
         if frame is not None:
             self.unasked += 1
-            return f"a second reply came with the reply ({_shown(frame)})"
-        held = self._reader.take_raw(len(self._reader))
-        if held and held[0] != TEXT_LINE:
-            self.unasked += 1
-            return f"more bytes came with the reply ({_shown(held)})"
-        self._reader.feed(held)
+            return f"a second reply came with the reply ({_shown(frame.encoded)})"
         return ""
 
     def leftover(self, wait: float = 0.05) -> str:
         """At the end of a run: what is on the line that no request asked for. '' when
-        nothing but text lines. A request looks at the line before it writes; after the last
-        request of a run nothing would look."""
+        nothing but unasked frames. A request looks at the line before it writes; after the
+        last request of a run nothing would look."""
         if self._port is None:
             return ""
-        when = "after the last request"
         time.sleep(wait)
-        left = self._before(when)
-        end = time.monotonic() + LEFTOVER_LINE_S
-        while not left and len(self._reader) and time.monotonic() < end:
-            time.sleep(0.01)  # a text line has begun: it may end
-            left = self._before(when)
-        if not left and len(self._reader):
-            held = self._reader.take_raw(len(self._reader))
-            self._reader.feed(held)
-            left = f"a text line that did not end was left {when} ({_shown(held)})"
-        return left
+        return self._before("after the last request")
 
-    def request(self, frame: bytes, timeout: float = 2.0) -> bytes:
-        """Send one request frame; return the reply frame [length, status, echo, payload].
+    def request(self, command: bytes, timeout: float = 2.0) -> bytes:
+        """Send one command (its opcode, then its arguments); return the reply: the opcode
+        it echoes, its status, its payload.
 
-        The reply is the first frame that comes after the request, whatever command it
-        answers; the caller compares the echo. When the line is not clean before the write,
-        nothing is sent (NotSent). `wrote` says, also after an interrupt, whether this
-        request reached the write."""
-        return self._exchange(frame, timeout, always=False)
+        The reply is the first numbered frame that comes after the request. It must carry
+        this request's number; the caller compares the opcode. When the line is not clean
+        before the write, nothing is sent (NotSent). `wrote` says, also after an interrupt,
+        whether this request reached the write."""
+        return self._exchange(command, timeout, always=False)
 
-    def request_last(self, frame: bytes, timeout: float = 2.0) -> bytes:
-        """request() for a command of the last resort: the frame is written in every case.
-        When the line was not clean before the write, this raises after the reply was read."""
-        return self._exchange(frame, timeout, always=True)
+    def request_last(self, command: bytes, timeout: float = 2.0) -> bytes:
+        """request() for a command of the last resort: it is written in every case. When
+        the line was not clean before the write, this raises after the reply was read."""
+        return self._exchange(command, timeout, always=True)
 
-    def _exchange(self, frame: bytes, timeout: float, always: bool) -> bytes:
-        frame = bytes(frame)
+    def _exchange(self, command: bytes, timeout: float, always: bool) -> bytes:
+        command = bytes(command)
         self.wrote = False
-        if len(frame) < 2:
-            raise NotSent("not sent: a request frame has two bytes or more")
+        if not command:
+            raise NotSent("not sent: a command has an opcode")
         if self._port is None:
             raise NotSent("not sent: the link is closed")
-        if self._cut_at is not None:
-            # The write before this one did not end. The controller may hold the start of
-            # that request; it drops it after PARTIAL_COMMAND_S without a byte. The look at
-            # the line comes after this wait: what arrives during it is seen.
-            time.sleep(max(0.0, self._cut_at + PARTIAL_COMMAND_S - time.monotonic()))
+        f = self._f
+        number = f.next_request_number(self.number)
+        try:
+            f.check_command(command[0], command[1:])
+            frame = f.encode_frame(number, command[0], command[1:])
+        except ValueError as e:  # longer than the controller takes for this command
+            raise NotSent(f"not sent: {e}") from None
         early = self._before()
         if early and not always:
             raise NotSent(f"not sent: {early}")
+        # A write that did not end leaves the start of a frame with the controller. That
+        # needs no wait: the marker of the next frame starts a frame, always, and the
+        # controller gives up the one it had begun.
         self.wrote = True
-        whole, count = False, None
+        self.number = number
+        count = None
         try:
             # No flush(): draining the output can block with no limit on a stalled device.
             # A serial port has its own time limit for the write (write_timeout).
             count = self._port.write(frame)
-            whole = count is None or count == len(frame)
         except Exception as e:
             raise LinkError(f"{self._lost(e)} (while the request was written; the controller may hold a part of it)") from None
-        finally:
-            # Also on Ctrl-C: the time is taken when the write ends, not when it began.
-            self._cut_at = None if whole or count == 0 else time.monotonic()
         if count == 0:
             self.wrote = False  # the port says that no byte went out: nothing was sent
             raise NotSent("not sent: the port took none of the request's bytes")
-        if not whole:
-            raise LinkError(f"only {count} of {len(frame)} bytes of the request were written; the controller may hold a part of it")
+        if count is not None and count != len(frame):
+            raise LinkError(f"only {count} of {len(frame)} bytes of the request were written; the controller does not carry out a part of one")
         end = time.monotonic() + timeout
         while True:
             try:
@@ -306,79 +299,82 @@ class _Link:
                 if reply is not None:
                     break
                 if time.monotonic() >= end:
-                    held = self._reader.take_raw(len(self._reader))
+                    held = self._reader.held
                     text = "the controller did not answer in time"
                     if held:
-                        text += f"; {len(held)} byte(s) that did not end as a reply came ({_shown(held)})"
+                        text += f"; {len(held)} byte(s) that did not end as a frame came ({_shown(held)})"
+                        self._forget()
                     raise LinkError(text)
                 self._reader.feed(self._read_some())
             except LinkError as e:
                 raise LinkError(f"{early}; then {e}" if early else str(e)) from None
         if early:
             raise LinkError(f"{early}; the reply to this request was read and not used")
+        if reply.request != number:
+            self.unasked += 1
+            raise LinkError(f"a reply to request number {reply.request} came, and this request has number {number}: it answers another request ({_shown(reply.encoded)})")
+        if not reply.body:
+            raise LinkError(f"the reply has no status byte ({_shown(reply.encoded)})")
         more = self._with_reply()
         if more:
             raise LinkError(f"{more}; the reply to this request was read and not used")
-        return reply
+        return bytes([reply.opcode]) + reply.body
 
     def resync(self) -> bool:
         """After a reply that did not come or did not fit: throw away what is still on its
-        way, so the next request starts at a frame boundary. True when the line became quiet:
-        nothing but whole text lines of the firmware for RESYNC_QUIET_S (a debug build may
+        way, so the next request starts on a line with no reply on it. True when the line
+        became quiet: nothing but whole unasked frames for RESYNC_QUIET_S (a debug build may
         print all the time). False when other bytes kept coming for RESYNC_MAX_S, or the
         port cannot be read."""
         if self._port is None:
             return False
-        self._reader.clear()
-        self._junk, self._junk_count = bytearray(), 0
+        f = self._f
+        self._forget()
         start = time.monotonic()
         quiet_since = last_byte = start
-        line = bytearray()  # a text line that has not ended yet
-        dropped = False  # bytes that are not text were thrown away
+        seen = 0  # whole frames read so far
+        begun = None  # `seen` when the line was quiet long enough and a frame had begun
         try:
             while True:
-                now = time.monotonic()
-                if dropped:
-                    self.unasked += 1  # the caller can see that something was there (Context._unasked)
+                # The line is judged right after a read, on what that read gave. A pause of
+                # this program between two reads (a busy computer) then cannot pass for a
+                # quiet line: the read after the pause brings what came in that time.
+                data = self._port.read(256)
+                if data:
+                    last_byte = time.monotonic()
+                    self._reader.feed(data)
                     dropped = False
+                    while (frame := self._reader.next()) is not None:
+                        seen += 1
+                        if frame.request != f.UNASKED:
+                            dropped = True  # a late reply
+                        elif frame.opcode == f.UNASKED_TEXT:
+                            self.text_lines += 1
+                        else:
+                            self.unasked_other += 1
+                    if self._junk_count:
+                        self._junk, self._junk_count = bytearray(), 0
+                        dropped = True
+                    if dropped:
+                        self.unasked += 1  # the caller can see that something was there (Context._unasked)
+                        quiet_since, begun = time.monotonic(), None
+                now = time.monotonic()
                 if now - quiet_since >= RESYNC_QUIET_S:
-                    if line and now - last_byte >= RESYNC_QUIET_S:
-                        line.clear()  # a line that never ended
-                    break
+                    if not len(self._reader):
+                        break
+                    if not data and now - last_byte >= RESYNC_QUIET_S:
+                        self._forget()  # the start of a frame that never ended
+                        break
+                    # A frame has begun and bytes still come. A debug build prints all the
+                    # time, and a read can end inside a frame: when the frame that was begun
+                    # ends, the line counts as quiet, and what is begun then ends the same way.
+                    if begun is None:
+                        begun = seen
+                    elif seen > begun:
+                        break
                 if now - start >= RESYNC_MAX_S:
                     return False
-                data = self._port.read(256)
-                if not data:
-                    continue
-                now = last_byte = time.monotonic()
-                line += data
-                while line:
-                    if line[0] != TEXT_LINE:  # not text: drop up to the next place a text line can start
-                        at = line.find(bytes([TEXT_LINE]))
-                        del line[: at if at >= 0 else len(line)]
-                        quiet_since = now
-                        dropped = True
-                        continue
-                    end = line.find(b"\n")
-                    if end < 0:
-                        if len(line) > TEXT_LINE_MAX or not _is_text(line[1:], whole=False):
-                            del line[:1]
-                            quiet_since = now
-                            dropped = True
-                            continue
-                        break  # the rest of this line comes with the next read
-                    if end < TEXT_LINE_MAX and _is_text(line[1:end]):
-                        self.text_lines += 1
-                        del line[: end + 1]
-                    else:
-                        del line[:1]
-                        quiet_since = now
-                        dropped = True
-            if line:
-                # Text lines are still coming, and the last read ended inside one. Its start
-                # goes to the parser, so the rest of it is read as text and not as a frame.
-                self._reader.feed(bytes(line))
-            else:
+            if not len(self._reader):
                 self._port.reset_input_buffer()
         except Exception:
             return False  # the next request reports a dead port
@@ -595,7 +591,8 @@ class SerialLink(_Link):
                 pass
             raise
         if not quiet:
-            # Replies carry no request number: a run must start on a line with nothing on it.
+            # A run starts on a line with nothing on it: what keeps coming belongs to
+            # another program's requests, or to a stream or scan that still runs.
             self.close()
             raise LinkError(
                 f"{port} did not become quiet: the controller keeps sending, or the port cannot be read. "

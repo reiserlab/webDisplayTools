@@ -6,8 +6,12 @@
  * WHY: the bring-up is tested without an arena against the SAME simulated controller the
  * web page uses. There is one model of the controller's replies, not two.
  *
- * Bytes in: request frames as on the serial port ([len, opcode, args...], or the stream
- * frame [0x32, len_lo, len_hi, payload]). Bytes out: one reply frame per request.
+ * Bytes in: command frames as on the serial port (host link version 2: marker F5, length,
+ * request number, opcode, arguments, check sum; F5 and F6 behind the marker are escaped).
+ * Bytes out: one reply frame per command, with the command's request number. The frame is
+ * put on and taken off at the end of this file ("THE FRAME"). Between there and the page's
+ * model a command and a reply have the form the model speaks: [len, opcode, args...] (the
+ * stream frame: [0x32, len_lo, len_hi, payload]) and [len, status, echo, payload...].
  *
  * Options: one JSON object as the first argument, passed to createController():
  *   {"rows":2,"cols":10,"absent":[7],"uniform":true,"features":65535,"boardId":3}
@@ -30,12 +34,17 @@
  *                            (mV) plus this slope times the output (default: the output itself)
  *   {"crash":true}           the firmware gives the crash record ("fault": and it holds one)
  *   {"sdCard":false}         the firmware does not give the SD card record
+ *   {"framedLink":false}     the feature list does not name the frame (bit 20)
  *
  * WHAT THIS SERVER CHANGES for every reply: the panel inventory (0xD0, 0xD1) goes out in the
  * firmware's pages of 32 panels. The page's model gives every panel in one record, which for
  * 40 positions is a longer frame than the firmware's reply buffer holds; the Python library
  * (arena_interface) does not take such a frame for a reply. A reply that is still longer than
  * the firmware's limit ends the server with a message.
+ * Two more changes come with the frame (see "THE FRAME" at the end): the feature list of
+ * 0xC2 names it (bit 20), and a block of a file (0x8C) is asked for with a length of 2 bytes
+ * and holds up to 4096 bytes, as in the firmware that speaks the frame. The page's model
+ * takes a length of 1 byte and gives 184 bytes; a block is put together from its pieces.
  *
  * WHAT THIS SERVER ADDS for the display checks (rig/bringup/checks.py, section C). The page's
  * simulated controller does not model these, and that file belongs to the Studio page, so
@@ -277,8 +286,6 @@ function sdRecord() {
     p[28] = 0xff;
     return p;
 }
-let rx = Buffer.alloc(0);
-
 // A trial in progress: {t0, startIndex, rate (frames per second, signed), durationMs, frames}.
 let trial = null;
 
@@ -456,24 +463,122 @@ function send(frame) {
         );
         process.exit(1);
     }
-    process.stdout.write(Buffer.from(reply));
+    return reply;
 }
 
-process.stdin.on('data', (chunk) => {
-    rx = Buffer.concat([rx, chunk]);
-    for (;;) {
-        if (rx.length < 2) return;
-        let total;
-        if (rx[0] === 0x32) {
-            if (rx.length < 3) return;
-            total = 3 + (rx[1] | (rx[2] << 8));
-        } else {
-            total = 1 + rx[0];
-        }
-        if (rx.length < total) return;
-        const frame = Uint8Array.from(rx.subarray(0, total));
-        rx = rx.subarray(total);
-        send(frame);
+// ── THE FRAME (host link version 2) ─────────────────────────────────────────────────────
+// On the wire: F5, then length (2 bytes, low first: the opcode and what follows it),
+// request number, opcode, body, CRC-16/CCITT-FALSE over length to body (low byte first).
+// Behind the marker F5 goes as F6 01 and F6 as F6 02. A marker starts a frame, always.
+const MARKER = 0xf5;
+const ESCAPE = 0xf6;
+const COMMAND_MAX = 8125; // the longest command (a stream frame, an upload chunk)
+const PLAIN_MAX = 255; // every other command: opcode and arguments
+const STATUS_TOO_LONG = 1;
+function crc16(bytes) {
+    let crc = 0xffff;
+    for (const b of bytes) {
+        crc ^= b << 8;
+        for (let i = 0; i < 8; i++)
+            crc = crc & 0x8000 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
     }
+    return crc;
+}
+function wireOf(number, opcode, body) {
+    const length = 1 + body.length;
+    const inner = [length & 0xff, length >> 8, number, opcode, ...body];
+    const crc = crc16(inner);
+    inner.push(crc & 0xff, crc >> 8);
+    const out = [MARKER];
+    for (const b of inner) {
+        if (b === MARKER) out.push(ESCAPE, 1);
+        else if (b === ESCAPE) out.push(ESCAPE, 2);
+        else out.push(b);
+    }
+    return Buffer.from(out);
+}
+// A block of a file (0x8C): [index (2), offset (4), length (2)] -> the 12 bytes of the block's
+// head and up to BLOCK_MAX bytes of the file, from the model's pieces of 184 bytes.
+const BLOCK_MAX = 4096;
+const MODEL_BLOCK = 184;
+function blockRead(body) {
+    const want = body[6] | (body[7] << 8);
+    if (want > BLOCK_MAX) return frameOf(0x8c, 1, 'length');
+    let offset = (body[2] | (body[3] << 8) | (body[4] << 16) | (body[5] << 24)) >>> 0;
+    let head = null;
+    const data = [];
+    for (;;) {
+        const n = Math.min(MODEL_BLOCK, want - data.length);
+        const piece = send(Uint8Array.from([8, 0x8c, body[0], body[1], ...le32(offset), n]));
+        if (piece[1] !== 0) return piece;
+        if (head === null) head = Array.from(piece.subarray(3, 15));
+        const got = piece.subarray(15);
+        for (const b of got) data.push(b);
+        offset += got.length;
+        if (got.length < n || data.length >= want) break;
+    }
+    return Uint8Array.from([0, 0, 0x8c, ...head, ...data]); // receive() does not read the count byte
+}
+// One command, as the frame carried it -> the reply frame with the same request number.
+const FRAMED_LINK = opts.framedLink !== false;
+function receive(number, opcode, body) {
+    let reply;
+    if (opcode === 0x32) {
+        reply = send(Uint8Array.from([0x32, body.length & 0xff, body.length >> 8, ...body]));
+    } else if (1 + body.length > PLAIN_MAX) {
+        reply = frameOf(opcode, STATUS_TOO_LONG, []); // as the firmware answers a longer command
+    } else if (opcode === 0x8c && body.length === 8) {
+        reply = blockRead(body);
+    } else {
+        reply = send(Uint8Array.from([1 + body.length, opcode, ...body]));
+    }
+    // 0xC2: the feature list is payload [8] = its bytes, then the bits, low byte first.
+    if (
+        FRAMED_LINK &&
+        opcode === 0xc2 &&
+        reply[1] === 0 &&
+        reply.length >= 3 + 12 &&
+        reply[3 + 8] >= 3
+    )
+        reply[3 + 9 + 2] |= 0x10; // bit 20
+    process.stdout.write(wireOf(number, reply[2], [reply[1], ...reply.subarray(3)]));
+}
+let got = null; // the frame begun: its bytes behind the marker, as they were sent. null: none
+let pair = false; // the byte before was F6: this one says which byte it stands for
+function take(byte) {
+    if (byte === MARKER) {
+        got = [];
+        pair = false;
+        return;
+    }
+    if (got === null) return; // before a marker: skipped
+    if (pair) {
+        pair = false;
+        if (byte === 1) byte = MARKER;
+        else if (byte === 2) byte = ESCAPE;
+        else {
+            got = null; // no pair: the frame is given up
+            return;
+        }
+    } else if (byte === ESCAPE) {
+        pair = true;
+        return;
+    }
+    got.push(byte);
+    if (got.length < 2) return;
+    const length = got[0] | (got[1] << 8);
+    if (length < 1 || length > COMMAND_MAX) {
+        got = null; // a length no command has
+        return;
+    }
+    if (got.length < 2 + 1 + length + 2) return;
+    const frame = got;
+    got = null;
+    const end = frame.length - 2;
+    if (crc16(frame.slice(0, end)) !== (frame[end] | (frame[end + 1] << 8))) return; // given up, no reply
+    receive(frame[2], frame[3], frame.slice(4, end));
+}
+process.stdin.on('data', (chunk) => {
+    for (const byte of chunk) take(byte);
 });
 process.stdin.on('end', () => process.exit(0));

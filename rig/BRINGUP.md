@@ -3,6 +3,12 @@
 The bring-up is one script. It asks what you have, runs every check it can, and writes a report.
 You do not need a coding agent to run it.
 
+**This branch, 2026-12-31: the command frame.** The script speaks host link version 2 only:
+every request and every reply is one frame with a request number and a check sum. The
+controller needs firmware with the frame (feature bit 20). Firmware older than that does not
+answer, and Connect says so. With the frame the script has run against two simulated
+controllers, and not yet on an arena.
+
 **State, 2026-12-30: third version.** Without your OK it only reads from the controller: it
 shows no frame, drives no output and changes no setting, calibration or file. Three things need
 your OK, each with its own question: the panel identity query (see "The panel identity query"),
@@ -376,6 +382,9 @@ The record that was replaced is kept in the run folder as `hardware-before.yaml`
 The check "Panel identity" asks every panel for its chip id, label and settings. The controller
 scans every position for a panel again and reads three pages from each panel that answers. No
 setting is changed. While it scans, the controller does nothing else for about a second.
+Before the scan the controller turns its outputs off, as Stop does: a level on Analog Out, a
+running Analog Out table and PWM on a Digital IO port end. Set them again afterwards if another
+program needs them.
 
 A panel with firmware older than the query shows the code PE04 on its LEDs. So on a real
 controller the check runs only when you allow it: type `y` at the question, or give
@@ -537,7 +546,8 @@ stored change will ask first.
 | `The simulated controller needs Node.js` | Start the script with `pixi run bringup` from the checkout. That environment has Node.js. |
 | Controller firmware fails: the commit reads `unknown` | The firmware was built without its Git history. Install a release build. |
 | The list shows no serial port | Plug in the controller's USB cable, wait 10 s, start again. |
-| A check fails with `not sent: a reply came before the request was sent`, or `byte(s) that are not a reply` | Something else talks to the controller, or the USB link lost bytes. The run stops there. When the message starts with `not sent`, the command did not go out. Close every other program that uses the arena (a Studio tab, a terminal), check the cable, then run again. |
+| Connect fails with `the controller did not answer in time`, and the cable is good | The controller may run firmware older than the command frame. It does not answer a frame. Install the current controller firmware, then run again. |
+| A check fails with `not sent: a reply came before the request was sent`, `byte(s) that are not a frame`, or `it answers another request` | Something else talks to the controller, or the USB link lost bytes. The run stops there. When the message starts with `not sent`, the command did not go out. Close every other program that uses the arena (a Studio tab, a terminal), check the cable, then run again. |
 | Connect fails | Check the USB cable. Unplug the controller, plug it in, wait 10 s, run again. |
 | Hardware record is CHECK | You gave `--save-record`, and the rig's record was not replaced. The report says why. The record of the run is in its run folder. |
 | Panel identity is NOT RUN | Allow the panel query, name your board, and stop a running display. The report says which. |
@@ -611,8 +621,8 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/checks.toml` | The catalog: every check, what it does, what proves it, what it needs. |
 | `bringup/checks.py` | The code of the built checks, and the runner. The limits are at the top. |
 | `bringup/records.py` | The controller's records as the checks and the report read them. Every record is decoded by `arena_interface`; this file turns the result into the fields the checks use and holds the bring-up's own words and limits (the texts of the feature bits, the mode table, the boards). It holds no record layout and looks at no byte of a payload. The head of the file lists the two things that are the bring-up's own (the SD record against the reply's status, and "no feature list" against "a list that names nothing") and the replies the library reads more strictly than the JavaScript (the bring-up keeps the library's rule). A decoder never raises: a reply that the library cannot read, or fails on, is "does not decode" with the reason. |
-| `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). What comes back is split into frames and text lines by the frame parser of `arena_interface` (`FrameReader`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
-| `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). |
+| `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). Each request goes out as one frame of host link version 2, and what comes back is split into frames by the frame parser of `arena_interface` (`arena_interface.frame`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
+| `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). It also puts the frame around the page's model, which still speaks the form before the frame: request numbers, the check sum, block reads of up to 4096 bytes, feature bit 20. |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
 | `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`, which runs the file with no option: the sections one after another, each in a process of its own (about 15 minutes). To run it by itself, at the repository root: `pixi run python tests/test-rig-bringup.py`, with `--list` to name the sections and `--section NAME` to run one. `--jobs 8` runs 8 sections at a time (about 3 minutes). Every failure counts, however the sections run. Some checks time this computer, so with `--jobs` a check can fail with no fault when the computer is busy; the run then names, for each failed section, the command that runs it alone. |
 | `bringup/patfile.py` | Reads a pattern file and checks every byte of it. |
@@ -684,36 +694,45 @@ Rules:
   of Panel reply errors has the same protection as a check that runs through `_shown`. When
   the Stop check fails for any reason, the runner itself keeps the later checks from
   showing light or driving an output. Ctrl-C is not swallowed by a fault on the way out.
-- `Context.ask` takes a request that is one frame for one reply. The library also has
-  requests with a body beside the frame (a whole file to read or to write). The link does
-  not carry those, and `ask` refuses them before anything is written.
+- `Context.ask` takes a request of the library (`messages.Request`): one frame for one
+  reply. A file goes over the link in many such requests (block reads, upload chunks).
 - `--help`, `--list` and `--cabling` work without the library. A run does not (exit 2).
   The test of this starts Python with `-E -S`, so a library on `PYTHONPATH` does not count.
 - `link.py` does not use the library's `Transport`. The library is made for a program that
-  keeps going after a fault: it skips a reply to another command and waits on, throws away
-  bytes that are no frame, and closes the port after a failed read. A bring-up run is a
+  keeps going after a fault: it drops a reply with another request number and waits on, throws
+  away bytes that are no frame, and closes the port after a failed read. A bring-up run is a
   judgment, and it must be able to send Stop at the end. So the link keeps its own exchange,
-  with these rules. Keep them, also if the library gets a strict mode one day and the link
-  moves onto it.
-  - The reply is the first frame after the request, at once. When it answers another command,
-    `Context.ask` sees that and stops the run.
-  - Bytes that are no frame and no text line are a `LinkError` at the first of them. A good
-    reply inside a broken frame is not taken for the reply. A text line is `0xFF`, printable
-    text (UTF-8, 512 bytes at most), newline; a debug build may print them at any time, and
-    they are no fault.
-  - One request has one reply. A second frame, or bytes that are no text, in the same read
-    as the reply are a `LinkError`. After the last command of a run the line is looked at
-    once more (`Context.last_look`); a frame, other bytes or a text line that does not end
-    make the run not whole. What a last resort confirmed before that (display off, outputs
-    off, Standard) then no longer counts, and the tester is told.
+  with these rules. Keep them.
+  - Every request and every reply is one frame of host link version 2: the marker `F5`, the
+    length, the request number, the opcode, the body, the check sum. The link makes the frame
+    and takes it off. The checks, the trace and the report see a command as opcode and
+    arguments, and a reply as opcode, status and payload. Request numbers run from 1 to 255;
+    the first of a run is drawn at random. 0 marks a frame that the controller sends unasked.
+  - The reply is the first numbered frame after the request, at once. It must carry the
+    request's number. A frame with another number is a `LinkError`: it answers another
+    program's request, or a request of before. When the reply has the number and another
+    opcode, `Context.ask` sees that and stops the run.
+  - Bytes that are no frame are a `LinkError` at the first look that finds them: bytes with
+    no marker before them, a frame with a wrong check sum or a length no reply has, a frame
+    that the next marker cut. A good reply behind such bytes is not taken for the reply.
+    An unasked frame is no fault. A debug build sends its text in such frames at any time;
+    the link counts them (`text_lines`, `unasked_other`).
+  - One request has one reply. A second numbered frame, or bytes that are no frame, in the
+    same read as the reply are a `LinkError`. After the last command of a run the line is
+    looked at once more (`Context.last_look`); a numbered frame, other bytes or a frame that
+    does not end make the run not whole. What a last resort confirmed before that (display
+    off, outputs off, Standard) then no longer counts, and the tester is told.
+  - A frame that has begun when the line is looked at (before a request, at the end of a
+    run) gets 0.3 s to end, and is then judged as a whole frame. When it does not end, the
+    request is not written.
   - The look at the line before a request takes 0.5 s at most. A debug build whose text
-    lines come so fast that the line never becomes empty in that time cannot be tested: a
-    reply may wait behind the text, so the request is not written.
-  - What is on the line before a request is written cannot answer it. Replies carry no
-    request number, so such a frame would pass for the reply. `request()` then writes nothing
-    (`NotSent`): something else talks to the controller. When a command that would start a
-    display or drive an output was not written, `Context.ask` does not mark the display or
-    the outputs as the script's own, so the last resort sends no Stop for it.
+    comes so fast that the line never becomes empty in that time cannot be tested: a reply
+    may wait behind the text, so the request is not written.
+  - What is on the line before a request is written cannot answer it, whatever its number.
+    `request()` then writes nothing (`NotSent`): something else talks to the controller. When
+    a command that would start a display or drive an output was not written, `Context.ask`
+    does not mark the display or the outputs as the script's own, so the last resort sends no
+    Stop for it.
   - `request_last()` always writes: after a lost reply, on a line that is not clean, after a
     failed read. Only the three last resorts use it (`Context._send_last`). When the line was
     not clean it raises after the write and after it read the reply, so a reply of doubtful
@@ -723,16 +742,16 @@ Rules:
     before a last resort (3 s at most) is made once: on a line that never becomes quiet,
     Stop goes out without a second wait.
   - The link counts what was on the line that no request waited for (`unasked`). When that
-    count grows, what a last resort confirmed before no longer counts
-    (`Context._unasked`), and the report does not say that the display ended.
+    count grows, another program talks to the controller, or the line lost bytes. What a
+    last resort confirmed before no longer counts (`Context._unasked`), and the report does
+    not say that the display ended.
   - A write of which the port says that no byte went out is `NotSent`.
   - After a write that did not end (Ctrl-C, a port error, fewer bytes written than asked)
-    the next request waits 0.4 s from the end of that write, then looks at the line, then
-    writes. The firmware drops a command that is not whole after 250 ms; without
-    the wait, the first bytes of Stop would be read as the rest of the cut command.
-  - One hole cannot be closed without request numbers: a late reply with the echo of the new
-    request that arrives after the look at the line and before the reply. This is why a real
-    run stops after any lost reply.
+    the next request is written at once. The marker of its frame starts a frame, always, and
+    the controller gives up the frame it had begun. No rule of the frame has a time in it.
+  - A late reply that arrives after the look at the line and before the reply has another
+    request number, so it cannot pass for the reply. A real run still stops after any lost
+    reply: what the controller did with that request is not known.
 - There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
   simulated controller does not give gets that reply added there. For now three things the
   display checks need are added in `sim_server.js` instead (a trial that plays and ends with
@@ -777,7 +796,7 @@ Rules:
 - The shape of the arena is worked out once (`_shape` in `checks.py`) and kept in the run's
   state. A check that judges panels asks `_fitted` for the rows, and never the tester's answer
   or the controller's setting alone.
-- A check that reads a file sends thousands of block requests. It asks with `keep`, so the trace
+- A check that reads a file sends many block requests. It asks with `keep`, so the trace
   holds the header of each good reply and the report shows the run as one line.
 - The simulated card holds the page's demo patterns and the bring-up's test patterns
   (`sim_server.js`, option `testPatterns`).

@@ -307,8 +307,9 @@ def _display_said(meta: dict, state: dict) -> str:
     left_on = state.get("display_left_on") or state.get("own_display")
     end = "THE END OF THE LAST DISPLAY WAS NOT CONFIRMED" if left_on else "the controller confirmed that the last display ended"
     if not left_on and state.get("unasked_traffic"):
-        # Replies carry no number. In a run with replies that nobody waited for, the record
-        # that said "no display runs" may have been one of them.
+        # A run with replies that nobody waited for: another program talks to the controller.
+        # It can have started a display after the record that said "no display runs", and
+        # that record can have been one of its replies (a request number is one of 255).
         end = "a reply said that the last display ended; this run also had replies or bytes that no request waited for, so that reply is not sure"
     return f"allowed: the script sent {n} display commands, and {end}"
 

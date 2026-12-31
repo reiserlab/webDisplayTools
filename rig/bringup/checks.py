@@ -38,15 +38,14 @@ from pathlib import Path
 
 import patfile
 import records
-from link import NEEDS_LIBRARY, LinkError
+from link import NEEDS_LIBRARY, LinkError, NotSent
 
 try:
-    from arena_interface import framing
     from arena_interface import messages as m
 except ImportError:
     # The lab's Python interface to the controller is not installed. The catalog and the
     # cabling can still be shown; a run needs it, and Context says so (as the link does).
-    framing = m = None
+    m = None
 
 HERE = Path(__file__).resolve().parent
 CATALOG = HERE / "checks.toml"
@@ -245,28 +244,25 @@ class Unsupported(Exception):
 
 
 def _request(request: m.Request) -> tuple[bytes, int]:
-    """(the bytes to write, the command the reply must echo), from a Request of the library.
-    Nothing else is taken: a request carries what the firmware must report before it may be
-    sent (see Context._lacking), and bytes do not. Only a request that is one frame for one
-    reply is taken: the library also has requests with a body before or after the frame (a
-    whole file), and the bring-up's link does not carry those."""
+    """(the command: its opcode and its arguments, the opcode the reply must echo), from a
+    Request of the library. Nothing else is taken: a request carries what the firmware must
+    report before it may be sent (see Context._lacking), and bytes do not. The frame around
+    the command is the link's (link.py)."""
     if not isinstance(request, m.Request):
         raise TypeError(f"a request of the library is needed (arena_interface.messages), not {type(request).__name__}; see _bad_argument for a command that must be refused")
-    if request.exchange is not m.Exchange.COMMAND:
-        raise ValueError(f"the bring-up sends one frame for one reply; {request.opcode.name} is a {request.exchange.value} of the library")
-    return bytes(request.frame), int(request.opcode)
+    return bytes(request.command), int(request.opcode)
 
 
 def _bad_argument(like: m.Request, params: bytes) -> m.Request:
     """A command with an argument that the library refuses to build (a range of 7, a mode
     that does not exist), for a check that must see the controller refuse it. It is the
     command `like` with other argument bytes, and it keeps what `like` requires of the
-    firmware. So `like` must be the same command with a good argument: one frame for one
-    reply, and with a requirement (both commands that use this came with a feature). A
-    template without one would let the command through on any firmware."""
-    if not isinstance(like, m.Request) or like.exchange is not m.Exchange.COMMAND or like.requires is None:
-        raise ValueError("the template must be a one-frame request of the library that requires something of the firmware")
-    return m.Request(like.opcode, framing.encode_binary(like.opcode, params), requires=like.requires)
+    firmware. So `like` must be the same command with a good argument, and with a
+    requirement (both commands that use this came with a feature). A template without one
+    would let the command through on any firmware."""
+    if not isinstance(like, m.Request) or like.requires is None:
+        raise ValueError("the template must be a request of the library that requires something of the firmware")
+    return m.Request(like.opcode, body=bytes(params), requires=like.requires)
 
 
 LAST_DECODERS = ("decode_operating_mode", "decode_dio34", "decode_dio_role", "decode_ao_status")
@@ -341,8 +337,8 @@ class Context:
         readable. `judge(reply) -> text` says what is wrong with a reply ("" for a good one). A
         reply that is refused, or that the judge finds wrong, is kept whole with that text.
 
-        The trace keeps only the first bytes of a long request whose second byte is not its
-        command (a streamed frame).
+        The trace keeps a command and a reply as the link gives them: the opcode first,
+        without the frame around them. Of a long streamed frame it keeps the first bytes.
 
         `starts_display`: the request starts or changes the script's own display. The display
         is marked as the script's own only when the request is really sent: a request that is
@@ -363,8 +359,8 @@ class Context:
             self.held.append(f"{what}: {lacking}")
             raise Unsupported(f"not sent ({what}): the controller does not report {lacking}, which the command needs")
         if self.halted:
-            # Replies carry no request number. After a lost, wrong or unreadable reply on a real
-            # port a late one could be taken for the answer to this request, so nothing is sent.
+            # After a lost, wrong or unreadable reply on a real port it is not known what the
+            # controller did with that request, or who else talks to it, so nothing is sent.
             raise LinkError(f"not sent ({what}): the link failed earlier in this run ({self.state['link_failed']})")
         claims: list[str] = []  # what becomes the script's own with this request: see `wrote` below
         if starts_display:
@@ -378,7 +374,7 @@ class Context:
             claims.append("own_outputs")  # from here on a lost reply still ends with the ports as inputs
         if changes_mode:
             claims.append("own_mode")  # until Standard is read back, the mode is not known
-        tx = frame.hex(" ") if frame[1] == op or len(frame) <= 16 else frame[:7].hex(" ") + f" ... and {len(frame) - 7} more bytes"
+        tx = frame.hex(" ") if op != m.Opcode.STREAM_FRAME or len(frame) <= 16 else frame[:7].hex(" ") + f" ... and {len(frame) - 7} more bytes"
         entry = {"t": round(time.monotonic() - self.t0, 3), "what": what, "tx": tx, "rx": ""}
         self.trace.append(entry)
         self._log({"n": len(self.trace), "t": entry["t"], "what": what, "tx": entry["tx"]})
@@ -422,7 +418,7 @@ class Context:
             r = records.decode_response(reply)
             problem = ""
             if r is None:
-                problem = f"{what}: the reply is not a whole frame"
+                problem = f"{what}: the reply has no status byte"
             elif r["echo_cmd"] != op:
                 problem = f"{what}: the reply is for command 0x{r['echo_cmd']:02X}, not 0x{op:02X}"
             if problem:
@@ -482,7 +478,7 @@ class Context:
     def read(self, decoder, frame: m.Request, what: str, timeout: float = REQUEST_TIMEOUT_S):
         """ask(), then decode. One rule for every command: a reply that the controller marks as
         accepted and that does not decode stops the run (see fault). The script and the firmware
-        do not agree on the record, and replies carry no request number. A refusal is a whole
+        do not agree on the record. A refusal is a whole
         answer, so this reader does not stop the run for it; a check for which a refusal shows
         that the arena is in use (the identity sweep) stops the run itself."""
         r = self.ask(frame, what, timeout)
@@ -550,10 +546,12 @@ class Context:
 
     def _unasked(self) -> None:
         """Look at the link's count of traffic that nobody waited for (a frame before a
-        request, a second frame with a reply, bytes that are no frame). Replies carry no
-        number, so when there was such traffic, what a last resort took for its confirmation
-        before may have been one of those frames: the confirmations no longer count, and the
-        tester is told that the display, the outputs or the mode may be left as they were."""
+        request, a second frame with a reply, a reply with another request number, bytes that
+        are no frame). Such traffic means that another program talks to this controller, or
+        that the line lost bytes. That program can have changed what a last resort confirmed
+        before, and a request number is one of 255, so one of its frames can carry the number
+        of a request of this run: the confirmations no longer count, and the tester is told
+        that the display, the outputs or the mode may be left as they were."""
         n = getattr(self.link, "unasked", 0)
         if n == self._unasked_seen:
             return
@@ -663,7 +661,7 @@ class Context:
         """After the last command of a run: look at the line once more. A request looks at
         the line before it writes, so what came after the last reply (a second reply, bytes
         that are no frame) would else go unseen, and the run could become the rig's record.
-        Anything but text lines is a fault of the run."""
+        Anything but whole unasked frames (the text of a debug build) is a fault of the run."""
         look = getattr(self.link, "leftover", None)
         if look is None:
             return
@@ -778,7 +776,23 @@ def _present_of(inv: dict | None) -> list[int]:
 
 
 def check_connect(ctx: Context) -> Result:
-    info = ctx.read(records.decode_controller_info, m.get_controller_info(), "controller info", timeout=FIRST_REQUEST_TIMEOUT_S)
+    try:
+        info = ctx.read(records.decode_controller_info, m.get_controller_info(), "controller info", timeout=FIRST_REQUEST_TIMEOUT_S)
+    except NotSent:
+        raise  # something was on the line before the request: another program, not old firmware
+    except LinkError as e:
+        if getattr(ctx.link, "simulated", False):
+            raise
+        # The first request of a run. Firmware older than the command frame reads the frame's
+        # marker as the length of a command, waits for the rest, and answers nothing.
+        ctx.fault(f"connect: {e}")
+        return Result(
+            "connect",
+            FAIL,
+            f"The controller did not answer the first request as expected: {e}. "
+            "This script speaks the command frame (host link version 2) only, and firmware older than the frame does not answer it. "
+            "Install the current controller firmware, then run again. If the firmware is current, check the cable and that no other program uses the arena.",
+        )
     if info is None:
         return Result("connect", FAIL, "The controller answered, but its info record does not decode.")
     ctx.state["info"] = info
@@ -1222,7 +1236,8 @@ def _display_running(ctx: Context) -> bool | None:
 
 PANEL_QUERY_NOTE = (
     "This check makes the controller scan every position for a panel again and read three pages of settings from each "
-    "panel that answers. A panel with firmware older than the query shows the code PE04 on its LEDs. No setting is changed."
+    "panel that answers. A panel with firmware older than the query shows the code PE04 on its LEDs. No setting is changed. "
+    "Before the scan the controller turns its outputs off, as Stop does: a level on Analog Out, an Analog Out table and PWM end."
 )
 
 
@@ -1753,10 +1768,7 @@ def display_commands(trace: list[dict]) -> int:
     for t in trace:
         if t.get("sent") is False:
             continue  # the link wrote nothing for this request
-        tx = t.get("tx", "").split()
-        if tx[:1] == ["32"] and tx[3:5] == ["46", "52"]:
-            n += 1  # a streamed frame: 32, length, "FR"
-        elif tx[1:2] in (["ff"], ["08"]) and tx[:1] != ["32"]:
+        if t.get("tx", "").split()[:1] in (["ff"], ["32"], ["08"]):  # the opcode: all-on, a streamed frame, a trial
             n += 1
     return n
 NO_SUPPLY = "The supply current could not be read (this board or firmware has no reading, or too few of its samples were fresh)."
@@ -1835,7 +1847,7 @@ def _sample_window(ctx: Context, label: str, window_ms: int, usable=None) -> tup
         return "" if records.decode_analog_samples(r) else ("refused" if not r["ok"] else "does not decode")
 
     def samples(first: int | None, count: int) -> dict | None:
-        r = ctx.ask(m.get_analog_samples(first, count), label, keep=14, judge=judge)
+        r = ctx.ask(m.get_analog_samples(first, count), label, keep=13, judge=judge)
         rec = records.decode_analog_samples(r)
         if rec is None and r["ok"]:
             ctx.fault("the 1 ms samples do not decode")
@@ -2459,7 +2471,7 @@ def check_play_pattern(ctx: Context) -> Result:
         reads: list[tuple[float, int]] = []
         counts: set[int] = set()
         while time.monotonic() - t0 < PLAY_WATCH_S:
-            reply = ctx.ask(m.get_frame_position(), "frame position", keep=7)
+            reply = ctx.ask(m.get_frame_position(), "frame position", keep=6)
             pos = records.decode_frame_position(reply)
             if pos is None:
                 if reply["ok"]:
@@ -2981,7 +2993,7 @@ def check_controller_load(ctx: Context) -> Result:
 # hardware-record is run by bringup.py after the others (it needs the output folder).
 # ── SD card: the test patterns ──────────────────────────────────────────────────────────
 
-BLOCK_TRACE_KEEP = 15  # of a good block of a file the trace keeps this much (the reply's head and the block's own), and the count of the rest
+BLOCK_TRACE_KEEP = 14  # of a good block of a file the trace keeps this much (the reply's head and the block's own), and the count of the rest
 PATTERN_SETS = HERE / "patterns"
 PATTERN_SET_OF_BOARD = {2: "10-10"}  # board id (0x1E) -> folder of rig/bringup/patterns
 CARD_FILES_MAX = 2000  # more files than this on a card: the list is not read
@@ -4070,7 +4082,7 @@ def _watch_12(ctx: Context, seconds: float, what: str) -> list[tuple[float, int,
     t0 = time.monotonic()
     while True:
         sent = time.monotonic() - t0
-        r = ctx.ask(m.get_dio_role(), what, keep=7, judge=judge)
+        r = ctx.ask(m.get_dio_role(), what, keep=6, judge=judge)
         roles = records.decode_dio_role(r)
         if roles is None:
             if r["ok"]:
@@ -5201,8 +5213,8 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
             # the display may be somebody's experiment.
             res = Result(cid, NOT_RUN, "A display is running on this arena, so it is not idle. The script sent no more commands. Stop the display, then run again.")
         elif real and ctx.state.get("link_failed"):
-            # Replies carry no request number. After a lost or wrong reply on a real port a late
-            # one could be taken for the answer to a later request, so the run ends here.
+            # After a lost or wrong reply on a real port it is not known what the controller
+            # did with that request, or who else talks to it, so the run ends here.
             res = Result(
                 cid,
                 NOT_RUN,
