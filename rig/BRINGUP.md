@@ -558,6 +558,11 @@ stored change will ask first.
 | A display check is NOT RUN: "The controller is in ... mode" | This version shows its frames in Standard mode only. Select Standard in Arena Studio, then run again. |
 | **THE ARENA MAY STILL SHOW LIGHT** | The script could not confirm that its display stopped. Send Stop from Arena Studio, or switch the arena's power off and on. Then check the USB cable and run again. |
 | A display check fails: "answered Stop with an error" | The display is dark, and Analog Out did not answer the controller. Restart the controller and run again. Report it if it stays. |
+| Supply power is CHECK: "No USB-C contract" | The arena runs without a contract. The summary names what the supply advertises without one (3 A, 1.5 A or the default USB current), as the controller read it; the script does not limit the arena to that. It also says whether Power Delivery is on and how many Power Delivery messages the controller got since it started. After errors on the bus to the controller's USB-C chip the summary says that the reading may be old. A supply that does not speak USB Power Delivery gives no contract: that is not a fault. If the supply does speak it, switch the arena's power off and on and run again; report it with the `bringup.json` if it stays. |
+| A display check is NOT RUN or fails: "the USB-C chip of the power input" | The controller could not talk to its own USB-C chip before or after the display, or counted errors on the bus to it during the display, so a reset of the supply is not ruled out. No later check shows light. Switch the arena's power off and on and run again. Report it with the `bringup.json` if it stays. |
+| Supply power or a display check: "contradicts itself" | The power input record names a contract, a Power Delivery flag and a state that do not fit together. A display check then shows nothing more. Run again. Report it with the `bringup.json` if it stays. |
+| Supply power fails: "Earlier in this run" | A display check found a fault of the power input before or after it showed light (a bus error to the USB-C chip, a record that contradicts itself, a count that is full, errors on the bus during the display), and no display was shown after that. Supply power fails for it also when its own reading is good. Switch the arena's power off and on and run again. |
+| Supply power fails: "cannot talk to the USB-C chip" | The controller lost the connection to its own USB-C chip, so nothing it says about the supply can be trusted. Switch the arena's power off and on and run again. Report it with the `bringup.json` if it stays. |
 | A display check is NOT RUN: "does not report a good supply" | The power input does not answer, or says the supply is not good. Read "Supply power" in the report, fix the supply, run again. |
 | A display check is CHECK: "could not be read at every step" or "for every frame" | A reading of the supply current was missing, so the current proves nothing. Run again. Report it with the `bringup.json` if it stays. |
 | A display check is NOT RUN: "Nothing more is shown in this run" | The controller restarted during an earlier display check, or its power input reported a fault. Read that check first. |
@@ -622,8 +627,10 @@ Rules:
   fixed in the JavaScript or in the library (`arena_interface`), not by bytes of the
   bring-up's own. Where the library reads a reply more strictly than the page (a cut crash
   record, an older PWM or Analog Out record, a damaged commit text), the bring-up keeps the
-  library's rule; the head of `records.py` lists these, and the test asserts each one. One exception: the list of feature bits is the firmware contract's. The
-  pages name only the bits they use.
+  library's rule; the head of `records.py` lists these, and the test asserts each one. Two exceptions. The list of feature bits is the firmware contract's: the
+  pages name only the bits they use. Five fields of the power input record are not on the
+  page (`decode_power_input` names them): the test compares those with the bytes of two
+  records read on the bench.
 - The bring-up uses the lab's Python interface, `arena_interface`
   (`github.com/reiserlab/arena-interface`), pinned to one commit in the root `pixi.toml`. A newer
   commit of the library is used only when that line names it: a run whose installed library

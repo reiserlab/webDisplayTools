@@ -199,6 +199,9 @@ def _controller_card(meta: dict, state: dict) -> str:
         kv.append(("USB-C controller", ("present" if power["chip"] else "ABSENT") + f", state: {power['pd_state_name']}"))
         kv.append(("PD contract", f"{power['contract_mv']} mV / {power['contract_ma']} mA" if power["contract"] else "none"))
         kv.append(("Source offers", "; ".join(_offer_text(p) for p in power["sources"]) or "none read"))
+        stale = f" (may be old: {power['i2c_errors']} errors on the bus to the USB-C chip)" if power["pd_state"] == records.PD_STATE_BUS_ERROR or power["i2c_errors"] else ""
+        kv.append(("Supply advertises without a contract", records.type_c_current_text(power["type_c_current"]) + stale))
+        kv.append(("Power Delivery messages since start-up", str(power["messages_received"])))
         kv.append(("Power-good", f"{'high' if power['power_good'] else 'LOW'}, {power['power_good_drops']} drops, {power['hard_resets']} hard resets since start-up"))
         kv.append(("Current now", f"{power['supply_ma']} mA (the arena's own monitor, not calibrated)" if power["current_fresh"] else "no current reading"))
     return f'<div class="card">{_kv(kv)}</div>' if kv else ""

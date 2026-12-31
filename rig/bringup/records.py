@@ -40,7 +40,8 @@ library does not read (too short, another record version, a value it does not kn
 `reason(decoder, reply)` gives the library's words for a reply that does not decode.
 
 tests/test-rig-bringup.py runs these decoders and the JavaScript modules on the same bytes
-and fails when a field differs.
+and fails when a field differs. Five fields of the power input record are not on the page
+(see decode_power_input): the test compares those with the bytes of real records.
 
 No I/O.
 """
@@ -419,11 +420,36 @@ PD_STATE_NAMES = [
     "rejected by the source",
     "bus error",
 ]
+# Three states the checks name. The numbers are the firmware's; the test compares them with
+# the library's `PdState`.
+PD_STATE_OFF = 0  # Power Delivery is off: the arena runs on what the supply gives without a contract
+PD_STATE_CONTRACT = 4
+PD_STATE_BUS_ERROR = 7  # the controller cannot talk to its USB-C chip
+# Where the firmware's counts stop (it does not let them wrap). A count that is full hides
+# the next event.
+I2C_ERRORS_FULL = 0xFFFF  # errors on the bus to the USB-C chip
+MESSAGES_FULL = 0xFFFF  # Power Delivery messages received
+POWER_EVENTS_FULL = 0xFF  # power-good drops, hard resets
+
+# What a supply advertises on the connector without a contract (the record's Type-C current
+# level, by number, as the controller's USB-C chip last read it). The library names the levels.
+TYPE_C_CURRENT_TEXT = ["nothing", "the default USB current", "1.5 A", "3 A"]
+
+
+def type_c_current_text(level: int) -> str:
+    return TYPE_C_CURRENT_TEXT[level] if 0 <= level < len(TYPE_C_CURRENT_TEXT) else f"unknown (level {level})"
+
 
 
 @_record
 def decode_power_input(p: bytes) -> dict:
-    """`sources`: the offers of the supply, each as the 32-bit object the source sent."""
+    """`sources`: the offers of the supply, each as the 32-bit object the source sent.
+    `type_c_current`: what the supply advertises without a contract (TYPE_C_CURRENT_TEXT).
+    `messages_received`: the Power Delivery messages the controller got since it started (the
+    firmware does not clear the count when Power Delivery stops or starts again).
+
+    The web page does not decode `cc_line`, `type_c_current`, `offers_received`,
+    `messages_received` and `i2c_errors`: the test compares those with the record's bytes."""
     rec = m.decode_power_input(p)
     state = int(rec.pd_state)
     return {
@@ -436,6 +462,11 @@ def decode_power_input(p: bytes) -> dict:
         "pd_on": rec.pd_on,
         "pd_state": state,
         "pd_state_name": PD_STATE_NAMES[state] if state < len(PD_STATE_NAMES) else "unknown",
+        "cc_line": rec.cc_line,
+        "type_c_current": rec.type_c_current,
+        "offers_received": rec.sources_received,
+        "messages_received": rec.messages_received,
+        "i2c_errors": rec.i2c_errors,
         "supply_ma": rec.supply_ma,
         "contract_mv": rec.contract_mv,
         "contract_ma": rec.contract_ma,

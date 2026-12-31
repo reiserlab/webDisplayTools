@@ -1945,7 +1945,22 @@ def _supply_not_ready(ctx: Context, start: tuple) -> str:
     if not ctx.has(records.FEATURE["power_input"]):
         return ""
     power = start[1]
-    if not power or not power["chip"] or not power["power_good"]:
+    not_good = not power or not power["chip"] or not power["power_good"]
+    # A fault of the controller's own power input comes first, also when the supply is not
+    # good in the same reading: it is not a supply that is off for now. No later check
+    # tries again, also when the next reading looks good, and Supply power fails for it.
+    # (Whatever the other flags of the record say: a record that is damaged in two places
+    # is not trusted more than one that is damaged in one.)
+    fault = (_power_record_fault(power) or _power_counts_full(power)) if power else ""
+    if fault:
+        if not power["chip"]:
+            fault += " The record also says that the USB-C chip did not answer at start-up."
+        if not power["power_good"]:
+            fault += " Power is not good either."
+        ctx.state.setdefault("power_fault_seen", f"Before a display: {fault} No display was shown after that.")
+        _no_more_display(ctx, f"{fault} (See Supply power.)")
+        return ctx.state["no_more_display"]
+    if not_good:
         return "The power input does not report a good supply now (see Supply power), so nothing is shown."
     return ""
 
@@ -2060,7 +2075,25 @@ def _power_problem(ctx: Context, before: dict | None, after: dict | None) -> str
         return "The supply dropped out during this check (the power input counted a power-good drop)."
     if after["hard_resets"] != before["hard_resets"]:
         return "The USB-C supply was reset during this check (the power input counted a hard reset)."
-    return ""
+    # The controller hears of a reset of the supply through its USB-C chip. When the record
+    # after the display cannot be trusted, or the bus to the chip had errors during the
+    # display, a reset is not ruled out. The counts stop at their limits: a display is not
+    # started on a full count (see _supply_not_ready), so a count that is the same before
+    # and after says that nothing was counted.
+    # Each of these is kept for Supply power, which fails for it at the end of the run also
+    # when its own reading is good again.
+    fault = _power_record_fault(after)
+    if fault:
+        problem = f"After the display: {fault} So a reset of the supply is not ruled out."
+    elif after["i2c_errors"] > before["i2c_errors"]:
+        least = "at least " if after["i2c_errors"] >= records.I2C_ERRORS_FULL else ""
+        problem = f"The controller counted {least}{after['i2c_errors'] - before['i2c_errors']} errors on the bus to the USB-C chip of its power input during this check, so a reset of the supply is not ruled out."
+    elif after["i2c_errors"] < before["i2c_errors"]:
+        problem = "The count of errors on the bus to the USB-C chip of the power input went back during this check, so a loss of contact with the chip could not be seen."
+    else:
+        return ""
+    ctx.state.setdefault("power_fault_seen", f"At a display: {problem} No display was shown after that.")
+    return problem
 
 
 def _ma(value: float | None) -> str:
@@ -2749,6 +2782,74 @@ def check_metronome_rest(ctx: Context) -> Result:
 # ── G. power and load ────────────────────────────────────────────────────────────────────
 
 
+def _power_record_fault(rec: dict) -> str:
+    """What makes a power input record one that says nothing sure about the supply; '' when
+    nothing does. One rule for the check "Supply power" and for the readings before and
+    after a display. The firmware gives the contract flag and the "Power Delivery on" flag
+    from its one state, so a record in which they do not fit the state was not read right."""
+    state = rec["pd_state"]
+    if state == records.PD_STATE_BUS_ERROR:
+        return f"The controller cannot talk to the USB-C chip of the power input (bus error, {rec['i2c_errors']} errors so far)."
+    if not 0 <= state < len(records.PD_STATE_NAMES):
+        return f"The power input record names a state that this script does not know ({state})."
+    if rec["contract"] != (state == records.PD_STATE_CONTRACT) or rec["pd_on"] != (state != records.PD_STATE_OFF):
+        return f"The power input record contradicts itself: contract {'yes' if rec['contract'] else 'no'}, Power Delivery {'on' if rec['pd_on'] else 'off'}, state \"{rec['pd_state_name']}\"."
+    if rec["contract"] and not (rec["contract_mv"] and rec["contract_ma"]):
+        return f"The controller reports a USB-C contract of {rec['contract_mv']} mV and {rec['contract_ma']} mA. That is not a contract."
+    return ""
+
+
+def _power_counts_full(rec: dict) -> str:
+    """A count of the power input that is at its limit hides the next event; '' when none is."""
+    full = [
+        name
+        for name, key, limit in (
+            ("errors on the bus to the USB-C chip", "i2c_errors", records.I2C_ERRORS_FULL),
+            ("power-good drops", "power_good_drops", records.POWER_EVENTS_FULL),
+            ("hard resets", "hard_resets", records.POWER_EVENTS_FULL),
+        )
+        if rec[key] >= limit
+    ]
+    return f"The power input's count of {' and of '.join(full)} is full, so one more during a display could not be seen." if full else ""
+
+
+def _advertised_text(rec: dict) -> str:
+    """What the supply advertises without a contract, as a sentence. The controller reads it
+    through its USB-C chip and keeps the last value when a read fails: after errors on the
+    bus to the chip the value is given as one that may be old."""
+    level = rec["type_c_current"]
+    if level == 0:
+        text = "The controller reads no advertised current from the supply."
+    elif 0 < level < len(records.TYPE_C_CURRENT_TEXT):
+        text = f"The supply advertises {records.TYPE_C_CURRENT_TEXT[level]} at 5 V."
+    else:
+        text = f"The controller does not say what the supply advertises (level {level})."
+    if rec["i2c_errors"]:
+        text += f" That reading may be old: the bus to the USB-C chip had {rec['i2c_errors']} errors since the controller started."
+    return text
+
+
+def _no_contract_text(rec: dict) -> str:
+    """The summary of "Supply power" when there is no contract. It says what the record
+    shows: what the supply advertises, whether Power Delivery is on, how many messages came.
+    It names no cause that the record does not show. The count of messages is since the
+    controller started, so it says nothing about the last attempt alone."""
+    again = "switch the arena's power off and on and run again; report it with the bringup.json if it stays."
+    count = rec["messages_received"]
+    least = "at least " if count >= records.MESSAGES_FULL else ""  # the firmware's count stops there
+    got = "no Power Delivery message" if count == 0 else f"{least}{count} Power Delivery message{'s' if count != 1 else ''}"
+    if rec["pd_on"]:
+        state = f"Power Delivery is on and there is no contract (state: {rec['pd_state_name']}; the controller has received {got} since it started). Run again in a minute. If there is still none, {again}"
+    elif count == 0:
+        state = (
+            "Power Delivery is off, and the controller has received no Power Delivery message since it started. "
+            f"That is normal for a supply that does not speak Power Delivery. If this supply does speak it, {again}"
+        )
+    else:
+        state = f"Power Delivery is off. The controller has received {got} since it started. For a contract, {again}"
+    return f"No USB-C contract. {_advertised_text(rec)} {state}"
+
+
 def check_power_input(ctx: Context) -> Result:
     rec = ctx.read(records.decode_power_input, m.get_power_input(), "power input")
     if rec is None:
@@ -2761,6 +2862,9 @@ def check_power_input(ctx: Context) -> Result:
         ("Power-good drops since start-up", str(rec["power_good_drops"])),
         ("Supply current now", f"{rec['supply_ma']} mA (not calibrated)" if rec["current_fresh"] else "no current reading"),
         ("Offers of the supply", str(len(rec["sources"]))),
+        ("Supply advertises without a contract", records.type_c_current_text(rec["type_c_current"]) + " (as last read)"),
+        ("Power Delivery messages since start-up", str(rec["messages_received"])),
+        ("Errors on the bus to the USB-C chip", str(rec["i2c_errors"])),
     ]
     if not rec["chip"]:
         return Result("power-input", FAIL, "The USB-C chip of the power input does not answer.", details)
@@ -2768,10 +2872,19 @@ def check_power_input(ctx: Context) -> Result:
         return Result("power-input", FAIL, "Power is not good at the power input.", details)
     if rec["power_good_drops"]:
         return Result("power-input", FAIL, f"Power good went low {rec['power_good_drops']} times since start-up. The supply may have shut off under load.", details)
-    if rec["contract"] and not (rec["contract_mv"] and rec["contract_ma"]):
-        return Result("power-input", FAIL, f"The controller reports a USB-C contract of {rec['contract_mv']} mV and {rec['contract_ma']} mA. That is not a contract.", details)
+    fault = _power_record_fault(rec)
+    if fault:
+        # In the bus error state the firmware clears "Power Delivery on" and keeps the last
+        # Type-C level it read: neither says anything about the supply now.
+        advice = "What the supply offers cannot be read. Switch the arena's power off and on and run again; report it with the bringup.json if it stays." if rec["pd_state"] == records.PD_STATE_BUS_ERROR else "Run again; report it with the bringup.json if it stays."
+        return Result("power-input", FAIL, f"{fault} {advice}", details)
+    seen = ctx.state.get("power_fault_seen")
+    if seen:
+        # A display check found this before it showed anything, and showed nothing. Those
+        # checks are NOT RUN, so the fault must fail here, also when the record is good now.
+        return Result("power-input", FAIL, f"Earlier in this run. {seen} Switch the arena's power off and on and run again; report it with the bringup.json if it stays.", details)
     if not rec["contract"]:
-        return Result("power-input", CHECK, "No USB-C contract: the arena runs on the supply's default power. Use a supply that offers 5 V at 3 A or more.", details)
+        return Result("power-input", CHECK, _no_contract_text(rec), details)
     watts = rec["contract_mv"] * rec["contract_ma"] / 1e6
     text = f"Contract {rec['contract_mv'] / 1000:.1f} V at {rec['contract_ma'] / 1000:.2f} A ({watts:.0f} W). Power is good."
     if not rec["current_fresh"]:

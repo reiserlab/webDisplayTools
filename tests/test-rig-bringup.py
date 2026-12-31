@@ -132,6 +132,18 @@ def same(py, js, where: str, out: list[str]) -> None:
         out.append(f"{where}: {py!r} != {js!r}")
 
 
+# The fields of the power input record that the web page does not decode (records.py names
+# them at decode_power_input; rig/BRINGUP.md, "Rules", names the exception).
+POWER_INPUT_NOT_ON_THE_PAGE = ("cc_line", "type_c_current", "offers_received", "messages_received", "i2c_errors")
+
+
+def power_input_as_on_the_page(reply):
+    """The power input record without the fields that the web page does not decode. Those
+    are compared with the bytes of the record instead (section "verdicts")."""
+    rec = records.decode_power_input(reply)
+    return rec and {k: v for k, v in rec.items() if k not in POWER_INPUT_NOT_ON_THE_PAGE}
+
+
 def run_helper(node: str, sim_options: dict, steps: list[dict]) -> dict:
     proc = subprocess.run(
         [node, str(ROOT / "tests" / "rig-bringup-wire-helper.js")],
@@ -827,7 +839,7 @@ def wire_and_records() -> None:
         (cmd.get_panel_tail(), "ArenaWireG6.decodePanelTailTable", records.decode_panel_tail_table),
         (cmd.get_operating_mode(), "G6StudioWire.decodeOperatingMode", records.decode_operating_mode),
         (cmd.get_metronome(), "G6StudioWire.decodeMetronome", records.decode_metronome),
-        (cmd.get_power_input(), "G6StudioWire.decodePowerInput", records.decode_power_input),
+        (cmd.get_power_input(), "G6StudioWire.decodePowerInput", power_input_as_on_the_page),
         (cmd.get_panel_identity(), "G6StudioWire.decodeIdentitySummary", records.decode_identity_summary),
         (cmd.identity_sweep(), "ArenaWireG6.decodePanelInventory", records.decode_panel_inventory),
         (cmd.get_panel_identity(), "G6StudioWire.decodeIdentitySummary", records.decode_identity_summary),
@@ -848,6 +860,14 @@ def wire_and_records() -> None:
         else:
             same(py, reply["decoded"], "reply", diffs)
         check(f"0x{frame[1]:02X} {decoder.split('.')[1]} decodes the same in Python", not diffs, "; ".join(diffs[:4]))
+        if decoder == "G6StudioWire.decodePowerInput":
+            on_page = {snake(k) for k in reply["decoded"] or {}}
+            whole = records.decode_power_input(bytes.fromhex(reply["hex"])) or {}
+            check(
+                "the power input fields left out of that comparison are in the Python record and not on the page (when the page gets one, compare it there)",
+                all(k in whole and k not in on_page for k in POWER_INPUT_NOT_ON_THE_PAGE) and set(whole) - set(POWER_INPUT_NOT_ON_THE_PAGE) <= on_page,
+                f"python {sorted(whole)} page {sorted(on_page)}",
+            )
     # The row setting, the card and the Qwiic jack. The card is the page's simulated card.
     more = [
         (cmd.get_active_rows(), "ArenaWireG6.decodeActiveRows"),
@@ -1534,10 +1554,142 @@ def verdicts() -> None:
     check("metronome: samples that do not advance fail", res["metronome-rest"].status == "fail" and "samples per second" in res["metronome-rest"].summary, res["metronome-rest"].summary)
     check("a power-good drop fails", verdict("power-input", patches={0x9B: set_byte(22, 1)}) == "fail")
 
-    def no_contract(p: bytearray) -> None:
-        p[1] &= ~0x10
+    def flag_without_state(p: bytearray) -> None:
+        p[2] = 0  # state "USB-C default power", contract flag still set
 
-    check("no USB-C contract is CHECK", verdict("power-input", patches={0x9B: no_contract}) == "check")
+    def state_without_flag(p: bytearray) -> None:
+        p[1] &= ~0x10  # contract flag clear, state still "contract"
+
+    def contract_with_pd_off(p: bytearray) -> None:
+        p[1] &= ~0x20  # a contract, and the flag "Power Delivery on" clear
+
+    check(
+        "the three states the checks name are the library's",
+        (records.PD_STATE_OFF, records.PD_STATE_CONTRACT, records.PD_STATE_BUS_ERROR) == (int(checks.m.PdState.DEFAULT_POWER), int(checks.m.PdState.CONTRACT), int(checks.m.PdState.BUS_ERROR)),
+    )
+    for name, fn in (
+        ("the contract flag without the contract state", flag_without_state),
+        ("the contract state without the contract flag", state_without_flag),
+        ("a contract while Power Delivery is off", contract_with_pd_off),
+    ):
+        res, _, _ = run_patched(cat, patches={0x9B: fn})
+        check(f"a power input record with {name} fails: it contradicts itself", res["power-input"].status == "fail" and "contradicts itself" in res["power-input"].summary, res["power-input"].summary)
+
+    # Two power input records read on the bench 10-10 v2 (the payloads, whole).
+    # 2026-12-31 after a power cycle, build eea938a9: the supply advertises 3 A, Power
+    # Delivery is off, no message came, no offer, no contract.
+    BENCH_NO_CONTRACT = bytes.fromhex("01 0f 00 02 03 91 2b 22 7f 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00")
+    # 2026-12-30, build 4e666984: a contract of 5 V at 3 A, 5 offers, 6 messages.
+    BENCH_CONTRACT = bytes.fromhex("01 7f 04 02 03 91 cf 21 76 03 88 13 b8 0b 01 05 06 00 00 00 00 00 00 06 2c 91 01 0a 2c d1 02 00 2c c1 03 00 2c b1 04 00 45 41 06 00")
+
+    def power_record(payload: bytes, change: dict | None = None) -> dict | None:
+        body = bytearray(payload)
+        for at, value in (change or {}).items():
+            body[at] = value
+        return records.decode_power_input(bytes([len(body) + 2, 0, 0x9B]) + bytes(body))
+
+    def fields(rec: dict | None) -> tuple:
+        return tuple((rec or {}).get(k) for k in ("cc_line", "type_c_current", "offers_received", "messages_received", "i2c_errors", "pd_on", "contract", "supply_ma"))
+
+    none, made = power_record(BENCH_NO_CONTRACT), power_record(BENCH_CONTRACT)
+    check("the fields the page does not decode, from a bench record with no contract", fields(none) == (2, 3, False, 0, 0, False, False, 895), str(none))
+    check(
+        "the same fields from a bench record with a contract: offers received, 6 messages, 5 offers",
+        fields(made) == (2, 3, True, 6, 0, True, True, 886) and (made["contract_mv"], made["contract_ma"], len(made["sources"])) == (5000, 3000, 5),
+        str(made),
+    )
+    wide = power_record(BENCH_NO_CONTRACT, {16: 0x23, 17: 0x01, 20: 0x34, 21: 0x02})
+    check("the count of messages and the count of bus errors are read from both of their bytes", wide is not None and (wide["messages_received"], wide["i2c_errors"]) == (0x0123, 0x0234), str(wide))
+
+    def as_on_the_bench(p: bytearray) -> None:
+        p[:] = BENCH_NO_CONTRACT
+
+    res, _, ctx_ = run_patched(cat, patches={0x9B: as_on_the_bench})
+    r = res["power-input"]
+    check(
+        "a supply that advertises 3 A and has no contract is CHECK: the summary says what the record shows, and does not tell the supply to offer 3 A",
+        r.status == "check"
+        and r.summary.startswith("No USB-C contract. The supply advertises 3 A at 5 V. Power Delivery is off, and the controller has received no Power Delivery message since it started.")
+        and "normal for a supply that does not speak Power Delivery" in r.summary
+        and "report it with the bringup.json if it stays" in r.summary
+        and "3 A or more" not in r.summary,
+        r.summary,
+    )
+    check(
+        "the details name what the supply advertises, the messages and the bus errors",
+        all(row in r.details for row in (("Supply advertises without a contract", "3 A (as last read)"), ("Power Delivery messages since start-up", "0"), ("Errors on the bus to the USB-C chip", "0"))),
+        str(r.details),
+    )
+    blank_meta = {"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": True, "board": None, "rows": None, "have": [], "script": "s"}
+    page = report.build_html(blank_meta, cat, res, ctx_.trace, ctx_.state)
+    card = report._controller_card(blank_meta, ctx_.state)
+    check(
+        "the report's controller card names what the supply advertises and the messages, and the card is in the report",
+        "<dt>Supply advertises without a contract</dt><dd>3 A</dd>" in card and "<dt>Power Delivery messages since start-up</dt><dd>0</dd>" in card and card in page,
+        card[-500:],
+    )
+
+    # The words for the other records with no contract, from the same bench record.
+    said = {
+        "1.5 A": checks._no_contract_text(dict(none, type_c_current=2)),
+        "default": checks._no_contract_text(dict(none, type_c_current=1)),
+        "nothing": checks._no_contract_text(dict(none, type_c_current=0)),
+        "unknown": checks._no_contract_text(dict(none, type_c_current=9)),
+        "on": checks._no_contract_text(power_record(BENCH_NO_CONTRACT, {1: 0x2F, 2: 5})),
+        "after": checks._no_contract_text(power_record(BENCH_NO_CONTRACT, {16: 4})),
+        "one": checks._no_contract_text(power_record(BENCH_NO_CONTRACT, {16: 1})),
+        "full": checks._no_contract_text(power_record(BENCH_NO_CONTRACT, {16: 0xFF, 17: 0xFF})),
+        "errors": checks._no_contract_text(power_record(BENCH_NO_CONTRACT, {20: 50})),
+    }
+    check("no contract at 1.5 A names 1.5 A", "The supply advertises 1.5 A at 5 V." in said["1.5 A"], said["1.5 A"])
+    check("no contract at the default current says so", "The supply advertises the default USB current at 5 V." in said["default"], said["default"])
+    check("no contract and no advertised current says so", "The controller reads no advertised current from the supply." in said["nothing"], said["nothing"])
+    check("a level the script does not know is named by its number, not guessed", "does not say what the supply advertises (level 9)" in said["unknown"], said["unknown"])
+    check(
+        "no contract while Power Delivery is on names the state, and does not call the supply one without Power Delivery",
+        "Power Delivery is on and there is no contract (state: no answer from the source; the controller has received no Power Delivery message since it started)" in said["on"] and "does not speak" not in said["on"],
+        said["on"],
+    )
+    check("one message is one message", "has received 1 Power Delivery message since it started" in said["one"], said["one"])
+    check("a count of messages at its limit is 'at least'", "has received at least 65535 Power Delivery messages since it started" in said["full"], said["full"])
+    check(
+        "Power Delivery off with errors on the bus to the USB-C chip: what the supply advertises is given as a reading that may be old",
+        "The supply advertises 3 A at 5 V. That reading may be old: the bus to the USB-C chip had 50 errors since the controller started." in said["errors"] and "may be old" not in said["after"],
+        said["errors"],
+    )
+    check(
+        "Power Delivery off after messages: the count is given as 'since it started', with no word on who failed or why",
+        "Power Delivery is off. The controller has received 4 Power Delivery messages since it started." in said["after"] and "does not speak" not in said["after"] and "agree" not in said["after"],
+        said["after"],
+    )
+
+    # A bus error is the controller's fault, not the supply's. The firmware clears "Power
+    # Delivery on" in that state and keeps the last Type-C level and the count of messages.
+    def bus_error(messages: int):
+        def fn(p: bytearray) -> None:
+            as_on_the_bench(p)
+            p[2], p[16], p[20] = 7, messages, 5
+
+        return fn
+
+    for messages in (0, 4):
+        res, _, ctx_ = run_patched(cat, patches={0x9B: bus_error(messages)})
+        r = res["power-input"]
+        check(
+            f"a bus error to the USB-C chip ({messages} messages before it) fails, names the 5 errors, and says nothing about the supply's Power Delivery",
+            r.status == "fail" and "cannot talk to the USB-C chip" in r.summary and "5 errors" in r.summary and "No USB-C contract" not in r.summary and "does not speak" not in r.summary,
+            r.summary,
+        )
+    card = report._controller_card(blank_meta, ctx_.state)
+    check("the report's card marks what the supply advertises as possibly old after a bus error", "<dd>3 A (may be old: 5 errors on the bus to the USB-C chip)</dd>" in card, card[-500:])
+
+    def bus_error_and_power_low(p: bytearray) -> None:
+        bus_error(0)(p)
+        p[1] &= ~0x02
+
+    r = run_patched(cat, patches={0x9B: bus_error_and_power_low})[0]["power-input"]
+    check("power that is not good is named before a bus error (the nearer danger first)", r.status == "fail" and "Power is not good" in r.summary, r.summary)
+    check("the words for the Type-C level cover the library's four levels and an unknown one", [records.type_c_current_text(n) for n in (0, 1, 2, 3, 4)] == ["nothing", "the default USB current", "1.5 A", "3 A", "unknown (level 4)"])
 
     def stale_current(p: bytearray) -> None:
         p[1] &= ~0x04
@@ -3876,15 +4028,169 @@ def display_checks() -> None:
     )
 
     # ── the cases the third review found ──
-    def supply_bad_before(p, link):  # not good before the display, good after it, counters unchanged
+    def supply_bad_before(p, link):  # power not good before the display, good after it, counters unchanged
         if not DISPLAY_OPS & set(ops(link)):
-            p[1] = 0
+            p[1] &= ~0x02  # the power-good flag only: a record with every flag clear and the state "contract" contradicts itself
 
     res, link, ctx = display_run(["all-on-off", "panel-replies"], patches={0x9B: supply_bad_before})
     check(
         "a power input that does not report a good supply before a display: nothing is shown",
         res["all-on-off"].status == "not_run" and "good supply" in res["all-on-off"].summary and not DISPLAY_OPS & set(ops(link)) and res["panel-replies"].status != "fail",
         f"{res['all-on-off'].summary[:100]} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
+
+    # A bus error to the USB-C chip of the power input, as the firmware reports it: state 7,
+    # the contract and "Power Delivery on" flags clear, the count of bus errors up.
+    def chip_bus_error(p) -> None:
+        p[1] &= ~0x30
+        p[2], p[20] = 7, 5
+
+    def first_reading_only(change):
+        seen = []
+
+        def patch(p, link):
+            seen.append(1)
+            if len(seen) == 1:
+                change(p)
+
+        return patch
+
+    res, link, ctx = display_run(["all-on-off", "range", "play-pattern", "power-input"], patches={0x9B: first_reading_only(chip_bus_error)})
+    check(
+        "a bus error to the USB-C chip in the one reading before the first display: nothing is shown, and no later check shows anything although the chip answers again",
+        res["all-on-off"].status == "not_run" and "cannot talk to the USB-C chip" in res["all-on-off"].summary and res["range"].status == "not_run" and res["play-pattern"].status == "not_run" and not DISPLAY_OPS & set(ops(link)),
+        f"{res['all-on-off'].summary[:140]} / {res['range'].status} {res['play-pattern'].status} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
+    check(
+        "and Supply power fails for it at the end of the run, although its own reading is good: a run that showed nothing for a fault is not a run without a failure",
+        res["power-input"].status == "fail" and res["power-input"].summary.startswith("Earlier in this run. Before a display:") and "cannot talk to the USB-C chip" in res["power-input"].summary,
+        res["power-input"].summary,
+    )
+
+    def bus_error_and_power_low(p) -> None:
+        chip_bus_error(p)
+        p[1] &= ~0x02
+
+    res, link, ctx = display_run(["all-on-off", "range", "power-input"], patches={0x9B: first_reading_only(bus_error_and_power_low)})
+    check(
+        "a bus error together with power that is not good, in the one reading before the first display: the same, and both are named",
+        res["all-on-off"].status == "not_run" and "cannot talk to the USB-C chip" in res["all-on-off"].summary and "Power is not good either" in res["all-on-off"].summary and res["range"].status == "not_run" and not DISPLAY_OPS & set(ops(link)) and res["power-input"].status == "fail",
+        f"{res['all-on-off'].summary[:200]} / {res['range'].status} {res['power-input'].status} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
+
+    def bus_error_and_no_chip(p) -> None:  # a record damaged in two places
+        chip_bus_error(p)
+        p[1] &= ~0x01
+
+    res, link, ctx = display_run(["all-on-off", "range", "power-input"], patches={0x9B: first_reading_only(bus_error_and_no_chip)})
+    check(
+        "a bus error in a record that also says 'no chip', in the one reading before the first display: the same; the chip flag does not take the fault away",
+        res["all-on-off"].status == "not_run" and "cannot talk to the USB-C chip" in res["all-on-off"].summary and res["range"].status == "not_run" and not DISPLAY_OPS & set(ops(link)) and res["power-input"].status == "fail",
+        f"{res['all-on-off'].summary[:200]} / {res['range'].status} {res['power-input'].status} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
+
+    def bus_error_after_all_on(p, link):
+        if 0xFF in ops(link):
+            chip_bus_error(p)
+
+    def bus_error_in_one_reading_after_all_on():
+        seen = []
+
+        def patch(p, link):
+            if 0xFF in ops(link):
+                seen.append(1)
+                if len(seen) == 1:
+                    chip_bus_error(p)
+
+        return patch
+
+    res, link, ctx = display_run(["all-on-off", "range", "power-input"], patches={0x9B: bus_error_in_one_reading_after_all_on()})
+    check(
+        "a bus error in the one reading after a display, gone in the next: that check fails, no later check shows anything, and Supply power fails for it too (its tile cannot say that the contract held)",
+        res["all-on-off"].status == "fail" and res["range"].status == "not_run" and res["power-input"].status == "fail" and res["power-input"].summary.startswith("Earlier in this run. At a display:"),
+        f"{res['all-on-off'].status} {res['range'].status} {res['power-input'].summary[:200]}",
+    )
+
+    res, link, ctx = display_run(["all-on-off", "range", "play-pattern"], patches={0x9B: bus_error_after_all_on})
+    check(
+        "a bus error to the USB-C chip after a display fails that check, and no later check shows anything",
+        res["all-on-off"].status == "fail" and "After the display: The controller cannot talk to the USB-C chip" in res["all-on-off"].summary and res["range"].status == "not_run" and res["play-pattern"].status == "not_run" and 0x08 not in ops(link),
+        f"{res['all-on-off'].summary[:160]} / {res['range'].status} {res['play-pattern'].status}",
+    )
+    all_on_alone = ops(link).count(0xFF)
+
+    def errors_during_all_on(p, link):  # the bus failed for a time and is back: only the count shows it
+        if 0xFF in ops(link):
+            p[20] = 5
+
+    res, link, ctx = display_run(["all-on-off", "range", "play-pattern"], patches={0x9B: errors_during_all_on})
+    check(
+        "bus errors to the USB-C chip that came and went during a display fail that check too, and no later check shows anything",
+        res["all-on-off"].status == "fail" and "counted 5 errors on the bus to the USB-C chip" in res["all-on-off"].summary and res["range"].status == "not_run" and res["play-pattern"].status == "not_run" and ops(link).count(0xFF) == all_on_alone and 0x08 not in ops(link),
+        f"{res['all-on-off'].summary[:160]} / {res['range'].status} {res['play-pattern'].status} {ops(link).count(0xFF)} vs {all_on_alone}",
+    )
+
+    def old_errors(p, link):  # errors counted before the run, none during it
+        p[20] = 5
+
+    res, link, ctx = display_run(["all-on-off"], patches={0x9B: old_errors})
+    check("bus errors counted before the run, and none during a display, do not fail the display", res["all-on-off"].status == "pass", res["all-on-off"].summary[:160])
+
+    def count_full(p, link):  # the firmware's count stops at 65535
+        p[20:22] = b"\xff\xff"
+
+    res, link, ctx = display_run(["all-on-off", "range", "power-input"], patches={0x9B: count_full})
+    check(
+        "a full count of bus errors: one more error could not be seen, so nothing is shown, and Supply power fails",
+        res["all-on-off"].status == "not_run" and "count of errors on the bus to the USB-C chip is full" in res["all-on-off"].summary and res["range"].status == "not_run" and not DISPLAY_OPS & set(ops(link)) and res["power-input"].status == "fail",
+        f"{res['all-on-off'].summary[:140]} {sorted(DISPLAY_OPS & set(ops(link)))} {res['power-input'].status}",
+    )
+    bench = records.decode_power_input(bytes([26, 0, 0x9B]) + bytes.fromhex("01 0f 00 02 03 91 2b 22 7f 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00"))
+    check(
+        "the counts that are full are named, each one, and a record with none full gives nothing",
+        checks._power_counts_full(bench) == ""
+        and "power-good drops and of hard resets is full" in checks._power_counts_full(dict(bench, power_good_drops=255, hard_resets=255))
+        and "errors on the bus to the USB-C chip is full" in checks._power_counts_full(dict(bench, i2c_errors=65535)),
+        checks._power_counts_full(dict(bench, power_good_drops=255, hard_resets=255)),
+    )
+    check(
+        "the one rule for a record that cannot be trusted: the bench record passes it; a state the script does not know, and a contract of 0 V, do not",
+        checks._power_record_fault(bench) == ""
+        and "does not know (200)" in checks._power_record_fault(dict(bench, pd_state=200, pd_on=True))
+        and "That is not a contract" in checks._power_record_fault(dict(bench, pd_state=4, pd_on=True, contract=True, contract_mv=0, contract_ma=3000)),
+    )
+
+    def no_volts_after_all_on(p, link):
+        if 0xFF in ops(link):
+            p[10:12] = b"\x00\x00"
+
+    res, link, ctx = display_run(["all-on-off", "range"], patches={0x9B: no_volts_after_all_on})
+    check(
+        "a contract of 0 V in the reading after a display fails that check, and no later check shows anything",
+        res["all-on-off"].status == "fail" and "That is not a contract" in res["all-on-off"].summary and res["range"].status == "not_run",
+        f"{res['all-on-off'].summary[:200]} / {res['range'].status}",
+    )
+
+    def count_went_back(p, link):
+        if 0xFF not in ops(link):
+            p[20] = 5
+
+    res, link, ctx = display_run(["all-on-off", "range"], patches={0x9B: count_went_back})
+    check(
+        "a count of bus errors that went back during a display is not a count of 65531 errors: the check fails and says that it cannot tell",
+        res["all-on-off"].status == "fail" and "went back during this check" in res["all-on-off"].summary and "65" not in res["all-on-off"].summary and res["range"].status == "not_run",
+        res["all-on-off"].summary[:200],
+    )
+
+    def contradiction_after_all_on(p, link):
+        if 0xFF in ops(link):
+            p[1] &= ~0x20  # a contract, and "Power Delivery on" clear
+
+    res, link, ctx = display_run(["all-on-off", "range"], patches={0x9B: contradiction_after_all_on})
+    check(
+        "a power input record that contradicts itself after a display fails that check, and no later check shows anything",
+        res["all-on-off"].status == "fail" and "contradicts itself" in res["all-on-off"].summary and res["range"].status == "not_run" and ops(link).count(0xFF) == all_on_alone,
+        f"{res['all-on-off'].summary[:200]} / {res['range'].status}",
     )
 
     def running_after_first_stop(p, link):  # the first Stop leaves the display on, the second ends it
