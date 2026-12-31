@@ -450,12 +450,14 @@ OUTPUT_RULE = 'request-number' if wire.HAS_REQUEST_NUMBER else 'order'
 # Taken out on 2026-12-31: "no pass has run against a controller that speaks the command
 # frame". A plain pass ran at 14:15 on the new-frame build 5f83de0 (run 11 of the feature
 # table: 105 passed, 0 failed, every reply matched by number and opcode).
-OUTPUT_RULE_OPEN = (
-    'the review of 2026-12-31 said that a plain pass does not show the rule under faults (the controller can restart or change state '
-    'between the read of the other side and the output request), and asked that a person stays until the controller itself refuses '
-    'two outputs on one cable or the test wiring has a fixed direction: Michael has not answered (FRAME-QUEUE-2026-12-31.md; '
-    'take this line out on his yes)',
-)
+# Taken out on 2026-12-31 15:14, on Michael's yes: "the review of 2026-12-31 said that a
+# plain pass does not show the rule under faults (the controller can restart or change
+# state between the read of the other side and the output request), and asked that a
+# person stays until the controller itself refuses two outputs on one cable or the test
+# wiring has a fixed direction". Asked "May the hardware pass drive Digital IO 1 to 4 as
+# outputs through the loop cables with nobody at the arena?", he answered "Yes, allow it".
+# The review's point is not disproved: the risk it names is accepted, not removed.
+OUTPUT_RULE_OPEN = ()
 
 
 class Bridge:

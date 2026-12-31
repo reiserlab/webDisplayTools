@@ -1584,7 +1584,7 @@ Two Codex reviews of the working tree ran on 2026-12-31 (the 1a state, and the v
 | Old comments ("a reply carries no request number") | Fixed |
 | The preview is not cancelled between blocks and has no size limit; the 253-byte reply form | Closed after the review by G6 Studio's own block reader with structured replies (the second commit of this section; no review of it, see below) |
 | The recovery tests; whole replies from the bridge; the generated link | Open, named above |
-| Keep a person at the arena for digital outputs | Kept (below) |
+| Keep a person at the arena for digital outputs | Kept until 15:14, then Michael's yes to outputs with nobody there (below) |
 
 **Codex reviews are on hold since 13:10** (Michael, for every session). The fixes above were made after
 the second review and have had no review, and the block reader with structured replies was written
@@ -1603,7 +1603,7 @@ request-number rule, they may run without him, and the pass itself must be the g
 - In the pass, with nobody there, no digital port is granted unless the controller's feature list
   (`C2`), read on the wire by the script, has bit 20 ("speaks the command frame"). The pass checks this
   before it shows anything and ends when it is not so.
-- **The gate is closed today.** One point is open (the other, "no pass has run against a controller that speaks the frame", was taken out after hardware run 11): both reviews said that a plain pass does not show the rule under faults, and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael has not answered (the question is in `FRAME-QUEUE-2026-12-31.md`). `--dio` / `--d34` run only with `--attended`, and `--attended` is given only when somebody is at the arena.**
+- **The gate is open since 2026-12-31 15:14.** Two points were open. "No pass has run against a controller that speaks the frame" was taken out after hardware run 11. The other: both reviews said that a plain pass does not show the rule under faults (the controller can restart or change state between the read of the other side and the output request), and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael was asked "May the hardware pass drive Digital IO 1 to 4 as outputs through the loop cables with nobody at the arena?" and answered "Yes, allow it". The reviews' point is not disproved; the risk is accepted. `--dio` / `--d34` now run without `--attended` on a controller that says it speaks the frame. `--attended` is still given only when somebody is at the arena. **No pass with a digital port as an output has run on the frame yet.**
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
