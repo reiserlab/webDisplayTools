@@ -7,13 +7,16 @@ pass: 111 checks passed, 0 failed (see "Bench runs of 2026-12-30"). What was che
 
 Revision 12 closes the three points that were left open after the bench runs and need no hardware: the
 window-table test can put a table back after a failed read or request (row 21), the hardware pass compares
-the PWM period and the panel table at its end, and the script of the pass is in four files. **All of it is
-checked against the simulated controller only; nothing of revision 12 ran on hardware.** See "Revision 12".
+the PWM period and the panel table at its end, and the script of the pass is in four files. It was built
+and checked against the simulated controller. **One hardware pass ran afterwards (2026-12-31, 104 passed,
+0 failed), without the digital outputs and without the window-table test: those parts of revision 12 have
+not run on hardware.** See "Revision 12".
 
 Revision 11 is the hardware pass run on the bench (three runs), what it found, and a stricter guard on the
 wire after a fourth and a fifth Codex review. One page fault was found and fixed: every Qwiic transfer wrote
 a line to the log. **The changes after the fifth review (commit after `0456218`) are checked against the
-simulated controller only:** the bench controller was no longer connected when they were ready.
+simulated controller only:** the bench controller was no longer connected when they were ready. (That was
+the state on 2026-12-30. On 2026-12-31 a pass without the digital outputs ran on the bench: "Revision 12".)
 
 Revision 10 follows the one-build-per-board firmware (`arena-10-10-v2` of `4e66698`, feature bits 18 and
 19) and makes the hardware pass safe to run with nobody at the arena, with checks that measure (supply
@@ -475,7 +478,8 @@ table requests). Both pass against the simulated controller. No firmware fault w
 **Not yet run on the bench: the script as it is after the fifth review.** Run 3 used the script of commit
 `0456218`. The later changes (arming and grants on replies read by the script, block reads forced, the
 writer thread, the stricter checks) pass every simulated run and failure case; the next bench run is the
-check that the real controller's replies arm the guard in time.
+check that the real controller's replies arm the guard in time. (As of 2026-12-30. That bench run was
+made on 2026-12-31, without the digital outputs: the guard armed. See "Revision 12".)
 
 **What a pass cannot show, and a person must:** Chrome's own Web Serial path (the port chooser, and on macOS
 the block reads the page makes because of Chrome's serial input queue), and how the display looks (which
@@ -583,9 +587,44 @@ requests. The script now enforces this: on a real controller it refuses `--dio` 
 line unless `--attended` is given (the simulated controller needs no such option). A pass without those
 two options sends no role, direction or level request and does not depend on the rule.
 
-**Not run on hardware:** everything in this revision, and still the script as it is after the fifth review
-of revision 11. `--d34` and `--windows` have never run on a real controller (the bench hand-over note
-forbids panel table requests on that arena).
+**Hardware pass of 2026-12-31 (allowed by Michael in the page session's window).** The script at commit
+`59c8d9c`, on the bench controller (board 10-10 v2, build `arena-10-10-v2` of firmware `4e66698`, 20 of 40
+panels), with `--range 3 --strict --tee --no-trigger --expect-build arena-10-10-v2`: **104 passed, 0 failed,
+4 skipped** (the opt-ins that were not asked for: Qwiic, Digital IO 1 / 2, Digital IO 3 / 4 with PWM, the
+window-table test). The record (`report.md`, `observations.json`, `wire.log`, seven screenshots) is in
+the folder `g6-studio-hw-10-10-2026-12-31` of the planning session's notes, outside the repository: the
+numbers below are copied from it by hand. The pass was not pinned to a firmware commit (`--expect-sha`)
+or a pattern (`--pattern`); the controller reported `4e666984`, and the pass chose card pattern 6,
+`bringup_06_bank_cycle_4f.pat` (4 frames, stored range 3). The 104 checks are not the 111 of run 3: that
+run also had `--dio 12 --dio-loop` and Qwiic.
+
+- On the wire: 5,473 reads and 33 other requests of the page, every one on the allow list; no display
+  request brighter than range 3 (6 all on, 4 patterns, 3 streamed frames). Counted in the wire log: no
+  request that sets a role, a direction, a level, PWM or a panel table, and no Qwiic scan or transfer
+  (`0xAC`, `0xAE`, `0xAA`, `0x92`, `0xDD`, `0xB0`, `0xB1`: none), and none of the commands the bench note
+  forbids. The page did READ the roles (`0xAD`, 95 times), the direction (`0xAF`, 97) and the PWM record
+  (`0x93`, 9); it read no panel table (`0xDC`: none).
+- The guard armed on a mode record it read itself (displays went through, which they cannot before
+  that). The script's own Stop got a reply frame with status 0, and the mode record the script read after
+  it says that no display is running; that read is the stronger of the two, because a Stop reply can
+  belong to an earlier Stop of the page. These are the parts of `6545191` that this pass can show. It
+  shows nothing about a pass that is interrupted, or about two outputs on one cable.
+- Analog Out on the tee: five levels, read back within 5 mV; Analog In 1 and 2 follow on a straight line
+  (gain 1.049 and 1.048, offset +143 and +147 mV, largest deviation 2 mV; neither input is calibrated).
+- A pattern played at a requested 20 frames a second. The controller refreshed the panels 400.2 times a
+  second meanwhile (its own counter over 1.7 s; Standard mode is 400) and counted no late or skipped
+  frame. The pass does not measure how fast the pattern's frames advanced. The protocol run finished; the
+  controller did not restart; Connect worked again after Disconnect.
+- Left changed, on purpose: the pass found the controller's all-on range at 2, which is brighter than
+  this pass may show, so it did not put the range back. It is 3 until the controller's next start; an all
+  on that names no range uses it. The check "the mode, the all-on range and the roles are as the pass
+  found them" passes in that case by design, and its wording does not say so (not changed here).
+
+**Still not run on hardware:** `--dio`, `--d34` and `--windows` with the script as it is now (`--dio` last
+ran at `0456218`; `--d34` and `--windows` never have: the bench hand-over note forbids panel table requests
+on that arena). So the output grants of point 4, the end-of-pass comparison of the PWM period and the
+panel table, and row 21's Apply and Revert are checked against the simulated controller and fake devices
+only.
 
 **Left open (found by the reviews, not fixed):**
 
