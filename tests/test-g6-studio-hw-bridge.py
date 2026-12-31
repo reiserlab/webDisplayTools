@@ -1640,6 +1640,28 @@ async def main():
     else:
         guard_tests(fr)
 
+    # ── the end-of-pass comparison and its words ──
+    base = {'mode': 0, 'all_on_range': 3, 'dio': ['in_trigger', 'off'], 'd34': 'inputs'}
+    ok, what = hw.end_state(dict(base), dict(base), 3)
+    check(ok and 'the all-on range and the roles' in what, 'the end of a pass: everything as found reads as "as the pass found them"')
+    ok, _ = hw.end_state(dict(base, all_on_range=4), dict(base), 3)
+    check(not ok, 'a range the pass may show, and did not put back, fails the comparison')
+    ok, _ = hw.end_state(dict(base, dio=['out_programmable', 'off']), dict(base), 3)
+    check(not ok, 'a role that is not the one found fails it')
+    left_, found_ = dict(base, all_on_range=3), dict(base, all_on_range=2)
+    ok, what = hw.end_state(left_, found_, 3)
+    check(ok and 'not compared' in what and 'found 2, read now 3' in what and 'the all-on range and the roles' not in what,
+          'a found range brighter than the pass may show: the range is left out, and the words give both values', what)
+    check(left_ == dict(base, all_on_range=3) and found_ == dict(base, all_on_range=2), 'and neither record is changed by the comparison (the report keeps what was found)')
+    ok, what = hw.end_state(dict(base, all_on_range=2), dict(base, all_on_range=2), 3)
+    check(ok and 'found 2, read now 2' in what, 'the same when the range did not change: the words do not say that it did', what)
+    ok, what = hw.end_state(dict(base, all_on_range=None), dict(base, all_on_range=2), 3)
+    check(ok and 'read now not available' in what, 'and when the range could not be read at the end', what)
+    ok, _ = hw.end_state(dict(base, all_on_range=3, mode=1), dict(base, all_on_range=2), 3)
+    check(not ok, 'with the range left out, another mode still fails the comparison')
+    ok, what = hw.end_state(dict(base, all_on_range=7), dict(base, all_on_range=7), 3)
+    check(ok and 'not compared' in what, 'a found range the pass does not know (7) is left out the same way')
+
     # ── Frames: reply frames, not a byte search ──
     f = hw.Frames()
     check(f.feed(STOP_OK) == [(0, 0x30, b'')], 'a Stop reply is one frame')

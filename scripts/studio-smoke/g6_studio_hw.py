@@ -211,6 +211,21 @@ async def wait_for(p, expr, timeout=15.0, step=0.1):
     return v
 
 
+def end_state(left, found, floor):
+    """The state at the end of a pass against the state it found → (ok, the words of the
+    check). An all-on range the pass may not show (brighter than `floor`, or none it
+    knows) is never put back, so it is left out of the comparison, and the words say that
+    and give both values: such a line must not read as "all as found"."""
+    was = found.get('all_on_range')
+    if was is not None and not floor <= was <= RANGE_MAX:
+        now = left.get('all_on_range')
+        rest = lambda d: {k: v for k, v in d.items() if k != 'all_on_range'}  # noqa: E731
+        return rest(left) == rest(found), ('the mode and the roles of the digital ports are as the pass found them (read now); the all-on range '
+                                           'is not compared, because the pass does not put back a range it may not show (found %s, read now %s)'
+                                           % (was, 'not available' if now is None else now))
+    return left == found, 'the mode, the all-on range and the roles of the digital ports are as the pass found them (read now)'
+
+
 def fit_line(xs, ys):
     """Least squares y = a + b x. → (a, b, largest residual)."""
     n = len(xs)
@@ -1425,9 +1440,9 @@ async def run(args, flags=None):
                 await all_off('All off')
                 await set_range(args.range)  # with the display stopped: nothing is sent
             else:
-                # Setting it again would mean all on at that range: brighter than this pass shows.
-                rep.note('NOT PUT BACK: the all-on range', 'the pass found range %s, which is brighter than --range %d. The controller now remembers range %s for an all on that names no range (until its next start)'
-                         % (found_allon, args.range, fl['allon_now']))
+                # Setting it again would mean all on at that range: one this pass does not show.
+                rep.note('NOT PUT BACK: the all-on range', 'the pass found range %s, which is %s. The controller now remembers range %s for an all on that names no range (until its next start)'
+                         % (found_allon, 'brighter than --range %d' % args.range if found_allon < args.range else 'not a range this pass knows (%d to %d)' % (RANGE_MIN, RANGE_MAX), fl['allon_now']))
         m_now = await mode_rec()
         if fl['mode_before'] is not None and not (m_now and m_now['selected'] == fl['mode_before']):
             await set_value('#modeSel', fl['mode_before'])
@@ -1464,9 +1479,8 @@ async def run(args, flags=None):
         found = {'mode': (st['mode'] or {}).get('selected'), 'all_on_range': found_allon, 'dio': [x and x.get('role') for x in (st['dio'] or [])] or None,
                  'd34': (st['d34'] or {}).get('mode') if (st['d34'] or {}).get('present') else None}
         obs['state_found'], obs['state_left'] = dict(found), dict(left)
-        if found_allon is not None and not args.range <= found_allon <= RANGE_MAX:
-            found['all_on_range'] = left['all_on_range']  # not put back, as said above
-        rep.check(left == found, 'the mode, the all-on range and the roles of the digital ports are as the pass found them (read now)', '%s, found %s' % (left, found))
+        ok_end, what_end = end_state(left, found, args.range)
+        rep.check(ok_end, what_end, '%s, found %s' % (left, found))
         # Analog Out: Stop sets it to 0 V, and this pass ends with Stop.
         ao0 = (st.get('ao'))
         if g.get('ioExt'):

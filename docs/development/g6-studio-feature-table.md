@@ -153,7 +153,7 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 |---|---|
 | `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 497 checks pass |
 | `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors; no command the simulated controller does not know; the window-table test with reads and requests that fail, are refused, get no answer or get a late one | 182 checks pass |
-| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request; arming and output grants only on replies the bridge read itself; a refused request ends the trial. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running" and nothing put back then, a dead terminal, a terminal that blocks, a lost device, a write error. The watchdog thread (time limit, and an event loop that gives no sign of life). No page write after the script took the port, the acknowledgment as a reply frame, the token of the run. What the end of the pass puts back (PWM period, direction of Digital IO 3 / 4, the panel table). The script starts as a program; every name in its four files is defined or imported | 492 checks pass |
+| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request; arming and output grants only on replies the bridge read itself; a refused request ends the trial. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running" and nothing put back then, a dead terminal, a terminal that blocks, a lost device, a write error. The watchdog thread (time limit, and an event loop that gives no sign of life). No page write after the script took the port, the acknowledgment as a reply frame, the token of the run. What the end of the pass puts back (PWM period, direction of Digital IO 3 / 4, the panel table). The script starts as a program; every name in its four files is defined or imported | 501 checks pass |
 | `pixi run test` | 87 of 87 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -562,7 +562,7 @@ the device; what the reviews found and is not closed is in "Left open" below:
 | Check (simulated controller only) | Result |
 |---|---|
 | `tests/test-g6-studio.js` | 497 checks pass |
-| `tests/test-g6-studio-hw-bridge.py` | 492 checks pass |
+| `tests/test-g6-studio-hw-bridge.py` | 501 checks pass |
 | `scripts/studio-smoke/g6_studio_smoke.py` | 182 checks pass |
 | Simulated pass, every option (`--range 4 --tee --dio 12 --dio-loop --d34 --windows --qwiic`) | 115 passed, 0 failed, 0 skipped |
 | Simulated pass, the bench options (`--range 3 --strict --tee --dio 12 --dio-loop --no-trigger --expect-build arena-10-10-v2`) | 110 passed, 0 failed, the 3 opt-ins skipped |
@@ -621,7 +621,8 @@ or a pattern (`--pattern`); the controller reported `4e666984`, and the pass cho
 - Left changed, on purpose: the pass found the controller's all-on range at 2, which is brighter than
   this pass may show, so it did not put the range back. It is 3 until the controller's next start; an all
   on that names no range uses it. The check "the mode, the all-on range and the roles are as the pass
-  found them" passes in that case by design, and its wording does not say so (not changed here).
+  found them" passed in that case by design, with words that did not say so. Changed after these runs:
+  the check now says that the range is not compared, and gives the range found and the one read at the end.
 
 **Four more passes on 2026-12-31** (Michael: "You can keep running on hw now"; he answered that somebody
 is at the arena, and that the window-table test may send panel table requests; later: "run the Digital
