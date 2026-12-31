@@ -1719,8 +1719,9 @@ Checks on the tree with these fixes (2026-12-31 18:40, no hardware): link test 1
 349 / 349, unit test 535 / 535, bridge test 763 / 763, browser smoke 197 / 197, `pixi run test` 89 of 89
 files. The pass against the simulated controller: every option 116 passed, 0 failed, 0 skipped; `--d34`
 alone 104 / 0 / 4; `--d34 --d34-free` with Digital IO 1 started as an output 106 / 0 / 4. On hardware:
-runs 13 and 14 below. Not rerun on this tree: the page stack against the firmware's own simulator.
-These fixes have had no review.
+runs 13 and 14 below. The page stack against the firmware's own simulator (the script named above),
+run after the commit of these fixes: 23 of 23 with the simulator folders `arena-sim-9884f90` and
+`arena-sim-c4102ae`. These fixes have had no review.
 
 ### `--dio` and `--d34` with nobody at the arena
 
