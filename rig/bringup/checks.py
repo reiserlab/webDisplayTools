@@ -4868,8 +4868,12 @@ def _card_patterns(ctx: Context) -> dict:
             r = ctx.ask(m.get_pattern_info(i), "pattern info")
             info = records.decode_pattern_info(r)
             if info is None and r["ok"]:
-                ctx.fault("pattern info: the reply does not decode")
-                raise _CardStop(FAIL, f"The info of {name} does not decode. Run again.")
+                # The firmware refuses a file whose header it cannot read, so an accepted
+                # reply that does not decode is a fault of the reply. The reason names what
+                # the library did not read (a levels code, a length).
+                why = records.reason(records.decode_pattern_info, r)
+                ctx.fault(f"pattern info of {name}: the reply does not decode ({why})")
+                raise _CardStop(FAIL, f"The info of {name} (file {i} on the card) does not decode: {why}. The controller accepted the request, so the file or the reply is damaged. Run again; if it comes again, load this file again.")
             if info is not None and info["file_size"] != sizes[i]:
                 ctx.fault("the files on the card changed while they were read")
                 raise _CardStop(FAIL, CARD_CHANGED)
@@ -4965,7 +4969,10 @@ def check_old_patterns(ctx: Context) -> Result:
         return Result(cid, NOT_RUN, "No SD card is mounted (see SD card and pattern list).")
     got = _card_patterns(ctx)
     if got["stop"]:
-        return Result(cid, NOT_RUN, f"The card could not be listed (see SD card and pattern list): {got['stop'].text}")
+        # This check reads the list first. A list that failed is a FAIL here too: when the
+        # failure stops the run, no later check would say it.
+        status = FAIL if got["stop"].status == FAIL else NOT_RUN
+        return Result(cid, status, f"The card could not be listed (see SD card and pattern list): {got['stop'].text}")
     read = [row for row in got["rows"] if row["info"]]
     old = [row for row in read if row["info"]["old_file"]]
     details = [("Pattern files read", f"{len(read)} of {got['count']}")]

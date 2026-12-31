@@ -2,41 +2,37 @@
 
 Every record is decoded by the lab's Python interface to the controller
 (arena_interface.messages, pinned in the root pixi.toml). This module holds no record
-layout (the one byte each of two rules below looks at is named there). It turns what the
-library decodes into the dicts the checks, the report and
-bringup.json use (the field names of the web pages' JavaScript modules, in snake_case),
-and it holds the bring-up's own words and limits for those records: the texts of the
+layout and looks at no byte of a payload. It turns what the library decodes into the
+dicts the checks, the report and bringup.json use (the field names of the web pages'
+JavaScript modules, in snake_case), and it holds the bring-up's own words and limits for those records: the texts of the
 feature bits, the table of the operating modes, the boards.
 
-The library is made to talk to a controller, and it reads some replies more loosely than
-a tool that certifies hardware may. Where that is so, this module adds a rule of its own,
-until the library has it (each is asked of it). These are the only places that look at
-the bytes themselves:
-- Analog In (decode_analog_in): a reading without its flags byte does not decode. The
-  library reads it as "not calibrated, not at an end of its range".
-- SD card (decode_sd_info): a record of another version does not decode. The library does
-  not look at the version byte.
-- Crash record (decode_crash_report): fewer than the record's 44 bytes do not decode. The
-  library reads the first 40. `fault_name` is given whenever a fault number is stored, and
-  spelled as the JavaScript spells it ("exception_7").
-- Pattern info (decode_pattern_info): `gs_val` is the levels code as the file has it. The
-  library turns every code but 2 into "2 levels".
+The library reads a reply strictly: a record that is cut, of another version, or with a
+value it does not know raises its ProtocolError, and the decoders here give None for it.
+Two things are the bring-up's own:
+- SD card (decode_sd_info): "no card" must come with status 1 and a card with status 0.
+  A refusal has status 1 too, and its payload is a text.
 - Controller info (decode_controller_info): `feature_bits` is None when the reply has no
   feature list (or a list of no bytes), and 0 for a list whose bytes name no feature, as
-  the JavaScript reads it. The library gives the same for both.
-- Firmware version (decode_firmware_version): commit, date and branch keep only printing
-  ASCII, as the JavaScript reads them. The library keeps what follows a zero byte, and
-  control characters. These texts go into the report and the rig's record.
+  the JavaScript reads it. The library says which through `feature_bytes`.
 A decoder never raises: bytes on which the library itself fails (any exception) give None,
 and `reason` says so. The last resorts decode replies too, and must not stop on one.
+
+The library reads these replies more strictly than the JavaScript, and the bring-up keeps
+the library's rule (no support for older firmware, and a cut reply is no record):
+- a crash record must have all 128 bytes (JavaScript: 44);
+- the PWM record must have its time limit, 16 bytes (JavaScript: 14);
+- the Analog Out record must have its status, 6 bytes (JavaScript: 2);
+- an Analog In reading must have its flags, 5 bytes (JavaScript: 4);
+- a pattern whose levels code is neither 1 nor 2 does not decode (JavaScript: the code).
+One value differs: a text of the firmware version record ends at its first zero byte, and
+a byte that is not printing ASCII reads "?" (JavaScript: such bytes are dropped, so a
+damaged commit can read as a clean one). The test asserts each of these differences.
 
 One reply is decoded once. decode_response gives a `Reply`, which keeps what each decoder
 made of it: the trace, the watch for a running display and the check all ask the same
 reply, and all get the same record or the same reason, whatever the library does on a
 second call.
-
-No support for older records: the PWM record without its time limit (14 bytes) and a mode
-record of version 1 do not decode.
 
 A decoder takes a reply ([len, status, echo, payload...], as bytes or already split by
 decode_response) and returns a dict, or None for a reply that is refused or that the
@@ -51,7 +47,6 @@ No I/O.
 
 from __future__ import annotations
 
-import dataclasses
 import re
 
 try:
@@ -243,19 +238,13 @@ def decode_controller_info(p: bytes) -> dict:
     """`feature_bits` is None for firmware that sends no feature list (or an empty one). A
     reply that ends inside the address or inside the list does not decode."""
     info = m.decode_controller_info(p)
-    # version, capabilities and the address are 8 bytes; then the list: its length, its bytes
-    listed = len(p) > 8 and p[8] > 0
+    listed = bool(info.feature_bytes)  # None: no list. 0: a list of no bytes.
     return {
         "version": info.protocol_version,
         "capability": int(info.capabilities),
         "mac": info.mac,
         "feature_bits": int(info.features) & 0xFFFFFFFF if listed else None,  # the first four bytes of the list, as the JavaScript reads it
     }
-
-
-def _printing(text: str) -> str:
-    """Only the printing ASCII characters of a text of the controller, without spaces at its ends."""
-    return "".join(ch for ch in text if " " <= ch < "\x7f").strip()
 
 
 @_record
@@ -274,9 +263,9 @@ def decode_firmware_version(p: bytes) -> dict:
         "sd_fast_path": flag.SD_FAST_PATH in fw.flags,  # the only gate of 0xCD
         "dio34": flag.DIO34 in fw.flags,
         "rows_setting": fw.version >= 2,
-        "sha": _printing(fw.git_sha),
-        "date": _printing(fw.build_date),
-        "branch": _printing(fw.branch),
+        "sha": fw.git_sha,
+        "date": fw.build_date,
+        "branch": fw.branch,
     }
 
 
@@ -301,9 +290,9 @@ def decode_active_rows(p: bytes) -> dict:
 
 # ── 0x1E operating mode (feature bit 15) ────────────────────────────────────────────────
 
-# The table of the contract, section 5: what each mode sets. The library names the modes and
-# has no table of their settings, so the expectation is the bring-up's (the test compares it
-# with the table of js/g6-studio-wire.js).
+# The table of the contract, section 5: what each mode sets. It is the bring-up's own
+# expectation (a certificate does not take its limits from the code it tests); the test
+# compares it with the library's OPERATING_MODES and with the table of js/g6-studio-wire.js.
 MODE_CUSTOM = 0xFF
 PANEL_DISPLAY_NAMES = ["one-shot", "persistent", "triggered", "gated"]
 MODES = [
@@ -713,12 +702,12 @@ def decode_pattern_filename(p: bytes) -> str:
 
 @_record
 def decode_pattern_info(p: bytes) -> dict:
-    """`gs_val`: the levels code of the file (1 = 2 levels, 2 = 16 levels). `old_file`: the
-    stored byte is a duty of an old file and not a range."""
+    """`gs_val`: the levels code of the file (1 = 2 levels, 2 = 16 levels; another code does
+    not decode). `old_file`: the stored byte is a duty of an old file and not a range."""
     info = m.decode_pattern_info(p)
     return {
         "frame_count": info.frame_count,
-        "gs_val": p[2],  # the code itself (byte 2, after the frame count): a code that is neither 1 nor 2 must show as what it is
+        "gs_val": {m.GrayLevel.GS2: 1, m.GrayLevel.GS16: 2}[info.gray_level],  # a level the library adds later does not pass as one of these
         "rows": info.rows,
         "cols": info.cols,
         "arena_id": info.arena_id,
@@ -828,12 +817,8 @@ def decode_ao_voltage(p: bytes) -> dict:
 
 @_record
 def decode_analog_in(p: bytes) -> dict:
-    """A reading without its flags does not decode here. The library reads it as "not
-    calibrated, 10 bits, not at an end" (firmware from before the flags). The bring-up
-    supports no such firmware, and without the flags an input at the end of its range would
-    pass."""
-    if len(p) < 5:
-        raise ProtocolError(f"analog inputs: {len(p)} bytes, so the reading has no flags")
+    """A reading without its flags does not decode (firmware from before the flags; without
+    them an input at the end of its range would pass)."""
     ain = m.decode_analog_in(p)
     return {
         "ain1_mv": ain.ain1_mv,
@@ -921,9 +906,8 @@ def decode_dio34_pwm(p: bytes) -> dict:
 
 @_record
 def decode_crash_report(p: bytes) -> dict:
-    """The record the processor writes when it stops on a fault. `present`: there is one."""
-    if len(p) < 44:
-        raise ProtocolError(f"crash report: {len(p)} bytes, and the record is 44")
+    """The record the processor writes when it stops on a fault. `present`: there is one.
+    `fault_name`: for every stored fault number, also in a record that is not present."""
     rec = m.decode_crash_report(p)
     return {
         "len": rec.length,
@@ -932,30 +916,19 @@ def decode_crash_report(p: bytes) -> dict:
         "hfsr": rec.hfsr,
         "ret_addr": rec.return_address,
         "present": rec.present,
-        "fault_name": _fault_name(rec),
+        "fault_name": m.crash_fault_name(rec.ipsr),
     }
 
 
-def _fault_name(rec) -> str | None:
-    """The fault's name as the JavaScript gives it: for every stored fault number, also in a
-    record whose length is not that of a crash record, and "exception_7" for a number
-    without a name. The library names a fault only in a whole record, with a space."""
-    if not rec.ipsr:
-        return None
-    return dataclasses.replace(rec, length=44).fault_name.replace(" ", "_")
-
-
 def _sd_info(p: bytes, status: int) -> dict:
-    # The library does not look at the record's version byte. A refusal has status 1 too,
-    # and its payload is a text, so the two facts that tell a record from a text are looked
-    # at here: the version, and that "no card" comes with status 1 and a card with status 0.
-    if p[:1] != b"\x01":
-        raise ProtocolError(f"SD info: record version {p[0] if p else 'missing'}, this script reads version 1")
+    # A refusal has status 1 too, and its payload is a text. The library refuses a record of
+    # another version; that "no card" comes with status 1 and a card with status 0 is looked
+    # at here.
     sd = m.decode_sd_info(p)
     if sd.mounted != (status == 0):
         raise ProtocolError(f"SD info: the record says {'a card' if sd.mounted else 'no card'} and the reply has status {status}")
     return {
-        "ver": 1,
+        "ver": m.SD_INFO_VERSION,
         "mounted": sd.mounted,
         "cid_valid": sd.cid_valid,
         "card_type": sd.card_type,

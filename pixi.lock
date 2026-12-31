@@ -65,7 +65,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/pyserial-3.5-pyhcf101f3_2.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.14-8_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2025c-hc9c84f9_1.conda
-      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=254b8a4d3257fe988f73d2c516b36dfcf0d86924#254b8a4d3257fe988f73d2c516b36dfcf0d86924
+      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=3ae7dd017a89a99c0dc6c3ddc8767571f99048ba#3ae7dd017a89a99c0dc6c3ddc8767571f99048ba
       - pypi: https://files.pythonhosted.org/packages/00/45/c3eb639d9725fac8b7c9a3b349e654f3f7929b36e0d224337a8bd3c75373/numpy-2.6.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
       osx-64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
@@ -99,7 +99,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-64/tk-8.6.13-h7142dee_3.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/websockets-16.0-py314hd330473_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-64/zstd-1.5.7-h3eecb57_6.conda
-      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=254b8a4d3257fe988f73d2c516b36dfcf0d86924#254b8a4d3257fe988f73d2c516b36dfcf0d86924
+      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=3ae7dd017a89a99c0dc6c3ddc8767571f99048ba#3ae7dd017a89a99c0dc6c3ddc8767571f99048ba
       - pypi: https://files.pythonhosted.org/packages/f6/2d/6b857ead0f94fa6a0b55698b62cfec97c2097886445d735cca8dff85b24c/numpy-2.6.0-cp314-cp314-macosx_10_15_x86_64.whl
       osx-arm64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.6.17-hbd8a1cb_0.conda
@@ -133,7 +133,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-h010d191_3.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/websockets-16.0-py314ha14b1ff_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.5.7-hbf9d68e_6.conda
-      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=254b8a4d3257fe988f73d2c516b36dfcf0d86924#254b8a4d3257fe988f73d2c516b36dfcf0d86924
+      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=3ae7dd017a89a99c0dc6c3ddc8767571f99048ba#3ae7dd017a89a99c0dc6c3ddc8767571f99048ba
       - pypi: https://files.pythonhosted.org/packages/da/53/95613b69a717ea27bd1dc6408481d9c712110ea0700bad675373831225ac/numpy-2.6.0-cp314-cp314-macosx_11_0_arm64.whl
       win-64:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.6.17-h4c7d964_0.conda
@@ -159,7 +159,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.51.36231-h1b9f54f_39.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/websockets-16.0-py314hc5dbbe4_1.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.5.7-h534d264_6.conda
-      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=254b8a4d3257fe988f73d2c516b36dfcf0d86924#254b8a4d3257fe988f73d2c516b36dfcf0d86924
+      - pypi: git+https://github.com/reiserlab/arena-interface.git?rev=3ae7dd017a89a99c0dc6c3ddc8767571f99048ba#3ae7dd017a89a99c0dc6c3ddc8767571f99048ba
       - pypi: https://files.pythonhosted.org/packages/48/1d/aeee1f52708337ff427aefb5b69e9eb32f78c03cae4bfdaa6c3740fe0d0a/numpy-2.6.0-cp314-cp314-win_amd64.whl
 packages:
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
@@ -1794,7 +1794,7 @@ packages:
     - zstd >=1.5.7,<1.6.0a0
   size: 388453
   timestamp: 1764777142545
-- pypi: git+https://github.com/reiserlab/arena-interface.git?rev=254b8a4d3257fe988f73d2c516b36dfcf0d86924#254b8a4d3257fe988f73d2c516b36dfcf0d86924
+- pypi: git+https://github.com/reiserlab/arena-interface.git?rev=3ae7dd017a89a99c0dc6c3ddc8767571f99048ba#3ae7dd017a89a99c0dc6c3ddc8767571f99048ba
   name: arena-interface
   version: 0.1.0
   requires_dist:

@@ -114,6 +114,29 @@ def interface_version() -> str:
         return ""
 
 
+def library_problem(pixi_toml: Path | None = None) -> str:
+    """'' when the installed arena_interface is the commit the repository pins, else what to
+    do. Two commits of the library have one version number, and an older one can build the
+    commands and then read a reply differently. A pin that names no commit (a path, for work
+    on the library) is not checked."""
+    import re
+
+    try:
+        text = (pixi_toml or HERE.parent.parent / "pixi.toml").read_text(encoding="utf-8")
+    except OSError:
+        return ""  # not run from the repository: nothing to compare with
+    pin = re.search(r'^arena-interface\s*=\s*\{[^}\n]*\brev\s*=\s*"([0-9a-f]{40})"', text, re.M)
+    if not pin:
+        return ""
+    have = interface_version()
+    if pin.group(1) in have:
+        return ""
+    return (
+        f"The Python package arena_interface is not the commit that the repository pins ({pin.group(1)[:7]}; installed: {have or 'not found'}). "
+        "Run `pixi install` in the repository, then start the script with `pixi run bringup`."
+    )
+
+
 def safe_name(text: str) -> str:
     out = "".join(ch if ch.isalnum() or ch in "-_." else "-" for ch in text.strip())
     return out.strip("-.") or "rig"
@@ -487,6 +510,9 @@ def main(argv: list[str] | None = None) -> int:
         # --list and --cabling work without the library; a run does not. A library that
         # cannot build the commands that end a run stops here too, before a port is opened.
         last = checks.last_resorts()
+        wrong_library = library_problem()
+        if wrong_library:
+            raise LinkError(wrong_library)
         link = SimLink(sim_options) if args.sim else SerialLink(args.port)
     except LinkError as e:
         print(str(e), file=sys.stderr)

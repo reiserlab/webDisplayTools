@@ -605,7 +605,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/bringup.py` | The command: questions, the run, the files. |
 | `bringup/checks.toml` | The catalog: every check, what it does, what proves it, what it needs. |
 | `bringup/checks.py` | The code of the built checks, and the runner. The limits are at the top. |
-| `bringup/records.py` | The controller's records as the checks and the report read them. Every record is decoded by `arena_interface`; this file turns the result into the fields the checks use and holds the bring-up's own words and limits (the texts of the feature bits, the mode table, the boards). Where the library reads a reply more loosely than a tool that certifies hardware may, the file adds a rule of its own; the head of the file lists them (six now), and each is asked of the library. A decoder never raises: a reply that the library cannot read, or fails on, is "does not decode" with the reason. |
+| `bringup/records.py` | The controller's records as the checks and the report read them. Every record is decoded by `arena_interface`; this file turns the result into the fields the checks use and holds the bring-up's own words and limits (the texts of the feature bits, the mode table, the boards). It holds no record layout and looks at no byte of a payload. The head of the file lists the two things that are the bring-up's own (the SD record against the reply's status, and "no feature list" against "a list that names nothing") and the replies the library reads more strictly than the JavaScript (the bring-up keeps the library's rule). A decoder never raises: a reply that the library cannot read, or fails on, is "does not decode" with the reason. |
 | `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). What comes back is split into frames and text lines by the frame parser of `arena_interface` (`FrameReader`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
 | `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
@@ -620,11 +620,15 @@ Rules:
   command builders, `records.py` and the JavaScript on the same bytes: every request must be
   the same bytes, and every field `records.py` gives must equal the page's. A difference is
   fixed in the JavaScript or in the library (`arena_interface`), not by bytes of the
-  bring-up's own. One exception: the list of feature bits is the firmware contract's. The
+  bring-up's own. Where the library reads a reply more strictly than the page (a cut crash
+  record, an older PWM or Analog Out record, a damaged commit text), the bring-up keeps the
+  library's rule; the head of `records.py` lists these, and the test asserts each one. One exception: the list of feature bits is the firmware contract's. The
   pages name only the bits they use.
 - The bring-up uses the lab's Python interface, `arena_interface`
   (`github.com/reiserlab/arena-interface`), pinned to one commit in the root `pixi.toml`. A newer
-  commit of the library is used only when that line names it. The link uses the
+  commit of the library is used only when that line names it: a run whose installed library
+  is another commit ends before the port is opened, with the advice to run `pixi install`
+  (two commits of the library can have one version number). The link uses the
   library's frame parser, the checks build every command with the library
   (`arena_interface.messages`, as `m.all_on(3)`), and every reply is decoded by the library
   (through `records.py`). `Context.ask` takes such a request and

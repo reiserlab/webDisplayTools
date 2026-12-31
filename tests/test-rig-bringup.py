@@ -489,7 +489,7 @@ def main() -> int:
         )
         check("0xB0 decodeI2cScan decodes the same in Python", records.decode_i2c_scan(rep_[6][0]) == rep_[6][1]["addresses"] == [], str(rep_[6][1]))
         check("a refused card request decodes to nothing in both", records.decode_pattern_filename(rep_[7][0]) is None and rep_[7][1] is None and records.decode_pattern_info(rep_[8][0]) is None and rep_[8][1] is None)
-    old_file = [records.decode_pattern_info(bytes([14, 0, 0x88]) + bytes(11) + bytes([b]))["old_file"] for b in (6, 7)]
+    old_file = [records.decode_pattern_info(bytes([14, 0, 0x88]) + bytes([0, 0, 1]) + bytes(8) + bytes([b]))["old_file"] for b in (6, 7)]
     check("a 12-byte pattern info (no flags byte): a stored byte above the largest range is an old file, as on the page", old_file == [False, True], str(old_file))
     check("a bus scan whose count does not fit its bytes decodes to nothing", records.decode_i2c_scan(bytes([4, 0, 0xB0, 2, 0x39])) is None and records.decode_i2c_scan(bytes([5, 0, 0xB0, 2, 0x39, 0x44])) == [0x39, 0x44])
     check("a row setting no controller reports decodes to nothing", records.decode_active_rows(bytes([6, 0, 0xD2, 5, 4, 10, 1])) is None and records.decode_active_rows(bytes([6, 0, 0xD2, 0, 4, 10, 1])) is None and records.decode_active_rows(bytes([6, 0, 0xD2, 2, 4, 0, 1])) is None)
@@ -743,7 +743,7 @@ def main() -> int:
     check("a cut reply decodes to nothing", records.decode_response(bytes([5, 0, 0xC2])) is None and records.decode_controller_info(bytes([2, 0, 0xC2])) is None)
     check("a refused reply gives its reason", records.refusal_text(bytes([5, 1, 0x1D]) + b"no!") == "no!" and records.decode_operating_mode(bytes([5, 1, 0x1D]) + b"no!") is None)
 
-    # the rules this module adds to the library (see the head of records.py)
+    # where the library and the JavaScript read a reply differently (see the head of records.py)
     def cut_to(reply: bytes, n: int) -> bytes:
         """The same reply with only the first n bytes of its payload."""
         return bytes([2 + n]) + reply[1:3] + reply[3 : 3 + n]
@@ -756,37 +756,57 @@ def main() -> int:
         pat_good = own.request(cmd.get_pattern_info(2))
         pwm_good = own.request(cmd.get_dio34_pwm())
         dio34_good = own.request(cmd.get_dio34())
+        ain_good = own.request(cmd.get_analog_in())
+        ao_good = own.request(cmd.get_ao_voltage())
+        sd_good = own.request(cmd.get_sd_info())
     finally:
         own.close()
-    cuts = {n: (records.decode_crash_report(cut_to(crash_good, n)), records.reason(records.decode_crash_report, cut_to(crash_good, n))) for n in (40, 41, 42, 43)}
+    def unread(why: str) -> bool:
+        """The library said that it does not read the reply (its ProtocolError), and did not fail on it."""
+        return bool(why) and "the library failed" not in why
+
+    cuts = {n: (records.decode_crash_report(cut_to(crash_good, n)), records.reason(records.decode_crash_report, cut_to(crash_good, n))) for n in (40, 43, 44, 127)}
     check(
-        "a crash record of 40 to 43 bytes is no record (the library alone would read it), and the reason gives both lengths; 44 bytes decode",
-        len(crash_good) - 3 >= 44 and records.decode_crash_report(cut_to(crash_good, 44)) is not None and all(rec is None and f"{n} bytes" in why and "44" in why for n, (rec, why) in cuts.items()) and m.decode_crash_report(cut_to(crash_good, 40)[3:]) is not None,
+        "a crash record that is cut is no record, at 40 bytes and at 127 (the JavaScript reads one from 44); all 128 bytes decode",
+        len(crash_good) - 3 == m.CRASH_REPORT_SIZE == 128 and records.decode_crash_report(crash_good) is not None and all(rec is None and unread(why) for rec, why in cuts.values()),
         f"{len(crash_good) - 3} bytes; {cuts}",
     )
     lists = [cut_to(info_good, 8) + tail for tail in (b"", bytes([0]), bytes([2, 0, 0]), bytes([2, 0x01, 0x40]))]
     lists = [bytes([len(r) - 1]) + r[1:] for r in lists]
     check(
-        "controller info: no feature list and a list of no bytes read None, a list that names no feature reads 0 (the library gives the same for all three), a list reads its bits",
+        "controller info: no feature list and a list of no bytes read None, a list that names no feature reads 0 (the library's `features` is the same for all three), a list reads its bits",
         [records.decode_controller_info(r)["feature_bits"] for r in lists] == [None, None, 0, 0x4001] and len({m.decode_controller_info(r[3:]).features for r in lists[:3]}) == 1,
         str([records.decode_controller_info(r) for r in lists]),
     )
     dirty_text = fw_good[:7] + b"ab\x00\x07cd\xff " + fw_good[15:]
+    odd_text = fw_good[:7] + b"06a\xff6f25" + fw_good[15:]
     check(
-        "firmware version: commit, date and branch keep only printing ASCII (the library keeps control characters and what follows a zero byte)",
-        records.decode_firmware_version(dirty_text)["sha"] == "abcd" and m.decode_firmware_version(dirty_text[3:]).git_sha != "abcd" and records.decode_firmware_version(fw_good)["sha"] == m.decode_firmware_version(fw_good[3:]).git_sha,
-        repr(records.decode_firmware_version(dirty_text)["sha"]),
+        "firmware version: a text ends at its first zero byte, and a byte that is not printing ASCII reads '?', so a damaged commit does not read as a clean one and no control character reaches the report",
+        records.decode_firmware_version(dirty_text)["sha"] == "ab" and records.decode_firmware_version(odd_text)["sha"] == "06a?6f25" and len(records.decode_firmware_version(fw_good)["sha"]) >= 7,
+        repr((records.decode_firmware_version(dirty_text)["sha"], records.decode_firmware_version(odd_text)["sha"])),
     )
     odd_levels = pat_good[:5] + bytes([7]) + pat_good[6:]
+    levels = {code: records.decode_pattern_info(pat_good[:5] + bytes([code]) + pat_good[6:]) for code in (0, 1, 2, 7)}
     check(
-        "pattern info: a levels code that is neither 1 nor 2 reads as the code itself (the library reads it as 2 levels)",
-        records.decode_pattern_info(pat_good)["gs_val"] in (1, 2) and records.decode_pattern_info(odd_levels)["gs_val"] == 7 and m.decode_pattern_info(odd_levels[3:]).gray_level == m.GrayLevel.GS2,
-        str(records.decode_pattern_info(odd_levels)),
+        "pattern info: levels code 1 reads 1 and code 2 reads 2; codes 0 and 7 do not decode, and the reason names the code",
+        levels[1]["gs_val"] == 1 and levels[2]["gs_val"] == 2 and levels[0] is None and levels[7] is None and "7" in records.reason(records.decode_pattern_info, odd_levels) and unread(records.reason(records.decode_pattern_info, odd_levels)),
+        f"{levels} {records.reason(records.decode_pattern_info, odd_levels)!r}",
+    )
+    other_version = sd_good[:3] + bytes([2]) + sd_good[4:]  # a whole record of a mounted card, status 0, that says version 2
+    check(
+        "SD card record: a whole record that says another version does not decode, by its version alone",
+        records.decode_sd_info(sd_good) is not None and records.decode_sd_info(sd_good)["mounted"] and sd_good[3] == m.SD_INFO_VERSION and records.decode_sd_info(other_version) is None and "version 2" in records.reason(records.decode_sd_info, other_version),
+        f"{records.decode_sd_info(sd_good)} / {records.reason(records.decode_sd_info, other_version)!r}",
+    )
+    js_differs = run_helper(node, {}, [{"raw": dirty_text.hex(" "), "decoder": "ArenaWireG6.decodeFirmwareVersion"}, {"raw": odd_levels.hex(" "), "decoder": "ArenaWireG6.decodePatternInfo"}, {"raw": cut_to(crash_good, 44).hex(" "), "decoder": "ArenaWireG6.decodeCrashReport"}])["replies"]
+    check(
+        "where the library is stricter than the JavaScript, the difference is the one records.py names: the page drops the bytes of a damaged commit, reads levels code 7 as a record, and reads a crash record of 44 bytes",
+        js_differs[0]["decoded"]["sha"] == "abcd" and js_differs[1]["decoded"] is not None and js_differs[2]["decoded"] is not None,
+        str([r["decoded"] for r in js_differs])[:300],
     )
     odd_fault = crash_good[:7] + (7).to_bytes(4, "little") + crash_good[11:]  # a fault number without a name
     no_length = crash_good[:3] + bytes(4) + crash_good[7:]  # a fault number in a record that is not a crash record
     altered = [(r, "ArenaWireG6.decodeControllerInfo", records.decode_controller_info) for r in lists]
-    altered += [(dirty_text, "ArenaWireG6.decodeFirmwareVersion", records.decode_firmware_version), (odd_levels, "ArenaWireG6.decodePatternInfo", records.decode_pattern_info)]
     altered += [(r, "ArenaWireG6.decodeCrashReport", records.decode_crash_report) for r in (odd_fault, no_length)]
     js_altered = run_helper(node, {}, [{"raw": r.hex(" "), "decoder": d} for r, d, _ in altered])["replies"]
     diffs = []
@@ -795,17 +815,28 @@ def main() -> int:
         if py is None or reply["decoded"] is None:
             diffs.append(f"{d}: Python {'None' if py is None else 'record'}, JavaScript {'null' if reply['decoded'] is None else 'record'}")
         else:
-            # the two fields of the flags byte are another JavaScript decoder's (compared where the good reply is)
-            same({k: v for k, v in py.items() if k not in ("stored_byte", "old_file")}, reply["decoded"], d.split(".")[1], diffs)
+            same(py, reply["decoded"], d.split(".")[1], diffs)
     check(
-        "replies that are altered where the library reads more loosely (feature lists, texts, the levels code, fault numbers) decode the same as in JavaScript",
+        "replies that are altered (feature lists, fault numbers) decode the same as in JavaScript",
         not diffs and records.decode_crash_report(odd_fault)["fault_name"] == "exception_7" and records.decode_crash_report(no_length)["present"] is False and records.decode_crash_report(no_length)["fault_name"] is not None,
         "; ".join(diffs[:5]),
     )
+    older = {
+        "PWM record without its time limit (14 bytes)": (records.decode_dio34_pwm, pwm_good, 14),
+        "Analog Out record without its status (2 bytes)": (records.decode_ao_voltage, ao_good, 2),
+        "Analog In reading without its flags (4 bytes)": (records.decode_analog_in, ain_good, 4),
+    }
+    for name, (dec, good_reply, n) in older.items():
+        check(
+            f"no older records: a {name} does not decode, and the reason is the library's",
+            dec(good_reply) is not None and dec(cut_to(good_reply, n)) is None and unread(records.reason(dec, cut_to(good_reply, n))),
+            f"{len(good_reply) - 3} bytes; {records.reason(dec, cut_to(good_reply, n))!r}",
+        )
+    lib_modes = {int(k): v for k, v in m.OPERATING_MODES.items()}
     check(
-        "no older records: a PWM record without its time limit (14 bytes) does not decode, and the reason is the library's",
-        len(pwm_good) - 3 == 16 and records.decode_dio34_pwm(pwm_good) is not None and records.decode_dio34_pwm(cut_to(pwm_good, 14)) is None and records.reason(records.decode_dio34_pwm, cut_to(pwm_good, 14)) != "",
-        f"{len(pwm_good) - 3} bytes; {records.reason(records.decode_dio34_pwm, cut_to(pwm_good, 14))!r}",
+        "the bring-up's table of the operating modes says what the library's says (panel display mode, refresh rate, dark on error)",
+        {mo["value"]: (mo["panel_display"], mo["refresh_hz"], mo["dark_on_error"]) for mo in records.MODES} == {k: (int(v.panel_display_mode), v.refresh_rate, v.dark_on_error) for k, v in lib_modes.items()},
+        str(lib_modes),
     )
 
     # a decoder never raises: the library itself failing on a reply is "does not decode", with what failed
@@ -874,6 +905,30 @@ def main() -> int:
         raised.startswith("LinkError") and "decode_ao_status" in raised and "pixi install" in raised and checks.last_resorts(),
         raised,
     )
+
+    # the installed library must be the commit that pixi.toml pins
+    with tempfile.TemporaryDirectory(prefix="bringup-pin-") as pin_dir:
+        toml = Path(pin_dir) / "pixi.toml"
+        toml.write_text('[pypi-dependencies]\narena-interface = { git = "https://github.com/reiserlab/arena-interface.git", rev = "' + "a" * 40 + '" }\n', encoding="utf-8")
+        other_pin = bringup.library_problem(toml)
+        toml.write_text('[pypi-dependencies]\narena-interface = { path = "../arena-interface", editable = true }\n', encoding="utf-8")
+        path_pin = bringup.library_problem(toml)
+        no_file = bringup.library_problem(Path(pin_dir) / "none.toml")
+    check(
+        "the installed arena_interface is the commit the repository pins; another pin gives the advice to run pixi install; a pin without a commit (a path) and a missing pixi.toml are not checked",
+        bringup.library_problem() == "" and "aaaaaaa" in other_pin and "pixi install" in other_pin and path_pin == "" and no_file == "",
+        f"{bringup.library_problem()!r} / {other_pin!r}",
+    )
+    real_problem, opened = bringup.library_problem, []
+    real_sim = bringup.SimLink
+    try:
+        bringup.library_problem = lambda *a: "The Python package arena_interface is not the commit that the repository pins (test)."
+        bringup.SimLink = lambda *a, **k: opened.append(1) or real_sim(*a, **k)
+        with tempfile.TemporaryDirectory(prefix="bringup-pin-") as pin_dir:
+            rc, out = run_main(["--sim", "--yes", "--no-open", "--rigs-dir", pin_dir])
+    finally:
+        bringup.library_problem, bringup.SimLink = real_problem, real_sim
+    check("a run with another commit of the library than the pinned one ends before the link is opened, with status 2 and what to do", rc == 2 and "not the commit that the repository pins" in out and not opened and "Traceback" not in out, f"rc {rc} opened {opened} {out[-200:]}")
 
     # ── 3. whole runs against the simulated controller ──
     print("== pixi run bringup -- --sim")
@@ -4071,8 +4126,8 @@ def main() -> int:
 
     res, link, ctx = kit_run(["cabling", "analog-in"], patches={0xA4: no_flags})
     check(
-        "a reading of Analog In without its flags does not decode: FAIL, never a PASS as 'not calibrated' (the library alone would read it so)",
-        res["analog-in"].status == "fail" and "has no flags" in (ctx.state.get("link_failed") or ""),
+        "a reading of Analog In without its flags does not decode: FAIL, never a PASS as 'not calibrated'",
+        res["analog-in"].status == "fail" and "analog inputs: payload too short (4 bytes)" in (ctx.state.get("link_failed") or ""),
         f"{res['analog-in'].summary} / {ctx.state.get('link_failed')}",
     )
 
@@ -5815,7 +5870,7 @@ def main() -> int:
     res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": "fault"}, raw={0xCC: lambda reply: cut_to(reply, 40)})
     check(
         "a crash record that was cut fails the health check and stops the run: the fault it held is not read as none",
-        res["health"].status == "fail" and "could not be read" in res["health"].summary and "crash report: 40 bytes" in (ctx.state.get("link_failed") or ""),
+        res["health"].status == "fail" and "could not be read" in res["health"].summary and "crash report: payload too short (40 bytes" in (ctx.state.get("link_failed") or ""),
         f"{res['health'].status}: {res['health'].summary} / {ctx.state.get('link_failed')}",
     )
 
@@ -5846,6 +5901,17 @@ def main() -> int:
     check("the old file on the simulated card is found: CHECK, with its name", res["old-patterns"].status == "check" and "003_old_duty_file.pat" in res["old-patterns"].summary and len(res["old-patterns"].table["rows"]) == 1, res["old-patterns"].summary)
     check("the list of the card is read once for the two checks that use it", len([f for f in link.sent if f[1] == 0x88]) == 13, str(len([f for f in link.sent if f[1] == 0x88])))
     check("a test pattern is read back a second time, byte for byte", res["sd-readback"].status == "pass" and "byte for byte" in res["sd-readback"].summary and "bringup_08_ramp_move_20f.pat" in res["sd-readback"].summary, res["sd-readback"].summary)
+    def third_levels(p: bytearray, link_) -> None:
+        if len([f for f in link_.sent if f[1] == 0x88]) == 3:
+            p[2] = 7
+
+    res, link, ctx = display_run(["old-patterns", "sd-card", "health"], patches={0x88: third_levels}, simulated=False)
+    check(
+        "a pattern info that the controller accepts and that does not decode (levels code 7), on a real port: the check that lists the card first FAILS with the file and the library's reason, the run stops, and it is not a run with no failed check",
+        res["old-patterns"].status == "fail" and "does not decode" in res["old-patterns"].summary and "7" in res["old-patterns"].summary and "(file " in res["old-patterns"].summary and "pattern info of" in (ctx.state.get("link_failed") or "") and [f for f in link.sent if f[1] == 0x88][3:] == [],
+        f"{res['old-patterns'].status}: {res['old-patterns'].summary} / {ctx.state.get('link_failed')}",
+    )
+
     res, link, ctx = display_run(["sd-card"], sim_options={"uniform": True, "sdCard": False})
     check("firmware that does not give the card record: the list is still checked, and the record is not asked for", res["sd-card"].status == "pass" and 0xCD not in ops(link) and not any(k == "Card" for k, _v in res["sd-card"].details), res["sd-card"].summary)
     res, link, ctx = display_run(["sd-card", "old-patterns"], sim_options={"uniform": True, "patterns": False, "testPatterns": False})
