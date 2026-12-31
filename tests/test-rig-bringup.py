@@ -1709,7 +1709,10 @@ def verdicts() -> None:
     said = {
         "1.5 A": checks._no_contract_text(dict(none, type_c_current=2)),
         "default": checks._no_contract_text(dict(none, type_c_current=1)),
-        "nothing": checks._no_contract_text(dict(none, type_c_current=0)),
+        "nothing": checks._no_contract_text(dict(none, type_c_current=0, cc_line=0)),  # as the bench read on 2026-12-31: no level, no line
+        "nothing, line named": checks._no_contract_text(dict(none, type_c_current=0)),
+        "nothing, errors": checks._no_contract_text(dict(none, type_c_current=0, cc_line=0, i2c_errors=5)),
+        "nothing, on": checks._no_contract_text(dict(power_record(BENCH_NO_CONTRACT, {1: 0x2F, 2: 5}), type_c_current=0, cc_line=0)),
         "unknown": checks._no_contract_text(dict(none, type_c_current=9)),
         "on": checks._no_contract_text(power_record(BENCH_NO_CONTRACT, {1: 0x2F, 2: 5})),
         "after": checks._no_contract_text(power_record(BENCH_NO_CONTRACT, {16: 4})),
@@ -1720,7 +1723,25 @@ def verdicts() -> None:
     check("no contract at 1.5 A names 1.5 A", "The supply advertises 1.5 A at 5 V." in said["1.5 A"], said["1.5 A"])
     check("no contract at the default current says so", "The supply advertises the default USB current at 5 V." in said["default"], said["default"])
     check("no contract and no advertised current says so", "The controller reads no advertised current from the supply." in said["nothing"], said["nothing"])
-    check("a level the script does not know is named by its number, not guessed", "does not say what the supply advertises (level 9)" in said["unknown"], said["unknown"])
+    check(
+        "no contract, Power Delivery off, no CC line named and no advertised current, no bus error: the summary says that no supply is seen on a CC line, and names turning the USB-C plug over after the run as the next test; it calls no contact faulty, and the supply is not called one without Power Delivery",
+        "sees no supply on a CC line" in said["nothing"]
+        and "After this run has finished" in said["nothing"]
+        and "turn the USB-C plug over" in said["nothing"]
+        and "points to a CC contact" in said["nothing"]
+        and "is at fault" not in said["nothing"]
+        and "does not speak" not in said["nothing"],
+        said["nothing"],
+    )
+    for key, why in (("nothing, line named", "the record names a CC line"), ("nothing, errors", "the bus to the USB-C chip had errors, so the reading may be old"), ("nothing, on", "Power Delivery is on, so only the chosen line is read")):
+        check(
+            f"no advertised current, and {why}: nothing is said about the plug or the CC lines, and the supply is not called one without Power Delivery",
+            "plug" not in said[key] and "CC line" not in said[key] and "does not speak" not in said[key] and "The controller reads no advertised current from the supply." in said[key],
+            said[key],
+        )
+    check("after bus errors that reading is still given as one that may be old", "may be old" in said["nothing, errors"], said["nothing, errors"])
+    check("with a supply seen on a CC line (3 A, 1.5 A, the default current) nobody is told to turn the plug over", not any("plug" in said[k] for k in ("1.5 A", "default", "after", "one", "errors", "on")), said["default"])
+    check("a level the script does not know is named by its number, not guessed", "does not say what the supply advertises (level 9)" in said["unknown"] and "plug" not in said["unknown"], said["unknown"])
     check(
         "no contract while Power Delivery is on names the state, and does not call the supply one without Power Delivery",
         "Power Delivery is on and there is no contract (state: no answer from the source; the controller has received no Power Delivery message since it started)" in said["on"] and "does not speak" not in said["on"],

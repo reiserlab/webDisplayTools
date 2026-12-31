@@ -2978,13 +2978,39 @@ def _no_contract_text(rec: dict) -> str:
     """The summary of "Supply power" when there is no contract. It says what the record
     shows: what the supply advertises, whether Power Delivery is on, how many messages came.
     It names no cause that the record does not show. The count of messages is since the
-    controller started, so it says nothing about the last attempt alone."""
+    controller started, so it says nothing about the last attempt alone.
+
+    When Power Delivery is off, the controller names no CC line and reads no advertised
+    current, and the bus to its USB-C chip had no error, it sees no supply on a CC line of
+    the jack while power is good. A USB-C cable has one CC wire, and which CC contact of the
+    jack it meets depends on which way round the plug is in. So the next test is to turn the
+    plug over, after the run. (Bench 10-10 v2, 2026-12-31: one way round no supply on CC in
+    14 of 14 starts, the other way a contract in 6 of 6. The plug was not turned back, so a
+    fault of one CC contact is likely and not shown: the text says "points to".) With Power
+    Delivery on the firmware reads only the line it chose, and after bus errors the reading
+    may be old: then the record does not show that no line sees a supply, and nothing about
+    the plug is said."""
     again = "switch the arena's power off and on and run again; report it with the bringup.json if it stays."
+    none_read = rec["type_c_current"] == 0
+    unseen = none_read and rec["cc_line"] == 0 and not rec["pd_on"] and not rec["i2c_errors"]
+    flip = ""
+    if unseen:
+        flip = (
+            " Power is good, and the controller sees no supply on a CC line of the USB-C jack. "
+            "After this run has finished, switch the arena off, turn the USB-C plug over at the arena, switch it on and run again: the cable's one CC wire then meets the jack's other CC contact. "
+            "If there is a contract that way, and none when the plug is turned back, that points to a CC contact of the jack or of the plug: check the jack."
+        )
     count = rec["messages_received"]
     least = "at least " if count >= records.MESSAGES_FULL else ""  # the firmware's count stops there
     got = "no Power Delivery message" if count == 0 else f"{least}{count} Power Delivery message{'s' if count != 1 else ''}"
     if rec["pd_on"]:
         state = f"Power Delivery is on and there is no contract (state: {rec['pd_state_name']}; the controller has received {got} since it started). Run again in a minute. If there is still none, {again}"
+    elif count == 0 and unseen:
+        # not "normal for a supply without Power Delivery": such a supply still shows on a CC line
+        state = "Power Delivery is off, and the controller has received no Power Delivery message since it started. If turning the plug over changes nothing, try another cable and supply; report it with the bringup.json if it stays."
+    elif count == 0 and none_read:
+        # no advertised current, and the record does not show that no line sees a supply: no word on the plug, and none on a supply without Power Delivery
+        state = f"Power Delivery is off, and the controller has received no Power Delivery message since it started. For a contract, {again}"
     elif count == 0:
         state = (
             "Power Delivery is off, and the controller has received no Power Delivery message since it started. "
@@ -2992,7 +3018,7 @@ def _no_contract_text(rec: dict) -> str:
         )
     else:
         state = f"Power Delivery is off. The controller has received {got} since it started. For a contract, {again}"
-    return f"No USB-C contract. {_advertised_text(rec)} {state}"
+    return f"No USB-C contract. {_advertised_text(rec)}{flip} {state}"
 
 
 def check_power_input(ctx: Context) -> Result:
