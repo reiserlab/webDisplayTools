@@ -14,7 +14,7 @@ import time
 
 import websockets
 
-from g6_studio_hw_guard import STOP, Frames
+from g6_studio_hw_guard import STOP, Frames, HeldBack
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
@@ -246,9 +246,14 @@ class SerialDevice:
         import termios
         termios.tcflush(self.fd, termios.TCIFLUSH)
 
-    async def write(self, data, timeout=3.0):
-        """All of `data`, or TimeoutError when the device takes no byte for `timeout` s."""
+    rechecks = True  # `write` asks `recheck` again while the device has taken no byte
+
+    async def write(self, data, timeout=3.0, recheck=None):
+        """All of `data`, or TimeoutError when the device takes no byte for `timeout` s.
+        `recheck()` → a reason: asked each time the device takes nothing and no byte of
+        the request is out yet; with a reason the request is not written (HeldBack)."""
         view = memoryview(bytes(data))
+        total = len(view)
         end = time.monotonic() + timeout
         last = time.monotonic() + max(10.0, 3 * timeout)  # a device that takes a byte now and then
         while view:
@@ -260,6 +265,11 @@ class SerialDevice:
                 if time.monotonic() > end:
                     raise TimeoutError('the serial device took no byte for %.0f s' % timeout) from None
                 await asyncio.sleep(0.002)
+                # The event loop ran meanwhile, and a reply may have ended what this request
+                # needs. With no byte out it can still be held back whole.
+                why = recheck() if recheck is not None and len(view) == total else None
+                if why:
+                    raise HeldBack(why) from None
             if view and time.monotonic() > last:
                 raise TimeoutError('the serial device took the bytes too slowly')
 
@@ -420,12 +430,32 @@ class Bridge:
                             self.blocked = True
                             self.trace.line('!!', 'NOT FORWARDED, %s: %s' % (why, frame[:32].hex(' ')))
                             self.violation.set()
+                        elif self.guard and await self._grant_ended(frame):
+                            # Let through when it was judged, and a reply of the controller has
+                            # ended the grant it needs since then.
+                            self.blocked = True
+                            self.trace.line('!!', 'NOT FORWARDED, %s: %s' % (self.guard.closed, frame[:32].hex(' ')))
+                            self.violation.set()
+                        elif self.blocked:
+                            # The script took the port while this request waited for a reply.
+                            self.dropped += 1
+                            self.trace.line('--', 'a request of the page (%d bytes) is dropped: the script took the port while it waited' % len(frame))
                         else:
                             if tag is not None:
                                 self.guard.sent(tag)  # counted before it is written: an attempt counts
                             self.trace.line('tx', frame)
                             try:
-                                await self.dev.write(frame)
+                                if self.guard and getattr(self.dev, 'rechecks', False):
+                                    await self.dev.write(frame, recheck=lambda f=frame: self.guard.at_write(f))
+                                else:
+                                    await self.dev.write(frame)
+                            except HeldBack as e:
+                                # The device had taken no byte of it, and its grant ended meanwhile.
+                                if tag is not None:
+                                    self.guard.unsent(tag)
+                                self.blocked = True
+                                self.trace.line('!!', 'NOT WRITTEN, %s: %s' % (e, frame[:32].hex(' ')))
+                                self.violation.set()
                             except Exception as e:  # noqa: BLE001
                                 # The device did not take the request, or only a part of it.
                                 # Nothing more of the page goes out; the pass ends, with Stop.
@@ -439,6 +469,16 @@ class Bridge:
             if self.ws is ws:
                 self.ws = None
             self.trace.line('--', 'page closed the port')
+
+    async def _grant_ended(self, frame):
+        """At the moment a request of the page is written: wait (1 s at most) for the reply
+        to a read of the other side that is under way, then ask the guard again."""
+        op = self.guard.waits_for(frame)
+        if op is not None:
+            end = time.monotonic() + 1.0
+            while self.guard.open.get(op) and time.monotonic() < end:
+                await asyncio.sleep(0.005)
+        return self.guard.at_write(frame)
 
     async def take(self):
         """The script takes the port. A page write under way is finished first (the device

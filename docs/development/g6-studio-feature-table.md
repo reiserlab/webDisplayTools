@@ -1,9 +1,14 @@
 # G6 Studio: feature table (2026-12-21)
 
-**Status: revision 11. The page is built (`g6_studio.html`), checked against a simulated controller, and
+**Status: revision 12. The page is built (`g6_studio.html`), checked against a simulated controller, and
 checked on the bench controller with the firmware of 2026-12-30 (modes and ranges) by an unattended hardware
 pass: 111 checks passed, 0 failed (see "Bench runs of 2026-12-30"). What was checked and what was not is in
 "Built and checked". Revision 3 was reviewed by Michael on 2026-12-21 (see "Review").**
+
+Revision 12 closes the three points that were left open after the bench runs and need no hardware: the
+window-table test can put a table back after a failed read or request (row 21), the hardware pass compares
+the PWM period and the panel table at its end, and the script of the pass is in four files. **All of it is
+checked against the simulated controller only; nothing of revision 12 ran on hardware.** See "Revision 12".
 
 Revision 11 is the hardware pass run on the bench (three runs), what it found, and a stricter guard on the
 wire after a fourth and a fifth Codex review. One page fault was found and fixed: every Qwiic transfer wrote
@@ -89,7 +94,7 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 18 | Qwiic sensors | **Inputs and outputs**, below the connectors: **Scan** finds the sensors on the jack; one line per sensor with its live values, read twice a second, and a strip chart of one chosen value. Read only; an output device on the jack is listed, not driven. | `A`: the sensors fitted are found and give plausible values that change when the sensor is touched or tilted. `N`: `tests/test-qwiic-drivers.js`. | `0xB0`, `0xB1` | ready (bit 1; the 10-10 v2 and the 10-14 both have the jack) |
 | 19 | Panels summary | **Panels**: one cell per panel, laid out like the arena: present, chip id and label, panel firmware, temperature, bad replies. **Read panels** refreshes it (the display stops first). | `A`: every fitted panel has a cell with a chip id; an empty position is marked. `P`: a warmed panel reads warmer. | `0xD0` action 2, `0xD1`, `0xDE`, `0xD8`, `0xD4` | wire for `0xDE` and `0xD0` action 2 (bit 11); rest ready |
 | 20 | Same on every panel | Below the grid, a verdict and one line each: firmware, standard window table, Triggered table, trigger edge and configuration checksum are the same on all panels, or which panels differ. | `A`: "all the same" on a uniform arena. `P`: on the mixed bench arena (v0.4 and v0.5) the line names the panels that differ. `N`: a test of the comparison. | `0xDE` | wire (bit 11) |
-| 21 | Window-table test | **Panels → Window test**: choose panels, enter four on-times in ns, **Apply for this session**, look at a test frame, **Revert**. Nothing is stored on a panel. | `A`: the active table read back equals the entry; after Revert the active table equals the stored one. `P`: each bank's light follows its on-time. | `0xDC`, `0xDD` action 0 | wire (bit 10) |
+| 21 | Window-table test | **Panels → Window test**: choose panels, enter four on-times in ns, **Apply for this session**, look at a test frame, **Revert**. Nothing is stored on a panel. A panel whose table cannot be read first is left out. The tables read before Apply are kept until Revert has put them back, also across Disconnect and Connect; while it is not known which table a panel runs, the display buttons are refused (revision 12). | `A`: the active table read back equals the entry; after Revert the active table equals the one read before Apply (the table the panel ran then, which need not be the stored one). `P`: each bank's light follows its on-time. | `0xDC`, `0xDD` action 0 | wire (bit 10) |
 | 22 | Open a protocol and run it | **Run → Open** a protocol file, then **Run**. The page lists the patterns the protocol needs and refuses to run when one is not on the card, or while the mode reads `custom`. It shows the step number and the time left. The run uses the selected mode; it is not recorded. | `P`: the trials appear in order on the arena. `A`: the log has one line per trial; after the last trial the display is stopped. | `0x08`, `0x70`, `0x30` and the output commands above, through `session.runSequence` | ready; mode and range as rows 7 and 8 |
 | 23 | Pattern rate above the mode's refresh | Checked when a protocol is opened and when a pattern is played: a warning beside the item (the controller skips frames, it does not refuse). A rate at or below the refresh rate that does not divide it gets a note with the two frame intervals (133 per second at 400: 7.5 ms and 10 ms, by design). | `N`: a test of the check. `A`: the log has the event. | `0x1E` (refresh in force) | contract (bit 15) |
 | 24 | Log | Always visible at the bottom: every command with its result, the controller's own error text, warnings. **Save log** writes a local file. | `A`: a refused command shows the controller's reason. `P`: the saved file opens and holds the session. | none | ready |
@@ -140,9 +145,9 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 
 | Check | Result |
 |---|---|
-| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 478 checks pass |
-| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors; no command the simulated controller does not know | 146 checks pass |
-| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request; arming and output grants only on replies the bridge read itself; a refused request ends the trial. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running" and nothing put back then, a dead terminal, a terminal that blocks, a lost device, a write error. The watchdog thread (time limit, and an event loop that gives no sign of life). No page write after the script took the port, the acknowledgment as a reply frame, the token of the run | 319 checks pass |
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 497 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors; no command the simulated controller does not know; the window-table test with reads and requests that fail, are refused, get no answer or get a late one | 182 checks pass |
+| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request; arming and output grants only on replies the bridge read itself; a refused request ends the trial. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running" and nothing put back then, a dead terminal, a terminal that blocks, a lost device, a write error. The watchdog thread (time limit, and an event loop that gives no sign of life). No page write after the script took the port, the acknowledgment as a reply frame, the token of the run. What the end of the pass puts back (PWM period, direction of Digital IO 3 / 4, the panel table). The script starts as a program; every name in its four files is defined or imported | 492 checks pass |
 | `pixi run test` | 87 of 87 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -424,7 +429,8 @@ first bench run, once between the runs, once on the commit after run 3. The bloc
 and fifth review are closed. Left open from the fifth, both in opt-ins that were not run on the bench: the
 window-table test applies a table also when the panel's first table could not be read (it cannot be put
 back then), and the PWM check sets a period that the end of the pass does not compare. The pass is one
-script of about 2,400 lines; the guard and the bridge should become a module of their own.
+script of about 2,400 lines; the guard and the bridge should become a module of their own. **All three are
+closed in revision 12.**
 
 ### Bench runs of 2026-12-30
 
@@ -474,6 +480,157 @@ check that the real controller's replies arm the guard in time.
 **What a pass cannot show, and a person must:** Chrome's own Web Serial path (the port chooser, and on macOS
 the block reads the page makes because of Chrome's serial input queue), and how the display looks (which
 LEDs, the order of the panels, flicker).
+
+## Revision 12: window tables that can be put back, and the pass in four files (2026-12-30, evening)
+
+Asked for through the planning session ("Send it"), with the limit "the simulated controller only". The
+serial port was not opened. Commits `3d8d334`, `c3a7a67` and the one after it on the page's branch.
+
+**1. Window-table test (row 21).** Before, Apply sent a table also to a panel whose own table could not be
+read, so Revert had nothing to give back. Now:
+
+- Apply reads each chosen panel's table first and sends the test table only to the panels that answered
+  with a table the page can set again. The others are named in the log and left as they are.
+- The tables read before Apply are kept until Revert has put every one back. A lost connection, Disconnect
+  and Connect do not drop them; Revert on the same controller still works after it.
+- Three states are kept apart, and each one refuses All on, Test frame, Play, Show frame and Run with its
+  own sentence:
+  - *a table read or request got no answer:* no table request on this connection (a late answer could be
+    taken for the answer to the next request). Disconnect and Connect end it.
+  - *which table the panels run is not known* (a request went out and was not confirmed for every panel):
+    ends when Revert has put the kept tables back.
+  - *a Stop is owed* (the firmware asks for Stop, then a read, after "no valid reply" from a panel): ends
+    with the next acknowledged Stop.
+- A refused Stop is an error, not a success. The reply to a table request must have exactly one result
+  per panel, and the count of "as requested" must agree with them.
+
+**2. The end of the hardware pass.** After its own Stop the script now also: reads the PWM period of
+Digital IO 3 / 4 and sets the one it found (while the pair is still outputs; twice at most); reads the
+direction of the pair back after setting it; and for the window-table test reads the panel's table and
+sets the one it found, but only when the pass itself sent a table and the panel does not hold a third one
+(a table neither found nor set by the pass is left alone and reported). A failed table read or request is
+followed by Stop before the next read. The guard allows the panel only the table that was found and the
+test table (each on-time 100 ns shorter); the pass checks Apply and Revert by the controller's reply on
+the wire, and a Stop counts only when the script read its acknowledgment.
+
+**3. The script in four files.** `g6_studio_hw_guard.py` (the allow list on the wire, the reply-frame
+reader, the readers of the controller's records; touches no device), `g6_studio_hw_bridge.py` (the serial
+device, the simulated controller as a process, the wire trace, the bridge to the page),
+`g6_studio_hw_end.py` (the watchdog, the script's own Stop and what it puts back), `g6_studio_hw.py` (the
+pass, its report, the command line; about 1,630 lines, of which `run()` is about 1,300). The move changed
+no line of code: every line of the old file is in one of the four.
+
+**4. Stricter output grants (from the reviews of the split).** Digital IO 1 / 2 may be cabled to 3 / 4, so
+the guard lets a port become an output only on the controller's own word that the other side is not one.
+That rule had gaps. The ones below are closed, and tested through the real bridge on the bytes that reach
+the device; what the reviews found and is not closed is in "Left open" below:
+
+- The guard decides on the controller's LAST reply. A refused reply, or one that does not read as the
+  record, replaces the older one (before, the older one counted for up to 3 s).
+- A read that gets no reply grants nothing: the pass takes a count of replies before each read it makes
+  for a grant, and only a reply after it counts. While a read of that record is written and unanswered,
+  nothing is armed or granted (the page's status poll reads the same records once a second, and a reply
+  carries no request number).
+- A grant ends with the reply that no longer supports it (a refusal, the other side now an output), and
+  when the replies stop reading as frames. The grant is asked again at the moment a request is written,
+  and again while the serial device has not yet taken a byte of it, so a second request in the same
+  message of the page, or one that waits for the device, does not slip through. A request that drives a
+  port waits for a read of the other side that is under way; when the script takes the port during that
+  wait, the request is dropped. A frame position is held back at the write when a reply of the controller
+  has ended its trial since the request was judged (a Stop later in the same message of the page does not
+  hold it back).
+- "This build has no Digital IO 3 / 4" is taken from the firmware record as the script read it on the
+  wire (the whole 46-byte record), not from the page, and only while no reply about the ports has said
+  that they are there (such a reply is kept for the whole pass). A reply that says the ports are outputs
+  does not grow old: it stands until a later reply says "inputs"; "not there" after it grants nothing.
+- A role of Digital IO 1 / 2 and a direction of 3 / 4 change only for a side that is granted, also to
+  "input" (the direction request sets the edge recording too). So nothing changes that the pass did not
+  note first, and a refused grant changes nothing and puts nothing back.
+- At the end of the pass the script makes a port an output again (as found) only after it has read,
+  at that moment, that the other side is not one. Otherwise the port stays as it is and the report
+  says so.
+- A table request that was held back at the write (the device took no byte) does not count as sent, so
+  the end of the pass does not set a table for it.
+
+| Check (simulated controller only) | Result |
+|---|---|
+| `tests/test-g6-studio.js` | 497 checks pass |
+| `tests/test-g6-studio-hw-bridge.py` | 492 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` | 182 checks pass |
+| Simulated pass, every option (`--range 4 --tee --dio 12 --dio-loop --d34 --windows --qwiic`) | 115 passed, 0 failed, 0 skipped |
+| Simulated pass, the bench options (`--range 3 --strict --tee --dio 12 --dio-loop --no-trigger --expect-build arena-10-10-v2`) | 110 passed, 0 failed, the 3 opt-ins skipped |
+| `pixi run test` | 87 of 87 files pass |
+
+**Review.** Codex reviewed the working tree thirteen times in this task (standard and adversarial each
+time). Rounds 1 to 7 were on the window tables and the end of the pass, each "request changes"; what they
+found is fixed in `3d8d334`, but **the fixes of round 7 were not reviewed again**. Round 8 was on the
+split: approved, no change of behavior found. Rounds 9 to 13 were on the output grants (point 4), and
+**each of the five ended "request changes"**, with faults reproduced against the fake device. What rounds
+9 to 11 found is fixed and has tests. Of round 12, four small faults are fixed and have tests (a frame
+position and a Stop in one message was refused; the guard forgot a reply that said Digital IO 3 / 4 are
+there; a waiting request of the page could be written after the script took the port; a table request
+held back at the write counted as sent). Round 13 looked at those four fixes: it found no fault in them,
+repeated the open items of round 12 and added item 17. **What was changed after round 13 was not
+reviewed again:** the `--attended` rule below, and that a firmware record "the ports are there" counts
+like a reply that said so. The rest of rounds 12 and 13 is in "Left open", items 11 to 17. The reconciled report is
+`.codex-review/report-20261230-openpoints.md` (not in the repository).
+
+**What follows for the bench.** Four rounds of patches each left a new path, because the rule "a port
+becomes an output only on the controller's word about the other side" is written in three places (the
+check of a request, the check at the write, the end of the pass). **A hardware pass must not use
+`--dio` or `--d34` with nobody at the arena** until that rule is one function with one ordered path for
+requests. The script now enforces this: on a real controller it refuses `--dio` and `--d34` on the command
+line unless `--attended` is given (the simulated controller needs no such option). A pass without those
+two options sends no role, direction or level request and does not depend on the rule.
+
+**Not run on hardware:** everything in this revision, and still the script as it is after the fifth review
+of revision 11. `--d34` and `--windows` have never run on a real controller (the bench hand-over note
+forbids panel table requests on that arena).
+
+**Left open (found by the reviews, not fixed):**
+
+1. Replies carry no request number (firmware and the shared link), so a late reply can only be told apart
+   by its command and by time. The page's answer is to stop table requests on a connection where one got no
+   answer. A reply that is still on its way across a reconnect on the real serial port is not tested.
+2. The link's "never written" (`ARENA_NOT_SENT`) is trusted: the page then keeps the tables as they were.
+3. The controller's address is not the panels' identity. A panel that was swapped or restarted, or another
+   program that changes a table between Apply and Revert, is not seen.
+4. "Which table is not known" ends only by Revert or by loading the page again. The panel detail lines
+   are not read again after Apply or Revert.
+5. The table reads of one Apply have no overall time limit (each read has its own).
+6. The guard grants the PWM of Digital IO 3 / 4 with the output grant, with no limit on the values.
+   An output that is already driving when its grant ends stays driven until the pass ends (the next
+   request for that side ends the pass). That the build has the role read of Digital IO 1 / 2 is still
+   the page's word.
+7. The script's own requests are one at a time by convention, not by a lock around request and reply. The
+   watchdog writes its Stop past that lock (on purpose: it must work when the event loop does not).
+8. The end of the pass has one time limit (40 s) for Stop and everything it puts back; what is to be put
+   back travels in a dictionary with free keys.
+9. The trace queue and the WebSocket to the page have no size limit.
+10. The wire layouts are written twice (page in JavaScript, pass in Python) with no shared sample data.
+    Several checks of the pass are text checks of its source (order of lines, "the one bridge gets the
+    guard"), not runs. `run()` is still one function.
+
+From the twelfth and thirteenth reviews (reproduced by Codex against the fake device, not fixed):
+
+11. At the end of the pass the script reads the other side and then waits for the line to be quiet before
+    it writes; a second reply in that wait that says "output" is not used. Both sides of a cable can then
+    be outputs, and the report shows no failure.
+12. A read of the firmware record that is still unanswered does not hold a request back. A grant that
+    rests on "this build has no such ports" can be used before the reply that takes it back.
+13. The script notes whether the build has Digital IO 3 / 4 before it takes the port from the page; a
+    reply after that moment is not used at the end.
+14. A request that the controller refuses and a frame position after it in the same message of the page:
+    the position is written (nothing waits for the reply to the first).
+15. A PWM record that says Digital IO 3 / 4 are outputs does not end a grant for Digital IO 1 / 2, and a
+    grant does not end with time. The serial write asks the guard again before its first byte, but not
+    whether the script has taken the port.
+16. The watchdog ends the script without putting anything back; what is to be put back is kept in memory
+    only.
+17. (Round 13.) The end of the pass notes "the pass sent a table" before it has taken the port from the
+    page. A table request that is then held back at the write is not counted, but the note stays: when
+    the panel's table cannot be read, the script sets the table it found once more (the same table the
+    panel had).
 
 ## Review (Michael, 2026-12-21)
 

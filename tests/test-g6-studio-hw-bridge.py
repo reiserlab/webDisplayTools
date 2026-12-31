@@ -266,6 +266,7 @@ class Arena:
         self.edges = 0           # the edge recording of Digital IO 3 / 4
         self.d34_sticks = False  # True: a new direction is acknowledged and not taken
         self.stop_acks = None    # a number: only that many Stops are answered
+        self.roles_read = self.d34_read = True  # False: the read of the roles / of the direction is refused
 
     def pwm_record(self):
         rec = bytearray(16)
@@ -301,7 +302,13 @@ class Arena:
                 self.table = (frame[5], [frame[6 + 2 * i] | frame[7 + 2 * i] << 8 for i in range(4)])
             return bytes([2 + 4, 0, 0xDD, frame[2], frame[3], 1 if self.table_set == 0 else 0, self.table_set])
         if op == 0xAF:
+            if not self.d34_read:
+                return bytes([0x02, 0x01, 0xAF])
             return bytes([2 + 7, 0, 0xAF, 0x01, int(self.outputs), self.edges, 0, 0, 0, 0])
+        if op == 0xAD:
+            if not self.roles_read:
+                return bytes([0x02, 0x01, 0xAD])
+            return bytes([2 + 4, 0, 0xAD, self.roles.get(1, 0), 0, self.roles.get(2, 0), 0])
         if op == 0x30:
             if self.stop_acks is not None:
                 if self.stop_acks <= 0:
@@ -340,6 +347,8 @@ D34_OUTPUTS = bytes([0x01, 1, 0, 0, 0, 0, 0])
 D34_ABSENT = bytes(7)
 ROLES_IN = bytes([1, 0, 0, 0])                 # Digital IO 1 in_trigger, 2 off
 ROLES_OUT1 = bytes([2, 0, 1, 0])               # Digital IO 1 out_programmable
+FW_NO_D34 = bytes([2, 2, 10, 0x00]) + bytes(42)  # the firmware record: a build without Digital IO 3 / 4
+FW_D34 = bytes([2, 2, 10, 0x80]) + bytes(42)     # a build with them (flags bit 7)
 
 
 def armed(floor=3, displays=True, **kw):
@@ -466,7 +475,13 @@ def guard_tests(fr):
     # ── digital outputs: granted only on the controller's own reply about the other side ──
     g = armed(dio=[1])
     check(g.grant_dio(1) is not None, 'with no reply about Digital IO 3 / 4 on the wire, Digital IO 1 is not granted')
-    check(g.grant_dio(1, d34_absent=True) is None, 'it is when the firmware record says the build has no such ports')
+    check(g.grant_dio(1, d34_absent=True) is not None, 'nor when only the page says that the build has no such ports')
+    g.reply(0, 0xCB, FW_D34)
+    check(g.grant_dio(1, d34_absent=True) is not None, 'nor when the firmware record on the wire says that it has them')
+    g.reply(1, 0xCB, b'')
+    check(g.grant_dio(1, d34_absent=True) is not None, 'nor after a refused read of the firmware record')
+    g.reply(0, 0xCB, FW_NO_D34)
+    check(g.grant_dio(1, d34_absent=True) is None, 'it is when the firmware record the script read on the wire says the build has no such ports')
     g = armed(dio=[1])
     g.reply(0, 0xAF, D34_OUTPUTS)
     check(g.grant_dio(1) is not None and g.grant_dio(1, d34_absent=True) is not None, 'a reply that says Digital IO 3 / 4 are outputs: Digital IO 1 is not granted, whatever the page says')
@@ -483,12 +498,207 @@ def guard_tests(fr):
     check(g.grant_d34() is not None, 'a reply that says Digital IO 1 is an output: Digital IO 3 / 4 are not granted')
     g.reply(0, 0xAD, ROLES_IN)
     check(g.grant_d34() is None, 'a reply read just now that says neither is an output grants them')
+    # The LAST reply decides: a refusal, or a reply that does not read as the record,
+    # takes the place of the one before it.
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_INPUTS)
+    g.reply(1, 0xAF, b'')
+    check(g.grant_dio(1) is not None and g.outputs_seen()[1] == 'unknown',
+          'a refused read of Digital IO 3 / 4 right after one that said "inputs": Digital IO 1 is not granted', g.outputs_seen())
+    check(g.grant_dio(1, d34_absent=True) is not None, 'nor when the page says the build has no such ports')
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_INPUTS)
+    g.reply(0, 0xAF, D34_INPUTS[:3])
+    check(g.grant_dio(1) is not None, 'nor after a reply that is too short to be the record')
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1) is None, 'a good reply after it grants the port again')
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    g.reply(1, 0xAD, b'')
+    check(g.grant_d34() is not None and g.outputs_seen()[0] is None,
+          'a refused read of the roles right after one that said "no output": Digital IO 3 / 4 are not granted', g.outputs_seen())
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    g.reply(0, 0xAD, ROLES_IN[:2])
+    check(g.grant_d34() is not None, 'nor after a reply that is too short to be the roles')
+    g.reply(0, 0xAD, ROLES_IN)
+    check(g.grant_d34() is None, 'a good reply after it grants them again')
+    g = hw.Guard(3)
+    g.reply(0, 0x1E, mode_record())
+    g.reply(1, 0x1E, b'')
+    check(g.arm() is not None and not g.armed, 'a refused read of the mode record right after one that said "stopped": the pass is not armed')
+    # A read that gets NO reply: the caller takes the count before its read (`since`), and
+    # the reply before that point grants nothing.
+    g = hw.Guard(3)
+    g.reply(0, 0x1E, mode_record())
+    n = g.mode_n
+    check(g.arm(since=n) is not None and not g.armed, 'a mode read that got no reply, right after one that said "stopped": the pass is not armed')
+    g.reply(0, 0x1E, mode_record())
+    check(g.arm(since=n) is None and g.armed, 'the reply to it arms the pass')
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_INPUTS)
+    n = g.d34_n
+    check(g.grant_dio(1, since=n) is not None, 'a read of Digital IO 3 / 4 that got no reply, right after one that said "inputs": Digital IO 1 is not granted')
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1, since=n) is None, 'the reply to it grants the port')
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    n = g.roles_n
+    check(g.grant_d34(since=n) is not None, 'a read of the roles that got no reply, right after one that said "no output": Digital IO 3 / 4 are not granted')
+    g.reply(0, 0xAD, ROLES_IN)
+    check(g.grant_d34(since=n) is None, 'the reply to it grants them')
+    # The firmware record must be the whole record, and a reply that speaks against the
+    # page's "no such ports" counts whenever it came.
+    for n in (4, 20, 45):
+        g = armed(dio=[1])
+        g.reply(0, 0xCB, FW_NO_D34[:n])
+        check(g.grant_dio(1, d34_absent=True) is not None, 'a firmware record of %d bytes is not the record: it does not say that the build has no Digital IO 3 / 4' % n)
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_NO_D34)
+    g.reply(0, 0xAF, D34_OUTPUTS)
+    check(g.grant_dio(1, d34_absent=True, since=g.d34_n) is not None,
+          'the firmware record says "no such ports" and a reply before the read says they are outputs: Digital IO 1 is not granted')
+    # A reply that speaks against the output does not grow old.
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_NO_D34)
+    g.reply(0, 0xAF, D34_OUTPUTS)
+    late = time.monotonic() + 60
+    check(g.grant_dio(1, d34_absent=True, now=late) is not None and g.grant_dio(1, now=late) is not None,
+          'a reply that says Digital IO 3 / 4 are outputs still refuses Digital IO 1 a minute later, also against "no such ports"')
+    check(g.d34_build() is True, 'and the build is taken to have the ports: a reply about them said so')
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_NO_D34)
+    g.reply(0, 0xAF, D34_OUTPUTS)
+    g.reply(0, 0xAF, D34_ABSENT)
+    check(g.d34_build() is True and g.grant_dio(1, d34_absent=True) is not None and g.grant_dio(1) is not None,
+          '"no such ports" in the record, a reply "outputs", then a reply "not there": the ports are taken to be there, and Digital IO 1 is not granted')
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1) is None, 'a later reply "inputs" grants it')
+    g.reply(0, 0xAF, D34_ABSENT)
+    check(1 not in g.may_drive, 'and a reply "not there" after one that said the ports are there ends that grant')
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_NO_D34)
+    g.reply(0, 0xAF, D34_ABSENT)
+    check(g.d34_build() is False and g.grant_dio(1) is None, 'a build that has only ever said "not there" still gets Digital IO 1')
+    g = armed(dio=[1])
+    g.reply(0, 0xCB, FW_D34)
+    g.reply(0, 0xAF, D34_ABSENT)
+    check(g.grant_dio(1) is not None, 'the firmware record says the ports are there and a reply says they are not: Digital IO 1 is not granted')
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_ABSENT)
+    ok = g.grant_dio(1) is None
+    g.reply(0, 0xCB, FW_D34)
+    check(ok and 1 not in g.may_drive, 'a grant on a reply "not there" ends when the firmware record then says the ports are there')
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1) is None, 'a later reply that says "inputs" grants it')
+    # A grant that rested on "no such ports" ends when that is no longer what was read.
+    for what, rep in (('the firmware record now says that the build has them', (0, 0xCB, FW_D34)), ('a read of the firmware record is refused', (1, 0xCB, b'')),
+                      ('a reply about the ports says that they are there', (0, 0xAF, D34_INPUTS))):
+        g = armed(dio=[1])
+        g.reply(0, 0xCB, FW_NO_D34)
+        ok = g.grant_dio(1, d34_absent=True) is None and g.on_absence
+        g.reply(*rep)
+        check(ok and fed(g, h(fr['role'][0])) is not None, 'Digital IO 1 was granted on "no such ports", then %s: the output role is held back' % what)
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_INPUTS)
+    g.grant_dio(1)
+    g.reply(0, 0xCB, FW_D34)
+    check(fed(g, h(fr['role'][0])) is None, 'a grant that rested on a reply "inputs" is not ended by the firmware record')
+    # At the moment of writing: a frame position needs its trial, a port its quiet other side.
+    g = armed()
+    check(fed(g, h(fr['trialHold'])) is None, 'a held pattern goes through')
+    g.reply(0, 0x08)
+    pos = bytes([0x03, 0x70, 0x03, 0x00])
+    check(fed(g, pos) is None and g.at_write(pos) is None, 'a frame position inside it goes through, also at the moment it is written')
+    g = armed()
+    fed(g, h(fr['trialHold']))
+    g.reply(0, 0x08)
+    ok = fed(g, pos) is None
+    g.reply(1, 0x88)  # a refusal ends the trial (the firmware shows the error on the arena)
+    check(ok and g.at_write(pos) is not None and g.closed, 'a refusal that ends the trial between the check and the write: the frame position is held back')
+    g = armed()
+    fed(g, h(fr['trialHold']))
+    g.reply(0, 0x08)
+    both = g.feed(pos + hw.STOP)  # one message of the page: both are judged before the first is written
+    check([why for _, why, _ in both] == [None, None] and g.at_write(pos) is None and g.at_write(hw.STOP) is None and not g.closed,
+          'a frame position and a Stop in one message: the position is written, the Stop after it ended the trial for later ones only')
+    check(fed(g, pos) is not None, 'and a frame position after that Stop is held back')
+    g = armed()
+    fed(g, h(fr['trialHold']))
+    g.reply(0, 0x08)
+    g.feed(pos + hw.STOP)
+    g.unsure()
+    check(g.at_write(pos) is not None, 'replies that did not read as frames between the check and the write hold the frame position back too')
+    g = granted([1], dio=[1])
+    g.sent(('read', 0xAF))
+    check(g.waits_for(h(fr['role'][0])) == 0xAF and g.waits_for(h(fr['level'][0])) == 0xAF and g.waits_for(h(fr['d34'])) == 0xAD and g.waits_for(pos) is None,
+          'a request that drives Digital IO 1 waits for a read of 3 / 4 that is under way, one for 3 / 4 waits for a read of the roles')
+    check(g.at_write(h(fr['role'][0])) is not None, 'while that read is unanswered, the output role is not written')
+    # A read that is written and unanswered: nothing is armed or granted, whatever came since.
+    g = hw.Guard(3)
+    g.sent(('read', 0x1E))
+    g.sent(('read', 0x1E))
+    g.reply(0, 0x1E, mode_record())
+    check(g.arm(since=0) is not None, 'two mode reads were written and one reply came: the pass is not armed (whose reply it is is not known)')
+    g.reply(0, 0x1E, mode_record())
+    check(g.arm(since=0) is None, 'with the second reply it is')
+    g = armed(d34=True)
+    n = g.roles_n
+    g.sent(('read', 0xAD))
+    g.sent(('read', 0xAD))
+    g.reply(0, 0xAD, ROLES_IN)
+    check(g.grant_d34(since=n) is not None and g.outputs_seen(since=(n, 0))[0] is None, 'two role reads were written and one reply came: Digital IO 3 / 4 are not granted')
+    g.reply(0, 0xAD, ROLES_IN)
+    check(g.grant_d34(since=n) is None and g.outputs_seen(since=(n, 0))[0] == (1, 0), 'with the second reply they are')
+    g = armed(dio=[1])
+    n = g.d34_n
+    g.sent(('read', 0xAF))
+    g.sent(('read', 0xAF))
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1, since=n) is not None, 'two direction reads were written and one reply came: Digital IO 1 is not granted')
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1, since=n) is None, 'with the second reply it is')
+    # Replies that did not read as frames end every grant.
+    g = granted([1], dio=[1])
+    g.unsure()
+    check(fed(g, h(fr['role'][0])) is not None, 'Digital IO 1 was granted, then the replies did not read as frames: the output role is held back')
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    g.grant_d34()
+    g.unsure()
+    check(fed(g, h(fr['d34'])) is not None, 'the same for Digital IO 3 / 4 as outputs')
+    # A grant ends with the reply that no longer supports it.
+    g = granted([1], dio=[1])
+    g.reply(1, 0xAF, b'')
+    check(fed(g, h(fr['role'][0])) is not None, 'Digital IO 1 was granted, then a read of Digital IO 3 / 4 is refused: the output role is held back')
+    g = granted([1], dio=[1])
+    g.reply(0, 0xAF, D34_OUTPUTS)
+    check(fed(g, h(fr['level'][0])) is not None, 'or a reply says that 3 / 4 are outputs: a level on Digital IO 1 is held back')
+    g = granted([1], dio=[1])
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(fed(g, h(fr['role'][0])) is None, 'a reply that says "inputs" again keeps the grant')
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    check(g.grant_d34() is None, 'Digital IO 3 / 4 are granted')
+    g.reply(1, 0xAD, b'')
+    check(fed(g, h(fr['d34'])) is not None, 'then a read of the roles is refused: Digital IO 3 / 4 as outputs are held back')
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    g.grant_d34()
+    g.reply(0, 0xAD, ROLES_OUT1)
+    check(fed(g, h(fr['pwm'][0])) is not None, 'or a reply says that Digital IO 1 is an output: a PWM request is held back')
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    g.grant_d34()
+    g.reply(0, 0xAD, ROLES_IN)
+    check(fed(g, h(fr['d34'])) is None, 'a reply that says "no output" again keeps the grant')
 
     # Digital outputs: the option is not enough. The pass grants a port for one check,
     # after it has read that the other side of the cable is an input.
     check(fed(armed(dio=[1]), h(fr['role'][0])) is not None, 'with --dio 1 and no grant, Digital IO 1 as an output is held back')
     check(fed(armed(dio=[1]), h(fr['level'][0])) is not None, 'with --dio 1 and no grant, a level on Digital IO 1 is held back')
-    check(fed(armed(dio=[1]), h(fr['roleIn'][0])) is None, 'with --dio 1 and no grant, Digital IO 1 as an input goes through (the way back)')
+    check(fed(armed(dio=[1]), h(fr['roleIn'][0])) is not None, 'with --dio 1 and no grant, a role that is no output is held back too: no role changes that the pass did not note first')
+    check(fed(granted([1], dio=[1]), h(fr['roleIn'][0])) is None, 'with the grant, Digital IO 1 as an input goes through (the way back)')
     check(fed(granted([1], dio=[1]), h(fr['role'][0])) is None and fed(granted([1], dio=[1]), h(fr['level'][0])) is None, 'with --dio 1 and its grant, the output role and a level on Digital IO 1 go through')
     check(fed(granted([1], dio=[1]), h(fr['role'][1])) is not None and fed(granted([1], dio=[1]), h(fr['level'][1])) is not None, 'that grant does not cover Digital IO 2')
     check(armed(dio=[1]).grant_dio(2) is not None and fed(granted([2], dio=[1]), h(fr['role'][1])) is not None, 'a port that was not asked for cannot be granted')
@@ -498,7 +708,10 @@ def guard_tests(fr):
     check(fed(granted([1, 2], dio=[1, 2]), h(fr['level'][2])) is not None, 'a level on Digital IO 3 is held back without --d34')
     check(fed(armed(d34=True), h(fr['d34'])) is not None and fed(armed(d34=True), h(fr['level'][2])) is not None and all(fed(armed(d34=True), h(x)) is not None for x in fr['pwm']),
           'with --d34 and no grant: outputs, a level on Digital IO 3 and PWM are held back')
-    check(fed(armed(d34=True), h(fr['d34In'])) is None, 'with --d34 and no grant, Digital IO 3 / 4 as inputs go through (the way back)')
+    check(fed(armed(d34=True), h(fr['d34In'])) is not None, 'with --d34 and no grant, Digital IO 3 / 4 as inputs are held back too (the request also sets the edge recording)')
+    gback = armed(d34=True)
+    gback.reply(0, 0xAD, ROLES_IN)
+    check(gback.grant_d34() is None and fed(gback, h(fr['d34In'])) is None, 'with the grant, Digital IO 3 / 4 as inputs go through (the way back)')
     gd = armed(d34=True)
     gd.reply(0, 0xAD, ROLES_IN)
     check(gd.grant_d34() is None and fed(gd, h(fr['d34'])) is None and fed(gd, h(fr['level'][2])) is None and all(fed(gd, h(x)) is None for x in fr['pwm']),
@@ -601,6 +814,13 @@ def guard_tests(fr):
     g.sent(tag)
     g.reply(0, 0x30, b'')
     check(why is None and g.table_sent == n + 1 and g.stop_ok == 1, 'the guard counts the table requests the bridge writes to the device, and the acknowledged Stops')
+    g = table_guard()
+    g.grant_table(lo)
+    n, w = g.table_sent, g.writes
+    why, tag = g.judge(hw.panel_table_frame(lo, 1, T_TEST))
+    g.sent(tag)
+    g.unsent(tag)
+    check(why is None and g.table_sent == n and g.writes == w, 'a table request the device took no byte of is not counted as written')
     g = table_guard(reply=table_reply(times=[0, 0, 0, 0]))
     check(g.grant_table(lo) is None and g.table_test == [100, 100, 100, 100], 'a panel whose table is all 0 gets 100 ns each as the test table')
     g = table_guard()
@@ -886,6 +1106,76 @@ async def end_tests():
     left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 3, 2: 1}, d34=(1, 0)), rep)
     check(bytes([0x03, 0xAC, 2, 1]) in dev.writes and bytes([0x03, 0xAC, 1, 3]) not in dev.writes and bytes([0x03, 0xAE, 1, 0]) not in dev.writes,
           'without a mode record after Stop: a port is put back as an input, none is made an output', dev.writes)
+
+    # ── no port becomes an output at the end while the other side of a possible cable is one ──
+    AE_OUT, AC1_OUT = bytes([0x03, 0xAE, 1, 0]), bytes([0x03, 0xAC, 1, 2])
+
+    async def ended(arena, fl, fw=None):
+        dev, g, bridge = setup(arena)
+        if fw is not None:
+            g.reply(0, 0xCB, fw)
+        rep = quiet_report()
+        left = await hw.own_stop(bridge, g, fl, rep)
+        return dev, left, rep
+
+    # Digital IO 3 / 4 were found as outputs; the roles of 1 / 2 are read first
+    arena = Arena()
+    dev, left, rep = await ended(arena, dict(fl0, d34=(1, 0)), FW_D34)
+    check(AE_OUT in dev.writes and dev.writes.index(hw.GET_ROLES) < dev.writes.index(AE_OUT) and arena.outputs and rep.count('fail') == 0,
+          'Digital IO 3 / 4 are made outputs again (as found) after the script read that Digital IO 1 / 2 are not outputs', dev.writes)
+    arena = Arena()
+    arena.roles[1] = 2
+    dev, left, rep = await ended(arena, dict(fl0, d34=(1, 0)), FW_D34)
+    check(AE_OUT not in dev.writes and not arena.outputs and any('an output' in w for w in left['not_put_back'])
+          and any(k == 'fail' and m.startswith('NOT put back') and 'Digital IO 1 / 2' in m for k, m in report_rows(rep)),
+          'with Digital IO 1 an output at that moment they are NOT: the ports stay inputs, and the report says so', (dev.writes, left['not_put_back']))
+    arena = Arena()
+    arena.roles_read = False
+    dev, left, rep = await ended(arena, dict(fl0, d34=(1, 0)), FW_D34)
+    check(AE_OUT not in dev.writes and rep.count('fail') >= 1, 'nor when the roles cannot be read', (dev.writes, left['not_put_back']))
+    # Digital IO 1 was found as an output; the direction of 3 / 4 is read first
+    arena = Arena()
+    dev, left, rep = await ended(arena, dict(fl0, roles={1: 2}), FW_D34)
+    check(AC1_OUT in dev.writes and dev.writes.index(hw.GET_D34) < dev.writes.index(AC1_OUT) and rep.count('fail') == 0,
+          'Digital IO 1 gets its output role again (as found) after the script read that Digital IO 3 / 4 are inputs', dev.writes)
+    arena = Arena()
+    arena.outputs = True
+    dev, left, rep = await ended(arena, dict(fl0, roles={1: 2}), FW_D34)
+    check(AC1_OUT not in dev.writes and any('Digital IO 3 / 4 are outputs' in w for w in left['not_put_back']) and rep.count('fail') >= 1,
+          'with Digital IO 3 / 4 outputs at that moment it does NOT', (dev.writes, left['not_put_back']))
+    arena = Arena()
+    arena.d34_read = False
+    dev, left, rep = await ended(arena, dict(fl0, roles={1: 2}), FW_D34)
+    check(AC1_OUT not in dev.writes and rep.count('fail') >= 1, 'nor when their direction cannot be read', (dev.writes, left['not_put_back']))
+    dev, left, rep = await ended(Arena(), dict(fl0, roles={1: 2}))
+    check(AC1_OUT not in dev.writes and hw.GET_D34 not in dev.writes and rep.count('fail') >= 1,
+          'nor when the script never read the firmware record: whether the build has Digital IO 3 / 4 is not known, and the direction read is not sent blind', (dev.writes, left['not_put_back']))
+    dev, left, rep = await ended(Arena(), dict(fl0, roles={1: 2}), FW_NO_D34)
+    check(AC1_OUT in dev.writes and hw.GET_D34 not in dev.writes and rep.count('fail') == 0,
+          'on a build without Digital IO 3 / 4 (the firmware record on the wire) the role is put back, and the direction is not asked for', dev.writes)
+    # the firmware record says "no such ports", and a reply about them said that they are outputs
+    arena = Arena()
+    arena.outputs = True
+    dev, g, bridge = setup(arena)
+    g.reply(0, 0xCB, FW_NO_D34)
+    g.reply(0, 0xAF, D34_OUTPUTS)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 2}), rep)
+    check(AC1_OUT not in dev.writes and hw.GET_D34 in dev.writes and arena.roles.get(1) != 2 and rep.count('fail') >= 1,
+          'the firmware record says "no such ports" and a reply said that they are outputs: the script reads them, and Digital IO 1 is NOT made an output', (dev.writes, left['not_put_back']))
+
+    # two replies come to the one read of the direction: "inputs", then "outputs"
+    class Twice(Arena):
+        def __call__(self, frame):
+            back = super().__call__(frame)
+            if frame[1] == 0xAF:
+                back += bytes([2 + 7, 0, 0xAF, 0x01, 1, 0, 0, 0, 0, 0])
+            return back
+    dev, left, rep = await ended(Twice(), dict(fl0, roles={1: 2}), FW_D34)
+    check(AC1_OUT not in dev.writes and rep.count('fail') >= 1, 'two replies to the one direction read, the second says "outputs": Digital IO 1 is NOT made an output', (dev.writes, left['not_put_back']))
+    dev, left, rep = await ended(Arena(), dict(fl0, roles={1: 1, 2: 0}))
+    check(bytes([0x03, 0xAC, 1, 1]) in dev.writes and bytes([0x03, 0xAC, 2, 0]) in dev.writes and hw.GET_D34 not in dev.writes and rep.count('fail') == 0,
+          'a role that is not an output is put back without a look at the other side', dev.writes)
 
     # ── what the opt-in tests changed is read again at the end, and set when it differs ──
     GET_PWM = bytes([0x01, 0x93])
@@ -1296,7 +1586,54 @@ async def end_tests():
     hw.Bridge.WAIT = 1.5
 
 
+def cli_tests():
+    """The script as a program. It is in four files: a name that one of them does not
+    import shows only when the line that uses it runs, so the command line is started here."""
+    def cli(*args):
+        r = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+    rc, out = cli('--help')
+    check(rc == 0 and '--range' in out and '--device' in out, 'the script starts and prints its help', (rc, out[-300:]))
+    nowhere = os.path.join(str(root), 'no-such-folder-for-this-test')
+    rc, out = cli('--device', 'sim', '--out', nowhere, '--range', '1')
+    check(rc == 2 and 'nothing brighter than range 2' in out, 'range 1 is refused on the command line, before anything is opened', (rc, out[-300:]))
+    check(not os.path.exists(nowhere), 'and no output folder was made')
+    for opt in (('--dio', '1'), ('--d34',)):
+        rc, out = cli('--device', os.path.join(nowhere, 'no-such-port'), '--out', nowhere, *opt)
+        check(rc == 2 and '--attended' in out and not os.path.exists(nowhere),
+              '%s on a real controller without --attended is refused on the command line, before anything is opened' % opt[0], (rc, out[-300:]))
+    # Every name a part reads from its module scope is bound there (the parts import each
+    # other by name). By scope, from the compiler's own symbol tables: a name that one
+    # function imports for itself is not known in another.
+    import builtins
+    import symtable
+
+    def unbound(src, name):
+        top = symtable.symtable(src, name, 'exec')
+        bound = set(dir(builtins)) | {'__file__', '__name__'}
+        asked = set()
+
+        def walk(t, is_top):
+            for sym in t.get_symbols():
+                n = sym.get_name()
+                if (is_top or sym.is_declared_global()) and (sym.is_assigned() or sym.is_imported() or sym.is_namespace()):
+                    bound.add(n)
+                if sym.is_referenced() and (sym.is_global() or (is_top and not (sym.is_assigned() or sym.is_imported() or sym.is_namespace()))):
+                    asked.add(n)
+            for c in t.get_children():
+                walk(c, False)
+        walk(top, True)
+        return sorted(asked - bound)
+
+    check(unbound('import a\ndef f():\n    import b\n    return b.x\ndef g():\n    return a.y + b.x + c\n', 't') == ['b', 'c'],
+          'the name check works by scope: a name imported inside one function is not known in another')
+    for name in ('g6_studio_hw_guard.py', 'g6_studio_hw_bridge.py', 'g6_studio_hw_end.py', 'g6_studio_hw.py'):
+        missing = unbound((script.parent / name).read_text(), name)
+        check(not missing, 'every name %s reads from its module scope is defined or imported there' % name, missing)
+
+
 async def main():
+    cli_tests()
     fr = node_frames()
     if fr is None:
         check(False, 'the page\'s encoders could be run in Node (run through pixi)')
@@ -1353,6 +1690,235 @@ async def main():
     check(bridge.violation.is_set() and bridge.blocked and bridge.dropped == 2, 'the pass is told, so that it ends, and the later writes are counted as dropped', bridge.dropped)
     ok, _, _ = await bridge.direct_stop()
     check(ok and dev.writes[-1] == hw.STOP, 'the script itself still reaches the device: its Stop goes out', dev.writes)
+    await page
+
+    # ── an output grant and what reaches the device ──
+    def frame(status, echo, payload=b''):
+        return bytes([2 + len(payload), status, echo]) + bytes(payload)
+
+    async def until(cond, limit=2.0):
+        """Wait for something that must happen (not a fixed time)."""
+        end = time.monotonic() + limit
+        while not cond() and time.monotonic() < end:
+            await asyncio.sleep(0.005)
+        return cond()
+
+    def scripted(replies):
+        """A device that answers each read from a list (None = no answer), and
+        acknowledges everything else."""
+        left = {k: list(v) for k, v in replies.items()}
+
+        def answer(req):
+            if req[1] in left:
+                r = left[req[1]].pop(0) if left[req[1]] else None
+                return b'' if r is None else frame(r[0], req[1], r[1])
+            return frame(0, req[1])
+        return answer
+
+    async def paged(answer, **kw):
+        dev = FakeDevice(answer)
+        g = armed(**kw)
+        bridge = hw.Bridge(dev, FakeTrace(), g)
+        ws = FakeWS()
+        return dev, g, bridge, ws, asyncio.create_task(bridge.handler(ws))
+
+    async def asks(ws, dev, req, counter=None):
+        """The page writes a request; wait until the device has it (and, with `counter`,
+        until the guard has read the reply)."""
+        n, c = len(dev.writes), (counter() if counter else None)
+        await ws.q.put(req)
+        await until(lambda: len(dev.writes) > n)
+        if counter:
+            await until(lambda: counter() > c)
+
+    AE_OUT, AC_OUT1 = bytes([0x03, 0xAE, 0x01, 0x00]), bytes([0x03, 0xAC, 0x01, 0x02])
+    GET_ROLES, GET_D34 = bytes([0x01, 0xAD]), bytes([0x01, 0xAF])
+    for what, replies in (('is refused', [(0, ROLES_IN), (1, b'')]), ('says that Digital IO 1 is an output', [(0, ROLES_IN), (0, ROLES_OUT1)])):
+        dev, g, bridge, ws, page = await paged(scripted({0xAD: replies}), d34=True)
+        await asks(ws, dev, GET_ROLES, lambda: g.roles_n)
+        ok = g.grant_d34() is None
+        await asks(ws, dev, GET_ROLES, lambda: g.roles_n)
+        await ws.q.put(AE_OUT)
+        told = await until(bridge.violation.is_set)
+        check(ok and told and AE_OUT not in dev.writes,
+              'Digital IO 3 / 4 granted, then a read of the roles %s: "outputs" is not written to the device, and the pass is told' % what, dev.writes)
+        await ws.close()
+        await page
+    for what, replies in (('is refused', [(0, D34_INPUTS), (1, b'')]), ('says "outputs"', [(0, D34_INPUTS), (0, D34_OUTPUTS)])):
+        dev, g, bridge, ws, page = await paged(scripted({0xAF: replies}), dio=[1])
+        await asks(ws, dev, GET_D34, lambda: g.d34_n)
+        ok = g.grant_dio(1) is None
+        await asks(ws, dev, GET_D34, lambda: g.d34_n)
+        await ws.q.put(AC_OUT1)
+        told = await until(bridge.violation.is_set)
+        check(ok and told and AC_OUT1 not in dev.writes,
+              'Digital IO 1 granted, then a read of Digital IO 3 / 4 %s: the output role is not written to the device, and the pass is told' % what, dev.writes)
+        await ws.close()
+        await page
+    # A read that gets no answer: the grant is asked for as the pass does it, with the
+    # count taken before the read. Nothing is granted, so the output request is held back.
+    for req, out, key, kw, counter, grant in (
+            (GET_ROLES, AE_OUT, 0xAD, {'d34': True}, lambda g: g.roles_n, lambda g, n: g.grant_d34(since=n)),
+            (GET_D34, AC_OUT1, 0xAF, {'dio': [1]}, lambda g: g.d34_n, lambda g, n: g.grant_dio(1, since=n))):
+        good = ROLES_IN if key == 0xAD else D34_INPUTS
+        dev, g, bridge, ws, page = await paged(scripted({key: [(0, good), None]}), **kw)
+        await asks(ws, dev, req, lambda: counter(g))
+        n = counter(g)
+        await asks(ws, dev, req)  # no answer comes
+        why = grant(g, n)
+        await ws.q.put(out)
+        told = await until(bridge.violation.is_set)
+        check(why is not None and told and out not in dev.writes and dev.writes == [req, req],
+              'a read (0x%02X) that gets no answer after one that did: nothing is granted, the output request is not written to the device' % key, (why, dev.writes))
+        await ws.close()
+        await page
+        # The page's status poll is under way when the count is taken; its reply comes
+        # after that, and the read made for the grant gets no answer.
+        dev, g, bridge, ws, page = await paged(lambda r: frame(0, r[1]) if r[1] != key else b'', **kw)
+        await asks(ws, dev, req)             # the poll: written, not yet answered
+        n = counter(g)                       # the pass takes its count
+        dev.say(frame(0, key, good))         # the poll's reply
+        await until(lambda: counter(g) > n)
+        await asks(ws, dev, req)             # the read made for the grant: no answer
+        why = grant(g, n)
+        await ws.q.put(out)
+        told = await until(bridge.violation.is_set)
+        check(why is not None and 'unanswered' in why and told and out not in dev.writes,
+              'the reply to the page\'s poll comes after the count and the read made for the grant (0x%02X) gets none: nothing is granted, nothing is written' % key, (why, dev.writes))
+        dev.say(frame(0, key, good))         # the late answer
+        await until(lambda: counter(g) > n + 1)
+        check(grant(g, n) is not None, 'and the guard, closed by the request it held back, grants nothing after it either')
+        await ws.close()
+        await page
+    # A read of the other side and an output request in one message: the request waits for
+    # the reply, and the reply says that the other side is an output.
+    dev, g, bridge, ws, page = await paged(scripted({0xAF: [(0, D34_INPUTS), (0, D34_OUTPUTS)]}), dio=[1])
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    await ws.q.put(GET_D34 + AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and AC_OUT1 not in dev.writes and dev.writes == [GET_D34, GET_D34],
+          'a read of Digital IO 3 / 4 and "Digital IO 1 output" in one message, and the reply says "outputs": the role is not written', dev.writes)
+    await ws.close()
+    await page
+    dev, g, bridge, ws, page = await paged(scripted({0xAF: [(0, D34_INPUTS), (0, D34_INPUTS)]}), dio=[1])
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    await ws.q.put(GET_D34 + AC_OUT1)
+    wrote = await until(lambda: AC_OUT1 in dev.writes)
+    check(ok and wrote and not bridge.violation.is_set(), 'when the reply says "inputs" again, the role is written after it', dev.writes)
+    await ws.close()
+    await page
+    # The device takes no byte, and the grant ends meanwhile: the request is not written.
+    class Stuck(FakeDevice):
+        rechecks = True
+
+        def __init__(self, bridge_of):
+            super().__init__(lambda r: frame(0, r[1]))
+            self.bridge_of = bridge_of
+
+        async def write(self, data, recheck=None):
+            if bytes(data) == AC_OUT1:
+                await asyncio.sleep(0.01)  # the device takes nothing; the event loop runs
+                self.bridge_of()._from_device(frame(0, 0xAF, D34_OUTPUTS), None)
+                why = recheck()
+                if why:
+                    raise hw.HeldBack(why)
+            await super().write(data)
+
+    holder = {}
+    dev = Stuck(lambda: holder['b'])
+    g = armed(dio=[1])
+    g.reply(0, 0xAF, D34_INPUTS)
+    ok = g.grant_dio(1) is None
+    holder['b'] = bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and dev.writes == [] and bridge.blocked and not bridge.gone.is_set(),
+          'the device takes no byte and a reply ends the grant meanwhile: the request is not written, the pass is told, the device is not taken for lost', dev.writes)
+    check(g.writes == 0, 'and the guard does not count it as a request the bridge wrote', g.writes)
+    await ws.close()
+    await page
+    if sys.platform != 'win32':
+        # the real serial write loop, on a pipe that is full
+        r, w = os.pipe()
+        os.set_blocking(w, False)
+        try:
+            while True:
+                os.write(w, b'\x00' * 65536)
+        except BlockingIOError:
+            pass
+        sd = hw.SerialDevice('fake')
+        sd.fd = w
+        asked, err = [], None
+        try:
+            await asyncio.wait_for(sd.write(AC_OUT1, timeout=1.0, recheck=lambda: asked.append(1) or (None if len(asked) < 3 else 'its grant ended')), 5)
+        except hw.HeldBack as e:
+            err = str(e)
+        check(err == 'its grant ended' and len(asked) == 3, 'the serial write asks again each time the device takes nothing, and gives the request up whole when its grant has ended', (err, len(asked)))
+        os.set_blocking(r, False)
+        drained = b''
+        try:
+            while True:
+                drained += os.read(r, 1 << 20)
+        except BlockingIOError:
+            pass
+        check(AC_OUT1 not in drained[-64:] and set(drained) == {0}, 'and no byte of it reached the device')
+        os.close(r)
+        os.close(w)
+    # Two requests in one message of the page; a reply ends the grant while the first is written.
+    class Mid(FakeDevice):
+        def __init__(self, bridge_of):
+            super().__init__(lambda r: frame(0, r[1]))
+            self.bridge_of = bridge_of
+
+        async def write(self, data):
+            await super().write(data)
+            if bytes(data) == AE_OUT:
+                self.bridge_of()._from_device(frame(0, 0xAD, ROLES_OUT1), None)  # Digital IO 1 is an output now
+
+    holder = {}
+    dev = Mid(lambda: holder['b'])
+    g = armed(d34=True)
+    g.reply(0, 0xAD, ROLES_IN)
+    ok = g.grant_d34() is None
+    holder['b'] = bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.create_task(bridge.handler(ws))
+    HIGH3 = bytes([0x03, 0xAA, 0x03, 0x01])
+    await ws.q.put(AE_OUT + HIGH3)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and dev.writes == [AE_OUT] and g.closed is not None,
+          'two requests in one message, and the grant ends while the first is written: the second (a level on Digital IO 3) is not written', dev.writes)
+    await ws.close()
+    await page
+
+    # A frame position and a Stop in one message of the page: both reach the device, in order.
+    if fr is not None:
+        dev, g, bridge, ws, page = await paged(lambda r: frame(0, r[1]))
+        POS = bytes([0x03, 0x70, 0x03, 0x00])
+        await asks(ws, dev, bytes.fromhex(fr['trialHold']), lambda: g.reads + g.writes + (g.trial == 'live'))
+        live = await until(lambda: g.trial == 'live')
+        await ws.q.put(POS + hw.STOP)
+        wrote = await until(lambda: dev.writes[-2:] == [POS, hw.STOP])
+        check(live and wrote and not bridge.violation.is_set() and not g.closed,
+              'a frame position and a Stop in one message of the page: both are written, in that order, and nothing is held back', dev.writes)
+        await ws.close()
+        await page
+    # The script takes the port while a request of the page waits for a reply about the other side.
+    dev, g, bridge, ws, page = await paged(scripted({0xAF: [(0, D34_INPUTS), None]}), dio=[1])
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    await ws.q.put(GET_D34 + AC_OUT1)
+    asked = await until(lambda: dev.writes == [GET_D34, GET_D34])
+    taking = asyncio.create_task(bridge.take())
+    await until(lambda: bridge.taken)
+    bridge._from_device(frame(0, 0xAF, D34_INPUTS), None)  # the reply comes: the wait ends, the grant holds
+    await asyncio.wait_for(taking, 3)
+    check(ok and asked and dev.writes == [GET_D34, GET_D34] and bridge.dropped == 1 and not bridge.violation.is_set() and not g.closed,
+          'the script takes the port while a role of the page waits for a reply: the role is dropped, not written after the script has the port', dev.writes)
     await page
 
     # ── before the pass is armed, a display request of the page is held back ──

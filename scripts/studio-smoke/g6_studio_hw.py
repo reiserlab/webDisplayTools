@@ -12,7 +12,10 @@ Everything above the port is the page's real code: session, boot gate, link, run
 What this does NOT check: Chrome's own Web Serial path (on macOS the page reads pattern
 files in blocks because of it). That needs a person to pick the port in a real Chrome.
 
-Safety (the pass is made to run with nobody at the arena):
+Safety (the pass is made to run with nobody at the arena, EXCEPT with `--dio` or `--d34`:
+on a real controller those two need `--attended`, because the rule that keeps two
+outputs off one cable has known gaps; see "Left open" in
+docs/development/g6-studio-feature-table.md, revision 12):
   - `--device` is required; nothing is discovered. The port is refused when another
     process holds it (lsof) and is opened exclusively.
   - Every display is at `--range` (default 3) or dimmer, and the script refuses a range
@@ -114,13 +117,16 @@ import websockets
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdp import find_chrome, open_page  # noqa: E402
 from static_server import serve  # noqa: E402
-# The parts of this script. Their names stay names of this module (the tests use them).
+# The parts of this script: what the pass uses itself.
+from g6_studio_hw_guard import RANGE_MAX, RANGE_MIN, Guard  # noqa: E402
+from g6_studio_hw_bridge import REPO, SHIM_JS, Bridge, SerialDevice, SimDevice, Trace, Writer, free_port  # noqa: E402
+from g6_studio_hw_end import Watchdog, own_stop  # noqa: E402
+# Names that tests/test-g6-studio-hw-bridge.py reads from this module (it loads the script
+# by its path). Not an interface for other programs: the parts are internal to the pass.
 from g6_studio_hw_guard import (  # noqa: E402,F401
-    GET_D34, GET_MODE, GET_PWM, MODE_RECORD_BYTES, PWM_RECORD_BYTES, RANGE_MAX, RANGE_MIN, STOP, TABLE_MAX_NS,
-    TABLE_SUM_MAX_NS, Frames, Guard, panel_table_frame, read_mode_record, read_panel_table, read_pwm_record)
-from g6_studio_hw_bridge import (  # noqa: E402,F401
-    REPO, SHIM_JS, SIM_JS, Bridge, SerialDevice, SimDevice, Trace, Writer, free_port, port_holders)
-from g6_studio_hw_end import Watchdog, leave_dark, nothing_left, own_stop  # noqa: E402,F401
+    GET_D34, GET_MODE, GET_ROLES, STOP, Frames, HeldBack, panel_table_frame, read_mode_record, read_panel_table,
+    read_pwm_record)
+from g6_studio_hw_end import leave_dark  # noqa: E402,F401
 
 IGNORE_ERR = ('favicon.ico', 'fonts.googleapis.com', 'fonts.gstatic.com')
 
@@ -425,6 +431,14 @@ async def run(args, flags=None):
                     if(d) {{ out.d34 = d.present ? d.mode : 'none'; if(d.present) {{ out.d34Code=d.modeCode; out.edges=d.edges; }} }} }} }} catch(_) {{}}
                 return out;}})()""")
 
+        async def settled(op):
+            """Wait (1 s at most) until no read of this record is unanswered on the wire. The
+            page's status poll reads the same records once a second, and a reply carries no
+            request number: the guard arms and grants only when none is open."""
+            end = time.monotonic() + 1.0
+            while guard.open[op] and time.monotonic() < end:
+                await asyncio.sleep(0.01)
+
         async def pwm_fresh():
             """The PWM record of Digital IO 3 / 4, read now through the page's session. → None
             on firmware without it, on a board without the ports, and when the read fails."""
@@ -537,13 +551,20 @@ async def run(args, flags=None):
                   '%d requests that are not reads, held back: %s' % (guard.writes, guard.refused[:2]))
         # Outputs that are set already. A display drives a "frame start" output; with
         # Digital IO 1 / 2 cabled to 3 / 4, two outputs on one cable must not be there.
+        await settled(0xAD)
+        await settled(0xAF)
+        seen_pre = (guard.roles_n, guard.d34_n)  # only replies that come after this point count
         io_pre = await dio_fresh()
+        await settled(0xAD)
+        await settled(0xAF)
         obs['io_found'] = io_pre
         rep.note('outputs as found', 'Digital IO 1 / 2 roles %s, Digital IO 3 / 4 %s, Analog Out %s mV' % (io_pre['roles'], io_pre['d34'], io_pre['ao']))
         # Decided on what the controller said on the wire (read by this script), not on
         # what the page made of it. A read that was due and did not come = not known.
-        roles_wire, d34_wire = guard.outputs_seen()
-        known = (roles_wire is not None or not io_pre['hasRoles']) and (d34_wire in ('inputs', 'outputs', 'none') or not io_pre['hasD34'])
+        # That this build has no Digital IO 3 / 4 is taken from the firmware record as the
+        # script read it on the wire, not from the page.
+        roles_wire, d34_wire = guard.outputs_seen(since=seen_pre)
+        known = (roles_wire is not None or not io_pre['hasRoles']) and (d34_wire in ('inputs', 'outputs', 'none') or guard.d34_build() is False)
         if not rep.check(known, 'the controller says which of its digital ports are outputs (its replies, read on the wire by the script)',
                          'roles of Digital IO 1 / 2: %s, direction of 3 / 4: %s' % (roles_wire, d34_wire)):
             raise RuntimeError('which digital ports are outputs is not known: the pass changes nothing on this controller')
@@ -573,8 +594,11 @@ async def run(args, flags=None):
         # From here the pass changes things on the controller. The guard on the wire lets
         # changes through only from this moment, and the pass ends with the script's Stop.
         # The guard arms only on a mode record it read on the wire itself, just now.
+        await settled(0x1E)
+        seen0 = guard.mode_n  # only a reply that comes after this point arms the pass
         await mode_rec()
-        why_not = guard.arm(displays=show_ok)
+        await settled(0x1E)
+        why_not = guard.arm(displays=show_ok, since=seen0)
         if not rep.check(why_not is None, 'the script itself has read on the wire that no display is running, and has seen none run since Connect', why_not):
             raise RuntimeError('the pass is not armed: it changes nothing on this controller')
         trace.line('--', 'the pass is armed: the display is stopped, changes go through from here, and the pass ends with the script\'s Stop')
@@ -1092,8 +1116,11 @@ async def run(args, flags=None):
                     sel_before = await p.js(f"document.getElementById('d{n}Role').value")
                     # On the wire too: only from now may this port be an output. The guard
                     # grants it on the controller's own reply about 3 / 4, read just now.
+                    await settled(0xAF)
+                    seen0 = guard.d34_n  # only a reply that comes after this point grants the port
                     at = await dio_fresh()
-                    why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']))
+                    await settled(0xAF)
+                    why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']), since=seen0)
                     if why:
                         rep.skip(f'Digital IO {n}', why)
                         continue
@@ -1137,77 +1164,82 @@ async def run(args, flags=None):
                          % (pwm0['duty3'] / 10, pwm0['duty4'] / 10))
             else:
                 found34 = io1['d34']
-                fl['d34'] = (io1['d34Code'], io1['edges'])  # before the first change: the end puts it back
+                await settled(0xAD)
+                seen0 = guard.roles_n  # only a reply that comes after this point grants the ports
                 await dio_fresh()  # the guard grants on the controller's own reply about 1 / 2, read just now
-                why34 = guard.grant_d34()  # on the wire too: only from now may 3 / 4 be outputs
-                await p.js('window.confirm = () => true; true')  # the page asks before it makes them outputs
-                try:
-                    if why34:
-                        rep.skip('Digital IO 3 and 4', why34)
-                    elif await set_value('#d34Mode', 'outputs'):
-                        await asyncio.sleep(0.6)
-                        n0 = await log_len()
-                        await act('#btnD3High', 'Digital IO 3 HIGH')
-                        await asyncio.sleep(0.4)
-                        await act('#btnD3Low', 'Digital IO 3 LOW')
-                        if not (await usable('#btnPwmSet'))['ok']:
-                            rep.skip('PWM', (await usable('#btnPwmSet'))['why'])
-                        elif pwm0 is None:
-                            # The test changes the period both ports share, and it could not be put back.
-                            rep.skip('PWM', 'the PWM record could not be read before the test: the period it changes could not be put back')
+                await settled(0xAD)
+                why34 = guard.grant_d34(since=seen0)  # on the wire too: only from now may 3 / 4 be outputs
+                if why34:
+                    # Not granted: the pass has changed nothing here, so it puts nothing back.
+                    rep.skip('Digital IO 3 and 4', why34)
+                else:
+                    fl['d34'] = (io1['d34Code'], io1['edges'])  # before the first change: the end puts it back
+                    await p.js('window.confirm = () => true; true')  # the page asks before it makes them outputs
+                    try:
+                        if await set_value('#d34Mode', 'outputs'):
+                            await asyncio.sleep(0.6)
+                            n0 = await log_len()
+                            await act('#btnD3High', 'Digital IO 3 HIGH')
+                            await asyncio.sleep(0.4)
+                            await act('#btnD3Low', 'Digital IO 3 LOW')
+                            if not (await usable('#btnPwmSet'))['ok']:
+                                rep.skip('PWM', (await usable('#btnPwmSet'))['why'])
+                            elif pwm0 is None:
+                                # The test changes the period both ports share, and it could not be put back.
+                                rep.skip('PWM', 'the PWM record could not be read before the test: the period it changes could not be put back')
+                            else:
+                                fl['pwm'] = pwm0['period']  # before the first change: the end reads it again
+                                # A frequency that is not the one found, so the period does change.
+                                hz = 500 if pwm0['period'] != 2000 else 1000
+                                await set_value('#pwmHz', hz, 'input')
+                                # What the controller must report, worked out here and not by the page:
+                                # the duty in thousandths, the period in us.
+                                form = await p.js("[Number(document.getElementById('pwmPort').value), Number(document.getElementById('pwmDuty').value)]")
+                                want = {'port': int(form[0]), 'duty': int(round(form[1] * 10)), 'us': int(round(1e6 / hz))}
+                                if await act('#btnPwmSet', 'PWM'):
+                                    await asyncio.sleep(0.6)
+                                    rep.note('PWM read back', await text('#pwmNow'))
+                                    pw = await pwm_fresh()
+                                    rep.check(bool(pw) and pw['period'] == want['us'] and pw['duty%d' % want['port']] == want['duty'],
+                                              'PWM on Digital IO %d: the controller reports the duty and the period that were set (%.1f %%, %d us)' % (want['port'], want['duty'] / 10, want['us']), pw)
+                            since = await log_since(n0)
+                            rep.check(not refused(since), 'Digital IO 3 / 4 as outputs are accepted', since)
                         else:
-                            fl['pwm'] = pwm0['period']  # before the first change: the end reads it again
-                            # A frequency that is not the one found, so the period does change.
-                            hz = 500 if pwm0['period'] != 2000 else 1000
-                            await set_value('#pwmHz', hz, 'input')
-                            # What the controller must report, worked out here and not by the page:
-                            # the duty in thousandths, the period in us.
-                            form = await p.js("[Number(document.getElementById('pwmPort').value), Number(document.getElementById('pwmDuty').value)]")
-                            want = {'port': int(form[0]), 'duty': int(round(form[1] * 10)), 'us': int(round(1e6 / hz))}
-                            if await act('#btnPwmSet', 'PWM'):
-                                await asyncio.sleep(0.6)
-                                rep.note('PWM read back', await text('#pwmNow'))
-                                pw = await pwm_fresh()
-                                rep.check(bool(pw) and pw['period'] == want['us'] and pw['duty%d' % want['port']] == want['duty'],
-                                          'PWM on Digital IO %d: the controller reports the duty and the period that were set (%.1f %%, %d us)' % (want['port'], want['duty'] / 10, want['us']), pw)
-                        since = await log_since(n0)
-                        rep.check(not refused(since), 'Digital IO 3 / 4 as outputs are accepted', since)
-                    else:
-                        rep.skip('Digital IO 3 and 4', (await usable('#d34Mode'))['why'])
-                finally:
-                    back = {'pwm': fl['pwm'] is None}
+                            rep.skip('Digital IO 3 and 4', (await usable('#d34Mode'))['why'])
+                    finally:
+                        back = {'pwm': fl['pwm'] is None}
 
-                    async def pwm_back():
-                        # While 3 / 4 are still outputs (the controller takes no period otherwise):
-                        # duty 0 on the port of the test and the period the pass found, in one request.
-                        port = await p.js("Number(document.getElementById('pwmPort').value)")
-                        await p.js(f"""(async()=>{{const W=window.ArenaWireG6;
-                            try {{ await window.G6Studio.session.send(W.encodeSetDio34Pwm({int(port)}, 0, {int(pwm0['period'])}), {{silent:true, quiet:true}}); }} catch(_) {{}} return true;}})()""")
-                        await asyncio.sleep(0.3)
-                        now = await pwm_wire()  # as the script reads it on the wire, in a reply that comes now
-                        back['pwm'] = rep.check(bool(now) and now['period'] == pwm0['period'] and not now['duty3'] and not now['duty4'],
-                                                'PWM is off again, and its period is the one the pass found (%d us)' % pwm0['period'], now)
-                    if not back['pwm']:
-                        await put_back(pwm_back(), 'PWM is off again, and its period is the one the pass found')
-                    if not back['pwm'] and not flags.get('cleanup'):
-                        # Not: make the ports inputs now. As inputs the controller takes no period,
-                        # and the script could not set it after its Stop either.
-                        raise RuntimeError('the PWM period of Digital IO 3 / 4 could not be put back through the page: the pass ends here, '
-                                           'and the script sets it after its Stop, while the ports are still outputs')
-                    async def d34_back():
-                        await p.js('window.confirm = () => false; true')
-                        await set_value('#d34Mode', found34)
-                        await asyncio.sleep(0.8)
-                        now = await dio_fresh()
-                        rep.check(now['d34'] == found34, 'Digital IO 3 / 4 have the direction the pass found ("%s")' % found34, now['d34'])
-                        # The page sets edge recording off whenever it changes the direction.
-                        if now['d34'] == 'inputs':
-                            guard.revoke_d34()
-                        if now['d34'] == found34 and now['edges'] == io1['edges']:
-                            fl['d34'] = None
-                        elif now['d34'] == found34:
-                            rep.note('edge recording of Digital IO 3 / 4', 'the page set it off with the direction (found 0x%02X, now 0x%02X): the script sets it again after its Stop' % (io1['edges'], now['edges'] or 0))
-                    await put_back(d34_back(), 'Digital IO 3 / 4 are put back to the direction the pass found')
+                        async def pwm_back():
+                            # While 3 / 4 are still outputs (the controller takes no period otherwise):
+                            # duty 0 on the port of the test and the period the pass found, in one request.
+                            port = await p.js("Number(document.getElementById('pwmPort').value)")
+                            await p.js(f"""(async()=>{{const W=window.ArenaWireG6;
+                                try {{ await window.G6Studio.session.send(W.encodeSetDio34Pwm({int(port)}, 0, {int(pwm0['period'])}), {{silent:true, quiet:true}}); }} catch(_) {{}} return true;}})()""")
+                            await asyncio.sleep(0.3)
+                            now = await pwm_wire()  # as the script reads it on the wire, in a reply that comes now
+                            back['pwm'] = rep.check(bool(now) and now['period'] == pwm0['period'] and not now['duty3'] and not now['duty4'],
+                                                    'PWM is off again, and its period is the one the pass found (%d us)' % pwm0['period'], now)
+                        if not back['pwm']:
+                            await put_back(pwm_back(), 'PWM is off again, and its period is the one the pass found')
+                        if not back['pwm'] and not flags.get('cleanup'):
+                            # Not: make the ports inputs now. As inputs the controller takes no period,
+                            # and the script could not set it after its Stop either.
+                            raise RuntimeError('the PWM period of Digital IO 3 / 4 could not be put back through the page: the pass ends here, '
+                                               'and the script sets it after its Stop, while the ports are still outputs')
+                        async def d34_back():
+                            await p.js('window.confirm = () => false; true')
+                            await set_value('#d34Mode', found34)
+                            await asyncio.sleep(0.8)
+                            now = await dio_fresh()
+                            rep.check(now['d34'] == found34, 'Digital IO 3 / 4 have the direction the pass found ("%s")' % found34, now['d34'])
+                            # The page sets edge recording off whenever it changes the direction.
+                            if now['d34'] == 'inputs':
+                                guard.revoke_d34()
+                            if now['d34'] == found34 and now['edges'] == io1['edges']:
+                                fl['d34'] = None
+                            elif now['d34'] == found34:
+                                rep.note('edge recording of Digital IO 3 / 4', 'the page set it off with the direction (found 0x%02X, now 0x%02X): the script sets it again after its Stop' % (io1['edges'], now['edges'] or 0))
+                        await put_back(d34_back(), 'Digital IO 3 / 4 are put back to the direction the pass found')
         else:
             rep.skip('Digital IO 3 and 4, PWM', 'not asked for (--d34)', optional=True)
 
@@ -1590,12 +1622,17 @@ def main():
     ap.add_argument('--dio-loop', action='store_true', help='Digital IO 1 is cabled to 3 and 2 to 4: check the level on the input (with --dio)')
     ap.add_argument('--max-power', type=float, default=0.25, help='do not play a pattern above this fraction of full arena power (default 0.25)')
     ap.add_argument('--d34', action='store_true', help='switch Digital IO 3 / 4 to outputs and set PWM (off by default)')
+    ap.add_argument('--attended', action='store_true', help='somebody is at the arena and can pull a cable: needed for --dio and --d34 on a real controller')
     ap.add_argument('--windows', action='store_true', help='apply and revert a session-only window table on one panel (off by default)')
     ap.add_argument('--strict', action='store_true', help='a check that cannot be made (a missing measurement, a control that is switched off) fails the pass; only the opt-ins that were not asked for are still skipped')
     ap.add_argument('--chrome', help='Chrome/Edge executable (default: auto-detect or $CHROME)')
     args = ap.parse_args()
     if os.path.exists(os.path.join(args.out, 'wire.log')):
         ap.error('--out %s already holds a pass (its wire.log): name a new directory, so that the record of that pass is kept' % args.out)
+    if args.device != 'sim' and (args.dio or args.d34) and not args.attended:
+        ap.error('--dio and --d34 on a real controller need --attended: Digital IO 1 / 2 may be cabled to 3 / 4, and the check that keeps '
+                 'two outputs off one cable has known gaps (docs/development/g6-studio-feature-table.md, revision 12, "Left open"). '
+                 'Give --attended only when somebody is at the arena')
     if not RANGE_MIN <= args.range <= 6:
         ap.error('--range must be %d to 6: this pass shows nothing brighter than range %d (all LEDs on at range 0 or 1 is too much load to release at once on a USB-C contract)' % (RANGE_MIN, RANGE_MIN))
 

@@ -8,7 +8,7 @@ import os
 import threading
 import time
 
-from g6_studio_hw_guard import (GET_D34, GET_MODE, GET_PWM, STOP, panel_table_frame, read_mode_record,
+from g6_studio_hw_guard import (GET_D34, GET_MODE, GET_PWM, GET_ROLES, STOP, panel_table_frame, read_mode_record,
                                 read_panel_table, read_pwm_record)
 
 
@@ -120,13 +120,44 @@ async def leave_dark(bridge, fl, res=None):
         todo.append(('the role of Digital IO %d the pass found (code %d)' % (port, code), bytes([0x03, 0xAC, port, code])))
     confirmed = res['stopped'] is True
 
+    async def other_side(frame):
+        """Before a request that makes a port an output: is the other side of a possible
+        cable an output (Digital IO 1 / 2 against 3 / 4)? Read now, by the script. → None
+        when it is not, else why the port is left as it is."""
+        # Every reply with that command that came after the request counts, not only the
+        # first one (a late reply to an older read may be among them): all must say "no output".
+        if frame[1] == 0xAE:
+            ok, rec, seen = await bridge.direct(GET_ROLES, 'script reads the roles of Digital IO 1 / 2 (0xAD)', tries=2)
+            recs = [f[2] for f in bridge.frames if f[1] == 0xAD]
+            if not ok or any(f[0] != 0 or len(f[2]) < 4 for f in bridge.frames if f[1] == 0xAD):
+                return 'the roles of Digital IO 1 / 2 could not be read (%s)' % seen
+            out = next((r for r in recs if r[0] >= 2 or r[2] >= 2), None)
+            return 'Digital IO 1 / 2 have the roles (%d, %d): an output' % (out[0], out[2]) if out else None
+        if fl.get('d34_build') is False:
+            # The firmware record the script read on the wire says that this build has no
+            # Digital IO 3 / 4, and no reply about the ports has ever said anything else.
+            return None
+        if fl.get('d34_build') is None:
+            return 'whether this build has Digital IO 3 / 4 is not known'
+        ok, rec, seen = await bridge.direct(GET_D34, 'script reads the direction of Digital IO 3 / 4 (0xAF)', tries=2)
+        if not ok or any(f[0] != 0 or len(f[2]) < 7 for f in bridge.frames if f[1] == 0xAF):
+            return 'the direction of Digital IO 3 / 4 could not be read (%s)' % seen
+        return 'Digital IO 3 / 4 are outputs' if any(f[2][0] & 0x01 and f[2][1] != 0 for f in bridge.frames if f[1] == 0xAF) else None
+
     async def put(what, frame, accepted=None, wait=None, tries=None):
         # While a display still runs, nothing is put back. Without the record, nothing
         # that makes a port an output (a "frame start" output would pulse with a display).
+        # And no port becomes an output while the other side of a possible cable is one,
+        # or is not known: the port stays as it is, and that is reported.
         enables = (frame[1] == 0xAC and frame[3] >= 2) or (frame[1] == 0xAE and frame[2] == 1)
         if res['stopped'] is False or (enables and not confirmed):
-            res['not_put_back'].append(what)
+            res['not_put_back'].append('%s (the display is not known to be stopped)' % what)
             return False
+        if enables:
+            against = await other_side(frame)
+            if against:
+                res['not_put_back'].append('%s (%s)' % (what, against))
+                return False
         ok, payload, seen = await bridge.direct(frame, 'script sets ' + what, wait=wait, tries=tries)
         if ok and accepted is not None and not accepted(payload):
             ok, seen = False, seen + ' (acknowledged, but not as asked: %s)' % payload.hex(' ')
@@ -246,6 +277,7 @@ async def own_stop(bridge, guard, fl, rep, limit=40.0):
         # A panel's table is the pass's to set again only when the bridge wrote a table
         # request to the device (also one whose reply was lost), and then only when the
         # panel has the test table of this pass or none that can be read.
+        fl['d34_build'] = guard.d34_build()  # as the script read it on the wire (firmware record and replies)
         if guard.table_sent:
             fl['win_changed'] = True
         if guard.table_test is not None:
@@ -287,7 +319,7 @@ async def own_stop(bridge, guard, fl, rep, limit=40.0):
     for what, ok, seen in left['put_back']:
         rep.check(ok, 'the script sets again: ' + what, seen)
     for what in left.get('not_put_back', []):
-        rep.check(False, 'NOT put back, because the display is not known to be stopped: ' + what)
+        rep.check(False, 'NOT put back: ' + what)
     if left['put_back']:
         after = left.get('record_after')
         before = fl.get('mode_before')

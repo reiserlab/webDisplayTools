@@ -11,8 +11,15 @@ STOP = bytes([0x01, 0x30])
 GET_MODE = bytes([0x01, 0x1E])  # the mode record: byte 7 bit 0 = a display is running
 GET_PWM = bytes([0x01, 0x93])   # the PWM record of Digital IO 3 / 4
 GET_D34 = bytes([0x01, 0xAF])   # their direction and edge recording
+GET_ROLES = bytes([0x01, 0xAD])  # the roles and levels of Digital IO 1 / 2
+FW_RECORD_BYTES = 46            # the firmware record (0xCB); byte 3 bit 7 = this build has Digital IO 3 / 4
 RANGE_MIN = 2  # nothing in this pass is brighter (range 0 = full light)
 RANGE_MAX = 6
+
+
+class HeldBack(Exception):
+    """A request that was let through, and whose grant ended before the device took its
+    first byte: it is not written."""
 
 
 class Frames:
@@ -109,9 +116,12 @@ class Guard:
         self.dio = frozenset(int(x) for x in dio)
         self.d34 = bool(d34)
         self.may_drive = set()  # of Digital IO 1 / 2: granted by the pass for one check
+        self.on_absence = False  # that grant rests on "this build has no Digital IO 3 / 4"
         self.may_d34 = False    # Digital IO 3 / 4 may be outputs: granted by the pass for one check
         self.may_table = None   # the one panel that may get a session-only window table
         self.table_found = None  # (mode, on-times) of that panel, read on the wire before the grant
+        self.trial_cut = 0      # times a reply (a refusal, replies that did not read as frames) ended a trial
+        self.pos_cut = 0        # `trial_cut` when the last frame position was let through
         self.trial = 'none'     # 'asked': a trial a frame position may follow was forwarded; 'live': acknowledged
         self.allow = dict(self.CHANGES)
         if qwiic:
@@ -128,9 +138,20 @@ class Guard:
         self.displays = True    # False: this firmware has no ranges, so no display request goes through
         # What the controller itself said, read on the wire by this script (not by the page):
         self.mode_seen = None   # (time, mode record or None) of the last 0x1E reply
-        self.roles_seen = None  # (time, (role of Digital IO 1, of 2)) of the last 0xAD reply
+        self.roles_seen = None  # (time, (role of Digital IO 1, of 2) or None) of the last 0xAD reply
         self.d34_seen = None    # (time, 'inputs' | 'outputs' | 'none' | 'unknown') of the last 0xAF reply
         self.features = None    # the feature bits of the last 0xC2 reply (None: it reported none)
+        self.fw_dio34 = None    # the last 0xCB reply: does this build have Digital IO 3 / 4 (None: not read)
+        # Replies so far to the mode read, the role read and the direction read (also a
+        # refusal). "A reply after this point": the caller takes the count before its read
+        # and gives it as `since`; a read that got no answer then grants nothing.
+        self.mode_n = self.roles_n = self.d34_n = 0
+        # Reads of these three records that were written to the device and have no reply
+        # yet. A reply carries no request number: while one is unanswered, a reply that
+        # comes may be the answer to another read (the page's status poll asks the same
+        # once a second), so nothing is armed or granted then.
+        self.open = {0x1E: 0, 0xAD: 0, 0xAF: 0}
+        self.d34_there = False  # a reply about Digital IO 3 / 4 has said that the ports are there (never taken back)
         self.pwm_seen = None    # (time, PWM record or None) of the last 0x93 reply
         self.pwm_n = 0          # replies to 0x93 so far (also a refusal): "a reply after this point"
         self.table_asked = None  # the panel of the last table read (0xDC) that went to the device
@@ -159,17 +180,22 @@ class Guard:
     def _fresh(self, seen, now):
         return seen is not None and (time.monotonic() if now is None else now) - seen[0] <= self.FRESH
 
-    def arm(self, displays=True, now=None):
+    def arm(self, displays=True, since=None, now=None):
         """From here the pass changes things on the controller, and it ends with Stop.
         → None, or the reason the pass may not be armed: the script itself must have read
         on the wire, in the last seconds, a mode record of the controller that says that
-        no display is running, and none before it that said one was."""
+        no display is running, and none before it that said one was. `since` = a value of
+        `mode_n` taken before a read: only a reply that came after it counts."""
         if self.framing_lost:
             return 'the replies of the controller did not read as frames at some point: what it said is not known'
         if self.found_running:
             return 'a mode record of the controller, read on the wire before this point, said that a display was running'
         if not self._fresh(self.mode_seen, now):
             return 'no mode record of the controller was read on the wire in the last %.0f s' % self.FRESH
+        if since is not None and self.mode_n <= since:
+            return 'the read of the mode record that was made for this got no reply'
+        if self.open[0x1E]:
+            return 'a read of the mode record is still unanswered: whose reply the last one was is not known'
         rec = self.mode_seen[1]
         if rec is None:
             return 'the last mode record on the wire did not read as one'
@@ -179,38 +205,79 @@ class Guard:
         self.armed = True
         return None
 
-    def outputs_seen(self, now=None):
+    def outputs_seen(self, since=None, now=None):
         """→ (roles of Digital IO 1 / 2 or None, direction of 3 / 4 or None): what the
-        controller said in the last seconds, None for what it did not say."""
-        return (self.roles_seen[1] if self._fresh(self.roles_seen, now) else None,
-                self.d34_seen[1] if self._fresh(self.d34_seen, now) else None)
+        controller said in the last seconds, None for what it did not say. `since` =
+        (a value of `roles_n`, a value of `d34_n`) taken before a read: only a reply that
+        came after it counts, and none while a read of that record is unanswered."""
+        roles = self._fresh(self.roles_seen, now) and (since is None or (self.roles_n > since[0] and not self.open[0xAD]))
+        d34 = self._fresh(self.d34_seen, now) and (since is None or (self.d34_n > since[1] and not self.open[0xAF]))
+        return (self.roles_seen[1] if roles else None, self.d34_seen[1] if d34 else None)
 
-    def grant_dio(self, port, d34_absent=False, now=None):
-        """`port` (1 or 2) may be an output until `revoke_dio`. → None, or the reason it is
-        not granted. Needed: a reply of the controller, read on the wire in the last
-        seconds, that Digital IO 3 / 4 are inputs or not there. `d34_absent`: the firmware
-        record says that this build has no such ports, so the page does not ask for them."""
+    def d34_build(self):
+        """Does this build have Digital IO 3 / 4? → False only when the firmware record the
+        script read on the wire says no AND no reply about the ports has ever said that
+        they are there; True when the record or such a reply says they are; None: not known."""
+        said = self.d34_seen[1] if self.d34_seen else None
+        if self.fw_dio34 or self.d34_there:
+            return True
+        if self.fw_dio34 is False and said in (None, 'none'):
+            return False
+        return None
+
+    def grant_dio(self, port, d34_absent=False, since=None, now=None):
+        """`port` (1 or 2) may be an output until `revoke_dio`, or until a reply about
+        Digital IO 3 / 4 that does not say "inputs" or "not there". → None, or the reason
+        it is not granted. Needed: a reply of the controller, read on the wire in the last
+        seconds, that Digital IO 3 / 4 are inputs or not there. `since` = a value of
+        `d34_n` taken before a read: only a reply that came after it counts. `d34_absent`:
+        the page does not ask, because this build has no such ports; that counts only when
+        the firmware record the script read on the wire itself says the same."""
+        if self.closed:
+            return 'a request of the page was held back before this: nothing is granted any more'
         if port not in self.dio:
             return 'Digital IO %d was not asked for' % port
         if self.may_d34:
             return 'Digital IO 3 / 4 may be outputs at this moment'
         if self.framing_lost:
             return 'the replies of the controller did not read as frames at some point'
-        if self._fresh(self.d34_seen, now):
-            if self.d34_seen[1] not in ('inputs', 'none'):
-                return 'the controller\'s last reply says that Digital IO 3 / 4 are %s' % self.d34_seen[1]
+        if self.open[0xAF]:
+            return 'a read of Digital IO 3 / 4 is still unanswered: whose reply the last one was is not known'
+        # A reply that speaks against it counts however old it is, and whatever the page
+        # says: it stands until a later reply says "inputs" or "not there". Only a reply
+        # that allows the output must be a new one.
+        if self.d34_seen is not None and self.d34_seen[1] not in ('inputs', 'none'):
+            return 'the controller\'s last reply about Digital IO 3 / 4 says that they are %s' % self.d34_seen[1]
+        if self.d34_seen is not None and self.d34_seen[1] == 'none' and (self.d34_there or self.fw_dio34):
+            return ('the controller\'s last reply says that Digital IO 3 / 4 are not there, and an earlier one or the '
+                    'firmware record said that they are: which of the two holds is not known')
+        absent = False
+        if self._fresh(self.d34_seen, now) and (since is None or self.d34_n > since):
+            pass
         elif not d34_absent:
-            return 'no reply of the controller about Digital IO 3 / 4 was read on the wire in the last %.0f s' % self.FRESH
+            return ('no reply of the controller about Digital IO 3 / 4 was read on the wire in the last %.0f s'
+                    '%s' % (self.FRESH, '' if since is None else ', or the read that was made for this got no reply'))
+        elif self.d34_build() is not False:
+            return ('the page does not ask about Digital IO 3 / 4, and the script has not read on the wire that this build '
+                    'has none (the firmware record: %s; the last reply about the ports: %s)'
+                    % ({None: 'not read', True: 'it has them', False: 'it has none'}[self.fw_dio34], self.d34_seen[1] if self.d34_seen else 'none came'))
+        else:
+            absent = True
         self.may_drive.add(port)
+        self.on_absence = absent
         return None
 
     def revoke_dio(self, port):
         self.may_drive.discard(port)
 
-    def grant_d34(self, now=None):
-        """Digital IO 3 / 4 may be outputs until `revoke_d34`. → None, or the reason it is
-        not granted. Needed: a reply of the controller, read on the wire in the last
-        seconds, that Digital IO 1 and 2 are not outputs."""
+    def grant_d34(self, since=None, now=None):
+        """Digital IO 3 / 4 may be outputs until `revoke_d34`, or until a reply about the
+        roles of Digital IO 1 / 2 that does not say "no output". → None, or the reason it
+        is not granted. Needed: a reply of the controller, read on the wire in the last
+        seconds, that Digital IO 1 and 2 are not outputs. `since` = a value of `roles_n`
+        taken before a read: only a reply that came after it counts."""
+        if self.closed:
+            return 'a request of the page was held back before this: nothing is granted any more'
         if not self.d34:
             return 'Digital IO 3 / 4 were not asked for'
         if self.may_drive:
@@ -219,6 +286,12 @@ class Guard:
             return 'the replies of the controller did not read as frames at some point'
         if not self._fresh(self.roles_seen, now):
             return 'no reply of the controller about the roles of Digital IO 1 / 2 was read on the wire in the last %.0f s' % self.FRESH
+        if since is not None and self.roles_n <= since:
+            return 'the read of the roles of Digital IO 1 / 2 that was made for this got no reply'
+        if self.open[0xAD]:
+            return 'a read of the roles of Digital IO 1 / 2 is still unanswered: whose reply the last one was is not known'
+        if self.roles_seen[1] is None:
+            return 'the controller\'s last reply about the roles of Digital IO 1 / 2 was a refusal or did not read as roles'
         if any(code >= 2 for code in self.roles_seen[1]):
             return 'the controller\'s last reply says that Digital IO 1 / 2 have the roles %s: an output' % (self.roles_seen[1],)
         self.may_d34 = True
@@ -250,6 +323,8 @@ class Guard:
         """`panel` may get a session-only window table until `revoke_table`. → None, or the
         reason it is not granted. Needed: the table this panel uses, read on the wire in
         the last seconds, in a form the script can set again. It is kept in `table_found`."""
+        if self.closed:
+            return 'a request of the page was held back before this: nothing is granted any more'
         if 0xDD not in self.allow:
             return 'the window-table test was not asked for'
         if self.framing_lost:
@@ -271,14 +346,20 @@ class Guard:
         self.may_table, self.may_tables = None, ()
 
     def reply(self, status, echo, payload=b'', now=None):
-        """A reply frame of the controller, as the bridge reads it."""
+        """A reply frame of the controller, as the bridge reads it.
+
+        What the controller said last about a record replaces what it said before, also
+        when it refused or the reply does not read as the record: the older one is no
+        answer to the newer question. And a grant that was given ends with the reply that
+        no longer supports it: the next output request for that side is held back, which
+        ends the pass."""
         now = time.monotonic() if now is None else now
-        # What the controller said last about the PWM and about a panel's table, also when
-        # it refused: a refusal replaces an older record (the older one is no answer to
-        # the newer question).
+        ok = status == 0
+        if echo in self.open:
+            self.open[echo] = max(0, self.open[echo] - 1)
         if echo == 0x93:
             self.pwm_n += 1
-            self.pwm_seen = (now, read_pwm_record(payload) if status == 0 else None)
+            self.pwm_seen = (now, read_pwm_record(payload) if ok else None)
         elif echo == 0xDC:
             # A table reply carries no panel number. It is the answer to the one read that
             # is open; with two open at once (the page gave up on one, and its reply may
@@ -286,39 +367,105 @@ class Guard:
             self.table_n += 1
             clear = self.table_open == 1 and not self.table_mixed
             self.table_open = max(0, self.table_open - 1)
-            self.table_seen = (now, self.table_asked, read_panel_table(payload) if status == 0 else None) if clear else None
+            self.table_seen = (now, self.table_asked, read_panel_table(payload) if ok else None) if clear else None
             if self.table_open == 0:
                 self.table_mixed = False
         elif echo == 0xDD:
             self.set_n += 1
-            self.set_seen = bytes(payload) if status == 0 else None
-        if status != 0:
+            self.set_seen = bytes(payload) if ok else None
+        elif echo == 0x1E:
+            self.mode_n += 1
+            rec = read_mode_record(payload) if ok else None
+            self.mode_seen = (now, rec)
+            if rec and rec['running'] and not self.armed:
+                self.found_running = True
+        elif echo == 0xAD:  # [role 1, level 1, role 2, level 2]
+            self.roles_n += 1
+            roles = (payload[0], payload[2]) if ok and len(payload) >= 4 else None
+            self.roles_seen = (now, roles)
+            if roles is None or any(code >= 2 for code in roles):
+                self.may_d34 = False
+        elif echo == 0xAF:  # [flags (bit 0: the ports are there), direction, edges, …]
+            self.d34_n += 1
+            if not ok or len(payload) < 7:
+                d = 'unknown'
+            elif not payload[0] & 0x01:
+                d = 'none'
+            else:
+                d = {0: 'inputs', 1: 'outputs'}.get(payload[1], 'unknown')
+            if ok and len(payload) >= 7 and payload[0] & 0x01:
+                self.d34_there = True
+            self.d34_seen = (now, d)
+            if d != 'inputs' and (d != 'none' or self.d34_there or self.fw_dio34) or (self.on_absence and self.d34_build() is not False):
+                self.may_drive.clear()
+        elif echo == 0xCB:  # the firmware record: [version, rows, columns, flags (bit 7: Digital IO 3 / 4), …]
+            self.fw_dio34 = bool(payload[3] & 0x80) if ok and len(payload) >= FW_RECORD_BYTES else None
+            if (self.on_absence and self.d34_build() is not False) or (self.fw_dio34 and self.d34_seen and self.d34_seen[1] == 'none'):
+                self.may_drive.clear()  # the grant rested on "no such ports", and that is no longer what was read
+        elif echo == 0xC2 and ok:  # [version, capability, MAC (6), N, N feature bytes]
+            n = payload[8] if len(payload) >= 9 else 0
+            self.features = int.from_bytes(payload[9:9 + min(n, 4)], 'little') if n and len(payload) >= 9 + n else None
+        if not ok:
             # The firmware shows the error on the arena, and that ends a trial: the range
             # the trial named is no longer in force (a refused frame position, a failed
             # read of the card, a command it does not know).
             self.trial = 'none'
-            return
-        if echo == 0x30:
+            self.trial_cut += 1
+        elif echo == 0x30:
             self.stop_ok += 1
-        if echo == 0x08 and self.trial == 'asked':
+        elif echo == 0x08 and self.trial == 'asked':
             self.trial = 'live'  # a trial counts only once the controller has accepted it
-        elif echo == 0x1E:
-            rec = read_mode_record(payload)
-            self.mode_seen = (now, rec)
-            if rec and rec['running'] and not self.armed:
-                self.found_running = True
-        elif echo == 0xC2:  # [version, capability, MAC (6), N, N feature bytes]
-            n = payload[8] if len(payload) >= 9 else 0
-            self.features = int.from_bytes(payload[9:9 + min(n, 4)], 'little') if n and len(payload) >= 9 + n else None
-        elif echo == 0xAD and len(payload) >= 4:  # [role 1, level 1, role 2, level 2]
-            self.roles_seen = (now, (payload[0], payload[2]))
-        elif echo == 0xAF and len(payload) >= 7:  # [flags (bit 0: the ports are there), direction, edges, …]
-            self.d34_seen = (now, 'none' if not payload[0] & 0x01 else {0: 'inputs', 1: 'outputs'}.get(payload[1], 'unknown'))
 
     def unsure(self):
-        """The replies did not read as frames: what the controller accepted is not known."""
+        """The replies did not read as frames: what the controller accepted is not known,
+        and what it said about its ports is not either. Every output grant ends."""
         self.trial = 'none'
+        self.trial_cut += 1
         self.framing_lost = True
+        self.may_drive.clear()
+        self.may_d34 = False
+        self.revoke_table()
+
+    def waits_for(self, frame):
+        """A request that drives a port, or makes it an output → the read (command) of the
+        other side's record. While such a read is written and unanswered, its reply may
+        end the grant: the bridge waits for it before it writes the request."""
+        if frame[0] == 0x32 or len(frame) < 4:
+            return None
+        op, a = frame[1], frame[2]
+        if op == 0xAC or (op == 0xAA and a in (1, 2)):
+            return 0xAF
+        if op in (0xAE, 0x92) or (op == 0xAA and a in (3, 4)):
+            return 0xAD
+        return None
+
+    def at_write(self, frame):
+        """Asked by the bridge at the moment it writes a request that `judge` let through
+        (and again when the device has not yet taken a byte of it): is what the request
+        needs still there? A reply of the controller can end a grant or a trial between
+        the two (several requests can come in one message of the page).
+        → None, or the reason it is held back (the guard is closed then)."""
+        why = None
+        if frame[0] != 0x32 and len(frame) >= 4:
+            op, a = frame[1], frame[2]
+            if op == 0xAC and a not in self.may_drive:
+                why = 'a role of Digital IO %d: its grant ended before the request was written' % a
+            elif op == 0xAA and ((a in (1, 2) and a not in self.may_drive) or (a in (3, 4) and not self.may_d34)):
+                why = 'a level on Digital IO %d: its grant ended before the request was written' % a
+            elif op in (0xAE, 0x92) and not self.may_d34:
+                why = 'Digital IO 3 / 4 (direction or PWM): their grant ended before the request was written'
+            elif op == 0xDD and a != self.may_table:
+                why = 'a window table for panel %d: its grant ended before the request was written' % a
+            elif op == 0x70 and self.trial_cut != self.pos_cut:
+                # Only a reply counts here. A later request of the same message that ends the
+                # trial (Stop) was judged before this one is written, and is written after it.
+                why = 'a frame position: a reply of the controller ended its trial before the request was written'
+            if why is None and self.open.get(self.waits_for(frame)):
+                why = ('a request that drives a digital port while a read of the other side (0x%02X) is unanswered: '
+                       'its reply may say that the other side is an output' % self.waits_for(frame))
+        if why:
+            self._refuse(why, frame)
+        return why
 
     def _stream_block(self, n):
         """Bytes of one panel block in a streamed frame of `n` payload bytes, or None."""
@@ -402,6 +549,10 @@ class Guard:
                 why = 'the role of Digital IO %d: this pass may change %s only' % (frame[2], ' and '.join(map(str, sorted(self.dio))) or 'none')
             elif frame[3] >= 2 and frame[2] not in self.may_drive:
                 why = 'Digital IO %d as an output at a moment the pass has not read that Digital IO 3 / 4 are inputs' % frame[2]
+            elif frame[2] not in self.may_drive:
+                # Also a role that is no output: the pass notes what it found (to put it
+                # back) when it asks for the grant, so no role changes without one.
+                why = 'a role of Digital IO %d at a moment the pass has not granted the port' % frame[2]
         elif op == 0xAA:
             ch = frame[2]
             if frame[3] > 1 or ch not in (1, 2, 3, 4):
@@ -415,6 +566,10 @@ class Guard:
                 why = 'a direction of Digital IO 3 / 4 that does not read as one'
             elif frame[2] == 1 and not self.may_d34:
                 why = 'Digital IO 3 / 4 as outputs at a moment the pass has not read that Digital IO 1 / 2 are inputs'
+            elif not self.may_d34:
+                # Also "inputs": the request sets the edge recording too, and the pass notes
+                # what it found only when it asks for the grant.
+                why = 'a direction of Digital IO 3 / 4 at a moment the pass has not granted the ports'
         elif op == 0x92 and not self.may_d34:
             why = 'PWM on Digital IO 3 / 4 at a moment the pass has not granted them as outputs'
         elif op == 0xDD:
@@ -428,12 +583,16 @@ class Guard:
                 why = 'a window table for panel %d that is neither the one it had nor the test table of this pass' % frame[2]
         if why is None and op in self.ENDS_TRIAL:
             self.trial = 'none'
+        if why is None and op == 0x70:
+            self.pos_cut = self.trial_cut
         return why, (None if why else tag)
 
     def sent(self, tag):
         """The bridge writes this request to the device now."""
         if tag[0] == 'read':
             self.reads += 1
+            if tag[1] in self.open:
+                self.open[tag[1]] += 1
             if tag[1] in self.RAW:
                 self.raw = True
             return
@@ -443,6 +602,15 @@ class Guard:
         if tag[0] in self.shown:
             self.shown[tag[0]] += 1
             self.brightest = tag[1] if self.brightest is None else min(self.brightest, tag[1])
+
+    def unsent(self, tag):
+        """The device took no byte of a request that `sent` had counted (it was held back
+        at the write): it is not one the bridge wrote."""
+        if tag[0] == 'read':
+            return
+        self.writes -= 1
+        if tag == ('change', 0xDD):
+            self.table_sent -= 1
 
     def _refuse(self, why, frame):
         self.closed = self.closed or why

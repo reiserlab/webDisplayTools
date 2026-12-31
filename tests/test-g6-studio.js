@@ -2348,17 +2348,26 @@ console.log('\n=== one firmware build per board ===');
         'the page shows the reply line after Read panels',
         /Core\.replyLine\(recs, st\.replySum\)/.test(html)
     );
+    // The parts occur in the text in this order, each after the one before it.
+    const inOrder = (text, parts) => {
+        let from = 0;
+        for (const part of parts) {
+            const i = text.indexOf(part, from);
+            if (i < 0) return false;
+            from = i + part.length;
+        }
+        return true;
+    };
     // The hardware pass is in four files; the checks read them as one text, in this order.
+    const hwFile = (f) =>
+        fs.readFileSync(path.join(__dirname, '..', 'scripts', 'studio-smoke', f), 'utf8');
+    const hwEnd = hwFile('g6_studio_hw_end.py');
     const hw = [
-        'g6_studio_hw_guard.py',
-        'g6_studio_hw_bridge.py',
-        'g6_studio_hw_end.py',
-        'g6_studio_hw.py'
-    ]
-        .map((f) =>
-            fs.readFileSync(path.join(__dirname, '..', 'scripts', 'studio-smoke', f), 'utf8')
-        )
-        .join('\n');
+        hwFile('g6_studio_hw_guard.py'),
+        hwFile('g6_studio_hw_bridge.py'),
+        hwEnd,
+        hwFile('g6_studio_hw.py')
+    ].join('\n');
     checkBool(
         'the hardware pass shows nothing brighter than range 2',
         /RANGE_MIN = 2\b/.test(hw) && /if not RANGE_MIN <= args\.range <= 6:/.test(hw)
@@ -2379,16 +2388,20 @@ console.log('\n=== one firmware build per board ===');
             'the hardware pass sends its own Stop before its diagnostics, and awaits nothing before it',
             fin > 0 && stop > fin && shot > stop && !/\bawait\b|rep\.|print\(/.test(between)
         );
-        const own = hw.slice(hw.indexOf('async def own_stop('), hw.indexOf('async def run('));
+        // own_stop and leave_dark are read from their own file.
+        const own = hwEnd.slice(hwEnd.indexOf('async def own_stop('));
         checkBool(
             'in own_stop the device comes before the first word of the report',
-            own.indexOf('leave_dark(bridge, fl, left)') > 0 &&
+            own.length > 500 &&
+                own.indexOf('leave_dark(bridge, fl, left)') > 0 &&
+                own.indexOf('bridge.take()') > 0 &&
+                own.indexOf('rep.') > 0 &&
                 own.indexOf('leave_dark(bridge, fl, left)') < own.indexOf('rep.') &&
                 own.indexOf('bridge.take()') < own.indexOf('rep.')
         );
-        const dark = hw.slice(
-            hw.indexOf('async def leave_dark('),
-            hw.indexOf('async def own_stop(')
+        const dark = hwEnd.slice(
+            hwEnd.indexOf('async def leave_dark('),
+            hwEnd.indexOf('async def own_stop(')
         );
         checkBool(
             'leave_dark prints nothing and writes no file',
@@ -2401,10 +2414,15 @@ console.log('\n=== one firmware build per board ===');
             hw
         ) &&
             hw.indexOf('io_pre = await dio_fresh()') > 0 &&
-            hw.indexOf('io_pre = await dio_fresh()') < hw.indexOf('guard.arm(displays=show_ok)') &&
+            hw.indexOf('io_pre = await dio_fresh()') <
+                hw.indexOf('guard.arm(displays=show_ok, since=seen0)') &&
             (hw.match(/guard\.arm\(/g) || []).length === 1 &&
+            hw.indexOf("raise RuntimeError('a display is running on the controller") > 0 &&
             hw.indexOf("raise RuntimeError('a display is running on the controller") <
-                hw.indexOf('guard.arm(displays=show_ok)') &&
+                hw.indexOf('guard.arm(displays=show_ok, since=seen0)') &&
+            // the one bridge of the pass has that guard (a bridge without one forwards everything)
+            /\n    bridge = Bridge\(dev, trace, guard, token=token\)\n/.test(hw) &&
+            (hw.match(/\bBridge\(/g) || []).length === 1 &&
             !/allon[-_]sha/.test(hw) &&
             !/NEVER = \{/.test(hw)
     );
@@ -2412,7 +2430,15 @@ console.log('\n=== one firmware build per board ===');
         'the hardware pass grants a digital output on the wire only for its own check, and has a watchdog outside the event loop',
         /why = guard\.grant_dio\(n, d34_absent=/.test(hw) &&
             /guard\.revoke_dio\(n\)/.test(hw) &&
-            /why34 = guard\.grant_d34\(\)/.test(hw) &&
+            /why34 = guard\.grant_d34\(since=seen0\)/.test(hw) &&
+            // a grant that is refused: nothing is noted to be put back, nothing is changed
+            inOrder(hw, [
+                'why34 = guard.grant_d34(since=seen0)',
+                "rep.skip('Digital IO 3 and 4', why34)",
+                "fl['d34'] = (io1['d34Code'], io1['edges'])",
+                "await set_value('#d34Mode', 'outputs')"
+            ]) &&
+            (hw.match(/fl\['d34'\] = \(/g) || []).length === 1 &&
             /guard\.revoke_d34\(\)/.test(hw) &&
             /dog = Watchdog\(args\.max_seconds \+ 90,/.test(hw) &&
             /stall=30\.0\)/.test(hw) &&
@@ -2425,15 +2451,6 @@ console.log('\n=== one firmware build per board ===');
             html.indexOf("on('btnWinRevert', 'click'")
         );
         // Each text must be there (a position of -1 would pass an "is before" test), in this order.
-        const inOrder = (text, parts) => {
-            let from = 0;
-            for (const part of parts) {
-                const i = text.indexOf(part, from);
-                if (i < 0) return false;
-                from = i + part.length;
-            }
-            return true;
-        };
         checkBool(
             'the page applies a test table only to panels whose table it has read and can set again',
             inOrder(apply, [
@@ -2578,7 +2595,7 @@ console.log('\n=== one firmware build per board ===');
             'the hardware pass keeps the PWM period it read on the wire before it changes it, and does not make the ports inputs when the period could not be put back',
             inOrder(hw, [
                 "raise RuntimeError('a PWM runs on Digital IO 3 / 4",
-                'why_not = guard.arm(displays=show_ok)',
+                'why_not = guard.arm(displays=show_ok, since=seen0)',
                 'pwm0 = await pwm_wire() if has_pwm else None',
                 "fl['pwm'] = pwm0['period']",
                 "await act('#btnPwmSet', 'PWM')",
