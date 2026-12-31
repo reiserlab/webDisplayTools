@@ -133,7 +133,7 @@ def main() -> int:
         print("\nThe simulated controller does not report everything, or a whole run on it fails: the scan proves nothing.")
         return 1
     for bit in range(20):
-        ok &= run(cat, f"without feature bit {bit}", nothing, lambda ctx, bit=bit: not info(ctx).get("feature_bits", ALL_FEATURES) >> bit & 1, ALL_FEATURES & ~(1 << bit))
+        ok &= run(cat, f"without feature bit {bit}", nothing, lambda ctx, bit=bit: info(ctx).get("feature_bits") == ALL_FEATURES & ~(1 << bit), ALL_FEATURES & ~(1 << bit))
     for mask, name in ((0x20, "IO_EXT"), (0x40, "AI_CAL"), (0x80, "HEALTH")):
         ok &= run(cat, f"without capability {name}", without_capability(mask), lambda ctx, mask=mask: not info(ctx).get("capability", 0xFF) & mask)
     for mask, name in ((0x08, "CRASH_REPORT"), (0x20, "SD_FAST_PATH"), (0x80, "DIO34")):

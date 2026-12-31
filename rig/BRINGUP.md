@@ -605,7 +605,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/bringup.py` | The command: questions, the run, the files. |
 | `bringup/checks.toml` | The catalog: every check, what it does, what proves it, what it needs. |
 | `bringup/checks.py` | The code of the built checks, and the runner. The limits are at the top. |
-| `bringup/wire.py` | The decoders of the controller's records in Python: a port of `js/arena-wire-g6.js` and `js/g6-studio-wire.js`. Its command builders are used by the test only (the checks use the library's). |
+| `bringup/records.py` | The controller's records as the checks and the report read them. Every record is decoded by `arena_interface`; this file turns the result into the fields the checks use and holds the bring-up's own words and limits (the texts of the feature bits, the mode table, the boards). Where the library reads a reply more loosely than a tool that certifies hardware may, the file adds a rule of its own; the head of the file lists them (six now), and each is asked of the library. A decoder never raises: a reply that the library cannot read, or fails on, is "does not decode" with the reason. |
 | `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). What comes back is split into frames and text lines by the frame parser of `arena_interface` (`FrameReader`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
 | `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
@@ -616,20 +616,29 @@ For unusual setups and for faults the report does not explain, use a coding agen
 
 Rules:
 
-- There is one description of the wire: the JavaScript modules. `wire.py` is a port, and the test
-  runs the port, the library's command builders and the JavaScript on the same bytes. Change the JavaScript first, then the port. One exception: the
-  list of feature bits is the firmware contract's. The pages name only the bits they use.
+- There is one description of the wire: the JavaScript modules. The test runs the library's
+  command builders, `records.py` and the JavaScript on the same bytes: every request must be
+  the same bytes, and every field `records.py` gives must equal the page's. A difference is
+  fixed in the JavaScript or in the library (`arena_interface`), not by bytes of the
+  bring-up's own. One exception: the list of feature bits is the firmware contract's. The
+  pages name only the bits they use.
 - The bring-up uses the lab's Python interface, `arena_interface`
   (`github.com/reiserlab/arena-interface`), pinned to one commit in the root `pixi.toml`. A newer
-  commit of the library is used only when that line names it. Today the link uses the
-  library's frame parser, and the checks build every command with the library
-  (`arena_interface.messages`, as `m.all_on(3)`). `Context.ask` takes such a request and
+  commit of the library is used only when that line names it. The link uses the
+  library's frame parser, the checks build every command with the library
+  (`arena_interface.messages`, as `m.all_on(3)`), and every reply is decoded by the library
+  (through `records.py`). `Context.ask` takes such a request and
   nothing else: bytes carry no requirement (next point). A command that must be refused,
   which the library does not build (a range of 7), is made by `_bad_argument` from the
   command it stands for, and keeps that command's requirement (a template without a
-  requirement is refused). The replies are still decoded
-  by `wire.py`; they move next. The report names the library and its commit under "This run".
+  requirement is refused). The report names the library and its commit under "This run".
   The time limit of a request is the check's own; the library's is not used.
+- One reply is decoded once. The trace, the watch for a running display and the check all
+  read the same reply, and get the same record or the same reason (`records.Reply`). A
+  reply that the controller accepts and that does not decode stops the run when it is read
+  with `Context.read`, and always when it is one that says whether a display runs or which
+  mode is in force (health, the mode record, the metronome), whoever asked and whether the
+  script's own display is on or not.
 - The library says, for each command, what the controller must report before the command
   may be sent (a capability, a feature bit, a flag or a version of the firmware version
   record). Older firmware can take the same bytes for another command: the two PWM commands

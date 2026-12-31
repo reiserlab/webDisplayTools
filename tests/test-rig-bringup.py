@@ -7,7 +7,8 @@ is the JavaScript one of G6 Studio (js/g6-studio-sim.js). NO SERIAL PORT IS OPEN
 
 What it pins:
   1. The catalog (checks.toml) is sound and covers what the plan asks for.
-  2. rig/bringup/wire.py encodes and decodes exactly as the JavaScript wire modules do
+  2. the lab's Python interface (arena_interface) builds every request, and rig/bringup/records.py
+     reads every record, exactly as the JavaScript wire modules do
      (tests/rig-bringup-wire-helper.js runs the real ones on the same bytes).
   3. A whole run against the simulated controller: results, exit status, report, record.
   4. The verdict of each built check when the controller reports a fault, and the cases a
@@ -42,10 +43,29 @@ import bringup  # noqa: E402
 import checks  # noqa: E402
 import link as link_mod  # noqa: E402
 import report  # noqa: E402
-import wire  # noqa: E402
+import patfile  # noqa: E402
+import records  # noqa: E402
 from arena_interface import framing  # noqa: E402
 from arena_interface import messages as m  # noqa: E402  (the lab's Python interface: the checks build their commands with it)
 from link import LinkError, SerialLink, SimLink  # noqa: E402
+
+
+class _Commands:
+    """`cmd.all_on(3)`: the bytes of the request `m.all_on(3)` of the lab's Python interface.
+    The tests send these past the checks, and look for them in what a run sent."""
+
+    def __getattr__(self, name):
+        build = getattr(m, name)
+        return lambda *args, **kw: bytes(build(*args, **kw).frame)
+
+    @staticmethod
+    def identity_sweep() -> bytes:
+        return bytes(m.panel_inventory_scan(m.PanelScan.IDENTITY).frame)
+
+
+cmd = _Commands()
+ALL_ON = int(m.Opcode.ALL_ON)
+OPEN_LOOP = int(m.TrialMode.OPEN_LOOP)
 
 results: list[tuple[str, bool, str]] = []
 
@@ -202,7 +222,7 @@ def known(ctx, features: int = (1 << 20) - 1, capability: int = 0xE3, flags: int
     """A Context made by hand, as after the connect check of a controller that reports
     everything: a command that the library ties to a feature is sent only when the controller
     reported it (Context._lacking)."""
-    ctx.state["info"] = {"version": 1, "capability": capability, "mac": None, "feature_bits": features, "features_truncated": False}
+    ctx.state["info"] = {"version": 1, "capability": capability, "mac": None, "feature_bits": features}
     ctx.state["fw"] = {"ver": ver, "flags": flags}
     return ctx
 
@@ -222,6 +242,13 @@ class ScriptLink:
 
     def resync(self) -> bool:
         return True
+
+
+class RawLink(ScriptLink):
+    """A link that answers from a function: frame -> the whole reply, status and all."""
+
+    def request(self, frame: bytes, timeout: float = 2.0) -> bytes:
+        return bytes(self.answer(frame))
 
 
 def inventory_page(count: int, first: int, n: int, scan_id: int = 1) -> bytes:
@@ -385,27 +412,27 @@ def main() -> int:
     check("the review table has one row per check", len(rows) == len(ids), f"{len(rows)} rows, {len(ids)} checks")
     check("every table row has eleven cells, the time in the run among them", all(len(re.split(r"(?<!\\)\|", ln)) == 13 for ln in rows) and "Time in the run" in md)
 
-    # ── 2. the Python wire against the JavaScript wire ──
-    print("== wire.py against js/arena-wire-g6.js and js/g6-studio-wire.js")
+    # ── 2. the library's requests and records.py against the JavaScript wire ──
+    print("== arena_interface and records.py against js/arena-wire-g6.js and js/g6-studio-wire.js")
     steps = [
-        (wire.encode_get_controller_info(), "ArenaWireG6.decodeControllerInfo", wire.decode_controller_info),
-        (wire.encode_get_firmware_version(), "ArenaWireG6.decodeFirmwareVersion", wire.decode_firmware_version),
-        (wire.encode_get_panel_inventory(), "ArenaWireG6.decodePanelInventory", wire.decode_panel_inventory),
-        (wire.encode_get_health(), "ArenaWireG6.decodeHealth", wire.decode_health),
-        (wire.encode_get_panel_reply_stats(), "ArenaWireG6.decodePanelReplySummary", wire.decode_panel_reply_summary),
-        (wire.encode_get_panel_tail(), "ArenaWireG6.decodePanelTailTable", wire.decode_panel_tail_table),
-        (wire.encode_get_operating_mode(), "G6StudioWire.decodeOperatingMode", wire.decode_operating_mode),
-        (wire.encode_get_metronome(), "G6StudioWire.decodeMetronome", wire.decode_metronome),
-        (wire.encode_get_power_input(), "G6StudioWire.decodePowerInput", wire.decode_power_input),
-        (wire.encode_get_panel_identity(), "G6StudioWire.decodeIdentitySummary", wire.decode_identity_summary),
-        (wire.encode_start_identity_sweep(), "ArenaWireG6.decodePanelInventory", wire.decode_panel_inventory),
-        (wire.encode_get_panel_identity(), "G6StudioWire.decodeIdentitySummary", wire.decode_identity_summary),
-        (wire.encode_get_panel_identity(1), "G6StudioWire.decodePanelIdentity", wire.decode_panel_identity),
-        (wire.encode_get_panel_identity(8), "G6StudioWire.decodePanelIdentity", wire.decode_panel_identity),
-        (wire.encode_get_panel_identity(20), "G6StudioWire.decodePanelIdentity", wire.decode_panel_identity),
-        (wire.encode_get_analog_samples(count=5), "G6StudioWire.decodeAnalogSamples", wire.decode_analog_samples),
-        (wire.encode_get_analog_samples(5100, 26), "G6StudioWire.decodeAnalogSamples", wire.decode_analog_samples),
-        (wire.encode_get_frame_position(), "ArenaWireG6.decodeFramePosition", wire.decode_frame_position),
+        (cmd.get_controller_info(), "ArenaWireG6.decodeControllerInfo", records.decode_controller_info),
+        (cmd.get_firmware_version(), "ArenaWireG6.decodeFirmwareVersion", records.decode_firmware_version),
+        (cmd.get_panel_inventory(), "ArenaWireG6.decodePanelInventory", records.decode_panel_inventory),
+        (cmd.get_health(), "ArenaWireG6.decodeHealth", records.decode_health),
+        (cmd.get_panel_reply_stats(), "ArenaWireG6.decodePanelReplySummary", records.decode_panel_reply_summary),
+        (cmd.get_panel_tail(), "ArenaWireG6.decodePanelTailTable", records.decode_panel_tail_table),
+        (cmd.get_operating_mode(), "G6StudioWire.decodeOperatingMode", records.decode_operating_mode),
+        (cmd.get_metronome(), "G6StudioWire.decodeMetronome", records.decode_metronome),
+        (cmd.get_power_input(), "G6StudioWire.decodePowerInput", records.decode_power_input),
+        (cmd.get_panel_identity(), "G6StudioWire.decodeIdentitySummary", records.decode_identity_summary),
+        (cmd.identity_sweep(), "ArenaWireG6.decodePanelInventory", records.decode_panel_inventory),
+        (cmd.get_panel_identity(), "G6StudioWire.decodeIdentitySummary", records.decode_identity_summary),
+        (cmd.get_panel_identity(1), "G6StudioWire.decodePanelIdentity", records.decode_panel_identity),
+        (cmd.get_panel_identity(8), "G6StudioWire.decodePanelIdentity", records.decode_panel_identity),
+        (cmd.get_panel_identity(20), "G6StudioWire.decodePanelIdentity", records.decode_panel_identity),
+        (cmd.get_analog_samples(count=5), "G6StudioWire.decodeAnalogSamples", records.decode_analog_samples),
+        (cmd.get_analog_samples(5100, 26), "G6StudioWire.decodeAnalogSamples", records.decode_analog_samples),
+        (cmd.get_frame_position(), "ArenaWireG6.decodeFramePosition", records.decode_frame_position),
     ]
     job = [{"hex": f.hex(" "), "decoder": d, "advanceMs": 400} for f, d, _ in steps]
     helper = run_helper(node, {"absent": [8]}, job)
@@ -419,15 +446,15 @@ def main() -> int:
         check(f"0x{frame[1]:02X} {decoder.split('.')[1]} decodes the same in Python", not diffs, "; ".join(diffs[:4]))
     # The row setting, the card and the Qwiic jack. The card is the page's simulated card.
     more = [
-        (wire.encode_get_active_rows(), "ArenaWireG6.decodeActiveRows"),
-        (wire.encode_get_file_count(), "ArenaWireG6.decodeFileCount"),
-        (wire.encode_get_pattern_filename(2), "ArenaWireG6.decodePatternFilename"),
-        (wire.encode_get_pattern_info(2), "ArenaWireG6.decodePatternInfo"),
-        (wire.encode_get_pattern_info(2), "G6StudioWire.decodePatternInfoFlags"),
-        (wire.encode_get_pattern_block(2, 16, 100), "ArenaWireG6.decodePatternBlock"),
-        (wire.encode_get_i2c_scan(), "ArenaWireG6.decodeI2cScan"),
-        (wire.encode_get_pattern_filename(99), "ArenaWireG6.decodePatternFilename"),
-        (wire.encode_get_pattern_info(99), "ArenaWireG6.decodePatternInfo"),
+        (cmd.get_active_rows(), "ArenaWireG6.decodeActiveRows"),
+        (cmd.get_file_count(), "ArenaWireG6.decodeFileCount"),
+        (cmd.get_pattern_filename(2), "ArenaWireG6.decodePatternFilename"),
+        (cmd.get_pattern_info(2), "ArenaWireG6.decodePatternInfo"),
+        (cmd.get_pattern_info(2), "G6StudioWire.decodePatternInfoFlags"),
+        (cmd.get_pattern_block(2, 16, 100), "ArenaWireG6.decodePatternBlock"),
+        (cmd.get_i2c_scan(), "ArenaWireG6.decodeI2cScan"),
+        (cmd.get_pattern_filename(99), "ArenaWireG6.decodePatternFilename"),
+        (cmd.get_pattern_info(99), "ArenaWireG6.decodePatternInfo"),
     ]
     proc = subprocess.run(
         [node, str(ROOT / "tests" / "rig-bringup-wire-helper.js")],
@@ -440,17 +467,17 @@ def main() -> int:
     rep_ = [(bytes.fromhex(r["hex"]), r["decoded"]) for r in json.loads(proc.stdout)["replies"]] if proc.returncode == 0 else []
     if rep_:
         diffs = []
-        rows_py = wire.decode_active_rows(rep_[0][0])
+        rows_py = records.decode_active_rows(rep_[0][0])
         same(rows_py, rep_[0][1], "active rows", diffs)
         check("0xD2 decodeActiveRows decodes the same in Python, and a stored count of 2 of 4 reads as stored", not diffs and rows_py == {"rows": 2, "build_rows": 4, "cols": 10, "source": 1, "source_name": "stored", "stored": True}, f"{diffs} {rows_py}")
-        check("0x80 decodeFileCount decodes the same in Python", wire.decode_file_count(rep_[1][0]) == rep_[1][1] and rep_[1][1] > 0, str(rep_[1][1]))
-        check("0x82 decodePatternFilename decodes the same in Python", wire.decode_pattern_filename(rep_[2][0]) == rep_[2][1] and rep_[2][1], str(rep_[2][1]))
-        info_py = wire.decode_pattern_info(rep_[3][0])
+        check("0x80 decodeFileCount decodes the same in Python", records.decode_file_count(rep_[1][0]) == rep_[1][1] and rep_[1][1] > 0, str(rep_[1][1]))
+        check("0x82 decodePatternFilename decodes the same in Python", records.decode_pattern_filename(rep_[2][0]) == rep_[2][1] and rep_[2][1], str(rep_[2][1]))
+        info_py = records.decode_pattern_info(rep_[3][0])
         diffs = []
-        same({k: v for k, v in info_py.items() if k not in ("stored_byte", "flags", "old_file")}, rep_[3][1], "pattern info", diffs)
-        same({k: info_py[k] for k in ("stored_byte", "flags", "old_file")}, rep_[4][1], "pattern info flags", diffs)
+        same({k: v for k, v in info_py.items() if k not in ("stored_byte", "old_file")}, rep_[3][1], "pattern info", diffs)
+        same({k: info_py[k] for k in ("stored_byte", "old_file")}, rep_[4][1], "pattern info flags", diffs)
         check("0x88 decodePatternInfo and decodePatternInfoFlags decode the same in Python", not diffs and info_py["file_size"] > 116 and info_py["stored_byte"] == rep_[3][1]["dutyCycle"], "; ".join(diffs))
-        blk_py = wire.decode_pattern_block(rep_[5][0])
+        blk_py = records.decode_pattern_block(rep_[5][0])
         blk_js = rep_[5][1]
         check(
             "0x8C decodePatternBlock decodes the same in Python: size, offset, generation, index and the bytes",
@@ -460,79 +487,22 @@ def main() -> int:
             and blk_py["file_size"] == info_py["file_size"],
             str(blk_js)[:200],
         )
-        check("0xB0 decodeI2cScan decodes the same in Python", wire.decode_i2c_scan(rep_[6][0]) == rep_[6][1]["addresses"] == [], str(rep_[6][1]))
-        check("a refused card request decodes to nothing in both", wire.decode_pattern_filename(rep_[7][0]) is None and rep_[7][1] is None and wire.decode_pattern_info(rep_[8][0]) is None and rep_[8][1] is None)
-    old_file = [wire.decode_pattern_info(bytes([14, 0, 0x88]) + bytes(11) + bytes([b]))["old_file"] for b in (6, 7)]
+        check("0xB0 decodeI2cScan decodes the same in Python", records.decode_i2c_scan(rep_[6][0]) == rep_[6][1]["addresses"] == [], str(rep_[6][1]))
+        check("a refused card request decodes to nothing in both", records.decode_pattern_filename(rep_[7][0]) is None and rep_[7][1] is None and records.decode_pattern_info(rep_[8][0]) is None and rep_[8][1] is None)
+    old_file = [records.decode_pattern_info(bytes([14, 0, 0x88]) + bytes(11) + bytes([b]))["old_file"] for b in (6, 7)]
     check("a 12-byte pattern info (no flags byte): a stored byte above the largest range is an old file, as on the page", old_file == [False, True], str(old_file))
-    check("a bus scan whose count does not fit its bytes decodes to nothing", wire.decode_i2c_scan(bytes([4, 0, 0xB0, 2, 0x39])) is None and wire.decode_i2c_scan(bytes([5, 0, 0xB0, 2, 0x39, 0x44])) == [0x39, 0x44])
-    check("a row setting no controller reports decodes to nothing", wire.decode_active_rows(bytes([6, 0, 0xD2, 5, 4, 10, 1])) is None and wire.decode_active_rows(bytes([6, 0, 0xD2, 0, 4, 10, 1])) is None and wire.decode_active_rows(bytes([6, 0, 0xD2, 2, 4, 0, 1])) is None)
+    check("a bus scan whose count does not fit its bytes decodes to nothing", records.decode_i2c_scan(bytes([4, 0, 0xB0, 2, 0x39])) is None and records.decode_i2c_scan(bytes([5, 0, 0xB0, 2, 0x39, 0x44])) == [0x39, 0x44])
+    check("a row setting no controller reports decodes to nothing", records.decode_active_rows(bytes([6, 0, 0xD2, 5, 4, 10, 1])) is None and records.decode_active_rows(bytes([6, 0, 0xD2, 0, 4, 10, 1])) is None and records.decode_active_rows(bytes([6, 0, 0xD2, 2, 4, 0, 1])) is None)
     for bad_args, what in (((0, 0), "index 0"), ((1, -1), "a negative offset"), ((1, 0, 185), "185 bytes")):
         try:
-            wire.encode_get_pattern_block(*bad_args)
+            cmd.get_pattern_block(*bad_args)
             ok = False
         except ValueError:
             ok = True
         check(f"a block request with {what} is refused before it is sent", ok)
     enc = helper["encoders"]
-    pairs = {
-        "controller_info": wire.encode_get_controller_info(),
-        "firmware_version": wire.encode_get_firmware_version(),
-        "panel_inventory": wire.encode_get_panel_inventory(),
-        "panel_inventory_32": wire.encode_get_panel_inventory(32),
-        "health": wire.encode_get_health(),
-        "panel_reply_stats": wire.encode_get_panel_reply_stats(),
-        "panel_tail": wire.encode_get_panel_tail(),
-        "operating_mode": wire.encode_get_operating_mode(),
-        "metronome": wire.encode_get_metronome(),
-        "power_input": wire.encode_get_power_input(),
-        "identity_sweep": wire.encode_start_identity_sweep(),
-        "identity_summary": wire.encode_get_panel_identity(),
-        "identity_5": wire.encode_get_panel_identity(5),
-        "active_rows": wire.encode_get_active_rows(),
-        "file_count": wire.encode_get_file_count(),
-        "pattern_filename_3": wire.encode_get_pattern_filename(3),
-        "pattern_info_3": wire.encode_get_pattern_info(3),
-        "pattern_block": wire.encode_get_pattern_block(3, 70000, 100),
-        "pattern_block_whole": wire.encode_get_pattern_block(3, 0),
-        "i2c_scan": wire.encode_get_i2c_scan(),
-        "all_on_2": wire.encode_all_on(2),
-        "all_off": wire.encode_all_off(),
-        "stop": wire.encode_stop(),
-        "trial_play": wire.encode_trial_params(wire.MODE_OPEN_LOOP, 8, 20, 0, 0, 4.0),
-        "trial_back": wire.encode_trial_params(wire.MODE_OPEN_LOOP, 300, -100, 7, -3, 2.5),
-        "frame_position": wire.encode_get_frame_position(),
-        "analog_samples_latest": wire.encode_get_analog_samples(),
-        "analog_samples_1": wire.encode_get_analog_samples(None, 1),
-        "analog_samples_at": wire.encode_get_analog_samples(70000, 5),
-        "stream_frame": wire.encode_stream_frame(bytes(i & 0xFF for i in range(4 + 20 * 203))),
-        "set_operating_mode_0": wire.encode_set_operating_mode(0),
-        "set_operating_mode_1": wire.encode_set_operating_mode(1),
-        "set_refresh_rate_200": wire.encode_set_refresh_rate(200),
-        "set_ao_0": wire.encode_set_ao_voltage(0),
-        "set_ao_5000": wire.encode_set_ao_voltage(5000),
-        "get_ao": wire.encode_get_ao_voltage(),
-        "set_ao_mode_0": wire.encode_set_ao_mode(0),
-        "set_ao_mode_1": wire.encode_set_ao_mode(1),
-        "get_analog_in": wire.encode_get_analog_in(),
-        "get_analog_cal": wire.encode_get_analog_cal(),
-        "digital_out_1_high": wire.encode_set_digital_out(1, 1),
-        "digital_out_4_low": wire.encode_set_digital_out(4, 0),
-        "dio_role_1_in": wire.encode_set_dio_role(1, wire.ROLE_IN),
-        "dio_role_2_out": wire.encode_set_dio_role(2, wire.ROLE_OUT),
-        "get_dio_role": wire.encode_get_dio_role(),
-        "dio34_inputs": wire.encode_set_dio34(wire.DIO34_INPUTS),
-        "dio34_outputs": wire.encode_set_dio34(wire.DIO34_OUTPUTS),
-        "get_dio34": wire.encode_get_dio34(),
-        "get_dio34_pwm": wire.encode_get_dio34_pwm(),
-        "pwm_duty_3_250": wire.encode_set_dio34_pwm_duty(3, 250),
-        "pwm_4_500_100ms": wire.encode_set_dio34_pwm(4, 500, 100000),
-        "get_crash_report": wire.encode_get_crash_report(),
-        "get_sd_info": wire.encode_get_sd_info(),
-    }
-    wrong = [k for k, v in pairs.items() if v.hex(" ") != enc[k]]
-    check("every request is the same bytes as the JavaScript encoder", not wrong and set(pairs) == set(enc), str(wrong) + str(set(pairs) ^ set(enc)))
-    # The checks build their commands with the lab's Python interface. The same table, built
-    # with the library: the JavaScript modules stay the one description of the wire.
+    # The checks build their commands with the lab's Python interface. The JavaScript
+    # modules stay the one description of the wire: every request is compared with them.
     lib = {
         "controller_info": m.get_controller_info(),
         "firmware_version": m.get_firmware_version(),
@@ -576,11 +546,11 @@ def main() -> int:
         "get_analog_cal": m.get_analog_cal(),
         "digital_out_1_high": m.set_digital_out(1, 1),
         "digital_out_4_low": m.set_digital_out(4, 0),
-        "dio_role_1_in": m.set_dio_role(1, wire.ROLE_IN),
-        "dio_role_2_out": m.set_dio_role(2, wire.ROLE_OUT),
+        "dio_role_1_in": m.set_dio_role(1, records.ROLE_IN),
+        "dio_role_2_out": m.set_dio_role(2, records.ROLE_OUT),
         "get_dio_role": m.get_dio_role(),
-        "dio34_inputs": m.set_dio34(wire.DIO34_INPUTS),
-        "dio34_outputs": m.set_dio34(wire.DIO34_OUTPUTS),
+        "dio34_inputs": m.set_dio34(records.DIO34_INPUTS),
+        "dio34_outputs": m.set_dio34(records.DIO34_OUTPUTS),
         "get_dio34": m.get_dio34(),
         "get_dio34_pwm": m.get_dio34_pwm(),
         "pwm_duty_3_250": m.set_dio34_pwm(3, 250),
@@ -597,17 +567,17 @@ def main() -> int:
     # not answer; the page's decoders read the same bytes.
     kit_link = SimLink({"uniform": True, "kit": "plain", "tee": True, "cal": "ch2-repeat", "crash": "fault", "upMs": 1000})
     try:
-        for f in (wire.encode_set_dio34(wire.DIO34_INPUTS), wire.encode_set_dio_role(2, wire.ROLE_IN), wire.encode_set_dio_role(1, wire.ROLE_OUT), wire.encode_set_digital_out(1, 1), wire.encode_set_ao_voltage(1234)):
+        for f in (cmd.set_dio34(records.DIO34_INPUTS), cmd.set_dio_role(2, records.ROLE_IN), cmd.set_dio_role(1, records.ROLE_OUT), cmd.set_digital_out(1, 1), cmd.set_ao_voltage(1234)):
             kit_link.request(f)
         kit_steps = [
-            (wire.encode_get_ao_voltage(), "ArenaWireG6.decodeAoVoltage", wire.decode_ao_voltage),
-            (wire.encode_get_analog_in(), "ArenaWireG6.decodeAnalogIn", wire.decode_analog_in),
-            (wire.encode_get_analog_cal(), "ArenaWireG6.decodeAnalogCal", wire.decode_analog_cal),
-            (wire.encode_get_dio_role(), "ArenaWireG6.decodeDioRole", wire.decode_dio_role),
-            (wire.encode_get_dio34(), "ArenaWireG6.decodeDio34", wire.decode_dio34),
-            (wire.encode_get_dio34_pwm(), "ArenaWireG6.decodeDio34Pwm", wire.decode_dio34_pwm),
-            (wire.encode_get_crash_report(), "ArenaWireG6.decodeCrashReport", wire.decode_crash_report),
-            (wire.encode_get_sd_info(), "ArenaWireG6.decodeSdInfo", wire.decode_sd_info),
+            (cmd.get_ao_voltage(), "ArenaWireG6.decodeAoVoltage", records.decode_ao_voltage),
+            (cmd.get_analog_in(), "ArenaWireG6.decodeAnalogIn", records.decode_analog_in),
+            (cmd.get_analog_cal(), "ArenaWireG6.decodeAnalogCal", records.decode_analog_cal),
+            (cmd.get_dio_role(), "ArenaWireG6.decodeDioRole", records.decode_dio_role),
+            (cmd.get_dio34(), "ArenaWireG6.decodeDio34", records.decode_dio34),
+            (cmd.get_dio34_pwm(), "ArenaWireG6.decodeDio34Pwm", records.decode_dio34_pwm),
+            (cmd.get_crash_report(), "ArenaWireG6.decodeCrashReport", records.decode_crash_report),
+            (cmd.get_sd_info(), "ArenaWireG6.decodeSdInfo", records.decode_sd_info),
         ]
         kit_replies = [kit_link.request(f) for f, _d, _p in kit_steps]
     finally:
@@ -637,26 +607,26 @@ def main() -> int:
     cal_py, crash_py, sd_py = kit_py[0xA7], kit_py[0xCC], kit_py[0xCD]
     check(
         "the calibration record: two points per input, the method, and the flag that Analog In 2 must be repeated",
-        cal_py and cal_py["ch2_repeat"] and cal_py["sd_copy_written"] and [c["valid"] for c in cal_py["channels"]] == [True, True] and cal_py["channels"][0]["mv_b"] == 5000 and cal_py["channels"][0]["method"] == 3 and abs(cal_py["channels"][0]["raw_a"] - wire.AI_NOMINAL_ZERO_COUNTS) < 0.1,
+        cal_py and cal_py["ch2_repeat"] and cal_py["sd_copy_written"] and [c["valid"] for c in cal_py["channels"]] == [True, True] and cal_py["channels"][0]["mv_b"] == 5000 and cal_py["channels"][0]["method"] == 3 and abs(cal_py["channels"][0]["raw_a"] - records.AI_NOMINAL_ZERO_COUNTS) < 0.1,
         str(cal_py),
     )
     check("the crash record: the fault and its address", crash_py and crash_py["present"] and crash_py["fault_name"] == "HardFault" and crash_py["ret_addr"] == 0x6000ABCD, str(crash_py))
     check("the SD card record: mounted, type, size, file system, product name", sd_py and sd_py["mounted"] and sd_py["card_type_name"] == "SDHC/SDXC" and sd_py["capacity_gb"] == 31.91 and sd_py["fat_type_name"] == "FAT32" and sd_py["pnm"] == "SIM32", str(sd_py))
-    check("a record of the wrong length decodes to nothing", wire.decode_analog_cal(kit_replies[2][:-1]) is None and wire.decode_dio_role(bytes([4, 0, 0xAD, 1, 0])) is None and wire.decode_dio34(bytes([5, 0, 0xAF, 1, 0, 0])) is None)
-    check("the reset cause is named by its bits", wire.reset_cause_text(0x01) == "power-on" and wire.reset_cause_text(0x11) == "power-on, watchdog" and "not named" in wire.reset_cause_text(0))
+    check("a record of the wrong length decodes to nothing", records.decode_analog_cal(kit_replies[2][:-1]) is None and records.decode_dio_role(bytes([4, 0, 0xAD, 1, 0])) is None and records.decode_dio34(bytes([5, 0, 0xAF, 1, 0, 0])) is None)
+    check("the reset cause is named by its bits", records.reset_cause_text(0x01) == "power-on" and records.reset_cause_text(0x11) == "power-on, watchdog" and "not named" in records.reset_cause_text(0))
     for what, call in (
-        ("Analog Out above 5 V", lambda: wire.encode_set_ao_voltage(5001)),
-        ("a negative level of Analog Out", lambda: wire.encode_set_ao_voltage(-1)),
-        ("a role for Digital IO 3", lambda: wire.encode_set_dio_role(3, 1)),
-        ("role 4", lambda: wire.encode_set_dio_role(1, 4)),
-        ("a level for port 5", lambda: wire.encode_set_digital_out(5, 1)),
-        ("direction 2 of Digital IO 3 and 4", lambda: wire.encode_set_dio34(2)),
-        ("edges to record on outputs", lambda: wire.encode_set_dio34(1, 1)),
-        ("a PWM duty above 1000", lambda: wire.encode_set_dio34_pwm_duty(3, 1001)),
-        ("PWM on Digital IO 1", lambda: wire.encode_set_dio34_pwm_duty(1, 500)),
-        ("a PWM period of 50 us", lambda: wire.encode_set_dio34_pwm(3, 500, 50)),
-        ("an operating mode that is not in the table", lambda: wire.encode_set_operating_mode(2)),
-        ("an Analog Out mode 2", lambda: wire.encode_set_ao_mode(2)),
+        ("Analog Out above 5 V", lambda: cmd.set_ao_voltage(5001)),
+        ("a negative level of Analog Out", lambda: cmd.set_ao_voltage(-1)),
+        ("a role for Digital IO 3", lambda: cmd.set_dio_role(3, 1)),
+        ("role 4", lambda: cmd.set_dio_role(1, 4)),
+        ("a level for port 5", lambda: cmd.set_digital_out(5, 1)),
+        ("direction 2 of Digital IO 3 and 4", lambda: cmd.set_dio34(2)),
+        ("edges to record on outputs", lambda: cmd.set_dio34(1, 1)),
+        ("a PWM duty above 1000", lambda: cmd.set_dio34_pwm(3, 1001)),
+        ("PWM on Digital IO 1", lambda: cmd.set_dio34_pwm(1, 500)),
+        ("a PWM period of 50 us", lambda: cmd.set_dio34_pwm(3, 500, 50)),
+        ("an operating mode that is not in the table", lambda: cmd.set_operating_mode(2)),
+        ("an Analog Out mode 2", lambda: cmd.set_ao_mode(2)),
     ):
         try:
             call()
@@ -666,37 +636,36 @@ def main() -> int:
         check(f"{what} is refused before it is sent", ok)
     const = helper["constants"]
     diffs = []
-    same(wire.MODES, const["modes"], "MODES", diffs)
-    check("the mode table equals the page's", not diffs and len(wire.MODES) == len(const["modes"]), "; ".join(diffs))
-    check("mode record version and the custom value equal the page's", wire.OPERATING_MODE_VERSION == const["modeVersion"] and wire.MODE_CUSTOM == const["modeCustom"])
+    same(records.MODES, const["modes"], "MODES", diffs)
+    check("the mode table equals the page's", not diffs and len(records.MODES) == len(const["modes"]), "; ".join(diffs))
+    check("mode record version and the custom value equal the page's", m.OPERATING_MODE_RECORD_VERSION == const["modeVersion"] and records.MODE_CUSTOM == const["modeCustom"])
     check(
         "the row source names, the block size and the largest range equal the page's",
-        wire.ACTIVE_ROWS_SOURCE_NAMES == const["activeRowsSourceNames"] and wire.PATTERN_BLOCK_MAX == const["patternBlockMax"] and wire.RANGE_MAX == const["rangeMax"],
+        [source.name.lower() for source in m.RowsSource] == const["activeRowsSourceNames"] and records.PATTERN_BLOCK_MAX == const["patternBlockMax"] and records.RANGE_MAX == const["rangeMax"],
         f"{const['activeRowsSourceNames']} {const['patternBlockMax']} {const['rangeMax']}",
     )
     check(
-        "the sample request limits, the block sizes of a streamed frame and the playing mode equal the page's",
-        (wire.SAMPLES_MAX, wire.SAMPLES_LATEST, wire.STREAM_BLOCK_BYTES, wire.MODE_OPEN_LOOP) == (const["samplesMax"], const["samplesLatest"], {2: const["streamBlockBytes"]["GS2"], 16: const["streamBlockBytes"]["GS16"]}, const["modeOpenLoop"]),
+        "the sample request limits and the playing mode equal the page's",
+        (records.SAMPLES_MAX, int.from_bytes(cmd.get_analog_samples()[2:6], "little"), OPEN_LOOP) == (const["samplesMax"], const["samplesLatest"], const["modeOpenLoop"]),
         f"{const['samplesMax']} {const['samplesLatest']} {const['streamBlockBytes']} {const['modeOpenLoop']}",
     )
-    samples = wire.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"]))
+    samples = records.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"]))
     check(
         "0x97: 5 samples asked give 5, each with the supply current, and the record says the board measures it",
         samples is not None and samples["count"] == 5 and len(samples["samples"]) == 5 and samples["supply_present"] and all(x["supply_ma"] > 0 for x in samples["samples"]),
         str(samples)[:200],
     )
-    check("0x97: a reply cut inside a sample decodes to nothing", wire.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"])[:-3]) is None)
-    check("0xD5 (no JavaScript encoder): [02 D5 flags], bit 0 the check, bit 1 the clear", [wire.encode_set_panel_reply_check(c, k).hex(" ") for c, k in ((True, True), (True, False), (False, True))] == ["02 d5 03", "02 d5 01", "02 d5 02"])
-    check("0xD5 as the library builds it (the checks send this one): the same bytes", [m.set_panel_reply_check(c, clear=k).frame.hex(" ") for c, k in ((True, True), (True, False), (False, True))] == ["02 d5 03", "02 d5 01", "02 d5 02"])
+    check("0x97: a reply cut inside a sample decodes to nothing", records.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"])[:-3]) is None)
+    check("0xD5 (no JavaScript encoder), as the library builds it: [02 D5 flags], bit 0 the check, bit 1 the clear", [m.set_panel_reply_check(c, clear=k).frame.hex(" ") for c, k in ((True, True), (True, False), (False, True))] == ["02 d5 03", "02 d5 01", "02 d5 02"])
     for bad_range in (-1, 7):
         try:
-            wire.encode_all_on(bad_range)
+            cmd.all_on(bad_range)
             ok = False
         except ValueError:
             ok = True
         check(f"all-on with range {bad_range} is refused before it is sent", ok)
     levels_file = (BRINGUP / "patterns" / "10-10" / "card" / "bringup_07_levels_16f.pat").read_bytes()
-    body = wire.stream_payload(levels_file, 3, 20)
+    body = patfile.stream_payload(levels_file, 3, 20)
     check(
         "a streamed frame cut from a pattern file: FR, the frame number, the first 20 blocks as in the file, each ending in the file's range",
         body[:4] == b"FR\x03\x00" and len(body) == 4 + 20 * 203 and body == levels_file[18 + 3 * (4 + 40 * 203 + 2) :][: 4 + 20 * 203] and all(body[4 + 203 * i + 202] == 3 for i in range(20)) and body[4 + 2] == 0x33,
@@ -704,27 +673,207 @@ def main() -> int:
     )
     for bad_args, what in (((levels_file, 16, 20), "a frame past the end"), ((levels_file, 0, 41), "more positions than the file holds"), ((levels_file, 0, 0), "no position"), ((b"G6PX" + levels_file[4:], 0, 20), "a file that is no pattern"), ((levels_file[:-1], 0, 20), "a cut file")):
         try:
-            wire.stream_payload(*bad_args)
+            patfile.stream_payload(*bad_args)
             ok = False
         except ValueError:
             ok = True
         check(f"a streamed frame from {what} is refused before it is sent", ok)
-    check("the board table equals the page's", {str(k): v for k, v in wire.BOARDS.items()} == const["boards"], str(const["boards"]))
+    check("the board table equals the page's", {str(k): v for k, v in records.BOARDS.items()} == const["boards"], str(const["boards"]))
     js_feature = {k.lower(): v for k, v in const["feature"].items()}
-    off = {k: v for k, v in js_feature.items() if wire.FEATURE.get(k) != v}
+    off = {k: v for k, v in js_feature.items() if records.FEATURE.get(k) != v}
     check("the feature bits equal the page's", not off, str(off))
     # The bits the page does not name, by number: from the firmware contract, section 1.
     check(
         "the feature bits the page does not name are the contract's, and no bit is used twice",
-        {k: v for k, v in wire.FEATURE.items() if k not in js_feature}
+        {k: v for k, v in records.FEATURE.items() if k not in js_feature}
         == {"ai_sampler": 2, "mode4_input": 4, "psram_range": 5, "panel_diag": 6, "ai_cal_short_span": 7, "boot_scan_flag": 12, "led_scan": 18, "panel_raw": 19}
-        and sorted(wire.FEATURE.values()) == list(range(20))
-        and set(wire.FEATURE_TEXT) == set(wire.FEATURE.values()),
-        str({k: v for k, v in wire.FEATURE.items() if k not in js_feature}),
+        and sorted(records.FEATURE.values()) == list(range(20))
+        and set(records.FEATURE_TEXT) == set(records.FEATURE.values()),
+        str({k: v for k, v in records.FEATURE.items() if k not in js_feature}),
     )
-    check("panel display and USB-C state names equal the page's", wire.PANEL_DISPLAY_NAMES == const["panelDisplayNames"] and wire.PD_STATE_NAMES == const["pdStateNames"])
-    check("a cut reply decodes to nothing", wire.decode_response(bytes([5, 0, 0xC2])) is None and wire.decode_controller_info(bytes([2, 0, 0xC2])) is None)
-    check("a refused reply gives its reason", wire.refusal_text(bytes([5, 1, 0x1D]) + b"no!") == "no!" and wire.decode_operating_mode(bytes([5, 1, 0x1D]) + b"no!") is None)
+    check("panel display and USB-C state names equal the page's", records.PANEL_DISPLAY_NAMES == const["panelDisplayNames"] and records.PD_STATE_NAMES == const["pdStateNames"])
+    # records.py holds names and limits of its own beside the library's: they must be the library's
+    one_bit = lambda flags: {f.name.lower(): f.value for f in flags if f.value & (f.value - 1) == 0}  # noqa: E731
+    check(
+        "the feature bits of records.py are the library's, name by name, and each has a text",
+        records.FEATURE == {name: value.bit_length() - 1 for name, value in one_bit(m.Feature).items()} and set(records.FEATURE_TEXT) == set(records.FEATURE.values()),
+        str(set(records.FEATURE.items()) ^ {(name, value.bit_length() - 1) for name, value in one_bit(m.Feature).items()}),
+    )
+    check(
+        "the capability bits, the scan flags, the panel statuses, the port roles and the modes of records.py are the library's",
+        (records.CAP_HEALTH, records.CAP_IO_EXT) == (int(m.Capability.HEALTH), int(m.Capability.IO_EXT))
+        and records.INVENTORY_FLAGS == one_bit(m.PanelInventoryFlag)
+        and records.PANEL_STATUS_NAMES == [status.name.lower() for status in m.PanelStatus]
+        and (records.ROLE_OFF, records.ROLE_IN, records.ROLE_OUT, records.ROLE_FRAMESCAN) == tuple(int(role) for role in m.DioRole)
+        and (records.DIO34_INPUTS, records.DIO34_OUTPUTS) == (int(m.Dio34Mode.INPUTS), int(m.Dio34Mode.OUTPUTS))
+        and [mode["value"] for mode in records.MODES] == [int(mode) for mode in m.OperatingMode],
+    )
+    check(
+        "the limits of records.py are the library's: the largest range, the block of a file, the samples of one reply, the calibration record version",
+        (records.RANGE_MAX, records.PATTERN_BLOCK_MAX, records.SAMPLES_MAX, records.ANALOG_CAL_VERSION) == (m.RANGE_MAX, m.PATTERN_BLOCK_MAX, m.ANALOG_SAMPLES_MAX, m.ANALOG_CAL_VERSION),
+    )
+    # a record the library does not read: nothing, and the library's words for it
+    mode_reply = SimLink({"uniform": True})
+    try:
+        good_mode = mode_reply.request(cmd.get_operating_mode())
+    finally:
+        mode_reply.close()
+    cut_mode = bytes([good_mode[0] - 4]) + good_mode[1:-4]
+    old_mode = good_mode[:3] + bytes([1]) + good_mode[4:]
+    why_cut, why_old = records.reason(records.decode_operating_mode, cut_mode), records.reason(records.decode_operating_mode, old_mode)
+    check(
+        "a mode record that is cut, or of another version, decodes to nothing, and reason() gives the library's words; a good one gives none",
+        records.decode_operating_mode(good_mode) is not None and records.reason(records.decode_operating_mode, good_mode) == "" and records.decode_operating_mode(cut_mode) is None and why_cut != "" and records.decode_operating_mode(old_mode) is None and "version 1;" in why_old,
+        f"cut: {why_cut!r}; version 1: {why_old!r}",
+    )
+    c = known(checks.Context(RawLink(lambda fr: old_mode), {}))
+    rec = c.read(records.decode_operating_mode, m.get_operating_mode(), "operating mode")
+    check(
+        "a reply the library does not read stops the run, and the fault names the library's reason",
+        rec is None and c.state.get("link_failed") == f"operating mode: the reply does not decode ({why_old})" and "version 1;" in why_old,
+        str(c.state.get("link_failed")),
+    )
+    refused_mode = bytes([4, 1, good_mode[2]]) + b"no"
+    c = known(checks.Context(RawLink(lambda fr: refused_mode), {}))
+    check(
+        "a refused reply is a whole answer: it decodes to nothing and does not stop the run",
+        c.read(records.decode_operating_mode, m.get_operating_mode(), "operating mode") is None and not c.state.get("link_failed") and records.refusal_text(refused_mode) == "no",
+        str(c.state.get("link_failed")),
+    )
+    check("a cut reply decodes to nothing", records.decode_response(bytes([5, 0, 0xC2])) is None and records.decode_controller_info(bytes([2, 0, 0xC2])) is None)
+    check("a refused reply gives its reason", records.refusal_text(bytes([5, 1, 0x1D]) + b"no!") == "no!" and records.decode_operating_mode(bytes([5, 1, 0x1D]) + b"no!") is None)
+
+    # the rules this module adds to the library (see the head of records.py)
+    def cut_to(reply: bytes, n: int) -> bytes:
+        """The same reply with only the first n bytes of its payload."""
+        return bytes([2 + n]) + reply[1:3] + reply[3 : 3 + n]
+
+    own = SimLink({"uniform": True, "crash": "fault", "kit": "plain"})
+    try:
+        crash_good = own.request(cmd.get_crash_report())
+        info_good = own.request(cmd.get_controller_info())
+        fw_good = own.request(cmd.get_firmware_version())
+        pat_good = own.request(cmd.get_pattern_info(2))
+        pwm_good = own.request(cmd.get_dio34_pwm())
+        dio34_good = own.request(cmd.get_dio34())
+    finally:
+        own.close()
+    cuts = {n: (records.decode_crash_report(cut_to(crash_good, n)), records.reason(records.decode_crash_report, cut_to(crash_good, n))) for n in (40, 41, 42, 43)}
+    check(
+        "a crash record of 40 to 43 bytes is no record (the library alone would read it), and the reason gives both lengths; 44 bytes decode",
+        len(crash_good) - 3 >= 44 and records.decode_crash_report(cut_to(crash_good, 44)) is not None and all(rec is None and f"{n} bytes" in why and "44" in why for n, (rec, why) in cuts.items()) and m.decode_crash_report(cut_to(crash_good, 40)[3:]) is not None,
+        f"{len(crash_good) - 3} bytes; {cuts}",
+    )
+    lists = [cut_to(info_good, 8) + tail for tail in (b"", bytes([0]), bytes([2, 0, 0]), bytes([2, 0x01, 0x40]))]
+    lists = [bytes([len(r) - 1]) + r[1:] for r in lists]
+    check(
+        "controller info: no feature list and a list of no bytes read None, a list that names no feature reads 0 (the library gives the same for all three), a list reads its bits",
+        [records.decode_controller_info(r)["feature_bits"] for r in lists] == [None, None, 0, 0x4001] and len({m.decode_controller_info(r[3:]).features for r in lists[:3]}) == 1,
+        str([records.decode_controller_info(r) for r in lists]),
+    )
+    dirty_text = fw_good[:7] + b"ab\x00\x07cd\xff " + fw_good[15:]
+    check(
+        "firmware version: commit, date and branch keep only printing ASCII (the library keeps control characters and what follows a zero byte)",
+        records.decode_firmware_version(dirty_text)["sha"] == "abcd" and m.decode_firmware_version(dirty_text[3:]).git_sha != "abcd" and records.decode_firmware_version(fw_good)["sha"] == m.decode_firmware_version(fw_good[3:]).git_sha,
+        repr(records.decode_firmware_version(dirty_text)["sha"]),
+    )
+    odd_levels = pat_good[:5] + bytes([7]) + pat_good[6:]
+    check(
+        "pattern info: a levels code that is neither 1 nor 2 reads as the code itself (the library reads it as 2 levels)",
+        records.decode_pattern_info(pat_good)["gs_val"] in (1, 2) and records.decode_pattern_info(odd_levels)["gs_val"] == 7 and m.decode_pattern_info(odd_levels[3:]).gray_level == m.GrayLevel.GS2,
+        str(records.decode_pattern_info(odd_levels)),
+    )
+    odd_fault = crash_good[:7] + (7).to_bytes(4, "little") + crash_good[11:]  # a fault number without a name
+    no_length = crash_good[:3] + bytes(4) + crash_good[7:]  # a fault number in a record that is not a crash record
+    altered = [(r, "ArenaWireG6.decodeControllerInfo", records.decode_controller_info) for r in lists]
+    altered += [(dirty_text, "ArenaWireG6.decodeFirmwareVersion", records.decode_firmware_version), (odd_levels, "ArenaWireG6.decodePatternInfo", records.decode_pattern_info)]
+    altered += [(r, "ArenaWireG6.decodeCrashReport", records.decode_crash_report) for r in (odd_fault, no_length)]
+    js_altered = run_helper(node, {}, [{"raw": r.hex(" "), "decoder": d} for r, d, _ in altered])["replies"]
+    diffs = []
+    for (r, d, py_decode), reply in zip(altered, js_altered):
+        py = py_decode(r)
+        if py is None or reply["decoded"] is None:
+            diffs.append(f"{d}: Python {'None' if py is None else 'record'}, JavaScript {'null' if reply['decoded'] is None else 'record'}")
+        else:
+            # the two fields of the flags byte are another JavaScript decoder's (compared where the good reply is)
+            same({k: v for k, v in py.items() if k not in ("stored_byte", "old_file")}, reply["decoded"], d.split(".")[1], diffs)
+    check(
+        "replies that are altered where the library reads more loosely (feature lists, texts, the levels code, fault numbers) decode the same as in JavaScript",
+        not diffs and records.decode_crash_report(odd_fault)["fault_name"] == "exception_7" and records.decode_crash_report(no_length)["present"] is False and records.decode_crash_report(no_length)["fault_name"] is not None,
+        "; ".join(diffs[:5]),
+    )
+    check(
+        "no older records: a PWM record without its time limit (14 bytes) does not decode, and the reason is the library's",
+        len(pwm_good) - 3 == 16 and records.decode_dio34_pwm(pwm_good) is not None and records.decode_dio34_pwm(cut_to(pwm_good, 14)) is None and records.reason(records.decode_dio34_pwm, cut_to(pwm_good, 14)) != "",
+        f"{len(pwm_good) - 3} bytes; {records.reason(records.decode_dio34_pwm, cut_to(pwm_good, 14))!r}",
+    )
+
+    # a decoder never raises: the library itself failing on a reply is "does not decode", with what failed
+    real_dio34 = m.decode_dio34
+
+    def library_breaks(payload):
+        raise RuntimeError("the library broke (test)")
+
+    raised, c = "", None
+    try:
+        m.decode_dio34 = library_breaks
+        broke, broke_why = records.decode_dio34(dio34_good), records.reason(records.decode_dio34, dio34_good)
+        c = known(checks.Context(SimLink({"uniform": True, "kit": "plain"}), {}))
+        try:
+            c.state["own_outputs"] = True
+            c.last_outputs_off()
+        finally:
+            c.link.close()
+    except Exception as e:
+        raised = f"{type(e).__name__}: {e}"
+    finally:
+        m.decode_dio34 = real_dio34
+    check(
+        "a library decoder that fails with another error gives no record and its reason, never an exception",
+        raised == "" and broke is None and broke_why == "the library failed on this reply (RuntimeError: the library broke (test))" and records.decode_dio34(dio34_good) is not None,
+        f"{raised} {broke_why!r}",
+    )
+    last_sent = [bytes.fromhex(e["tx"])[1] for e in c.trace] if c else []
+    check(
+        "the last resort for the outputs goes on past such a failure: all seven requests are sent, the outputs are not confirmed, and the run is not whole",
+        raised == "" and len(last_sent) == 7 and all(e["rx"] for e in c.trace) and c.state.get("outputs_left_on") is True and c.state.get("own_outputs") is True and "could not be confirmed off" in (c.state.get("link_failed") or ""),
+        f"{raised} {[hex(o) for o in last_sent]} {c.state if c else None}",
+    )
+
+    # one reply is decoded once, whoever reads it
+    calls = {"n": 0}
+
+    def counted(payload):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("fails the first time only (test)")
+        return real_dio34(payload)
+
+    try:
+        m.decode_dio34 = counted
+        split = records.decode_response(dio34_good)
+        first, why_first, again = records.decode_dio34(split), records.reason(records.decode_dio34, split), records.decode_dio34(split)
+        fresh = records.decode_dio34(records.decode_response(dio34_good))
+    finally:
+        m.decode_dio34 = real_dio34
+    check(
+        "one reply is decoded once: a library that fails on the first call and not on the second gives the same answer to every reader of that reply (no record, with the reason); another reply is decoded for itself",
+        first is None and again is None and "fails the first time only" in why_first and fresh is not None and calls["n"] == 2 and isinstance(split, dict) and split == dict(split),
+        f"{first} {again} {why_first!r} {calls}",
+    )
+    real_ao_status, raised = m.decode_ao_status, ""
+    try:
+        del m.decode_ao_status
+        checks.last_resorts()
+    except Exception as e:
+        raised = f"{type(e).__name__}: {e}"
+    finally:
+        m.decode_ao_status = real_ao_status
+    check(
+        "a library without a decoder that confirms a last resort: found before the port is opened, with the same advice as a command that cannot be built",
+        raised.startswith("LinkError") and "decode_ao_status" in raised and "pixi install" in raised and checks.last_resorts(),
+        raised,
+    )
 
     # ── 3. whole runs against the simulated controller ──
     print("== pixi run bringup -- --sim")
@@ -1036,7 +1185,7 @@ def main() -> int:
     print("== review cases")
 
     def no_health(p: bytearray) -> None:
-        p[1] &= ~wire.CAP_HEALTH
+        p[1] &= ~records.CAP_HEALTH
 
     res, link, _ = run_patched(cat, patches={0xC2: no_health})
     sent_ops = {f[1] for f in link.sent}
@@ -1142,7 +1291,7 @@ def main() -> int:
         got = {f[1] for f in link.sent} & ops
         check(
             f"feature bit {bit} clear: the run connects, none of that bit's commands is sent, the others still are",
-            res["connect"].status == "pass" and not wire.has_feature(ctx.state["info"], bit) and not got and {0xD4, 0xD8, 0x1E, 0x95, 0x9B} - ops <= {f[1] for f in link.sent},
+            res["connect"].status == "pass" and not records.has_feature(ctx.state["info"], bit) and not got and {0xD4, 0xD8, 0x1E, 0x95, 0x9B} - ops <= {f[1] for f in link.sent},
             f"connect {res['connect'].status}; sent of the bit: {sorted(hex(o) for o in got)}; all sent: {sorted(hex(o) for o in {f[1] for f in link.sent})}",
         )
 
@@ -1153,12 +1302,12 @@ def main() -> int:
     res, link, ctx = run_patched(cat, patches={0xC2: bare})
     check(
         "firmware with no feature and no health record: the run connects and sends one command, the info request",
-        res["connect"].status == "pass" and ctx.state["info"]["feature_bits"] == 0 and [bytes(f) for f in link.sent] == [wire.encode_get_controller_info()],
+        res["connect"].status == "pass" and ctx.state["info"]["feature_bits"] == 0 and [bytes(f) for f in link.sent] == [cmd.get_controller_info()],
         f"connect {res['connect'].status}: {res['connect'].summary}; sent {[bytes(f).hex() for f in link.sent]}",
     )
     check(
         "feature bit 17 (a larger pattern is played) is known and listed",
-        wire.FEATURE["larger_pattern"] == 17 and any(r[0] == "17" and r[2] == "yes" for r in res_all["features"].table["rows"]) and not any("does not know" in n for n in res_all["features"].notes),
+        records.FEATURE["larger_pattern"] == 17 and any(r[0] == "17" and r[2] == "yes" for r in res_all["features"].table["rows"]) and not any("does not know" in n for n in res_all["features"].notes),
         str(res_all["features"].notes),
     )
     res, _, _ = run_patched(cat, sim_options={"uniform": True, "features": all_bits & ~(1 << 17)})
@@ -1229,7 +1378,7 @@ def main() -> int:
     )
 
     def fingerprints_not_valid(p: bytearray) -> None:
-        p[2] &= ~wire.INVENTORY_FLAGS["fp_valid"]
+        p[2] &= ~records.INVENTORY_FLAGS["fp_valid"]
 
     res, _, ctx = run_patched(cat, patches={0xD1: fingerprints_not_valid, 0xD0: fingerprints_not_valid})
     check(
@@ -1262,7 +1411,7 @@ def main() -> int:
     )
 
     def still_fingerprinting(p: bytearray) -> None:
-        p[2] |= wire.INVENTORY_FLAGS["fp_in_progress"]
+        p[2] |= records.INVENTORY_FLAGS["fp_in_progress"]
 
     t_wait = time.monotonic()
     res, _, _ = run_patched(cat, patches={0xD1: still_fingerprinting, 0xCA: or_byte(1, 0x04), 0x1E: or_byte(7, 0x01)})
@@ -1356,8 +1505,8 @@ def main() -> int:
     check("--sim-options that is not a JSON object is refused, not a crash", rc == 2 and "JSON object" in out, out[-200:])
 
     # ── the fourth review ──
-    check("a commit id is 7 to 40 hex digits; the word `unknown` is not one", wire.is_commit("51a0c0de") and wire.is_commit("a" * 40) and not any(wire.is_commit(x) for x in ("unknown", "", None, "51a0c0", "51a0c0dg")))
-    check("a controller address: six bytes, not all zero", wire.is_mac("04:E9:E5:51:10:10") and not any(wire.is_mac(x) for x in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF", "04:E9:E5", "", None)))
+    check("a commit id is 7 to 40 hex digits; the word `unknown` is not one", records.is_commit("51a0c0de") and records.is_commit("a" * 40) and not any(records.is_commit(x) for x in ("unknown", "", None, "51a0c0", "51a0c0dg")))
+    check("a controller address: six bytes, not all zero", records.is_mac("04:E9:E5:51:10:10") and not any(records.is_mac(x) for x in ("00:00:00:00:00:00", "FF:FF:FF:FF:FF:FF", "04:E9:E5", "", None)))
 
     def commit_unknown(p: bytearray) -> None:
         p[4:12] = b"unknown\x00"
@@ -1370,7 +1519,7 @@ def main() -> int:
     )
 
     def prefix_only(p: bytearray) -> None:
-        p[2] = (p[2] | wire.INVENTORY_FLAGS["fp_prefix"]) & ~wire.INVENTORY_FLAGS["ref_present"]
+        p[2] = (p[2] | records.INVENTORY_FLAGS["fp_prefix"]) & ~records.INVENTORY_FLAGS["ref_present"]
 
     res, _, ctx = run_patched(cat, patches={0xD1: prefix_only, 0xD0: prefix_only})
     y = report.hardware_yaml({"rig": "r", "by": "b", "when": "w", "simulated": True}, ctx.state)
@@ -1552,7 +1701,7 @@ def main() -> int:
     )
 
     def rescan_not_valid(p: bytearray) -> None:
-        p[2] &= ~wire.INVENTORY_FLAGS["presence_valid"]
+        p[2] &= ~records.INVENTORY_FLAGS["presence_valid"]
 
     res, _, ctx = run_patched(cat, patches={0xD0: rescan_not_valid, 0xD1: after_start(rescan_not_valid)})
     check(
@@ -1563,7 +1712,7 @@ def main() -> int:
 
     def first_scan_not_valid(p: bytearray, link) -> None:
         if bytes([2, 0xD0, 2]) not in link.sent:
-            p[2] &= ~wire.INVENTORY_FLAGS["presence_valid"]
+            p[2] &= ~records.INVENTORY_FLAGS["presence_valid"]
 
     res, _, _ = run_patched(cat, patches={0xD1: first_scan_not_valid})
     check(
@@ -2253,8 +2402,8 @@ def main() -> int:
         checks.PATTERN_SETS = real_sets
         shutil.rmtree(empty_set, ignore_errors=True)
     with SimLink({"uniform": True, "rows": 4}) as forty:
-        pages = [wire.decode_panel_inventory(forty.request(wire.encode_get_panel_inventory(first))) for first in (None, 32, 40)]
-        longest = max(len(forty.request(fr)) for fr in (wire.encode_get_panel_inventory(), wire.encode_start_identity_sweep(), wire.encode_get_panel_tail(), wire.encode_get_panel_reply_stats(), wire.encode_get_health()))
+        pages = [records.decode_panel_inventory(forty.request(cmd.get_panel_inventory(first))) for first in (None, 32, 40)]
+        longest = max(len(forty.request(fr)) for fr in (cmd.get_panel_inventory(), cmd.identity_sweep(), cmd.get_panel_tail(), cmd.get_panel_reply_stats(), cmd.get_health()))
     check(
         "the simulated controller gives the panel inventory of 40 positions in the firmware's pages of 32 (32, 8, then none), and no reply is longer than the firmware's 199 bytes",
         [(p_["first"], p_["n"], p_["panel_count"]) for p_ in pages] == [(0, 32, 40), (32, 8, 40), (40, 0, 40)] and longest <= 199,
@@ -2262,7 +2411,7 @@ def main() -> int:
     )
     bad_sim = SimLink({"testPatterns": "no-such-set"})
     try:
-        bad_sim.request(wire.encode_get_controller_info())
+        bad_sim.request(cmd.get_controller_info())
         refused = False
     except LinkError:
         refused = True
@@ -2676,7 +2825,7 @@ def main() -> int:
     res, _, _ = run_patched(cat, patches={0xD4: good_replies(panels=1)})
     check("the same on a record for 1 position, on an arena of 20, fails", res["panel-replies"].status == "fail" and "must agree" in res["panel-replies"].summary, res["panel-replies"].summary)
     res, _, _ = run_patched(cat, patches={0xD4: good_replies(counts_for=0)})
-    check("the same on a record with no counts per panel fails", res["panel-replies"].status == "fail" and "does not fit itself" in res["panel-replies"].summary, res["panel-replies"].summary)
+    check("the same on a record with no counts per panel fails (the library does not read it)", res["panel-replies"].status == "fail" and "do not decode" in res["panel-replies"].summary, res["panel-replies"].summary)
 
     # Firmware that does not report the rows it drives: the script cannot say that a silent position is in a named row.
     def no_rows_setting(p: bytearray) -> None:
@@ -2882,11 +3031,11 @@ def main() -> int:
         inner.resync()
 
         def ask(frame: bytes):
-            return wire.decode_response(inner.request(frame, 2.0))
+            return records.decode_response(inner.request(frame, 2.0))
 
-        pair, roles, ao = wire.decode_dio34(ask(wire.encode_get_dio34())), wire.decode_dio_role(ask(wire.encode_get_dio_role())), wire.decode_ao_voltage(ask(wire.encode_get_ao_voltage()))
-        pwm = wire.decode_dio34_pwm(ask(wire.encode_get_dio34_pwm()))
-        mode = wire.decode_operating_mode(ask(wire.encode_get_operating_mode()))
+        pair, roles, ao = records.decode_dio34(ask(cmd.get_dio34())), records.decode_dio_role(ask(cmd.get_dio_role())), records.decode_ao_voltage(ask(cmd.get_ao_voltage()))
+        pwm = records.decode_dio34_pwm(ask(cmd.get_dio34_pwm()))
+        mode = records.decode_operating_mode(ask(cmd.get_operating_mode()))
         return {
             "d34": pair["mode_code"],
             "r1": roles[0]["role_code"],
@@ -3081,7 +3230,7 @@ def main() -> int:
     trials = [f for f in link.sent if f[1] == 0x08]
     check(
         "play a pattern: the ramp plays at 20 frames per second, the trial ends by itself, all-on after a stopped trial stays on",
-        res["play-pattern"].status == "pass" and len(trials) == 2 and trials[0][5:7] == bytes([20, 0]) and trials[0][2] == wire.MODE_OPEN_LOOP and bytes([2, 0xFF, 6]) in link.sent and not ctx.state.get("own_display"),
+        res["play-pattern"].status == "pass" and len(trials) == 2 and trials[0][5:7] == bytes([20, 0]) and trials[0][2] == OPEN_LOOP and bytes([2, 0xFF, 6]) in link.sent and not ctx.state.get("own_display"),
         res["play-pattern"].summary,
     )
     check("the card is read once in the run: the play check reads it, and Test patterns on the card reports that read", res["sd-demo-patterns"].status == "pass" and ops(link).count(0x80) == 2, str(ops(link).count(0x80)))
@@ -3439,7 +3588,7 @@ def main() -> int:
                 super().__setitem__(k, v)
                 if k == "fw" and isinstance(v, dict):  # the firmware record is asked for only with that capability
                     info = self["info"]
-                    super().__setitem__("info", dict(info, capability=info.get("capability", 0) & ~wire.CAP_HEALTH))
+                    super().__setitem__("info", dict(info, capability=info.get("capability", 0) & ~records.CAP_HEALTH))
 
         ctx.state = NoHealth(ctx.state)
         res = checks.run_checks(ctx, sub)
@@ -3447,7 +3596,7 @@ def main() -> int:
         link.close()
     check(
         "firmware without a health record (the test ran with it first): nothing is shown, because a restart could not be seen",
-        bool(ctx_caps & wire.CAP_HEALTH) and all(res[k].status == "not_run" for k in DISPLAY_IDS) and "health record" in res["range"].summary and not DISPLAY_OPS & set(ops(link)),
+        bool(ctx_caps & records.CAP_HEALTH) and all(res[k].status == "not_run" for k in DISPLAY_IDS) and "health record" in res["range"].summary and not DISPLAY_OPS & set(ops(link)),
         f"{ctx_caps:#x} {res['range'].summary[:100]} {sorted(DISPLAY_OPS & set(ops(link)))}",
     )
     reads_seen["n"] = 0
@@ -3775,7 +3924,7 @@ def main() -> int:
     first = [bytes(f) for f in link.sent if f[1] in (0xA0, 0xA3, 0xAA, 0xAC, 0xAE, 0x92)][:4]
     check(
         "the first commands that touch an output make Digital IO 3 and 4 inputs, then ports 1 and 2, then Analog Out 0 V",
-        first == [wire.encode_set_dio34(wire.DIO34_INPUTS), wire.encode_set_dio_role(1, wire.ROLE_IN), wire.encode_set_dio_role(2, wire.ROLE_IN), wire.encode_set_ao_voltage(0)],
+        first == [cmd.set_dio34(records.DIO34_INPUTS), cmd.set_dio_role(1, records.ROLE_IN), cmd.set_dio_role(2, records.ROLE_IN), cmd.set_ao_voltage(0)],
         str([f.hex(" ") for f in first]),
     )
     check("the run leaves all four ports as inputs and Analog Out at 0 V, and knows it", left(link) == SAFE and not ctx.state.get("own_outputs") and not ctx.state.get("outputs_left_on"), str(left(link)))
@@ -3815,7 +3964,7 @@ def main() -> int:
     res, link, ctx = kit_run(["cabling"], sim={"aoMode": 1})
     check(
         "Analog Out left in frame-number mode by another program: the script sets it to programmable, says so, and goes on",
-        res["cabling"].status == "pass" and wire.encode_set_ao_mode(0) in [bytes(f) for f in link.sent] and any("followed the frame number" in v for _k, v in res["cabling"].details),
+        res["cabling"].status == "pass" and cmd.set_ao_mode(0) in [bytes(f) for f in link.sent] and any("followed the frame number" in v for _k, v in res["cabling"].details),
         f"{res['cabling'].summary} {res['cabling'].details}",
     )
     res, link, ctx = kit_run(["cabling"])
@@ -3921,7 +4070,11 @@ def main() -> int:
         del p[4:]
 
     res, link, ctx = kit_run(["cabling", "analog-in"], patches={0xA4: no_flags})
-    check("firmware whose reading has no flags: CHECK, not PASS", res["analog-in"].status == "check" and "does not say" in res["analog-in"].summary, res["analog-in"].summary)
+    check(
+        "a reading of Analog In without its flags does not decode: FAIL, never a PASS as 'not calibrated' (the library alone would read it so)",
+        res["analog-in"].status == "fail" and "has no flags" in (ctx.state.get("link_failed") or ""),
+        f"{res['analog-in'].summary} / {ctx.state.get('link_failed')}",
+    )
 
     def over(p: bytearray) -> None:
         p[4] |= 0x08
@@ -3955,6 +4108,28 @@ def main() -> int:
 
     res, link, ctx = display_run(["analog-cal-check"], patches={0xA7: cal_v3})
     check("a calibration record of another version: CHECK, not a guess", res["analog-cal-check"].status == "check" and "not the one this script knows" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+
+    res, link, ctx = display_run(["analog-cal-check"], raw={0xA7: lambda reply: bytes([2, 0, 0xA7])})
+    check(
+        "an accepted calibration reply with no record is not 'another version': FAIL, the run stops, and it does not become the rig's record",
+        res["analog-cal-check"].status == "fail" and "is empty" in res["analog-cal-check"].summary and "does not decode" in (ctx.state.get("link_failed") or "") and bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET) != "",
+        f"{res['analog-cal-check'].status}: {res['analog-cal-check'].summary} / {ctx.state.get('link_failed')}",
+    )
+    real_cal = m.decode_analog_cal
+
+    def cal_breaks(payload):
+        raise RuntimeError("the library broke (test)")
+
+    try:
+        m.decode_analog_cal = cal_breaks
+        res, link, ctx = display_run(["analog-cal-check"])
+    finally:
+        m.decode_analog_cal = real_cal
+    check(
+        "a library that fails on a whole calibration record: FAIL with what failed, not a length that is right called wrong",
+        res["analog-cal-check"].status == "fail" and "the library failed on this reply (RuntimeError" in res["analog-cal-check"].summary and "not the 34" not in res["analog-cal-check"].summary and "library failed" in (ctx.state.get("link_failed") or ""),
+        f"{res['analog-cal-check'].status}: {res['analog-cal-check'].summary}",
+    )
 
     def no_cal_bit(p: bytearray) -> None:
         p[1] &= ~0x40
@@ -4017,6 +4192,28 @@ def main() -> int:
     def no_pwm_bit(p: bytearray) -> None:
         p[10] &= ~0x02  # feature bit 9
 
+    # a library that fails once on a reply of a polling loop: the trace and the check must say the same
+    for name, only, cid, nth in (("decode_dio_role", ["cabling", "dio-34-pwm"], "dio-34-pwm", 60), ("decode_analog_samples", ["all-on-off"], "all-on-off", 1)):
+        real_dec, seen = getattr(m, name), {"n": 0}
+
+        def once(payload, real_dec=real_dec, seen=seen, nth=nth):
+            seen["n"] += 1
+            if seen["n"] == nth:
+                raise RuntimeError("fails once (test)")
+            return real_dec(payload)
+
+        try:
+            setattr(m, name, once)
+            res, link, ctx = (kit_run if "cabling" in only else display_run)(only, simulated=False)
+        finally:
+            setattr(m, name, real_dec)
+        in_trace = [e for e in ctx.trace if "does not decode" in str(e.get("error", ""))]
+        check(
+            f"a library decoder that fails once ({name}, call {nth}) during {cid}: the reply is 'does not decode' for the trace and for the check alike, so no PASS, and the run is not whole",
+            seen["n"] >= nth and bool(in_trace) and res[cid].status != "pass" and "not decode" in (ctx.state.get("link_failed") or "") and link.end is not None and link.end["d34"] == 0 and not link.end["running"],
+            f"{seen} trace errors {len(in_trace)} {res[cid].status}: {res[cid].summary[:120]} / {ctx.state.get('link_failed')} / {link.end}",
+        )
+
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xC2: no_pwm_bit})
     check("firmware without PWM on Digital IO 3 and 4: the PWM check is NOT RUN, and no PWM command is sent", res["dio-34-pwm"].status == "not_run" and not {0x92, 0x93} & set(ops(link)), res["dio-34-pwm"].summary)
 
@@ -4070,7 +4267,7 @@ def main() -> int:
     tried = [bytes(f) for f in link.sent[-7:]]
     check(
         "the last commands of that run are the ones that turn the outputs off, and their read-backs",
-        [f[1] for f in tried] == [0xAE, 0xAC, 0xAC, 0xA0, 0xAF, 0xAD, 0xA1] and tried[0] == wire.encode_set_dio34(wire.DIO34_INPUTS) and tried[3] == wire.encode_set_ao_voltage(0),
+        [f[1] for f in tried] == [0xAE, 0xAC, 0xAC, 0xA0, 0xAF, 0xAD, 0xA1] and tried[0] == cmd.set_dio34(records.DIO34_INPUTS) and tried[3] == cmd.set_ao_voltage(0),
         str([f.hex(" ") for f in tried]),
     )
     check("a run that may have left an output on exits with status 1", bringup.exit_status(0, False, {"outputs_left_on": True}) == 1 and bringup.exit_status(0, False, {"own_outputs": True}) == 1 and bringup.exit_status(0, False, {}) == 0)
@@ -4161,10 +4358,10 @@ def main() -> int:
     modes_set = [bytes(f) for f in link.sent if f[1] == 0x1D]
     check(
         "the mode rules pass: a change during a display is refused, a low-level change reads custom, Standard comes back, a mode that does not exist is refused",
-        res["mode-locks"].status == "pass" and len(res["mode-locks"].table["rows"]) == 4 and wire.encode_set_refresh_rate(200) in [bytes(f) for f in link.sent] and bytes([2, 0x1D, 2]) in modes_set,
+        res["mode-locks"].status == "pass" and len(res["mode-locks"].table["rows"]) == 4 and cmd.set_refresh_rate(200) in [bytes(f) for f in link.sent] and bytes([2, 0x1D, 2]) in modes_set,
         res["mode-locks"].summary,
     )
-    check("the mode check leaves Standard selected and confirmed", modes_set[-1] == wire.encode_set_operating_mode(0) and not ctx.state.get("own_mode") and not ctx.state.get("no_more_display") and ops(link)[len(ops(link)) - ops(link)[::-1].index(0x1D)] == 0x1E, f"{[f.hex(' ') for f in modes_set]} {[hex(o) for o in ops(link)[-6:]]}")
+    check("the mode check leaves Standard selected and confirmed", modes_set[-1] == cmd.set_operating_mode(0) and not ctx.state.get("own_mode") and not ctx.state.get("no_more_display") and ops(link)[len(ops(link)) - ops(link)[::-1].index(0x1D)] == 0x1E, f"{[f.hex(' ') for f in modes_set]} {[hex(o) for o in ops(link)[-6:]]}")
     # a command that the library holds back, in a check that the catalog let start
     full_bits = (1 << 20) - 1
 
@@ -4557,8 +4754,40 @@ def main() -> int:
     modes_set = [bytes(f) for f in link.sent if f[1] == 0x1D]
     check(
         "a refresh rate that is refused fails the mode rules, and Standard is selected again all the same",
-        res["mode-locks"].status == "fail" and "A mode rule does not hold" in res["mode-locks"].summary and modes_set[-1] == wire.encode_set_operating_mode(0) and not ctx.state.get("own_mode"),
+        res["mode-locks"].status == "fail" and "A mode rule does not hold" in res["mode-locks"].summary and modes_set[-1] == cmd.set_operating_mode(0) and not ctx.state.get("own_mode"),
         res["mode-locks"].summary,
+    )
+
+    def odd_selected(p: bytearray, link_) -> None:
+        # the accepted reply to "select Standard again": it names a mode that does not exist, and says a display runs
+        if 0x16 in ops(link_) and link_.sent[-1] == cmd.set_operating_mode(0) and not odd["done"]:
+            odd["done"] = True
+            p[2] = 99
+            p[7] |= 1
+
+    odd = {"done": False}
+    res, link, ctx = display_run(["mode-locks", "play-pattern"], patches={0x1D: odd_selected})
+    after = ops(link)[max(i for i, f in enumerate(link.sent) if bytes(f) == cmd.set_refresh_rate(200)) :]
+    check(
+        "an accepted reply to a mode selection that does not decode stops the run, though the check looks only at whether it was accepted: no PASS, and nothing is played after it",
+        odd["done"] and res["mode-locks"].status == "fail" and "does not decode" in (ctx.state.get("link_failed") or "") and "select Standard again" in ctx.state["link_failed"] and res["play-pattern"].status == "not_run" and 0x08 not in after and not ctx.state.get("own_mode"),
+        f"{res['mode-locks'].status}: {res['mode-locks'].summary[:120]} / {ctx.state.get('link_failed')} / play-pattern {res['play-pattern'].status} / {[hex(o) for o in after]}",
+    )
+
+    def empty_first(reply: bytes) -> bytes:
+        # the reply to the selection while the display runs: accepted, and with no record
+        if not empty["done"]:
+            empty["done"] = True
+            return bytes([2, 0, 0x1D])
+        return reply
+
+    empty = {"done": False}
+    res, link, ctx = display_run(["mode-locks", "play-pattern"], raw={0x1D: empty_first}, simulated=False)
+    at = next(i for i, f in enumerate(link.sent) if f[1] == 0x1D)
+    check(
+        "an accepted mode reply with no record while the script's own display is on stops the run too (a real port): the display is stopped and confirmed, Standard stays, and nothing is played after it",
+        empty["done"] and res["mode-locks"].status == "fail" and "does not decode" in (ctx.state.get("link_failed") or "") and res["play-pattern"].status == "not_run" and not {0x08, 0xFF, 0x32} & set(ops(link)[at + 1 :]) and link.end == {**link.end, "standard": True, "running": False} and not ctx.state.get("display_left_on"),
+        f"{res['mode-locks'].status}: {res['mode-locks'].summary[:120]} / {ctx.state.get('link_failed')} / play-pattern {res['play-pattern'].status} / {[hex(o) for o in ops(link)[at + 1:]]} / {link.end}",
     )
 
     def stays_custom(p: bytearray, link_) -> None:
@@ -4930,7 +5159,7 @@ def main() -> int:
     def n93(link_) -> int:
         return len([f for f in link_.sent if f[1] == 0x93])
 
-    PWM_STEPS = {wire.encode_set_dio34_pwm(3, 500, 100000): 1, wire.encode_set_dio34_pwm_duty(4, 250): 2, wire.encode_set_dio34_pwm(3, 500, 1000): 3}
+    PWM_STEPS = {cmd.set_dio34_pwm(3, 500, 100000): 1, cmd.set_dio34_pwm(4, 250): 2, cmd.set_dio34_pwm(3, 500, 1000): 3}
 
     def where(link_) -> tuple[int, str, int]:
         """Which request for the PWM record this is: (step 1 to 3 or 0, "before" or "after"
@@ -5026,10 +5255,10 @@ def main() -> int:
         return patch
 
     for to, change, at_row, what in (
-        (wire.encode_set_dio34_pwm_duty(4, 250), field(2, 2, 100), 1, "the reply to the duty of Digital IO 4 says that Digital IO 3 now has 10 %"),
-        (wire.encode_set_dio34_pwm(3, 500, 100000), field(4, 2, 750), 0, "the reply to the first step says that Digital IO 4 runs at 75 %"),
-        (wire.encode_set_dio34_pwm_duty(4, 0), field(4, 2, 750), 0, "the reply to duty 0 for Digital IO 4, before the first step, says 75 %"),
-        (wire.encode_set_dio34_pwm(3, 500, 100000), flag_off(0x01), 0, "the reply to the first step says that the board has no PWM"),
+        (cmd.set_dio34_pwm(4, 250), field(2, 2, 100), 1, "the reply to the duty of Digital IO 4 says that Digital IO 3 now has 10 %"),
+        (cmd.set_dio34_pwm(3, 500, 100000), field(4, 2, 750), 0, "the reply to the first step says that Digital IO 4 runs at 75 %"),
+        (cmd.set_dio34_pwm(4, 0), field(4, 2, 750), 0, "the reply to duty 0 for Digital IO 4, before the first step, says 75 %"),
+        (cmd.set_dio34_pwm(3, 500, 100000), flag_off(0x01), 0, "the reply to the first step says that the board has no PWM"),
     ):
         res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: reply_says(to, change)})
         rp = res["dio-34-pwm"]
@@ -5047,7 +5276,7 @@ def main() -> int:
             f"{rp.summary} {[f.hex() for f in cmds]} {rp.table['rows']}",
         )
 
-    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: reply_says(wire.encode_set_dio34_pwm_duty(3, 0), field(2, 2, 500))})
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: reply_says(cmd.set_dio34_pwm(3, 0), field(2, 2, 500))})
     rp = res["dio-34-pwm"]
     check(
         "the reply to duty 0 for Digital IO 3, at the end, says 50 %: FAIL, though the last reply and the lines say that all is off",
@@ -5069,7 +5298,7 @@ def main() -> int:
     )
 
     # the two commands that set the period back, at the very end: their replies are judged whole too
-    back_3, off_4 = wire.encode_set_dio34_pwm(3, 0, 1000), wire.encode_set_dio34_pwm_duty(4, 0)
+    back_3, off_4 = cmd.set_dio34_pwm(3, 0, 1000), cmd.set_dio34_pwm(4, 0)
 
     def last_off_4(change):
         def patch(p: bytearray, link_) -> None:
@@ -5237,10 +5466,10 @@ def main() -> int:
     )
     res, link, ctx = kit_run(["cabling", "dio-34-pwm", "stop"], sim={"pwmPeriodUs": 2000})
     pwm_sent = [bytes(f) for f in link.sent if f[1] == 0x92]
-    with_period = [f for f in pwm_sent if len(f) > len(wire.encode_set_dio34_pwm_duty(3, 0))]
+    with_period = [f for f in pwm_sent if len(f) > len(cmd.set_dio34_pwm(3, 0))]
     check(
         "the PWM check sets the period back to the one it found, with both duties 0, and the Stop check sets no period",
-        res["dio-34-pwm"].status == "pass" and res["stop"].status == "pass" and with_period[-1] == wire.encode_set_dio34_pwm(3, 0, 2000) and len(with_period) == 3 and ("Period as found", "2000 us; the script sets it back at the end, with both duties 0") in res["dio-34-pwm"].details,
+        res["dio-34-pwm"].status == "pass" and res["stop"].status == "pass" and with_period[-1] == cmd.set_dio34_pwm(3, 0, 2000) and len(with_period) == 3 and ("Period as found", "2000 us; the script sets it back at the end, with both duties 0") in res["dio-34-pwm"].details,
         f"{summaries(res, ['dio-34-pwm', 'stop'])} {[f.hex(' ') for f in with_period]}",
     )
 
@@ -5280,7 +5509,7 @@ def main() -> int:
     res, link, ctx = display_run(["mode-locks", "play-pattern"], late={0x16}, simulated=False)
     check(
         "a real port: the reply to the refresh rate is lost after the controller took it: Standard is selected again all the same, and read back",
-        res["mode-locks"].status == "fail" and ops(link)[-3:] == [0x16, 0x1D, 0x1E] and bytes(link.sent[-2]) == wire.encode_set_operating_mode(0) and not ctx.state.get("own_mode") and not ctx.state.get("mode_left") and res["play-pattern"].status == "not_run",
+        res["mode-locks"].status == "fail" and ops(link)[-3:] == [0x16, 0x1D, 0x1E] and bytes(link.sent[-2]) == cmd.set_operating_mode(0) and not ctx.state.get("own_mode") and not ctx.state.get("mode_left") and res["play-pattern"].status == "not_run",
         f"{res['mode-locks'].summary} {[hex(o) for o in ops(link)[-4:]]} {ctx.state.get('own_mode')} {ctx.state.get('mode_left')}",
     )
     res, link, ctx = display_run(["mode-locks", "play-pattern"], late={0x16}, dead=DeadAfter(0x16, {0x1D, 0x1E}), simulated=False)
@@ -5296,7 +5525,7 @@ def main() -> int:
         ctx_end.ask(m.set_refresh_rate(200), "a rate set by a check that then failed")
         ctx_end.state["own_mode"] = True
         first_try = ctx_end.last_standard()
-        rec_end = wire.decode_operating_mode(ctx_end.ask(m.get_operating_mode(), "mode"))
+        rec_end = records.decode_operating_mode(ctx_end.ask(m.get_operating_mode(), "mode"))
         second_try_sent = len(ctx_end.link.sent)
         ctx_end.last_standard()
     finally:
@@ -5476,7 +5705,7 @@ def main() -> int:
     )
 
     def fast_reads_off(p: bytearray, link_) -> None:
-        if bytes(link_.sent[-1]) == wire.encode_set_dio34_pwm(3, 500, 1000):
+        if bytes(link_.sent[-1]) == cmd.set_dio34_pwm(3, 500, 1000):
             p[1] &= ~0x04
             p[2:4] = bytes(2)
 
@@ -5490,7 +5719,7 @@ def main() -> int:
     # the fast period: the share of high reads is a sample of the duty
     def in_fast_watch(link_) -> bool:
         pwm = [f for f in link_.sent if f[1] == 0x92]
-        return bool(pwm) and bytes(pwm[-1]) == wire.encode_set_dio34_pwm(3, 500, 1000)
+        return bool(pwm) and bytes(pwm[-1]) == cmd.set_dio34_pwm(3, 500, 1000)
 
     def always_high_fast(p: bytearray, link_) -> None:
         if in_fast_watch(link_):
@@ -5529,7 +5758,7 @@ def main() -> int:
     )
 
     def display_gone(p: bytearray, link_) -> None:
-        if len(link_.sent) >= 2 and bytes(link_.sent[-2]) == wire.encode_set_operating_mode(1):
+        if len(link_.sent) >= 2 and bytes(link_.sent[-2]) == cmd.set_operating_mode(1):
             p[7] &= ~0x01
 
     res, link, ctx = display_run(["mode-locks"], patches={0x1E: display_gone})
@@ -5583,6 +5812,12 @@ def main() -> int:
     check("an empty crash record passes", res["health"].status == "pass" and ("Crash record", "none") in res["health"].details and 0xCC in ops(link), str(res["health"].details))
     res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": "fault"})
     check("a crash record fails, with the fault and its address", res["health"].status == "fail" and "HardFault at 0x6000ABCD" in res["health"].summary, res["health"].summary)
+    res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": "fault"}, raw={0xCC: lambda reply: cut_to(reply, 40)})
+    check(
+        "a crash record that was cut fails the health check and stops the run: the fault it held is not read as none",
+        res["health"].status == "fail" and "could not be read" in res["health"].summary and "crash report: 40 bytes" in (ctx.state.get("link_failed") or ""),
+        f"{res['health'].status}: {res['health'].summary} / {ctx.state.get('link_failed')}",
+    )
 
     def restarted_late(p: bytearray, link_) -> None:
         if len([f for f in link_.sent if f[1] == 0xCA]) >= 2:
@@ -5699,7 +5934,7 @@ def main() -> int:
             p[0] = 2  # Digital IO 1 reads as an output while PWM runs on ports 3 and 4
 
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: port1_out_while_pwm})
-    zero_pwm = (wire.encode_set_dio34_pwm(3, 0, 1000), wire.encode_set_dio34_pwm_duty(3, 0), wire.encode_set_dio34_pwm_duty(4, 0))
+    zero_pwm = (cmd.set_dio34_pwm(3, 0, 1000), cmd.set_dio34_pwm(3, 0), cmd.set_dio34_pwm(4, 0))
     with_duty = [f for f in link.sent if f[1] == 0x92 and bytes(f) not in zero_pwm]
     check(
         "PWM: Digital IO 1 found as an output while ports 3 and 4 drive: no PWM command with a duty follows, the run ends, the ports are inputs",
@@ -5864,7 +6099,7 @@ def main() -> int:
 
     # Stop: a step that is wrong ends the check and what shows light or drives
     def duty4_zero(p: bytearray, link_) -> None:
-        if bytes(link_.sent[-1]) == wire.encode_set_dio34_pwm_duty(4, 500):
+        if bytes(link_.sent[-1]) == cmd.set_dio34_pwm(4, 500):
             p[4:6] = bytes(2)  # the controller says that Digital IO 4 has no duty
 
     res, link, ctx = kit_run(["cabling", "stop", "dio-12-out"], patches={0x92: duty4_zero})
@@ -5957,7 +6192,7 @@ def main() -> int:
         refused_busy = str(e)
     check("a port that never becomes quiet is refused, closed, and nothing is written to it", "did not become quiet" in refused_busy and chatty.closed and not chatty.tx, refused_busy)
     reply = bytes([4, 0, 0xC2, 1, 0x80])
-    info_request = wire.encode_get_controller_info()
+    info_request = cmd.get_controller_info()
 
     class AnswerSerial(FakeSerialModule):
         """Puts the next entry of `answers` on the line when a request is written."""
@@ -6278,20 +6513,20 @@ def main() -> int:
             return b"\xf0" * n if self.noisy else super().read(n)  # 240: no frame can start with it
 
     with SimLink({"uniform": True}) as sim:
-        idle_mode = sim.request(wire.encode_get_operating_mode())
+        idle_mode = sim.request(cmd.get_operating_mode())
     stop_ok = bytes([2, 0, 0x30])
     want_outputs = b"".join(
         [
-            wire.encode_set_dio34(wire.DIO34_INPUTS),
-            wire.encode_set_dio_role(1, wire.ROLE_IN),
-            wire.encode_set_dio_role(2, wire.ROLE_IN),
-            wire.encode_set_ao_voltage(0),
-            wire.encode_get_dio34(),
-            wire.encode_get_dio_role(),
-            wire.encode_get_ao_voltage(),
+            cmd.set_dio34(records.DIO34_INPUTS),
+            cmd.set_dio_role(1, records.ROLE_IN),
+            cmd.set_dio_role(2, records.ROLE_IN),
+            cmd.set_ao_voltage(0),
+            cmd.get_dio34(),
+            cmd.get_dio_role(),
+            cmd.get_ao_voltage(),
         ]
     )
-    want_mode = wire.encode_set_operating_mode(wire.MODES[0]["value"]) + wire.encode_get_operating_mode()
+    want_mode = cmd.set_operating_mode(records.MODES[0]["value"]) + cmd.get_operating_mode()
     real_last = checks.LAST_TIMEOUT_S
     checks.LAST_TIMEOUT_S = 0.2
     try:
@@ -6318,7 +6553,7 @@ def main() -> int:
         nlink.close()
         check(
             "a real port that keeps sending after the script lit the arena: Stop is still WRITTEN to the port, and the arena is reported as lit",
-            wrote_stop == wire.encode_stop() and ctx.state.get("display_left_on") and ctx.state.get("own_display"),
+            wrote_stop == cmd.stop_display() and ctx.state.get("display_left_on") and ctx.state.get("own_display"),
             wrote_stop.hex(" "),
         )
         check(
@@ -6338,7 +6573,7 @@ def main() -> int:
         olink.close()
         check(
             "a real port whose read fails while the reply to Stop is awaited: the port stays open, and the seven output commands and the two mode commands are still written",
-            stayed_open and once.fail_reads == 0 and wrote_stop == wire.encode_stop() and wrote_outputs == want_outputs and wrote_mode == want_mode and "serial port failed" in ctx.trace[0].get("error", ""),
+            stayed_open and once.fail_reads == 0 and wrote_stop == cmd.stop_display() and wrote_outputs == want_outputs and wrote_mode == want_mode and "serial port failed" in ctx.trace[0].get("error", ""),
             (wrote_stop + wrote_outputs + wrote_mode).hex(" ") + " / " + str(ctx.trace[0].get("error")),
         )
         check("and with no answer to them the arena is reported as lit, the outputs as on, the mode as left", bool(ctx.state.get("display_left_on") and ctx.state.get("outputs_left_on") and ctx.state.get("mode_left")))
@@ -6355,7 +6590,7 @@ def main() -> int:
             real_request_last = slink.request_last
 
             def request_last(frame, timeout=2.0):
-                if bytes(frame) == wire.encode_get_operating_mode():
+                if bytes(frame) == cmd.get_operating_mode():
                     port.rx += before_mode
                     if fail_waiting_at_mode:
                         port.fail_waiting = 1  # the look at the line before this request fails
@@ -6370,7 +6605,7 @@ def main() -> int:
             slink.close()
             return sctx, wrote_all
 
-        both = wire.encode_stop() + wire.encode_get_operating_mode()
+        both = cmd.stop_display() + cmd.get_operating_mode()
         sctx, wrote_all = stop_with(stop_ok, idle_mode)
         check("Stop answered and a whole mode record that says no display runs: the display counts as off (the fake port works)", not sctx.state.get("own_display") and not sctx.state.get("display_left_on") and wrote_all == both)
         sctx, wrote_all = stop_with(stop_ok, idle_mode + idle_mode)
@@ -6408,7 +6643,7 @@ def main() -> int:
         sctx, wrote_all = stop_with(stop_ok + idle_mode, b"")
         check(
             "a mode record that came WITH the reply to Stop: the display is NOT confirmed off (that record is nobody's reply)",
-            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "a second reply came with the reply" in sctx.trace[-1].get("error", "") and wrote_all == wire.encode_stop(),
+            sctx.state.get("own_display") and sctx.state.get("display_left_on") and "a second reply came with the reply" in sctx.trace[-1].get("error", "") and wrote_all == cmd.stop_display(),
             str(sctx.trace[-1].get("error")),
         )
         sctx, wrote_all = stop_with(stop_ok, b"", before_mode=idle_mode)
@@ -6496,7 +6731,7 @@ def main() -> int:
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         own.rx += idle_mode  # somebody else's reply is on the line
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True)
             went = "no error"
         except LinkError as e:
             went = str(e)
@@ -6520,7 +6755,7 @@ def main() -> int:
         own.answers.append(reply)
         SerialLink.request(wlink, info_request, 0.3)  # the request before this one was written: `wrote` is True
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True)
             went = "no error"
         except KeyboardInterrupt:
             went = "interrupted"
@@ -6543,7 +6778,7 @@ def main() -> int:
                 self.times: list[float] = []
 
             def write(self, data) -> int:
-                if self.cut and bytes(data)[1] == wire.ALL_ON:
+                if self.cut and bytes(data)[1] == ALL_ON:
                     self.cut = False
                     time.sleep(0.45)  # a slow write: longer than the wait itself
                     self.tx += bytes(data)[:2]
@@ -6558,7 +6793,7 @@ def main() -> int:
         wlink = SerialLink("/dev/fake-port", serial_module=own)
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True)
             went = "no error"
         except KeyboardInterrupt:
             went = "interrupted"
@@ -6569,7 +6804,7 @@ def main() -> int:
         gap = own.times[1] - own.times[0] if len(own.times) > 1 else -1.0
         check(
             "All on, interrupted inside a slow write (two of its bytes are out), and the reads fail after it: the display is the script's, and Stop is written only 0.4 s after the LAST byte went out (the firmware drops a half command after 250 ms)",
-            went == "interrupted" and owned and bytes(own.tx[2:4]) == wire.encode_stop() and 0.39 <= gap < 1.0,
+            went == "interrupted" and owned and bytes(own.tx[2:4]) == cmd.stop_display() and 0.39 <= gap < 1.0,
             f"{went}; own_display {owned}; wrote {bytes(own.tx).hex(' ')}; Stop came {gap:.2f} s after the cut write",
         )
         wlink.close()
@@ -6578,7 +6813,7 @@ def main() -> int:
         wlink = SerialLink("/dev/fake-port", serial_module=own)
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True)
             went = "no error"
         except LinkError as e:
             went = str(e)
@@ -6587,7 +6822,7 @@ def main() -> int:
         gap = own.times[1] - own.times[0] if len(own.times) > 1 else -1.0
         check(
             "a write that returns after two of the three bytes is a LinkError, and Stop waits the same 0.4 s",
-            went.startswith("only 2 of 3 bytes of the request were written") and wctx.state.get("link_failed") and bytes(own.tx[2:4]) == wire.encode_stop() and 0.39 <= gap < 1.0,
+            went.startswith("only 2 of 3 bytes of the request were written") and wctx.state.get("link_failed") and bytes(own.tx[2:4]) == cmd.stop_display() and 0.39 <= gap < 1.0,
             f"{went}; wrote {bytes(own.tx).hex(' ')}; Stop came {gap:.2f} s after the short write",
         )
         wlink.close()
@@ -6595,13 +6830,13 @@ def main() -> int:
         # A write of which the port says that no byte went out: nothing was sent.
         class NoWrite(AnswerSerial):
             def write(self, data) -> int:
-                return 0 if bytes(data)[1] == wire.ALL_ON else super().write(data)
+                return 0 if bytes(data)[1] == ALL_ON else super().write(data)
 
         own = NoWrite()
         wlink = SerialLink("/dev/fake-port", serial_module=own)
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True)
             went = "no error"
         except LinkError as e:
             went = f"{type(e).__name__}: {e}"
@@ -6655,14 +6890,14 @@ def main() -> int:
             def write(self, data) -> int:
                 self.wrote_at.append(time.monotonic())
                 n = super().write(data)
-                self.noisy = self.noisy or bytes(data)[1] == wire.ALL_ON
+                self.noisy = self.noisy or bytes(data)[1] == ALL_ON
                 return n
 
         own = NoisyAfter()
         wlink = SerialLink("/dev/fake-port", serial_module=own)
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True)
             went = "no error"
         except LinkError as e:
             went = str(e)
@@ -6671,7 +6906,7 @@ def main() -> int:
         to_stop = own.wrote_at[1] - t0 if len(own.wrote_at) > 1 else -1.0
         check(
             "All on, then bytes that never stop: the wait for a quiet line (3 s) is made once, after the failed command; Stop is then written within a second, not after a second wait",
-            "not a reply" in went and bytes(own.tx[3:5]) == wire.encode_stop() and 0 <= to_stop < 1.0 and wctx.state.get("display_left_on"),
+            "not a reply" in went and bytes(own.tx[3:5]) == cmd.stop_display() and 0 <= to_stop < 1.0 and wctx.state.get("display_left_on"),
             f"{went}; Stop was written {to_stop:.2f} s after the last resort began; wrote {bytes(own.tx).hex(' ')}",
         )
         wlink.close()
@@ -6717,13 +6952,13 @@ def main() -> int:
 
             def write(self, data) -> int:
                 n = super().write(data)
-                self.cut = self.cut or bytes(data)[1] == wire.ALL_ON
+                self.cut = self.cut or bytes(data)[1] == ALL_ON
                 return n
 
             def read(self, n: int = 1) -> bytes:
                 if self.cut:
                     self.cut = False
-                    self.rx += bytes([2, 0, wire.ALL_ON])
+                    self.rx += bytes([2, 0, ALL_ON])
                     raise KeyboardInterrupt
                 return super().read(n)
 
@@ -6731,7 +6966,7 @@ def main() -> int:
         wlink = SerialLink("/dev/fake-port", serial_module=own)
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True)
             went = "no error"
         except KeyboardInterrupt:
             went = "interrupted"
@@ -6740,7 +6975,7 @@ def main() -> int:
         wctx.last_stop()
         check(
             "All on, interrupted while its reply was awaited: the run is marked as not whole, the late reply is thrown away first, and Stop is written and CONFIRMED (the arena is not reported as lit)",
-            went == "interrupted" and "interrupted before the reply was read" in (failed or "") and not wctx.state.get("own_display") and not wctx.state.get("display_left_on") and bytes(own.tx) == wire.encode_all_on(wire.RANGE_MAX) + both,
+            went == "interrupted" and "interrupted before the reply was read" in (failed or "") and not wctx.state.get("own_display") and not wctx.state.get("display_left_on") and bytes(own.tx) == cmd.all_on(records.RANGE_MAX) + both,
             f"{went}; {failed}; own_display {wctx.state.get('own_display')}; wrote {bytes(own.tx).hex(' ')}; {wctx.trace[-1].get('error')}",
         )
         wlink.close()
@@ -6810,7 +7045,7 @@ def main() -> int:
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         own.rx += idle_mode
         try:
-            wctx.ask(m.set_operating_mode(wire.MODES[1]["value"]), "select another mode", changes_mode=True)
+            wctx.ask(m.set_operating_mode(records.MODES[1]["value"]), "select another mode", changes_mode=True)
             went = "no error"
         except LinkError as e:
             went = str(e)
@@ -6821,7 +7056,7 @@ def main() -> int:
         wlink = SerialLink("/dev/fake-port", serial_module=own)
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         try:
-            wctx.ask(m.set_operating_mode(wire.MODES[1]["value"]), "select another mode", changes_mode=True, timeout=0.1)
+            wctx.ask(m.set_operating_mode(records.MODES[1]["value"]), "select another mode", changes_mode=True, timeout=0.1)
         except LinkError:
             pass
         check("a mode command that was written and not answered: the mode IS the script's to set back", wctx.state.get("own_mode") is True and wctx.trace[0].get("sent") is None)
@@ -6830,18 +7065,18 @@ def main() -> int:
         wlink = SerialLink("/dev/fake-port", serial_module=own)
         wctx = known(checks.Context(wlink, dict(DISPLAY_ANSWERS)))
         try:
-            wctx.ask(m.all_on(wire.RANGE_MAX), "all LEDs on", starts_display=True, timeout=0.1)
+            wctx.ask(m.all_on(records.RANGE_MAX), "all LEDs on", starts_display=True, timeout=0.1)
             went = "no error"
         except LinkError as e:
             went = str(e)
-        check("All on that was written and not answered: the display IS the script's (the old rule holds)", went == "the controller did not answer in time" and bytes(own.tx) == wire.encode_all_on(wire.RANGE_MAX) and wctx.state.get("own_display") is True, went)
+        check("All on that was written and not answered: the display IS the script's (the old rule holds)", went == "the controller did not answer in time" and bytes(own.tx) == cmd.all_on(records.RANGE_MAX) and wctx.state.get("own_display") is True, went)
         wlink.close()
     finally:
         checks.LAST_TIMEOUT_S = real_last
 
     fake.fail_read = True
     try:
-        ser.request(wire.encode_get_controller_info(), timeout=0.1)
+        ser.request(cmd.get_controller_info(), timeout=0.1)
         wrapped = False
     except LinkError as e:
         wrapped = "serial port failed" in str(e)

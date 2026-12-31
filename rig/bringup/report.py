@@ -18,7 +18,7 @@ import html
 import json
 import re
 
-import wire
+import records
 from checks import CHECK, FAIL, NOT_RUN, PASS, STATUS_WORD, run_seconds, run_text
 
 # Colors, cards, tiles and the panel grid are the prototype's.
@@ -137,8 +137,8 @@ def _tiles(meta: dict, cat: dict, results: dict, state: dict) -> list[str]:
         sub = f"power-good {'high' if power['power_good'] else 'LOW'}" + (f", draws {power['supply_ma']} mA now" if power["current_fresh"] else "")
         tiles.append(_tile("Power input", value, sub, results, ("power-input",), "contract held"))
     if inv:
-        present = [e for e in inv["entries"] if e["status"] in wire.PANEL_PRESENT]
-        images = len(set(wire.panel_fingerprints(inv).values()))
+        present = [e for e in inv["entries"] if e["status"] in records.PANEL_PRESENT]
+        images = len(set(records.panel_fingerprints(inv).values()))
         if state.get("inventory_changed"):
             # The count is of the last scan; the Panels present result is of the first one.
             tiles.append(
@@ -193,8 +193,8 @@ def _controller_card(meta: dict, state: dict) -> str:
     if info.get("mac"):
         kv.append(("Network address (MAC)", info["mac"]))
     if info.get("feature_bits") is not None:
-        have = [name for name, bit in wire.FEATURE.items() if wire.has_feature(info, bit)]
-        kv.append(("Features", f"{len(have)} of {len(wire.FEATURE)} known: " + ", ".join(n.replace("_", " ") for n in have)))
+        have = [name for name, bit in records.FEATURE.items() if records.has_feature(info, bit)]
+        kv.append(("Features", f"{len(have)} of {len(records.FEATURE)} known: " + ", ".join(n.replace("_", " ") for n in have)))
     if power:
         kv.append(("USB-C controller", ("present" if power["chip"] else "ABSENT") + f", state: {power['pd_state_name']}"))
         kv.append(("PD contract", f"{power['contract_mv']} mV / {power['contract_ma']} mA" if power["contract"] else "none"))
@@ -211,7 +211,7 @@ def _panels_cards(state: dict) -> str:
     fw = state.get("fw") or {}
     identity = state.get("identity") or {}
     tail = {r["panel"]: r for r in (state.get("tail") or {}).get("rows", [])}
-    crc = wire.panel_fingerprints(inv)
+    crc = records.panel_fingerprints(inv)
     out = []
     w = out.append
     cols = fw.get("cols") or 10
@@ -221,7 +221,7 @@ def _panels_cards(state: dict) -> str:
     by_row = [entries[i : i + cols_n] for i in range(0, len(entries), cols_n)]
     for e in [e for row in reversed(by_row) for e in row]:  # row 0 is the bottom of the arena: draw it last
         n = e["panel"]
-        if e["status"] not in wire.PANEL_PRESENT:
+        if e["status"] not in records.PANEL_PRESENT:
             w(f'<div class="slot absent"><b>{n}</b><br>empty</div>')
             continue
         rec = identity.get(n)
@@ -246,7 +246,7 @@ def _panels_cards(state: dict) -> str:
             states = sorted({e["status_name"].replace("fw_", "firmware ").replace("_", " ") for e in inv["entries"] if e["panel"] in members})
             w(f"<tr><td>{value:08X}</td><td>{esc(', '.join(states))}</td><td>{esc(', '.join(str(m) for m in sorted(members)))}</td></tr>")
         w('</table><p class="note">The controller took these fingerprints when it started. A panel that got new firmware since then shows its old one until the controller restarts.</p></div>')
-    present = [e["panel"] for e in inv["entries"] if e["status"] in wire.PANEL_PRESENT]
+    present = [e["panel"] for e in inv["entries"] if e["status"] in records.PANEL_PRESENT]
     if present and (identity or tail):
         w(
             '<div class="card"><table class="small"><tr><th class="n">Panel</th><th class="n">Temperature</th><th>Chip id</th><th>Label</th>'
@@ -557,8 +557,8 @@ def to_yaml(value, indent: int = 0) -> str:
 
 RUN_UTC_FORMAT = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z"  # the one layout of run_utc: sorts as text
 RECORD_SCHEMA = 1  # raise when a key changes its meaning; an older script never replaces a newer record
-FINGERPRINTED = wire.PANEL_FINGERPRINTED
-PRESENT = wire.PANEL_PRESENT
+FINGERPRINTED = records.PANEL_FINGERPRINTED
+PRESENT = records.PANEL_PRESENT
 RECORD_KIND = "g6-rig-hardware"  # the first key of every record: what the file is
 
 
@@ -569,15 +569,15 @@ def record_complete(state: dict) -> bool:
     inv = state.get("inventory")
     if not (state.get("connected") and state.get("fw") and inv and state.get("identity_complete")):
         return False
-    if not wire.is_mac((state.get("info") or {}).get("mac")) or not wire.is_commit(state["fw"].get("sha")):
+    if not records.is_mac((state.get("info") or {}).get("mac")) or not records.is_commit(state["fw"].get("sha")):
         return False  # a build that reads `unknown`, or no usable address: not traceable
     if state.get("trace_lost"):
         return False  # the log of this run's commands is not whole
     fw = state["fw"]
     if fw.get("rows_setting") and fw["rows"] * fw["cols"] != inv["panel_count"]:
         return False  # the rows in use and the positions of the inventory do not fit each other
-    crc = wire.panel_fingerprints(inv)
-    if not inv["flags"] & wire.INVENTORY_FLAGS["presence_valid"]:
+    crc = records.panel_fingerprints(inv)
+    if not inv["flags"] & records.INVENTORY_FLAGS["presence_valid"]:
         return False  # the controller does not vouch for its own panel scan
     return all(e["panel"] in crc for e in inv["entries"] if e["status"] in PRESENT)
 
@@ -621,16 +621,16 @@ def hardware_record(meta: dict, state: dict) -> dict:
             "firmware_date": fw.get("date"),
             "firmware_branch": fw.get("branch"),
             "firmware_changed_code": fw.get("dirty"),
-            "features": [name for name, bit in wire.FEATURE.items() if wire.has_feature(info, bit)],
+            "features": [name for name, bit in records.FEATURE.items() if records.has_feature(info, bit)],
             "metronome_hz": mode.get("metronome_hz"),
         },
     }
     if inv:
         rec["positions"] = inv["panel_count"]
         # the image the controller compares with; null when it has none on its SD card
-        rec["panel_firmware_reference"] = f"{inv['ref_crc32']:08X}" if wire.reference_present(inv) else None
+        rec["panel_firmware_reference"] = f"{inv['ref_crc32']:08X}" if records.reference_present(inv) else None
         rec["panel_firmware_bytes"] = inv["fp_len"]  # how much of each panel's flash the fingerprint covers
-        rec["panel_firmware_compared"] = "whole image" if wire.fingerprints_whole_image(inv) else "first 64 KiB only"
+        rec["panel_firmware_compared"] = "whole image" if records.fingerprints_whole_image(inv) else "first 64 KiB only"
         # Missing = no panel at a position of the rows the run judged against (rows_fitted).
         # The positions of the rows beyond them are listed apart: they are driven and empty.
         # When the judged rows are not known (positions_fitted is null), every position
@@ -641,7 +641,7 @@ def hardware_record(meta: dict, state: dict) -> dict:
         rec["positions_beyond_fitted_rows"] = [e["panel"] for e in inv["entries"] if fit and e["panel"] > fit and e["status"] not in PRESENT]
         # The fingerprints are the controller's, taken when it started (not by this run).
         rec["panel_firmware_read"] = "by the controller at its start-up"
-        crc = wire.panel_fingerprints(inv)
+        crc = records.panel_fingerprints(inv)
         panels = []
         for e in inv["entries"]:
             if e["status"] not in PRESENT:

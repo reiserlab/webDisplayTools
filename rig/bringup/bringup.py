@@ -72,7 +72,7 @@ sys.path.insert(0, str(HERE))
 
 import checks  # noqa: E402
 import report  # noqa: E402
-import wire  # noqa: E402
+import records  # noqa: E402
 from link import LinkError, SerialLink, SimLink, list_serial_ports  # noqa: E402
 
 EQUIPMENT = {
@@ -208,12 +208,12 @@ def gather_answers(args) -> dict:
         # No answer is taken for the board: only a board that the tester names is compared
         # with the firmware, and only then may the script talk to the panels.
         while not board:
-            board = ask("Which controller board: " + " or ".join(wire.SUPPORTED_BOARDS) + " (Enter if you do not know)")
+            board = ask("Which controller board: " + " or ".join(records.SUPPORTED_BOARDS) + " (Enter if you do not know)")
             if not board:
                 print("  No board named. The script will not compare it, and it will not query the panels.")
                 break
-            if board not in wire.SUPPORTED_BOARDS:
-                print(f"  '{board}' is not one of: {', '.join(wire.SUPPORTED_BOARDS)}.")
+            if board not in records.SUPPORTED_BOARDS:
+                print(f"  '{board}' is not one of: {', '.join(records.SUPPORTED_BOARDS)}.")
                 board = None
         if not rows:
             answer = ask("How many rows of panels are fitted (Enter: the script finds the rows with panels)", "")
@@ -241,8 +241,8 @@ def gather_answers(args) -> dict:
     if args.sim:
         rig = rig or "simulated-rig"
         board = board or "10-10-v2"
-    if board and board not in wire.SUPPORTED_BOARDS:
-        raise SystemExit(f"--board: '{board}' is not supported. Supported: {', '.join(wire.SUPPORTED_BOARDS)}.")
+    if board and board not in records.SUPPORTED_BOARDS:
+        raise SystemExit(f"--board: '{board}' is not supported. Supported: {', '.join(records.SUPPORTED_BOARDS)}.")
     return {
         "rig": safe_name(rig or socket.gethostname().split(".")[0]),
         "by": by or getpass.getuser(),

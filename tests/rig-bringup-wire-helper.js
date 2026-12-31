@@ -1,10 +1,12 @@
 /**
  * rig-bringup-wire-helper.js: the JavaScript half of tests/test-rig-bringup.py.
  *
- * WHY: the bring-up script (rig/bringup/wire.py) is a Python port of the wire modules the web
- * pages use. This helper runs the REAL JavaScript modules and the simulated controller on the
- * requests the Python test sends, and returns what they encode and decode, so the test can
- * compare the two field by field. A Python decoder that drifts from the JavaScript fails there.
+ * WHY: the bring-up script builds its commands and reads its records with the lab's Python
+ * interface (arena_interface, through rig/bringup/records.py). The web pages use the
+ * JavaScript wire modules. This helper runs the REAL JavaScript modules and the simulated
+ * controller on the requests the Python test sends, and returns what they encode and decode,
+ * so the test can compare the two field by field. A Python record that drifts from the
+ * JavaScript fails there.
  *
  * stdin:  {"simOptions": {...}, "defaultPatterns": false, "steps": [{"hex": "01 c2", "decoder": "ArenaWireG6.decodeControllerInfo", "advanceMs": 0}]}
  *         A step with "raw" in place of "hex" gives a reply to decode as it is (for the records

@@ -168,3 +168,24 @@ def bank(row: int, col: int) -> int:
     panel, 2026-09-29; js/panel-color.js has the same rule as PanelColor.bankAt).
     """
     return 2 * ((row + 1) % 2) + col % 2
+
+
+def stream_payload(file_bytes: bytes, frame_index: int, positions: int) -> bytes:
+    """Frame `frame_index` of a G6 pattern file as the payload of a streamed frame: "FR", the
+    frame number, and the blocks of the first `positions` panels (row 1 first). The file must
+    hold that many panels or more. The frame's checksum is not sent."""
+    data = bytes(file_bytes)
+    if len(data) < HEADER or data[:4] != b"G6PT":
+        raise ValueError("not a G6 pattern file")
+    frames = data[6] | (data[7] << 8)
+    panels = data[8] * data[9]
+    block = BLOCK.get(data[10])
+    if block is None:
+        raise ValueError("unknown levels code in the pattern file")
+    frame_len = FRAME_PREFIX + panels * block + FRAME_CRC
+    if not 0 <= frame_index < frames or len(data) != HEADER + frames * frame_len:
+        raise ValueError("the pattern file does not hold that frame")
+    if not 1 <= positions <= panels:
+        raise ValueError(f"the pattern file holds {panels} panels, {positions} are wanted")
+    start = HEADER + frame_index * frame_len
+    return data[start : start + FRAME_PREFIX + positions * block]
