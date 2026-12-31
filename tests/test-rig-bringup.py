@@ -6,14 +6,19 @@ Standalone, no pytest. Needs Node.js (the root environment has it): the simulate
 is the JavaScript one of G6 Studio (js/g6-studio-sim.js). NO SERIAL PORT IS OPENED.
 
 The checks wait on the real clock (a watch of a PWM output takes its seconds), and the whole
-file takes about 15 minutes. It is in sections:
+file takes about 15 minutes. So it is in sections, and each section runs in a process of its own:
 
     python tests/test-rig-bringup.py                      all sections, one after another (about 15 minutes)
-    python tests/test-rig-bringup.py --section test-kit   one section (--list names them)
+    python tests/test-rig-bringup.py --section test-kit   one section, in this process (--list names them)
+    python tests/test-rig-bringup.py --jobs 8             all sections, 8 at a time (about 3 minutes)
 
 A section is a function with `@section(seconds)`. What two sections use is at module level,
 above the first section. A section must leave the modules it changes as it found them: the
-next one may run without it.
+next one may run without it. Every failure counts, however the sections run. Some checks
+time this computer, and sections that run side by side disturb them: with --jobs a check
+can fail with no fault. The run then names the commands that run the failed sections alone
+(see run_side_by_side). A section that is stopped takes the programs it started with it on
+macOS and Linux; on Windows it does not (not tested there).
 
 What it pins:
   1. The catalog (checks.toml) is sound and covers what the plan asks for.
@@ -33,17 +38,23 @@ What it pins:
 from __future__ import annotations
 
 import argparse
+import ast
 import builtins
+import concurrent.futures
 import copy
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import _thread
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -7487,6 +7498,15 @@ def report_and_imports() -> None:
     )
 
 
+SECTION_TIMEOUT_S = 900  # the longest takes about 2 minutes
+DRAIN_S = 10.0  # after a section was stopped: how long to wait for the rest of its output
+START_GAP_S = 1.0  # between two starts: a process that starts (Python, the library, Node.js) is busy for a moment, and several at once make the watches of a PWM output miss reads
+LOOK_S = 0.5  # how often the wait for a section looks whether the run is interrupted
+STOPPING = threading.Event()  # the run is interrupted: no section starts, and the ones that run are stopped
+ACTIVE: set = set()  # the processes of the sections that run now
+ACTIVE_LOCK = threading.Lock()
+
+
 def setup() -> str:
     """What every section needs: Node.js and the catalog. Returns what is missing, or ""."""
     global cat, node
@@ -7497,9 +7517,10 @@ def setup() -> str:
     return ""
 
 
-def run_here(names: list[str]) -> int:
-    """These sections, one after another, each with the metronome interval it is written for
-    (see REAL_RATE)."""
+def run_here(names: list[str], result_file: str | None = None) -> int:
+    """These sections in this process, one after another, each with the metronome interval
+    it is written for (see REAL_RATE). `result_file`: where to write the number of checks and
+    the ones that failed, for the process that started this one."""
     for name in names:
         fn, _seconds, real_rate = SECTIONS[name]
         checks.RATE_INTERVAL_S, checks.RATE_TOLERANCE = REAL_RATE if real_rate else SHORT_RATE
@@ -7509,14 +7530,529 @@ def run_here(names: list[str]) -> int:
             results.append((f"the section {name} runs at least one check", False, "it ran none"))
             print(f"  FAIL  {results[-1][0]} -- {results[-1][2]}")
     bad = [r for r in results if not r[1]]
+    if result_file:
+        Path(result_file).write_text(json.dumps({"checks": len(results), "failed": [[r[0], str(r[2])] for r in bad]}), encoding="utf-8")
     print(f"\n{len(results) - len(bad)} of {len(results)} checks pass")
     return 1 if bad or not results else 0
 
 
+def kill_tree(proc) -> None:
+    """Stop a section's process and the processes it started (a simulated controller is a
+    Node.js process). Where the system has process groups, a section is the head of one (see
+    own_group) and the whole group is stopped. On Windows only the section's own process
+    is. The group is stopped also when the section itself has ended and a program it started
+    goes on: until the wait for the section is over (proc.returncode is set), its number
+    cannot belong to another process."""
+    if proc.returncode is not None:
+        return  # waited for: its number may belong to another process by now
+    try:
+        if os.name == "posix":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except OSError:  # no group of its own
+        with contextlib.suppress(OSError):
+            proc.kill()
+
+
+def own_group() -> dict:
+    """For subprocess.Popen: the process is the head of a process group of its own."""
+    return {"start_new_session": True} if os.name == "posix" else {}
+
+
+def stop_all() -> None:
+    """The run is interrupted: no section starts from now, and the ones that run are stopped
+    at once. (A section is in a process group of its own, so Ctrl-C at the terminal does not
+    reach it by itself, and the program that started this file may not wait for it.)"""
+    STOPPING.set()
+    with ACTIVE_LOCK:
+        for proc in list(ACTIVE):
+            kill_tree(proc)
+
+
+def wait_for(proc, timeout: float, drain: float = DRAIN_S) -> tuple[bytes, bytes, int | None]:
+    """A section's process, to its end: (its output, its error output, its exit status, or None
+    when it was stopped). The process does not outlive this call. It is stopped, with the
+    processes it started, when it takes longer than `timeout`, when the run is interrupted
+    (by stop_all at once; and this wait looks at STOPPING every LOOK_S, for a process that
+    stop_all did not see or could not stop), and when this wait itself is interrupted
+    (Ctrl-C). "Too long" counts until its output ends: a section that has ended while a
+    program it started still holds its output is not over. A program that left the section's
+    process group is not stopped; then the output read so far is given after `drain` more
+    seconds, so this call always ends."""
+    try:
+        with ACTIVE_LOCK:
+            ACTIVE.add(proc)
+        end = time.monotonic() + timeout
+        while not STOPPING.is_set() and time.monotonic() < end:
+            try:
+                out, err = proc.communicate(timeout=min(LOOK_S, max(0.0, end - time.monotonic())))
+                return out, err, proc.returncode
+            except subprocess.TimeoutExpired:
+                pass  # look again
+        kill_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=drain)
+        except subprocess.TimeoutExpired as still:  # something outside the group holds the output
+            out, err = still.stdout or b"", still.stderr or b""
+        return out, err, None
+    finally:
+        with ACTIVE_LOCK:
+            ACTIVE.discard(proc)
+        if proc.returncode is None:
+            kill_tree(proc)
+            proc.wait()
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None and not pipe.closed:
+                pipe.close()
+
+
+def run_section(name: str) -> tuple[str, str, int | None, float, dict | None]:
+    """One section in a process of its own: (its output, its error output, its exit status or
+    None when it was stopped, the seconds it took, its result or None when it wrote none).
+    The result is {"checks": how many, "failed": [[name, info], ...]}."""
+    t0 = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="bringup-test-") as tmp:
+        result_file = Path(tmp) / "result.json"
+        command = [sys.executable, str(Path(__file__).resolve()), "--section", name, "--result-file", str(result_file)]
+        scratch = Path(tmp) / "tmp"  # the section's temporary files: removed with `tmp`, also when the section is stopped and cannot clean up
+        scratch.mkdir()
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8", "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch)}
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **own_group())
+        out, err, rc = wait_for(proc, SECTION_TIMEOUT_S)
+        try:
+            result = json.loads(result_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            result = None
+    text = [b.decode("utf-8", "replace").replace("\r\n", "\n") for b in (out, err)]
+    return text[0], text[1], rc, time.monotonic() - t0, result
+
+
+def judge(rc: int | None, result) -> tuple[int, list[str], str]:
+    """What a section's process gave: (the number of its checks, its failed checks as lines,
+    what is wrong with the process itself or ""). The process is wrong when it was stopped,
+    wrote no result or one that is not whole (a count, and the failed checks as a list of
+    [name, info], no more of them than checks), ran no check, or ended with an exit status
+    that does not agree with its result. A section like that is a failure whatever its
+    checks say."""
+    if rc is None:
+        return 0, [], f"was stopped (it may take {SECTION_TIMEOUT_S} s)"
+    try:
+        n, raw = result["checks"], result["failed"]
+        whole = isinstance(n, int) and not isinstance(n, bool) and isinstance(raw, list) and len(raw) <= n
+        if not whole or not all(isinstance(f, list) and len(f) == 2 and isinstance(f[0], str) for f in raw):
+            raise ValueError
+        failed = [f"  FAIL  {name} -- {info}" for name, info in raw]
+    except (TypeError, KeyError, ValueError):
+        return 0, [], f"ended with exit status {rc} and no result"
+    if n == 0:
+        return 0, [], "ran no check"
+    if rc not in (0, 1) or (rc == 0) != (not failed):
+        return n, failed, f"ended with exit status {rc}, and {len(failed)} of its {n} checks failed"
+    return n, failed, ""
+
+
+def run_side_by_side(names: list[str], jobs: int, run=run_section, gap: float = START_GAP_S) -> int:
+    """Every section in a process of its own, `jobs` at a time. As a section ends, one line
+    says so, with its failures. At the end the output of each section is printed whole, in the
+    order of the file. Every failure counts, and no section runs twice.
+
+    With `jobs` 1 (the default) the sections run in the order of the file. The checks wait on
+    the real clock, so with more `jobs` the run takes a fraction of the time (the longest
+    section starts first). But some checks time this computer: a watch of a PWM output must
+    not pause for 10 ms, and when it does the bring-up says "not judged" where a test wants a
+    verdict. Sections that run side by side make such pauses (measured 2026-12-31, with other
+    programs busy: 4 at a time, 3 runs of 5 failed one or two PWM checks; 8 at a time, 9 runs
+    passed and 2 failed two PWM checks each, at a load average of 8 to 17; each failed
+    section then passed alone). So a side-by-side run can fail with no fault. When it fails,
+    the end names, for each failed section, the command that runs it again alone."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a console that cannot show a character of a section's output
+    t0 = time.monotonic()
+    STOPPING.clear()
+    gate, started = threading.Lock(), []
+
+    def one(name: str):
+        with gate:  # one start at a time, `gap` apart when sections run side by side
+            wait = started[-1] + gap - time.monotonic() if started and jobs > 1 else 0.0
+            if wait > 0:
+                STOPPING.wait(wait)
+            if STOPPING.is_set():
+                return None  # the run was interrupted: this section does not start
+            started.append(time.monotonic())
+        try:
+            return run(name)
+        except Exception as e:  # its process could not be started
+            return e
+
+    def outcome(name: str, given) -> tuple[int, list[str], str, str, float]:
+        """(checks, failed lines, what is wrong with the process, its output, seconds)"""
+        if given is None:
+            return 0, [], "did not start", "", 0.0
+        if isinstance(given, Exception):
+            return 0, [], f"could not be run ({type(given).__name__}: {given})", "", 0.0
+        out, err, rc, seconds, result = given
+        n, failed, wrong = judge(rc, result)
+        return n, failed, wrong, out.rstrip("\n") + ("\n" + err.rstrip("\n") if err.strip() else ""), seconds
+
+    print(f"== {len(names)} sections, {jobs} at a time", flush=True)
+    got: dict[str, tuple[int, list[str], str, str]] = {}  # name: (checks, failed lines, what is wrong with the process, output)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=jobs)
+    try:
+        order = names if jobs == 1 else sorted(names, key=lambda n: -SECTIONS[n][1] if n in SECTIONS else 0)
+        waiting = {pool.submit(one, name): name for name in order}
+        for done in concurrent.futures.as_completed(waiting):
+            name = waiting[done]
+            n, failed, wrong, text, seconds = outcome(name, done.result())
+            got[name] = (n, failed, wrong, text)
+            print("\n".join([f"  .. {name}: {n - len(failed)} of {n} checks pass, {seconds:.0f} s" + (f"; the section {wrong}" if wrong else ""), *failed]), flush=True)
+    except BaseException:  # Ctrl-C, or a fault of this runner: start nothing more, stop what runs
+        stop_all()
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
+    for name in names:
+        print(got[name][3])
+    failures = [f for name in names for f in got[name][1]] + [f"  FAIL  section {name} {got[name][2]}" for name in names if got[name][2]]
+    total = sum(g[0] for g in got.values()) + len([g for g in got.values() if g[2]])  # a section whose process was wrong counts as one failed check more
+    if failures:
+        print("\nFailed:")
+        print("\n".join(failures))
+        if jobs > 1:
+            print("Some checks time this computer and can fail when sections run side by side. To run a failed section alone, at the repository root:")
+            for name in names:
+                if got[name][1] or got[name][2]:
+                    print(f"  pixi run python tests/{Path(__file__).name} --section {name}")
+    print(f"\n{len(names)} sections, {jobs} at a time, {time.monotonic() - t0:.0f} s")
+    print(f"\n{total - len(failures)} of {total} checks pass")
+    return 1 if failures else 0
+
+
+@section(16)
+def the_runner() -> None:
+    # ── 8. this file's own runner: a section that fails, stops or lies is not a pass ──
+    print("== the runner of this file")
+
+    def gave(n: int, failed=(), rc="as the result says", err: str = "", result="as given") -> tuple:
+        """What run_section gives for a made-up section with n checks."""
+        res = {"checks": n, "failed": [[f, "why"] for f in failed]} if result == "as given" else result
+        return ("== made up", err, (1 if failed else 0) if rc == "as the result says" else rc, 0.05, res)
+
+    GOOD, BAD = gave(2), gave(2, failed=["two"])
+
+    def runs(script: dict, names=None, slow=(), meet=None, times=None, **kw) -> tuple[int, str, dict]:
+        """run_side_by_side on made-up sections. script: name -> what its process gives, one for
+        each time it runs (an exception is raised). `slow`: the sections that take longer than
+        the others. `meet`: a barrier that every section waits at. Returns (exit status, what
+        was printed, how often each ran and the most that ran at a time). `times`: a dict to
+        count the runs in, for a run that does not return."""
+        times = {} if times is None else times
+        busy, most = [0], [0]
+        lock = threading.Lock()
+
+        def run(name: str):
+            with lock:
+                times[name] = times.get(name, 0) + 1
+                busy[0] += 1
+                most[0] = max(most[0], busy[0])
+                given = script[name][min(times[name], len(script[name])) - 1]
+            try:
+                if meet:
+                    meet.wait()
+                time.sleep(0.4 if name in slow else 0.05)
+            finally:
+                with lock:
+                    busy[0] -= 1
+            if isinstance(given, BaseException):
+                raise given
+            return given() if callable(given) else given
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = run_side_by_side(names or list(script), kw.pop("jobs", 3), run=run, gap=0.0, **kw)
+        times["most at a time"] = most[0]
+        return rc, out.getvalue(), times
+
+    rc, out, times = runs({"a": [GOOD], "b": [GOOD], "c": [GOOD]})
+    check("the runner: three sections that pass give exit 0, the sum of their counts, and each ran once", rc == 0 and out.rstrip().endswith("6 of 6 checks pass") and [times[k] for k in "abc"] == [1, 1, 1], f"{rc} {times} {out[-200:]}")
+    rc, out, times = runs({"a": [GOOD], "b": [BAD, GOOD], "c": [GOOD]})
+    check(
+        "the runner: a failed check is a failure: exit 1, the check is named at the end, and no section runs twice (a second run would pass)",
+        rc == 1 and times["b"] == 1 and times["a"] == 1 and "\nFailed:\n  FAIL  two -- why" in out and out.rstrip().endswith("5 of 6 checks pass"),
+        f"{rc} {times} {out[-300:]}",
+    )
+    alone = runs({"a": [GOOD], "b": [BAD], "c": [GOOD]}, jobs=1)[1]
+    both = runs({"a": [GOOD], "b": [BAD], "c": [gave(0, rc=1, result=None)]})[1]
+    check(
+        "the runner: after a failure side by side, the end names for each failed section, and for no other, the command that runs it alone; with one section at a time it does not",
+        out.count("--section") == 1 and "\n  pixi run python tests/test-rig-bringup.py --section b\n" in out and "--section" not in alone and both.count("--section") == 2 and "--section c\n" in both and (ROOT / "tests" / "test-rig-bringup.py").samefile(__file__),
+        f"{out[-300:]} // {alone[-200:]} // {both[-300:]}",
+    )
+    wrong = {
+        "ends with no result (a crash)": gave(0, rc=1, err="Traceback (most recent call last):\nNameError: name 'x' is not defined", result=None),
+        "was stopped": gave(2, rc=None),
+        "was ended by a signal": gave(2, rc=-9),
+        "exit 0 with a failed check": gave(2, failed=["two"], rc=0),
+        "exit 1 with every check passing": gave(2, rc=1),
+        "ran no check": gave(0),
+        "a count that is not a number": gave(0, rc=0, result={"checks": "many", "failed": []}),
+        "a count that is yes": gave(0, rc=0, result={"checks": True, "failed": []}),
+        "a count that is not whole": gave(0, rc=0, result={"checks": 1.5, "failed": []}),
+        "no list of failed checks": gave(0, rc=0, result={"checks": 1}),
+        "the failed checks are not a list": gave(0, rc=0, result={"checks": 1, "failed": {}}),
+        "the failed checks are a text": gave(0, rc=0, result={"checks": 1, "failed": ""}),
+        "a failed check that is a text": gave(0, rc=1, result={"checks": 1, "failed": ["ab"]}),
+        "a failed check whose name is a number": gave(0, rc=1, result={"checks": 1, "failed": [[1, "why"]]}),
+        "a result that is a list": gave(0, rc=0, result=[1, []]),
+        "more failed checks than checks": gave(1, failed=["one", "two"]),
+    }
+    got, said = {}, {}
+    for what, given in wrong.items():
+        rc, out, times = runs({"a": [GOOD], "x": [given, GOOD]})
+        got[what], said[what] = (rc, times["x"], "FAIL  section x " in out, out.rstrip().split("\n")[-1]), out
+    check(
+        "the runner: a section whose process is wrong (no result or one that is not whole, stopped, a signal, an exit status against its result, no check) is a failure and counts as one failed check",
+        all(rc == 1 and ran == 1 and named for rc, ran, named, _ in got.values()) and got["ends with no result (a crash)"][3] == "2 of 3 checks pass" and "FAIL  section x was stopped" in said["was stopped"],
+        str(got),
+    )
+    rc, out, times = runs({"a": [GOOD], "x": [wrong["ends with no result (a crash)"]]})
+    check("the runner: the error output of such a section is shown", "NameError: name 'x' is not defined" in out and "FAIL  section x ended with exit status 1 and no result" in out, out[-400:])
+    rc, out, times = runs({"a": [GOOD], "x": [OSError("no such program")], "c": [GOOD]})
+    check(
+        "the runner: a section whose process cannot be started is a failure, and the others still run",
+        rc == 1 and "FAIL  section x could not be run (OSError: no such program)" in out and times["a"] == 1 and times["c"] == 1 and out.rstrip().endswith("4 of 5 checks pass"),
+        f"{rc} {times} {out[-300:]}",
+    )
+    rc, out, times = runs({k: [GOOD] for k in "abcdef"}, jobs=2, meet=threading.Barrier(2, timeout=10))
+    check("the runner: with --jobs 2 two sections do run at the same time (each waits for another), and never three", rc == 0 and times["most at a time"] == 2 and all(times[k] == 1 for k in "abcdef"), str(times))
+    rc, out, times = runs({"a": [GOOD], "b": [GOOD], "c": [GOOD]}, names=["c", "b", "a"], slow=("c",))
+    ended = [ln.split(":")[0].strip(" .") for ln in out.split("\n") if ln.startswith("  .. ")]
+    check("the runner: a section is named as it ends (the slow one last), with the count of its checks", rc == 0 and ended[-1] == "c" and sorted(ended) == ["a", "b", "c"] and "  .. c: 2 of 2 checks pass" in out, str(ended))
+
+    def interrupts():
+        _thread.interrupt_main()  # Ctrl-C, while this section runs
+        time.sleep(0.3)
+        return GOOD
+
+    # Ctrl-C must reach this process as KeyboardInterrupt for the next checks, also when the
+    # program that started the test has it ignored (a shell does that for a job in the background).
+    sigint_as_found = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        ran: dict = {}
+        try:
+            rc, out, _ = runs({"a": [interrupts], "b": [GOOD], "c": [GOOD], "d": [GOOD], "e": [GOOD]}, jobs=1, slow="bcde", times=ran)
+            went_on = f"no KeyboardInterrupt, exit {rc}"
+        except KeyboardInterrupt:
+            went_on = ""
+        time.sleep(1.0)  # a section that was not stopped would start in this time
+        check("the runner: Ctrl-C ends the run, and the sections that wait are not started (at most the one that was next)", went_on == "" and set(ran) <= {"a", "b"} and STOPPING.is_set(), f"{went_on} {ran}")
+
+        # A section's process, for real: it does not outlive the wait for it.
+        STOPPING.clear()
+        me = str(os.getpid())
+        # What the made-up sections below run: it lasts 30 s at most, and ends by itself when
+        # this section's process is gone (so nothing is left when this section is stopped).
+        lives = "import os, sys, time\nt0 = time.monotonic()\nwhile time.monotonic() - t0 < 30:\n    if os.name == 'posix':\n        try:\n            os.kill(int(sys.argv[1]), 0)\n        except OSError:\n            break\n    time.sleep(0.2)\n"
+        only_lives = "import sys\nexec(sys.argv[2])\n"
+        starts_one = "import subprocess, sys\nkid = subprocess.Popen([sys.executable, '-c', sys.argv[2], sys.argv[1]], start_new_session=len(sys.argv) > 3)\nprint(kid.pid, flush=True)\n"
+
+        def made_up(code: str, *more: str):
+            return subprocess.Popen([sys.executable, "-c", code, me, lives, *more], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **own_group())
+
+        def alive(pid: int) -> bool:
+            """True for a process that runs (not for one that has ended and waits to be collected,
+            where `ps` can be asked)."""
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                return False
+            try:
+                state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            except OSError:
+                return True  # no `ps` here: it has a number, that is all that can be said
+            return not state.startswith("Z")
+
+        def gone(pid: int) -> bool:
+            """True when that process runs no more (waits up to 5 s for that)."""
+            for _ in range(50):
+                if not alive(pid):
+                    return True
+                time.sleep(0.1)
+            return False
+
+        def number(out: bytes) -> int:
+            return int(out.split()[0]) if out.split() else 0
+
+        def stops_after(seconds: float) -> threading.Timer:
+            timer = threading.Timer(seconds, stop_all)
+            timer.start()
+            return timer
+
+        proc = made_up(starts_one + "exec(sys.argv[2])\n")
+        t0 = time.monotonic()
+        out_b, _err_b, rc = wait_for(proc, 5.0)  # long enough for it to start its own process and print the number
+        kid = number(out_b)
+        check(
+            "the runner: a section that takes too long is stopped (no exit status), and so is the process it had started",
+            rc is None and proc.returncode is not None and time.monotonic() - t0 < 15 and not ACTIVE and (os.name != "posix" or (kid > 0 and gone(kid))),
+            f"{rc} {proc.returncode} {time.monotonic() - t0:.1f} s, the process it started: {kid}",
+        )
+        if os.name == "posix":
+            proc = made_up(starts_one)  # ends at once; the process it started goes on and holds its output
+            t0 = time.monotonic()
+            out_b, _err_b, rc = wait_for(proc, 3.0)
+            kid = number(out_b)
+            check(
+                "the runner: a section that has ended while a process it started still holds its output is stopped as too long, and that process with it",
+                rc is None and time.monotonic() - t0 < 10 and kid > 0 and gone(kid),
+                f"{rc} {time.monotonic() - t0:.1f} s, the process it started: {kid}",
+            )
+            got = []
+            for what, limit, stop in (("too long", 3.0, None), ("the run is interrupted", 30.0, 0.4)):
+                proc = made_up(starts_one, "in a group of its own")  # the same, but the process it started has left the section's group
+                timer = stops_after(stop) if stop else None
+                t0 = time.monotonic()
+                out_b, _err_b, rc = wait_for(proc, limit, drain=1.0)
+                took, kid = time.monotonic() - t0, number(out_b)
+                if timer:
+                    timer.join()
+                STOPPING.clear()
+                there = kid > 0 and alive(kid)
+                if there:
+                    os.kill(kid, signal.SIGKILL)
+                got.append((what, rc, round(took, 1), kid > 0, there, proc.returncode is not None, proc.stdout.closed))
+            check(
+                "the runner: a process that left the section's group and holds its output cannot be stopped, and the wait still ends (too long, or the run interrupted): the output so far, no exit status",
+                all(rc is None and took < 8 and numbered and there and waited and closed for _what, rc, took, numbered, there, waited, closed in got) and got[1][2] < 4,
+                str(got),
+            )
+        # A run of two real processes that is interrupted. The waits look at the stop only every
+        # 20 s here, so that an end within 2 s shows that the stop itself ended the processes.
+        look_as_set, began, ended = LOOK_S, [], []
+
+        def real(name: str):
+            proc = made_up(only_lives)
+            began.append(proc)
+            out_b, err_b, rc = wait_for(proc, 60.0)
+            ended.append(time.monotonic())
+            return "", "", rc, 0.0, None
+
+        sent = []
+
+        def ctrl_c() -> None:
+            """Ctrl-C as the system sends it (a real signal to the main thread, where it can be sent so)."""
+            sent.append(time.monotonic())
+            if hasattr(signal, "pthread_kill"):
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            else:
+                _thread.interrupt_main()
+
+        globals()["LOOK_S"] = 20.0
+        timer = threading.Timer(1.5, ctrl_c)
+        timer.start()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = run_side_by_side(["a", "b"], 2, run=real, gap=0.0)
+            went_on = f"no KeyboardInterrupt, exit {rc}"
+        except KeyboardInterrupt:
+            went_on = ""
+        finally:
+            globals()["LOOK_S"] = look_as_set
+        timer.join()
+        while len(ended) < len(began) and time.monotonic() - sent[0] < 2.0:
+            time.sleep(0.02)
+        took = [round(t - sent[0], 2) for t in ended]
+        check(
+            "the runner: Ctrl-C ends a run of real processes at once: within 2 s of the signal both have been stopped (not ended by themselves), by the stop itself and not at the next look of the thread that waits",
+            went_on == "" and len(began) == 2 and len(ended) == 2 and all(0 <= t < 2.0 for t in took) and all(p.returncode not in (None, 0) for p in began) and not ACTIVE,
+            f"{went_on} began {len(began)}, ended {took} s after the signal, exit statuses {[p.returncode for p in began]}",
+        )
+        STOPPING.clear()
+        proc = made_up(only_lives)
+        timer = threading.Timer(0.3, STOPPING.set)  # the stop flag alone, as for a process that stop_all did not see
+        timer.start()
+        t0 = time.monotonic()
+        _out_b, _err_b, rc = wait_for(proc, 30.0)
+        timer.join()
+        check("the runner: a section that the stop did not see is stopped at the next look of the thread that waits for it", rc is None and proc.returncode is not None and time.monotonic() - t0 < 5, f"{rc} {time.monotonic() - t0:.1f} s")
+        proc = made_up(only_lives)  # started just as the run was interrupted: STOPPING is still set
+        t0 = time.monotonic()
+        _out_b, _err_b, rc = wait_for(proc, 30.0)
+        check("the runner: a section whose process starts just as the run is interrupted is stopped too", rc is None and proc.returncode is not None and time.monotonic() - t0 < 5, f"{rc} {time.monotonic() - t0:.1f} s")
+        STOPPING.clear()
+        proc = made_up(only_lives)
+        timer = threading.Timer(0.3, _thread.interrupt_main)  # Ctrl-C while this process itself waits for a section
+        timer.start()
+        t0 = time.monotonic()
+        try:
+            wait_for(proc, 30.0)
+            went_on = "no KeyboardInterrupt"
+        except KeyboardInterrupt:
+            went_on = ""
+        timer.join()
+        check("the runner: Ctrl-C during the wait for a section stops that section before the wait ends", went_on == "" and proc.returncode is not None and time.monotonic() - t0 < 5, f"{went_on} {proc.returncode} {time.monotonic() - t0:.1f} s")
+    finally:
+        signal.signal(signal.SIGINT, sigint_as_found)
+        STOPPING.clear()
+    real = run_section("catalog")
+    check(
+        "the runner: a real section in a process of its own gives its output, exit status 0 and its result (the count of its checks, none failed)",
+        real[2] == 0 and "== checks.toml" in real[0] and isinstance(real[4], dict) and real[4].get("failed") == [] and real[4].get("checks", 0) >= 20 and judge(real[2], real[4]) == (real[4]["checks"], [], ""),
+        f"{real[2]} {real[4]} {real[1][-300:]}",
+    )
+    # A section that runs no check is a failure also in a run of several sections in this process.
+    SECTIONS["made-up-empty"], SECTIONS["made-up-one"] = (lambda: None, 0, False), (lambda: results.append(("made up", True, "")), 0, False)
+    rate_as_set, before = (checks.RATE_INTERVAL_S, checks.RATE_TOLERANCE), len(results)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = run_here(["made-up-one", "made-up-empty"])
+    finally:
+        del SECTIONS["made-up-empty"], SECTIONS["made-up-one"]
+        checks.RATE_INTERVAL_S, checks.RATE_TOLERANCE = rate_as_set
+        added = results[before:]
+        del results[before:]
+    check("a section that runs no check is a failure, also beside a section that passes: one failed check that names it", rc == 1 and [(r[0], r[1]) for r in added] == [("made up", True), ("the section made-up-empty runs at least one check", False)], f"{rc} {added}")
+    # Options that do not go together are refused. If main() does not refuse, it must not start sections from inside one.
+    real_runners = (globals()["run_side_by_side"], globals()["run_here"])
+    globals()["run_side_by_side"] = globals()["run_here"] = lambda *a, **k: 0
+    got = {}
+    try:
+        for options in (["--section", "catalog", "--jobs", "2"], ["--serial", "--jobs", "2"], ["--section", "catalog", "--serial"], ["--jobs", "0"], ["--section", "no-such-section"]):
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                try:
+                    main(options)
+                    got[" ".join(options)] = ("main() returned", "")
+                except SystemExit as e:
+                    got[" ".join(options)] = (e.code, errors.getvalue().strip().split("\n")[-1])
+    finally:
+        globals()["run_side_by_side"], globals()["run_here"] = real_runners
+    check("the runner: options that do not go together are refused (exit 2) with the reason: --jobs or --serial with --section, --jobs with --serial, --jobs 0, a section that does not exist", all(code == 2 and why for code, why in got.values()), str(got))
+    # Every section of this file is known to the runner: a function that calls check() has the decorator.
+    source = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    checking = [f.name for f in source.body if isinstance(f, ast.FunctionDef) and any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "check" for n in ast.walk(f))]
+    known = [entry[0].__name__ for entry in SECTIONS.values()]
+    check("every function of this file that calls check() is a section the runner knows, once", sorted(checking) == sorted(known) and len(set(known)) == len(known) and len(known) >= 22, f"{sorted(set(checking) ^ set(known))}")
+
+
+def positive(text: str) -> int:
+    n = int(text)
+    if n < 1:
+        raise ValueError(text)
+    return n
+
+
+def ended_from_outside(*_) -> None:
+    raise KeyboardInterrupt  # a request to end (SIGTERM), or a closed terminal (SIGHUP), stops the sections like Ctrl-C does
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="The tests of the G6 arena bring-up. No hardware. With no option: every section, one after another (about 15 minutes).")
-    ap.add_argument("--section", action="append", metavar="NAME", help="run only this section (may be given more than once; they run in the order of the file; see --list)")
+    ap = argparse.ArgumentParser(description="The tests of the G6 arena bring-up. No hardware. With no option: every section, one after another, each in a process of its own (about 15 minutes). Every failure counts, with every option.")
+    ap.add_argument("--section", action="append", metavar="NAME", help="run only this section, in this process (may be given more than once; they run in the order of the file; see --list)")
+    ap.add_argument("--serial", action="store_true", help="every section in this one process, one after another (for a debugger; the default gives each section a process of its own)")
+    ap.add_argument("--jobs", type=positive, help="how many sections run at a time, each in a process of its own (default 1). 8 takes about 3 minutes. Some checks time this computer and can then fail with no fault; the run names the command that runs the failed sections alone")
     ap.add_argument("--list", action="store_true", help="name the sections and about how many seconds each takes")
+    ap.add_argument("--result-file", help=argparse.SUPPRESS)  # with --section: where the result goes, for run_section()
     args = ap.parse_args(argv)
     names = list(SECTIONS)
     if args.list:
@@ -7526,11 +8062,26 @@ def main(argv: list[str] | None = None) -> int:
     unknown = [n for n in args.section or [] if n not in SECTIONS]
     if unknown:
         ap.error(f"no section named {', '.join(unknown)} (--list names them)")
+    if args.section and args.serial:
+        ap.error("--section and --serial do not go together: --section already runs in this one process")
+    if args.jobs is not None and (args.section or args.serial):
+        ap.error("--jobs goes with a run of all sections, not with --section or --serial")
     missing = setup()
     if missing:
         print("FAIL: " + missing)
         return 1
-    return run_here([n for n in names if not args.section or n in args.section])
+    if args.section:
+        return run_here([n for n in names if n in args.section], args.result_file)
+    if args.serial:
+        return run_here(names)
+    for name in ("SIGTERM", "SIGHUP"):  # a section is in a process group of its own, so these do not reach it by themselves
+        with contextlib.suppress(ValueError, OSError, AttributeError):  # not in the main thread, or no such signal here
+            signal.signal(getattr(signal, name), ended_from_outside)
+    try:
+        return run_side_by_side(names, args.jobs or 1)
+    except KeyboardInterrupt:
+        print("\nStopped. The sections that ran are stopped too" + ("." if os.name == "posix" else " (a program that a section started may still run)."))
+        return 130
 
 
 if __name__ == "__main__":
