@@ -1,9 +1,25 @@
 # G6 Studio: feature table (2026-12-21)
 
-**Status: revision 12. The page is built (`g6_studio.html`), checked against a simulated controller, and
+**Status: revision 13. The page is built (`g6_studio.html`), checked against a simulated controller, and
 checked on the bench controller with the firmware of 2026-12-30 (modes and ranges) by an unattended hardware
 pass: 111 checks passed, 0 failed (see "Bench runs of 2026-12-30"). What was checked and what was not is in
 "Built and checked". Revision 3 was reviewed by Michael on 2026-12-21 (see "Review").**
+
+Revision 13 changes the script of the hardware pass (commit `9acc469`): the rule that keeps two outputs
+off one loop cable (Digital IO 1 to 3, 2 to 4) is now one path in the bridge, for the page's requests and
+for the script's own. It was built and checked against the simulated controller and a model of the bench.
+Two plain hardware passes ran with it (2026-12-31: one on the build of `4e66698`, one on the build of
+`eea938a` with the final page; each 107 passed, 0 failed, the three opt-ins skipped: no digital port was
+made an output, so the rule itself gave no pass on hardware). `--dio` and `--d34` have
+not run with it and still need `--attended` on a real controller. **Eight
+Codex reviews of it all ended with "request changes"; what each found is fixed with a test as far as
+"Revision 13" says, and what stays open is listed there. The rule is made on the host from replies
+that carry no request number: it narrows the risk and does not close it.** See "Revision 13".
+
+The same night the page changed in one point, found by the simulator session on the simulator that is
+built from the firmware: the controller reads no pattern file while a display runs, so the page reads a
+pattern's preview only with the display off and says so in a plain line. It stops nothing and reads
+nothing on its own. See "Pattern preview and a running display".
 
 Revision 12 closes the three points that were left open after the bench runs and need no hardware: the
 window-table test can put a table back after a failed read or request (row 21), the hardware pass compares
@@ -90,7 +106,7 @@ Not on the page: calibration, recorded experiments, panel firmware update.
 | 8 | Brightness range | **Display → Range**: 0 to 6 (0 = full, each step half). One control; all-on, the test frame and a played pattern all use it. The largest value comes from the controller. With triggered panels (2P imaging) ranges 5 and 6 read "1/32*" and "1/64*"; the note beside the control is the legend (not exact halvings there, use 0 to 4 when the light level matters; a measured limit of the default Triggered table). | `P`: each step halves the light (photodiode) and the supply current falls. `A`: the all-on range read back equals the control. `N`: the range encoding tests. | `[02 FF range]`; last byte of each `0x32` block; `0x08` param 11 (range + 1) | contract (bit 14) |
 | 9 | All on, all off | **Display → All on** and **All off**. All-on is sent in the selected mode at the current range. All off blanks the panels and leaves the outputs as they are (Stop is row 6). | `P`: every LED lit, then dark. `A`: supply current rises and falls. | `0xFF`, `0x00` | ready; mode and range as rows 7 and 8 |
 | 10 | Test frame | **Display → Test frame**: pick one of a few built-in frames (panel numbers, checkerboard, gray steps, one color bank, one panel), then **Show**. | `P`: the frame on the arena matches the preview on the page, with panel numbers in the right places. `N`: `tests/test-studio-stream-geometry.js`. | `0x32` | ready |
-| 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile`) | ready; the old-file mark is contract (bit 14) |
+| 11 | Patterns on the SD card: list and preview | **Display → Patterns**: the list of the card's patterns with frame count and size; click one for a preview. The preview is read only while the display is off and no protocol runs (the controller reads no pattern file while a display runs); otherwise the page shows the pattern's record and a line that says to press All off (or to wait for the run) and click the pattern again (or press Enter in the list). An old file that stores a duty is marked. Read only. | `A`: the list equals the card's manifest; a preview is drawn from the bytes read. `N`: `tests/test-pattern-block-read.js`. | `0x80`, `0x82`, `0x88`, `0x8C` (through `session.readPatternFile`) | ready; the old-file mark is contract (bit 14) |
 | 12 | Play a pattern | Select a pattern, set frames per second, **Play**; or **Show frame** to hold one frame, then the slider or the two arrow buttons step it. **A pattern with more panel rows than the controller drives** (same columns) is not refused: a warning block names both sizes and the rows that reach the arena, and the preview dims the others. Firmware with feature bit 17 plays it and leaves out the other rows. On firmware without the bit, Play, Show frame and the slider send panel rows 1 to N of each frame from the browser as streamed frames; the frame timing is then the browser's. A pattern of any other size gets the same kind of warning; the controller refuses it. | `P`: the pattern moves at the set rate; a step moves one frame. `A`: frame position read-back follows. | `0x08`, `0x70`, `0x72`; a larger pattern without feature bit 17: `0x32` | ready; range as row 8. A larger pattern: contract (bit 17); without the bit it needs the file on the page (read for the preview, up to 1 MiB) |
 | 13 | Analog Out | **Inputs and outputs → Analog Out**: a voltage field and **Set**. The row shows the level the controller confirms. | `P`: meter on the BNC. `A`: read-back equals the value set; with a cable to Analog In 1, that row follows. | `0xA0`, `0xA1` | ready |
 | 14 | Digital IO 1 and 2 | One row each: live level; a choice of Input, Output or Frame start; **Low** and **High** when it is an output. | `P`: scope or meter on the BNC; Frame start rises at the first send of a frame and falls after the last. `A`: the level read-back follows Low and High; an input row follows a driven signal. | `0xAA`, `0xAC`, `0xAD` | ready |
@@ -151,9 +167,9 @@ loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). 
 
 | Check | Result |
 |---|---|
-| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 497 checks pass |
-| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors; no command the simulated controller does not know; the window-table test with reads and requests that fail, are refused, get no answer or get a late one | 182 checks pass |
-| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request; arming and output grants only on replies the bridge read itself; a refused request ends the trial. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running" and nothing put back then, a dead terminal, a terminal that blocks, a lost device, a write error. The watchdog thread (time limit, and an event loop that gives no sign of life). No page write after the script took the port, the acknowledgment as a reply frame, the token of the run. What the end of the pass puts back (PWM period, direction of Digital IO 3 / 4, the panel table). The script starts as a program; every name in its four files is defined or imported | 501 checks pass |
+| `tests/test-g6-studio.js` (Node, in `pixi run test`): request bytes against the contract, every decoder, the page logic, the simulator's replies decoded by the real decoders, the page's wiring | 502 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` (headless Chrome, `g6_studio.html?sim=1`): every row of the table through the real session, link and runner, with the result read from the simulated controller's state; layout at 760, 1024, 1440 and 1920 px; tooltips; console errors; no command the simulated controller does not know; the window-table test with reads and requests that fail, are refused, get no answer or get a late one; a pattern selected while a display or a protocol runs; a frame held from the browser when the page no longer has the file; Stop and a reconnect while Show frame or a slider step is under way | 197 checks pass |
+| `tests/test-g6-studio-hw-bridge.py` (Python, in `pixi run test`): the serial bridge of the hardware pass with a fake device. Its guard, on requests built by the page's own encoders in Node: reads only until the pass is armed; the range floor for all on, a pattern and each panel block of a streamed frame; the requests that are never forwarded; a sweep over all 256 commands against the allow list; a frame position only inside an accepted held pattern; digital outputs only while granted; Qwiic only on request; arming and output grants only on replies the bridge read itself; a refused request ends the trial. The end of a pass against a fake controller with a mode record: Stop first, Stop again while the record says "running" and nothing put back then, a dead terminal, a terminal that blocks, a lost device, a write error. The watchdog thread (time limit, and an event loop that gives no sign of life). No page write after the script took the port, the acknowledgment as a reply frame, the token of the run. What the end of the pass puts back (PWM period, direction of Digital IO 3 / 4, the panel table). The script starts as a program; every name in its four files is defined or imported | 640 checks pass |
 | `pixi run test` | 87 of 87 files pass |
 
 ### Hardware pass, 2026-12-21 (arena_10-10 v2 on the bench)
@@ -530,7 +546,9 @@ no line of code: every line of the old file is in one of the four.
 **4. Stricter output grants (from the reviews of the split).** Digital IO 1 / 2 may be cabled to 3 / 4, so
 the guard lets a port become an output only on the controller's own word that the other side is not one.
 That rule had gaps. The ones below are closed, and tested through the real bridge on the bytes that reach
-the device; what the reviews found and is not closed is in "Left open" below:
+the device; what the reviews found and is not closed is in "Left open" below. (Revision 13 keeps this
+rule in another way: the bridge reads the other side itself. The grants described here remain as the
+pass's permission.)
 
 - The guard decides on the controller's LAST reply. A refused reply, or one that does not read as the
   record, replaces the older one (before, the older one counted for up to 3 s).
@@ -586,7 +604,7 @@ like a reply that said so. The rest of rounds 12 and 13 is in "Left open", items
 becomes an output only on the controller's word about the other side" is written in three places (the
 check of a request, the check at the write, the end of the pass). **A hardware pass must not use
 `--dio` or `--d34` with nobody at the arena** until that rule is one function with one ordered path for
-requests. The script now enforces this: on a real controller it refuses `--dio` and `--d34` on the command
+requests (built in revision 13; whether the requirement below stays is said there). The script now enforces this: on a real controller it refuses `--dio` and `--d34` on the command
 line unless `--attended` is given (the simulated controller needs no such option). A pass without those
 two options sends no role, direction or level request and does not depend on the rule.
 
@@ -693,7 +711,8 @@ Digital IO 1 as `out_programmable`.
     Several checks of the pass are text checks of its source (order of lines, "the one bridge gets the
     guard"), not runs. `run()` is still one function.
 
-From the twelfth and thirteenth reviews (reproduced by Codex against the fake device, not fixed):
+From the twelfth and thirteenth reviews (reproduced by Codex against the fake device, not fixed in
+revision 12; what revision 13 did with each is at the end of "Revision 13"):
 
 11. At the end of the pass the script reads the other side and then waits for the line to be quiet before
     it writes; a second reply in that wait that says "output" is not used. Both sides of a cable can then
@@ -713,6 +732,596 @@ From the twelfth and thirteenth reviews (reproduced by Codex against the fake de
     page. A table request that is then held back at the write is not counted, but the note stays: when
     the panel's table cannot be read, the script sets the table it found once more (the same table the
     panel had).
+
+## Revision 13: the output rule of the hardware pass is one path (2026-12-31, night)
+
+Asked for through the planning session (01:28: "rebuilding the hardware pass's output rule is work on your
+own script on your own branch ... do it tonight if you judge it the right fix"). Only the script of the
+hardware pass and its test changed (commit `9acc469`); the page's change of the same night is another
+commit and has its own section below. The simulated controller only for the output rule: no hardware run
+with `--dio` or `--d34`. Two plain passes ran on the bench controller afterwards (below).
+
+**The rule.** Digital IO 1 may be cabled to 3, and 2 to 4. Two outputs on one cable drive against each
+other. Until revision 12 the rule "a port becomes an output only on the controller's word about the other
+side" was in three places, and each used replies that the page had asked for. Five reviews found a race in
+that each time. Now every request that makes a digital port an output or drives it goes one way, whoever
+sends it (the page, or the script at the end of the pass). `Bridge._gate` gives a pass for one request,
+and `Bridge._write`, the only function that writes to the device, takes such a request only with that
+pass. Under the bridge's lock:
+
+1. The bridge waits until every request written before has its reply, no reply is half read, and the
+   controller has sent nothing for 50 ms. It keeps the list of open requests itself and takes each reply
+   as the answer to the oldest one. A request is open from the moment the device has taken its last byte.
+2. The bridge writes its own read of the other side: the roles of Digital IO 1 / 2 before a request for
+   3 / 4; the direction of 3 / 4 before a request for 1 / 2; on a build without Digital IO 3 / 4 the
+   firmware record, again. Before every write to the device for this read (its first byte, and each
+   further part when the device took only a part of it), the serial write takes in what already waits
+   in the system's serial input queue: such bytes came before the read was out whole, and they close
+   the rule (see below). The answer is the reply that came for this request (each request has a
+   ticket, and a reply goes to the oldest open one). It is not passed to the page. It must be exactly
+   one reply, with no second one and no half one in the 50 ms after it.
+3. That one reply decides: both roles of 1 / 2 are not outputs; or 3 / 4 are there and inputs; or the
+   firmware record is the one the pass read first (every field but the active rows) and still says that
+   the build has no such ports. A record counts only with its exact length, the record version this
+   script knows, and field values the firmware has. The firmware record is asked again only when the
+   pass has read such a record before: the reply to the bridge's own read is never the record it is
+   compared with.
+4. The request is written at once, under the same lock. Before its first byte, and again each time the
+   serial device has taken no byte yet, the write takes in what waits in the serial input queue and
+   asks: is the pass for exactly this request, is the device there, can replies still be matched, and
+   has the controller sent nothing (not one byte) since the pass. For a request of the page it also
+   asks whether the pass's grant still stands, whether the script has taken the port, and whether the
+   page still waits (0.4 s after the request came in).
+
+Anything else holds the request back: a refused or short reply, no reply in 1.5 s, an output on the other
+side, a lost device, and replies that can no longer be matched to requests. That last state stays for the
+rest of the pass. It begins with a reply that is not the answer to the oldest open request, bytes while no
+request is open (also: before the device has taken the bridge's own read), bytes that are no frame, or a
+write that failed. A request that is held back is not written, and the report says why. A request of
+the page under the rule must reach the device within 0.4 s after its message came in at the bridge (the
+page gives a request up after 0.5 s). That time is taken when the message arrives, from the first moment
+of the page's connection: also while an earlier request still waits for the device, and while the bridge
+still waits for replies to an earlier connection. It is one time for all requests of a message, and a
+request that comes in two messages keeps the time of its first part. The limit holds through the read
+and through the write: later, the request is held back and not written behind the page's back. When
+the page closes its port, what it sent before and the device has not yet taken is dropped, whatever it
+is; only a Stop that still waits is written. No more than 64 messages of the page wait for the device,
+and no more than 16 requests come in one message (the page writes one); with more, the page is cut
+off and the pass ends. The bridge's clock starts when the message reaches it,
+the page's own clock a little earlier, when it writes: the 0.1 s between 0.4 and 0.5 s is for that.
+
+The requests under the rule are: a role of Digital IO 1 / 2 that is an output; every level request (the
+firmware makes a port with the role "off" an output on a level request); the direction "outputs" of 3 / 4;
+PWM with a duty. The way back (a role that is an input or off, the direction "inputs", PWM off) is never
+held back by the rule. A request under the rule is written once: when its reply is lost, the script does
+not send it again, and the report says that the device took it and no acknowledgment came. For such a
+request of the script only the reply of its own ticket counts; a second reply right after it makes the
+result "not known", not "done".
+
+The grants of the pass (`grant_dio`, `grant_d34`) stay. A grant says when the page may touch a port, and
+the write asks for it again. A grant is not the rule: the rule holds also with every grant given.
+
+**What the rule rests on.** (a) The controller answers each request once, in order, and sends nothing by
+itself. In the five hardware wire logs of 2026-12-31 that held for all 29,364 requests: every reply was the
+answer to the oldest open request, the queue was never longer than 1, nothing came unasked. (b) Only three
+requests make a digital port an output (read in the firmware at `2852a17`: `0xAC`, `0xAA` on a port with
+the role "off", `0xAE`), and Stop changes no role and no direction.
+
+**What the rule cannot see.**
+
+- A frame that nobody asked for, with the command of the bridge's own read, that comes on a wire silent
+  for 50 ms, after the device has taken that read and before its answer, while the real answer is lost
+  or later than 50 ms.
+- A controller that restarts between the read and the write: a restart makes Digital IO 1 an output (the
+  firmware's default). A restart drops the USB device, and the bridge writes nothing to a lost device.
+- Bytes that have left the controller and are not yet in the system's input queue at the moment of the
+  write. They are the first case: they arrive after the read is out.
+- The requests under the rule are 2 to 9 bytes. The system usually takes one whole; when it takes a
+  part, the input queue is read again before each further part, so an old reply that came in between
+  is read while the request is not yet open and is not its answer. For a request under the rule the
+  write asks everything again before each further part (its pass, the grant, the page's time limit,
+  the page's connection, the script taking the port) and gives the rest up when one of them no
+  longer holds (the controller drops the unfinished request). Bytes that arrive between
+  that look and the system call that writes the part (microseconds) are not seen. A request that
+  has a part out and then pauses for 0.15 s (the device takes no byte, or the script did not run;
+  counted from before the write that took the last bytes) is given up, its rest is not sent, and
+  nothing is written for 0.4 s: the firmware drops an unfinished request 0.25 s after its last byte
+  and would read a late rest as new requests. The 0.15 s is set against that firmware constant and
+  has not run on hardware. A pause between the script's last look at the clock and the write itself
+  is not seen.
+- For the script's own Stop and reads, after replies got out of step: an old reply with the same
+  command that comes more than 1 s late, alone, with nothing else after it (see "More that changed").
+- Another program, or a person at the arena, that changes a port between the read and the write.
+- The watchdog thread (the last resort when the event loop hangs) writes Stop outside this path. Stop
+  makes no port an output. The serial write asks, with each write to the device and under one lock
+  with it, whether the watchdog has taken the device. The watchdog waits up to 0.5 s for that lock
+  and then goes on without it: a system call that hangs longer than that could still write after the
+  watchdog's Stops. When a part of a request is out at that moment, the watchdog waits 0.35 s before
+  its first Stop, until the controller has dropped that part: `02 FF` and then `01 30` would be read
+  as "all on at range 1". What the system took of that part and has not yet given to the device is
+  thrown away.
+- The guard and the bridge each count the requests they let through. When the bridge finds replies
+  out of step, it tells the guard, and from then on nothing is armed or granted on what the
+  controller said. One list of requests for both would be simpler; this revision does not have it.
+- A build with Digital IO 3 / 4 on a board without them: the rule then asks for their direction, the
+  reply says "not there", and the request for Digital IO 1 / 2 is held back. That is a refusal that is
+  not needed, not a risk.
+
+The rule is made on the host, from replies that carry no request number. It lowers the risk of two
+outputs on one cable and cannot rule it out. What would: a request tag in the firmware's replies, an
+interlock in the firmware for boards with loop cables, or passes that give each port one fixed direction.
+
+**More that changed with it.** A PWM record that says Digital IO 3 / 4 are there and outputs ends a grant
+for Digital IO 1 / 2. `direct` (the script's own requests) says how a request ended (acknowledged,
+refused, no reply, write failed, held back, not known), and the end of the pass uses that, not the text.
+A reply belongs to its request there too: a late acknowledgment of an earlier request with the same
+command is not taken for the answer to the next one, and a frame that only has the same command is
+never taken. When replies are out of step with requests at the end of a pass, the script waits for a
+pause of 1 s before its own request and starts afresh: replies that were still on their way have come
+by then, and the requests that were open are no longer waited for. Stop is then sent twice, and both
+must be acknowledged. (Before, the script took the first frame with the command of its request; an old
+acknowledgment of Stop and an old mode record could then stand for "no display is running".) The
+script has one request open at a time. A try that gets no reply in time puts replies out of step
+(its answer may still come), so the next request, a new try or another command, is written only
+after a fresh start, and only the answer to that try counts. For every request of the script, a
+reply is taken as the answer only when replies were in step while it was asked: a second frame or
+half a frame within 50 ms after the reply makes it "not known", and a Stop or a read is then asked
+again after a fresh start. So an old mode record that says "stopped", with the real one behind it
+within those 50 ms, does not stand for the state after a Stop, also when an earlier read got no reply.
+(A real record that comes later than the waits of the end still gives a false "stopped": round 8,
+point 2, open.) At the end, a
+panel's table is written again only when the read of it got an answer that could be told (the
+table, or a refusal); with no reply, or replies out of step, the read is made once more, and then
+the table is left and the report says that what the panel has is not known. A controller that does not stop
+sending for 1 s within 4 s is not in step: Stop is still written, its acknowledgment is not taken as
+proof, and the report says that the state of the arena is not known. The output rule stays closed
+after a fresh start. After the script has set the roles of Digital IO 1 / 2 again, it reads them and
+compares (as it did for the direction of 3 / 4). What the pass found before it changed it (mode,
+all-on range, roles, direction, PWM period, panel table) is written to `as-found.json` in the output
+folder, on a thread of its own; the pass waits up to 0.5 s for the file before it goes on, without
+holding the event loop up. It is a note for the person who looks afterwards, not a guarantee: a
+write that fails or is late does not stop the pass (it is a note in the report), and the file does
+not name the controller (it lies in the output folder of its run). The watchdog thread takes the
+serial device before it writes its Stop (see above).
+
+After the sixth review:
+
+- The pause of a fresh start (1 s) counts from the later of the last byte and the moment replies went
+  out of step. After a write that failed, the last byte can be seconds old and an old reply still on
+  its way. A request of the page that is still open when the script takes the port is waited for
+  (1.5 s); then replies are read afresh.
+- A trial stands behind a frame position only when its request was written to the device and
+  acknowledged, in order. The guard keeps one entry for each trial request that is written and not
+  yet answered. A trial that was judged and then dropped (the page closed its port, the script took
+  the port, the write was held back) is no trial.
+- The firmware record counts only with rows, columns, a sha, a build date and a branch that a build
+  can have. A record of zeros, or one of a build made without git, says nothing about the ports.
+- A table read that is acknowledged with less than a table page in it is no answer about the panel:
+  it is asked once more, and then the table is left.
+- When replies go out of step within 2 s after a request that makes a digital port an output or
+  drives it, the pass ends at once and its end puts the ports back (Stop alone changes no role). The
+  reply the request rested on may have been an old one. The two outputs can be on one cable for the
+  time the end needs for its Stop and the role request, about 2 s in the test with a fake controller.
+  (When the same happens while the end itself puts an output role back, nothing takes it back: both
+  ends stay outputs after the script has ended. Round 8, point 1, open.)
+- The end of the pass waits 0.25 s after its reading of the mode record. When a reply came after
+  the reading that no open request had asked for, the record is read once more after a fresh start,
+  Stop is sent again when it says "running", and the later reading is the one reported.
+
+After the seventh review:
+
+- What ends a trial (Stop, all on, a streamed frame, another trial) ends it at the moment that request
+  is written, in the order of the wire. The page's requests of one message are judged before any of
+  them is written, so the order of judging is not the order on the wire. Once replies are out of
+  step, no trial request that is still open makes a trial.
+- A panel's table is written again only when its read gave a table page of the format this script
+  knows (or a refusal), and only while replies stayed in step from that read to the request.
+- When replies went out of step after the end's reading of the display, and the end put something
+  back or read something back (roles, direction, PWM, a panel's table), the report has a failed
+  check: what was read back may be the answer to another request.
+
+**Tests.** `tests/test-g6-studio-hw-bridge.py` has 640 checks (501 before). New:
+
+- The guard's three functions that name the side, the read and the verdict, each refusal.
+- The bridge on a fake device: the read comes before the request on the wire; its reply does not reach
+  the page; "outputs" at the moment of the request; two requests in one message; no reply to the read; a
+  reply nobody asked for; replies out of order; the script taking the port meanwhile; a grant that ends
+  between a read and a request of one message; the 0.4 s of the page.
+- The serial port's backpressure (a device that takes no byte for a while, as the real write loop can):
+  a reply "inputs" that comes before the device has taken the bridge's read is not its answer; half a
+  reply, a lost device or the script taking the port before the first byte of the request; the same for
+  the script's own request at the end of the pass. The write function refuses an output request without
+  a pass, and with a pass for another request.
+- The real serial write on a pseudo-terminal, with the test as the controller: a reply "inputs" that
+  waits in the serial input queue when the bridge writes its read is not taken as the answer, and the
+  role is not written. With a serial write that does not look into the queue, the same test shows the
+  role written (the fault of the second version, found by the review). On a pipe: a request the device
+  stops taking halfway is given up after 0.15 s and its rest is not sent.
+- The page's 0.4 s through a write that waits; a late acknowledgment and a refusal with the same
+  command; an acknowledgment and a refusal right after it; a Stop acknowledged on its second try; the
+  pause after a write that failed; a role that is acknowledged and not taken; records with a wrong
+  length or field.
+- After the third review: a request with a part out, a pause of 0.3 s, and a device that takes bytes
+  again (the rest is not sent); seven output requests in one message, and one that waited behind a
+  slow request (none is written later than 0.4 s after it came in); an acknowledgment with the start
+  of a second reply in the same bytes; reserved bits, a first firmware record that is too long, a
+  record version the script does not know; the end of a pass after replies got out of step, with an
+  old acknowledgment of Stop and an old mode record still on their way and the script's first Stop
+  dropped (the old replies are waited out, Stop is sent again, and "stopped" is what the controller
+  says to the script's own read); the watchdog's word to the serial write.
+- After the fourth review: on a pseudo-terminal, the device takes the bridge's read one byte at a time
+  and an old reply "inputs" comes in between (it is not the answer, the role is not written; with a
+  write that looks into the queue only before the first byte, the same test shows the role written);
+  the end of a pass with an old "stopped" record in front of the real "running" one, at every read
+  (the end does not say that no display is running), at the first read only (the read is made again
+  and says "running"), and with a Stop that works; a controller that never stops sending (Stop is
+  written, its acknowledgment is not proof); the real watchdog thread taking the device while a
+  write is under way (its three Stops are the last bytes; with a write that does not ask, the same
+  test shows the display request after them); a first firmware record that is too long, with a
+  second record of another build (no read is made on it); an output request that came in during the
+  wait for an earlier connection's reply, and one in two parts 0.6 s apart (not written); the page
+  closing its port during the bridge's read and with requests still waiting; more than 64 waiting
+  messages; the as-found wait with a disk that does not answer (the event loop keeps running).
+- After the fifth review: a mode read without a reply, then an old "stopped" record and the real
+  "running" one for its retry (the end does not say "stopped"); the read after a Stop that needed
+  two tries gets its own reply; a late answer to a first try is not the answer to the second;
+  someone else's panel table after one lost mode reply (left as it is), and a table read without
+  any reply (nothing is written over the panel); a "stopped" record that comes before the device
+  has taken the mode read (the pass is not armed, all on is held back); a stop of the process
+  right after the system took 7 bytes of a request (the rest is not sent); two of three bytes out
+  when the watchdog takes the device (it waits 0.35 s; with no wait, the same test shows the Stop
+  at once); an output role the device takes one byte at a time while the controller says
+  "outputs" (the rest is not sent); what waits when the page closes its port (only Stop is
+  written); 17 requests in one message.
+- After the sixth review: an old "stopped" record at once and the real "running" one 85 ms later
+  (the end reads once more, sends Stop again and says that a display runs); the fresh start after
+  a long silence and a failed write (it waits its second, also after an old reply 0.6 s later); a
+  page request still open when the script asks; an output request with one byte out when the
+  page's time limit ends (the rest is not sent); a held trial that is dropped when the page closes
+  its port, with the acknowledgment of the trial before it (no frame position after it); two held
+  trials, a held and a timed one, a held one the device took no byte of; firmware records of zeros,
+  without rows, sha, date or branch, and the record of the bench controller; an acknowledged table
+  read with no page in it; an old "inputs" reply and the real "outputs" one 85 ms later after the
+  role was written (the pass ends at once, nothing more of the page is written); two of three
+  bytes out when the watchdog takes the device (the unsent rest is thrown away).
+- After the seventh review: a held trial and Stop (or all on) after it in one message (no frame
+  position is forwarded after them), and Stop with a held trial after it (the trial stands); an
+  acknowledgment that comes before the device has taken the trial request; a table page of another
+  format; an old reply with the test table and the panel's real table 85 ms later (no table
+  request, and a failed check); a role that is acknowledged and not taken, with an old "input"
+  record at the read after it (a failed check).
+- A model of the controller with the two loop cables on a virtual clock, with the firmware's rule that a
+  level request makes an "off" port an output. 400 sequences without faults and 2,500 with faults: a
+  refused, slow, late, lost, doubled or cut reply; a request the controller never got; a frame nobody
+  asked for; bytes that are no frame; a device that takes no byte for up to 80 ms; a frame nobody asked
+  for in that time. Every grant of the pass is given, so that only the rule stands between a request and
+  the cable. In no run were both ends of a cable outputs. The test can fail: with the bridge's read taken
+  out, the same model finds such runs; so it does when a request counts as open before the device has
+  taken it (the fault of the first version, found by the review).
+- Outside the suite, 44,000 more sequences with heavier faults, run again on the final tree: none with
+  both ends of a cable as outputs. With the fault of the first version put back, 21 of 1,500
+  sequences had it. The model takes a request whole and answers after that, so it says nothing about
+  the serial write itself; the tests on a pipe and a pseudo-terminal are for that.
+
+| Check (simulated controller only) | Result |
+|---|---|
+| `tests/test-g6-studio.js` | 502 checks pass (497 before the page's preview change) |
+| `tests/test-g6-studio-hw-bridge.py` | 640 checks pass |
+| `scripts/studio-smoke/g6_studio_smoke.py` | 197 checks pass (182 before the page's preview change) |
+| Simulated pass, every option (`--range 4 --tee --dio 12 --dio-loop --d34 --windows --qwiic`) | 115 passed, 0 failed, 0 skipped (the bridge made 10 reads of its own; replies were never out of order) |
+| Simulated pass, the bench options (`--range 3 --strict --tee --dio 12 --dio-loop --no-trigger --expect-build arena-10-10-v2`) | 110 passed, 0 failed, the 3 opt-ins skipped |
+| `pixi run test` | 87 of 87 files pass |
+
+**On hardware (2026-12-31, 05:54 and 06:30, nobody at the arena, overnight rules).** Run 6: one plain pass with the
+script at `9acc469` and the page with the first preview change (before the fixes of review rounds 9
+and 10), on the bench controller (10-10 v2, build
+`arena-10-10-v2` of `4e666984`, 20 of 40 panels): `--range 3 --strict --tee --no-trigger --expect-build
+arena-10-10-v2 --expect-sha 4e66698 --pattern 6 --expect-qwiic AS7343`. **107 passed, 0 failed, 3 skipped**
+(digital outputs, Digital IO 3 / 4 with PWM, the window-table test: not asked for), the same counts as
+run 2 of that night with the script before the rebuild. 5,150 reads and 476 other requests on the wire,
+none brighter than range 3 (6 all on, 4 patterns, 3 streamed frames); no line in the wire log about
+replies out of step, a held request or a doubt. As left: Stop acknowledged, no display, Analog Out 0 V,
+mode, range and roles as found (Digital IO 1 and 2 `in_trigger`, 3 / 4 inputs); the controller did not
+restart. What this shows: the rebuilt bridge and end of the pass work on the ordinary path of a plain
+pass. What it does not show: the output rule (no request under it was sent), the window table, any of
+the fault cases of the reviews. Record: `g6-studio-hw-10-10-2026-12-31-run6-rule` in the notes folder
+(`report.md` SHA-256 `172b4d6b06dcd159…`, `wire.log` `66a2f1e2a55050a6…`).
+
+Run 7 (06:30): the same pass with the final page of that night (the hold mark, the source check, the
+retry), after the firmware session had flashed the controller: build `arena-10-10-v2` of `eea938a9`
+(2026-12-31), `--expect-sha eea938a`. **107 passed, 0 failed, 3 skipped**, the same checks as run 6;
+5,137 reads and 429 other requests, none brighter than range 3; holding and stepping a frame from the
+card is in it; no line about replies out of step. As left: as after run 6. Record:
+`g6-studio-hw-10-10-2026-12-31-run7-eea938a` (`report.md` `cb129920fc8998b5…`, `wire.log`
+`c76b9d56e2239076…`).
+
+**Which pass ran on which build.** 2026-12-30 ("Bench runs of 2026-12-30"): the firmware of that day,
+named there. 2026-12-31 runs 1 to 6: `arena-10-10-v2` of `4e666984`. Run 7: `arena-10-10-v2` of
+`eea938a9`, whose one change is that an LED scan is refused during the start-up panel scan; the page
+offers no LED scan. With `--dio`, `--d34` or `--windows`, nothing has run on `eea938a`.
+
+**Review.** Codex reviewed the working tree (standard and adversarial). Round 1 was on the first version
+of the one path: "request changes" in both, with two cases reproduced against a fake serial device in
+which both ends of a cable became outputs. Both were at the serial write under backpressure: a reply that
+came before the device had taken the bridge's read was taken for its answer, and the script's own request
+at the end of the pass skipped the check before the first byte. It also found that a grant that ended no
+longer stopped a write, that a firmware record of zeros was accepted, that the report said "written" for a
+write that failed, and that the model applied every write at once. All of these are changed as described
+above, each with a test.
+
+Round 2, on those fixes: "request changes" in both again, with three cases reproduced on the real serial
+write. (1) Bytes that waited in the system's serial input queue when the bridge wrote its read were taken
+as its answer: a stale "inputs" there, and the real "outputs" 120 ms later, made Digital IO 1 an output.
+(2) The page's 0.4 s ended with the read; the write could still wait and go out at 0.65 s. (3) The
+script's own requests took any frame with the same command as the answer, so a late acknowledgment hid a
+refusal. It also found that a request the device stops taking halfway could have its rest read as new
+requests, that `as-found.json` was written in the event loop with failures hidden, and that records
+longer than expected were accepted. All of these are changed as described above, each with a test.
+
+Round 3, on those fixes: "request changes" in both again. Reproduced: (1) the limit for a request with a
+part out was asked only when the device took no byte, so a rest could still go out after a pause in
+which the script did not run; (2) the page's 0.4 s started when the bridge got to a request, not when it
+came in, so a request that waited behind another one, or the later ones of a long message, went out
+after the page had given up; (3) the look into the input queue after the last byte of a request (added
+after round 2) could throw away a prompt, real reply, also a Stop acknowledgment: that one was a fault
+this revision had added, and it is taken out; (4) an acknowledgment with the start of a second reply
+in the same bytes counted as done; (5) reserved bits and an unknown record version were accepted; (6)
+at the end of a pass, after replies had got out of step, an old Stop acknowledgment and an old mode
+record could be taken for the answers to the script's own requests, and the report then said "no
+display is running" while one ran. That last one was in the script before this revision; it matters
+for every pass, also without `--dio` and `--d34`. All six are changed as described above, each with a
+test.
+
+Round 4, on those fixes: "request changes" in both again. Reproduced, with fake devices, a pipe and a
+pseudo-terminal: (1) the device took the bridge's two-byte read one byte at a time, an old "inputs"
+came into the input queue between the bytes, and Digital IO 1 became an output while 3 / 4 were
+outputs (the queue was read only before the first byte); (2) at the end of a pass an old "stopped"
+record and the real "running" record came together, the script took the first, and the report said
+"no display is running" with zero failures (the check for a second frame was made for output requests
+only): this one is in the script since before this revision and matters for every pass; (3) the
+watchdog's latch was asked before the look into the input queue, so a write that was under way could
+still go out after the watchdog's three Stops; (4) a first firmware record that was too long said "no
+such ports" without being kept, and the reply to the bridge's own read then became the record it was
+compared with; (5) the page's 0.4 s started only after the bridge's wait for an earlier connection,
+and a request in two messages took the time of the second; (6) the script counted as in step again
+when its 4 s ran out without the pause of 1 s; (7) the wait for `as-found.json` held the event loop
+for up to 0.5 s; (8) requests of a page that had closed its port were still written, and the list of
+waiting messages had no limit. All eight are changed as described above, each with a test.
+
+Round 5, on those fixes: "request changes" in both again. Reproduced, with fake devices and a pipe:
+(1) a mode read without a reply left its request open, and at its retry an old "stopped" record and
+the real "running" one each matched one open request, so the end again said "no display is running"
+with a display on; (2) such a left-over request put the reply to the next command out of step, a
+panel's table then counted as "not readable", and the end wrote the pass's table over someone
+else's; (3) the guard counted a mode record that came before the device had taken the read, so the
+pass could be armed on it (the bridge had seen that it was out of step and did not say so to the
+guard); (4) the time a part of a request was out was taken after the write, so a stop of the process
+right after it was not seen; (5) the watchdog's Stop, written right after two bytes of "all on at
+range 3", was read by the firmware as "all on at range 1"; (6) an output request whose pass ended
+while the device had taken a part of it was still finished; (7) all on and Analog Out that waited
+when the page closed its port were still written; (8) one message could hold half a million
+requests. (1), (2), (3) and (5) matter for every pass, also without `--dio` and `--d34`; (1) and (5)
+are older than this revision. All eight are changed as described above, each with a test.
+
+Round 6, on those fixes: "request changes" in both again. Reproduced with fake devices: (1) with a
+part of an output request out, only the bridge's own pass was asked again, so the rest was still
+written after the page's time limit, after the page had closed its port and after the grant had
+ended; (2) the pause of a fresh start was counted from the last byte, which can be seconds before a
+failed write, so an old "stopped" record that came 0.96 s after the failure stood for the state
+after Stop; (3) a held trial that was judged and then dropped (the page had closed its port) counted
+as asked, the acknowledgment of the trial before it made it "live", and a frame position was let
+through with no trial of the pass behind it (the controller shows such a frame at the range stored
+in the file); (4) two equal firmware records of version 2 and zeros were taken as "this build has
+no Digital IO 3 / 4"; (5) an acknowledged table read with no page in it counted as an answer, and
+the end wrote the table found over someone else's; (6) an old reply at once and the real one 85 ms
+later (after the 50 ms in which a second reply is waited for): Digital IO 1 became an output with
+3 / 4 as outputs, and the end said "no display is running" with a display on. (2), (3) and the
+second half of (6) matter for every pass. (1) to (5) are changed as described above, each with a
+test. (6) is narrowed, not closed: the pass now ends at once when replies go out of step within
+2 s after an output request, and the end reads the mode record once more when a reply nobody asked
+for came after its reading; a reply that is more than a second late, with no request open and
+nothing after it, can still stand for an answer. That is the limit of replies without a request
+number.
+
+Round 7, on those fixes and on the page's pattern preview (see "Pattern preview and a running
+display"): "request changes" in both. Reproduced: (1) a fault that the fix for (3) of round 6 had
+brought in, not in `a691838`: a held trial and Stop in one message left the trial standing (the
+whole message was judged before its first request was written), and the frame position after them
+was forwarded; the simulated controller then showed the pattern at the range stored in the file,
+range 0, with a floor of 3; (2) an acknowledgment that came before the device had taken the trial
+request made the trial stand; (3) an old reply with the pass's test table at once and the real
+table 85 ms later, or a full table page of another format: the end wrote the table found over
+someone else's and reported no failure; (4) a role that was acknowledged and not taken, with an
+old "input" record at the read after it: reported as put back; (5) the page did not tell the
+refusal of the stream read ("status=10", the read path of Windows and Linux), and the browser
+check did not require that the refusal itself was seen. All five are changed, each with a test.
+Named and not changed: after an old "inputs" reply has let an output through, both ends of a
+cable are outputs until the end has sent its Stop and the role (1.8 s in the review's
+measurement); an old "stopped" record with the real one 0.4 s later still gives "no display is
+running" (later than every wait of the end); the watchdog goes on after 0.5 s without the lock of
+the serial write; the list of open requests has no limit.
+
+Round 8 (the last of that night; the tree of round 7 with its fixes, 4,493 lines of diff): "request
+changes" in both. **Nothing of round 8 is changed in the script; all of it is open.** Reproduced with
+fake devices and the real bridge and end of the pass:
+
+1. While the end of the pass puts an output role back (Digital IO 1, with Digital IO 3 / 4 still
+   outputs), an old "inputs" reply at once and the real "outputs" one 85 ms later: the bridge sees it
+   and the pass reports two failed checks, but nothing takes the role back. Both ends of the cable
+   stay outputs after the script has ended. Only with `--dio` or `--d34`.
+2. A Stop that does not work, an old "stopped" record at once and the real "running" one 0.4 s
+   later: the end reports "no display is running" and no failed check. The end waits 50 ms for a
+   second reply and reads once more after 0.25 s; the bridge's own limit for a reply is 1.5 s. This
+   is in a plain pass too. It needs a controller that sends an old reply twice, which the hardware
+   logs do not show (29,364 requests, never more than one open).
+3. A table request that rests on a read is held when replies go out of step before the write, but
+   not when the serial write itself takes in the contradicting reply right before the first byte.
+   And a full table page with a failed panel status still counts as "heard", so the table found
+   is written over a table the pass did not set. Only with `--windows`.
+4. A frame position with one byte out is finished after the refusal of the position before it has
+   ended its trial: the "give up the rest" check is on output requests only. The pattern then
+   shows at the range stored in the file. In a plain pass too.
+5. The lists of open requests (bridge and guard) have no limit, and the guard copies its list of
+   trials at every trial; the model's stray replies come within 30 ms, inside the bridge's 50 ms
+   wait, so its 44,000 sequences say little about (1) and (2); `as-found.json` names no controller.
+
+None of the five is new against `a691838` (the commit before this revision): that script wrote
+without any of these checks. The review's advice stands as after round 5: one request on the wire
+at a time with one list of requests, passes with one fixed direction a port, a table put back only
+over the pass's own test table read just now, and in the firmware an interlock for boards with
+loop cables and a request number in every reply. That choice is Michael's (morning queue,
+2026-12-31).
+
+Not changed after round 4 (the review's words, shortened): `direct` gives its result in a return value
+and a state field (one result would be cleaner); the bridge keeps related facts in several fields with
+different lifetimes; the time constants (50 ms, 0.15 s, 0.4 s, 1 s) stand for assumptions about the
+firmware, the system and USB that have not run on hardware; the model with the virtual clock takes
+requests whole and uses a page limit of 5 s, so it says nothing about writes in parts; the end of the
+pass has one time limit of 40 s for everything it puts back; `as-found.json` is a note, not a
+guarantee. The review's own view: a firmware interlock for boards with loop cables is the strongest
+answer, and passes with one fixed direction a port until then. Round 5 adds: the bridge should allow
+one request on the wire at a time for the page too (the hardware logs never had more than one), with
+one list of requests for bridge and guard; the page's 0.5 s and the bridge's 0.4 s are two clocks,
+and a stop of the script's process between them is not seen. Round 6 adds: the end still writes
+the table the pass found over a panel whose table read is refused or says "not in force" (the review
+would write it only over the pass's own test table, read just now); the lists of open requests and
+of trace lines have no limit; a part of a request that was given up is in the trace as an error
+text, not as bytes.
+
+**`--attended`.** Still required for `--dio` and `--d34` on a real controller, each on its own. Michael's
+answer for the night of 2026-12-31 allowed digital outputs with nobody at the arena, and the planning
+session left it to this session whether the script is safe enough for that. It is not: the first, the
+second, the fourth, the sixth and the eighth round of review each found a way to two outputs on one cable, the
+third, the fifth and the seventh found more faults around it, and the rule cannot rule that out from the host (see above). `--dio` and `--d34` were not run that
+night. The rule of this revision has not run on hardware with them (the plain passes of 05:54 and 06:30 sent
+no request under the rule).
+
+**What became of "Left open" items 11 to 17 of revision 12.**
+
+- 11 (a second reply at the end of the pass was not used), 12 (an unanswered read of the firmware record
+  did not hold a request back) and 13 (the script noted the build before it took the port): closed. The
+  end of the pass uses the same path as the page, the bridge waits for every open reply before its own
+  read, and it reads the record at the moment of the request.
+- 14 (a refused request and a frame position after it in one message): open, unchanged. A frame position
+  is not under this rule.
+- 15: a PWM record that says "outputs" now ends a grant for Digital IO 1 / 2, and the serial write now
+  asks whether the script has taken the port. A grant still does not end with time; the rule does not
+  rest on it.
+- 16 (the watchdog puts nothing back): open. New: `as-found.json` says what the controller had.
+- 17 (the note "the pass sent a table"): open, unchanged.
+
+## Pattern preview and a running display (2026-12-31)
+
+Found by the simulator session on the simulator that is built from the firmware (planning session,
+03:28; `overnight-findings-2026-12-31.md`, point 1): with a test frame or a pattern showing, a click on
+a pattern made the page read the file with `0x8C`. The firmware refuses that while a display runs
+(status 10, "Stop display first"; the stream read `0x84` is refused the same way), and the page showed
+"No preview: pattern read failed at byte 0: Stop display first". The page's own simulated controller
+always answered `0x8C`, so the checks here did not see it: with the page at `a691838`, 3 of the 182
+browser checks failed on the firmware-built simulator.
+
+What changed:
+
+- `js/g6-studio-sim.js`: the simulated controller refuses `0x8C` while a display runs, with the
+  firmware's status and text, and counts the refusals.
+- `g6_studio.html`: while the page knows that a display is on (its own frame or pattern, or
+  "running" in the mode record), a selected pattern shows its record (frames, levels, size, range)
+  and the line "No preview while the display is on: the controller reads a pattern file only with
+  the display stopped. Press All off, then click the pattern again (or press Enter in the list)." No
+  file request is sent. A
+  display the page did not know of (another program) is told by the refusal itself, from the block
+  read ("Stop display first") and from the stream read ("status=10"), with the same line. A pattern
+  selected while a protocol runs shows "No preview while a protocol runs. Click the pattern again
+  after the run (or press Enter in the list)."
+- **The page stops nothing and reads nothing on its own**: no automatic Stop, and no automatic read
+  after All off. A display that is on when the pattern is selected and is stopped while the
+  pattern's record is still being read does not start a read either. Whether the page should read
+  the preview by itself when the display stops is asked of Michael (morning queue, 2026-12-31, the
+  simulator session's line of 03:56).
+- The retry is a click on the selected pattern or Enter in the list. It reads again whenever the
+  selected pattern has no preview and no read is under way (so also after a record read that
+  failed). After a Stop or All off that the controller acknowledged, and after a protocol run whose
+  last Stop was acknowledged, the page takes the display as dark at once and does not wait for the
+  next status poll. On firmware without modes the page uses the health record's "display active".
+- A pattern with more panel rows than the controller drives is streamed from the bytes of the
+  preview (firmware without feature bit 17). When the preview was not read for this reason, Play
+  and Show frame are refused with a line that names it.
+
+**A fault that this uncovered, older than the change (found by the review of the page change, fixed).**
+With a frame held from the browser, the user selects another pattern and then the held one again
+while the display is on: the page has no file. Show frame then ended the browser's hold first and
+was refused afterwards, and the next move of the frame slider sent a frame position (`0x70`) to
+the controller. The controller has no trial then (a streamed frame ends it), so it showed the
+pattern it had opened last at the range stored in that file, range 0 in the review's run: another
+pattern, brighter than selected. The page at `a691838` has this fault; its simulated controller
+answered the read and hid it. Now Play and Show frame check their source before anything is
+touched, and a hold remembers where its frames come from: a hold from the browser is never
+stepped with a frame position (the slider says so when the source is gone). The browser check
+for it fails with the old order put back.
+
+**A held pattern ends with the next display request (found by the last review, round 10; changed).**
+Two faults that the page at `a691838` has too, and one that the first fix above had brought in:
+
+- Stop pressed while Show frame was under way: the page sent the trial, the Stop went out, and the
+  frame position followed it (`0x08`, `0x30`, `0x70`). The controller then showed the file at its
+  stored range, with the page saying "no display". The same with Stop while positions of the
+  slider were waiting.
+- The first fix read the browser's source before it waited for the player's last frame. A
+  disconnect and a new connection during that wait sent the frame to the new connection.
+- A click on the held pattern for its preview set the frame slider to 0 while the arena held
+  another frame.
+
+Now a hold carries a mark: the connection and the session's count of display requests right after
+its last request was queued (`session.displayCommandCount`, which counts Stop, All off, all on, a
+trial, a streamed frame and a frame position from every sender). A request of the hold (a frame
+position, or a frame from the browser) is checked against the mark, queued and counted in one
+step; when anything else changed the display or the connection, it is not sent and the slider says
+so. Show frame checks after every wait (Stop count, connection, then the mark after the trial)
+and takes its route and its source after the wait, not before; it and Play refuse a pattern whose
+record is not read. The slider keeps its frame for the same pattern and comes back at the held
+frame. Of the three new browser checks for this, the one for Stop during Show frame fails with
+the mark taken out; the ones for Stop during slider steps and for the reconnect pass either way on
+the simulated controller (it answers too fast for the race), so they show the ordinary case only.
+**These last changes were not reviewed again** (ten review runs that night).
+
+Checked: `tests/test-g6-studio.js` 502 of 502 (the refusal and the answer after All off on the
+simulated controller; the page's test for the refusal against the error texts of both read paths);
+`scripts/studio-smoke/g6_studio_smoke.py` 197 of 197 (selection with a test frame showing: record,
+line, no file request; All off alone reads nothing; the click reads the preview; a display started
+behind the page: exactly one refusal, the line, and the preview after All off and a click; a
+pattern selected during a protocol run, and Enter right after the run; the frame held from the
+browser as above: no file request, Show frame refused with nothing sent, the slider steps from the
+browser, sends the next frame and no frame position; Stop pressed while Show frame is under way;
+Stop pressed while the slider steps; a reconnect while Show frame waits for the player).
+
+**Review.** Codex reviewed the change with the hardware script in rounds 7 and 8 (the stream read's
+"status=10" and the pattern selected during a protocol came from there) and on its own (round 9,
+825 lines of diff): "request changes" in both. Round 9 found the held-frame fault above, a download
+that started without a second click when All off came while the record was read, a first click
+after a run that did nothing until the next status poll, a retry lost after a failed record read,
+"Press All off" shown when a run had started during the read, and no retry by keyboard. These are
+changed. Round 10 (1,004 lines of diff, the tree with those fixes): "request changes" in both, with
+the three points of "A held pattern ends with the next display request" above; changed, not
+reviewed again. Named and not changed: a preview read that is under way is not ended when another pattern
+is selected or a run starts (the session has no way to cancel a read; a file of 1 MiB is 5,699
+block requests); on Windows and Linux a stream read holds the link for its length, also before a
+Stop; the refusal is told from the error text, because the session's error carries no status
+number (`js/arena-session.js` is a shared module); the unit checks for it read the page's source;
+the size limit of 1 MiB rests on the pattern's record; the bytes of a file whose preview could not
+be drawn can still be streamed; what the page takes as "display on" is its own memory plus a poll
+once a second, so a display that another program stops is "on" for the page until All off; the
+hold is kept in several fields (one record would be cleaner); a button "Read preview" would be plainer
+than the second click (a layout change, left for Michael's layout review). The review also asked
+to move the history of the hardware script (revisions 12 and 13) out of this table into a report
+of its own; not done here.
+
+On hardware: run 7 above used this page (a plain pass: the preview is read with the display off, a
+frame is held and stepped from the card). Not checked: the refusal on the board. No pass selects a
+pattern while a display runs, and no bench slot was used for it; the firmware's own test
+`tests/test_pattern_block.py::test_block_refused_while_display_active` has the case. The stream
+read path (Windows and Linux hosts) is checked by its error text only: the simulated controller
+answers block reads only. Arena Studio reads pattern files through the same session calls;
+whether it stops the display before a read was not looked at, and it was not changed.
 
 ## Review (Michael, 2026-12-21)
 
