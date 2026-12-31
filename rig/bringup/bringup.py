@@ -484,15 +484,18 @@ def main(argv: list[str] | None = None) -> int:
         sim_options["kit"] = "plain"
         sim_options.setdefault("tee", True)
     try:
+        # --list and --cabling work without the library; a run does not. A library that
+        # cannot build the commands that end a run stops here too, before a port is opened.
+        last = checks.last_resorts()
         link = SimLink(sim_options) if args.sim else SerialLink(args.port)
     except LinkError as e:
         print(str(e), file=sys.stderr)
         return 2
     with link:  # closed on every way out
-        return run(args, cat, answers, link)
+        return run(args, cat, answers, link, last)
 
 
-def run(args, cat: dict, answers: dict, link) -> int:
+def run(args, cat: dict, answers: dict, link, last: dict | None = None) -> int:
     now = dt.datetime.now().astimezone()
     meta = {
         "rig": answers["rig"],
@@ -527,7 +530,7 @@ def run(args, cat: dict, answers: dict, link) -> int:
     def show(check: dict, res: checks.Result) -> None:
         print(f"  {checks.STATUS_WORD[res.status]:<8} {check['function']}: {res.summary}")
 
-    ctx = checks.Context(link, answers)
+    ctx = checks.Context(link, answers, last)
     ctx.progress = lambda text: print(f"           {text}")
     if answers.get("person"):
         ctx.person = ask_look
@@ -553,7 +556,7 @@ def run(args, cat: dict, answers: dict, link) -> int:
             finally:
                 ctx.trace_file = None
                 link.close()
-                if ctx.state.get("display_left_on"):
+                if ctx.state.get("display_left_on") or ctx.state.get("own_display"):
                     print("\n" + checks.DISPLAY_LEFT_ON, file=sys.stderr)
                 if ctx.state.get("outputs_left_on") or ctx.state.get("own_outputs"):
                     print("\n" + checks.OUTPUTS_LEFT_ON, file=sys.stderr)

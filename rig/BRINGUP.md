@@ -605,7 +605,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/bringup.py` | The command: questions, the run, the files. |
 | `bringup/checks.toml` | The catalog: every check, what it does, what proves it, what it needs. |
 | `bringup/checks.py` | The code of the built checks, and the runner. The limits are at the top. |
-| `bringup/wire.py` | The controller commands in Python: a port of `js/arena-wire-g6.js` and `js/g6-studio-wire.js`. |
+| `bringup/wire.py` | The decoders of the controller's records in Python: a port of `js/arena-wire-g6.js` and `js/g6-studio-wire.js`. Its command builders are used by the test only (the checks use the library's). |
 | `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). What comes back is split into frames and text lines by the frame parser of `arena_interface` (`FrameReader`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
 | `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
@@ -617,13 +617,58 @@ For unusual setups and for faults the report does not explain, use a coding agen
 Rules:
 
 - There is one description of the wire: the JavaScript modules. `wire.py` is a port, and the test
-  runs both on the same bytes. Change the JavaScript first, then the port. One exception: the
+  runs the port, the library's command builders and the JavaScript on the same bytes. Change the JavaScript first, then the port. One exception: the
   list of feature bits is the firmware contract's. The pages name only the bits they use.
 - The bring-up uses the lab's Python interface, `arena_interface`
   (`github.com/reiserlab/arena-interface`), pinned to one commit in the root `pixi.toml`. A newer
   commit of the library is used only when that line names it. Today the link uses the
-  library's frame parser; the commands of the checks are still built and decoded by `wire.py`,
-  and move next. The report names the library and its commit under "This run".
+  library's frame parser, and the checks build every command with the library
+  (`arena_interface.messages`, as `m.all_on(3)`). `Context.ask` takes such a request and
+  nothing else: bytes carry no requirement (next point). A command that must be refused,
+  which the library does not build (a range of 7), is made by `_bad_argument` from the
+  command it stands for, and keeps that command's requirement (a template without a
+  requirement is refused). The replies are still decoded
+  by `wire.py`; they move next. The report names the library and its commit under "This run".
+  The time limit of a request is the check's own; the library's is not used.
+- The library says, for each command, what the controller must report before the command
+  may be sent (a capability, a feature bit, a flag or a version of the firmware version
+  record). Older firmware can take the same bytes for another command: the two PWM commands
+  were the other way round before the range byte. The catalog gates a check on its feature
+  bits (`needs_bits`), or the check's code asks first (`ctx.has(...)`). `Context.ask` is the
+  net under both: a request whose requirement the controller did not report is not sent.
+  Before the controller info is read, only a command that requires nothing is sent. A check
+  whose first command is held back is NOT RUN with the reason. A check that is held back in
+  the middle FAILS: it ran in part, and what it found on its way out is lost. That FAIL
+  means a gap in the script, so when a check uses a new command, put what the library
+  requires for it into `needs_bits`, or ask in the code before the command.
+  `tests/rig-bringup-requirements-scan.py` looks for such gaps: it runs the whole bring-up on
+  the simulated controller once for each thing a firmware can lack (28 runs, about 15
+  minutes). It fails when a command was held back, when a run was not whole, or when the
+  thing was not really taken away. Run it by hand after a check gets a new
+  command; the test suite does not run it.
+  The last resorts (Stop, the outputs, Standard) are not held back, and their commands are
+  built once when the run begins, not when they are needed (`checks.last_resorts`; the
+  script hands them to the context). A library that cannot build them ends the run before
+  a port is opened (exit 2). The same rule holds
+  inside a check: the commands of its way back are built before the check changes anything
+  (the PWM check builds the two commands that set the period back first).
+- A fault of the script is handled like a fault of the arena where safety hangs on it. The
+  functions that end a display, make the ports inputs, select Standard and set the PWM
+  period back catch every exception, not only a link fault. When one of them cannot build
+  its command, or the command is held back, the command of the last resort is sent at once
+  (Stop before the mode is set back, the ports before anything else is asked), and the run
+  is marked as not whole: on a real port nothing more is sent, and the check fails. When a
+  display check ends by an exception, the up-time and the power input are still read, and
+  a restart or a supply fault is added to the result and keeps every later check from
+  showing light. When those readings themselves fail, nothing more is shown. The test frame
+  of Panel reply errors has the same protection as a check that runs through `_shown`. When
+  the Stop check fails for any reason, the runner itself keeps the later checks from
+  showing light or driving an output. Ctrl-C is not swallowed by a fault on the way out.
+- `Context.ask` takes a request that is one frame for one reply. The library also has
+  requests with a body beside the frame (a whole file to read or to write). The link does
+  not carry those, and `ask` refuses them before anything is written.
+- `--help`, `--list` and `--cabling` work without the library. A run does not (exit 2).
+  The test of this starts Python with `-E -S`, so a library on `PYTHONPATH` does not count.
 - `link.py` does not use the library's `Transport`. The library is made for a program that
   keeps going after a fault: it skips a reply to another command and waits on, throws away
   bytes that are no frame, and closes the port after a failed read. A bring-up run is a
