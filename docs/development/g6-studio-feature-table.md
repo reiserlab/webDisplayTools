@@ -1,5 +1,9 @@
 # G6 Studio: feature table (2026-12-21)
 
+**2026-12-31: a second branch (`claude/g6-studio-frame-86bf13`) moves the page, its simulated controller and its hardware pass to the
+command frame (wire format version 2). It is checked without hardware only; see "The command frame". What follows
+describes the page in today's wire form (`4eb357f`).**
+
 **Status: revision 13. The page is built (`g6_studio.html`), checked against a simulated controller, and
 checked on the bench controller with the firmware of 2026-12-30 (modes and ranges) by an unattended hardware
 pass: 111 checks passed, 0 failed (see "Bench runs of 2026-12-30"). What was checked and what was not is in
@@ -1380,6 +1384,204 @@ pattern while a display runs, and no bench slot was used for it; the firmware's 
 read path (Windows and Linux hosts) is checked by its error text only: the simulated controller
 answers block reads only. Arena Studio reads pattern files through the same session calls;
 whether it stops the display before a read was not looked at, and it was not changed.
+
+## The command frame (wire format version 2), 2026-12-31
+
+Decided on 2026-12-31: the new boards get a new wire form (the command frame), and G6 Studio has its
+own copy of the code that writes a command and reads a reply. Arena Studio is not changed. The work is
+on the branch `claude/g6-studio-frame-86bf13`, in two steps. **The page of this branch speaks the frame
+only: it cannot talk to a controller on today's wire form. The fall-back in today's form is `4eb357f`
+(the page) and `ecf2900` (the same page with its own link, today's bytes).**
+
+### Step 1: its own link, and one place for the wire form (`ecf2900`, today's form)
+
+- `js/g6-studio-frame.js` (page) and `scripts/studio-smoke/g6_studio_hw_frame.py` (hardware pass) are the
+  only two files that know how a command and a reply look on the wire. Everything above them (the shared
+  wire encoders, the session, the runner, the simulated controller, the guard of the pass, the tests)
+  passes commands and replies around in one fixed layout, the "command form" `[length, opcode,
+  arguments]` and the "reply form" `[length, status, opcode, payload]`.
+- `js/g6-studio-link.js` is G6 Studio's own link. It is made from the shared `js/arena-link.js` by
+  `scripts/make-g6-studio-link.js` (the shared file is not changed; the text of the part that is replaced
+  is pinned by a check sum, so a change of the shared link there stops the generator until somebody has
+  looked at it). The shared session takes it through its `LinkClass` option.
+- No change of behavior. Hardware run 10 (2026-12-31 09:59, build `arena-10-10-v2` of `eea938a`, today's
+  form, range 3, no digital port made an output): 112 passed, 0 failed, 3 skipped (the three options not
+  asked for). Record: `g6-studio-hw-10-10-2026-12-31-run10-own-link` in the planning notes folder.
+
+### Step 2: wire format version 2
+
+Built from `command-frame-spec-v2-2026-12-31.md` (firmware session; Michael's decision of 12:03, text of
+12:30). Versions 1 and 1a were built here first and never ran on a controller; nothing of them is left.
+
+A frame, both ways, before escaping: `F5`, length (2 bytes), request number, opcode, body,
+CRC-16/CCITT-FALSE. Behind the marker every `F5` is sent as `F6 01` and every `F6` as `F6 02`, so an
+`F5` on the wire is always the start of a frame. Reading has three rules and none has a time in it: drop
+bytes until an `F5` (an `F5` also ends an unfinished frame); `F6` before a byte other than `01` and `02`
+ends the frame; a length of 0 or above the limit ends the frame, and a whole frame is taken when its
+check sum is right. A reply is the answer to a command when its request number and its opcode are that
+command's; every other frame is dropped.
+
+| What | Where | How it is checked |
+|---|---|---|
+| The frame: build, escape, read, limits (8125 / 255 / 4110), retired commands (`84`, `8A`, `85`, `E0`) | `js/g6-studio-frame.js`, `g6_studio_hw_frame.py` | The spec's vector file is a test in both languages (`tests/fixtures/g6-command-frame-vectors-v2.json`, pinned by its SHA-256): 24 frames, 19 sequences for a controller's reader, 6 byte streams for a host's reader, each also a byte at a time. The two builders are compared request by request |
+| The link: request numbers 1 to 255 from a random start, one command at a time, a reply with another number or opcode dropped and counted. The bytes received go to one reader that keeps the unfinished frame (no receive buffer; 1 MiB of markers in front of a reply is read in well under a second). Old input is forgotten at the open: the open is done when 20 ms brought no byte, at the latest after 2 s. Until then the link is not connected, nothing is sent, a second Connect waits for the first, and half an old reply is dropped with the rest | `js/g6-studio-link.js` (generated) | `tests/test-g6-studio-link.js` |
+| The simulated controller: reads frames by the three rules, answers with the request's number, refuses the retired commands, a command of more than 255 bytes, a block read whose body is not 8 bytes and one that starts past the end of the file, does not run a command with number 0, counts as `9C` says, gives at most 4096 bytes for a block read with a 16-bit length | `js/g6-studio-frame.js` (`byteStream`), `js/g6-studio-sim.js` | `tests/test-g6-studio-frame.js`, `tests/test-g6-studio.js`, the browser smoke |
+| The page: a pattern file is read in blocks (`8C`) on every computer, and only when the controller's feature list has the block read (bit 13); a notice when the controller does not answer in this form, and nothing else is sent then | `g6_studio.html`, `js/g6-studio-core.js` | `tests/test-g6-studio.js`, browser smoke |
+| The hardware pass: the request numbers on the controller's side are the bridge's. A page request is written with the bridge's next number (1 to 127), and its reply goes back to the page with the page's own number. The bridge's own reads for the output rule have the numbers 128 to 255, each one once with one opcode in a pass | `g6_studio_hw_bridge.py`, `g6_studio_hw_guard.py` | `tests/test-g6-studio-hw-bridge.py` |
+
+Checked on 2026-12-31 (the last full run: 13:37 to 13:48), **without hardware**. The bench build is in today's form; the firmware session
+ran its new-frame build (`a67f2ce`) on the bench for its own tests from 12:24 to 12:28 and flashed
+`eea938a` back. No page and no pass of G6 Studio has talked to a controller in this form.
+
+| Check | Result |
+|---|---|
+| `tests/test-g6-studio-frame.js` (the vectors, the reading rules, the simulated controller's reader) | 323 of 323 |
+| `tests/test-g6-studio-link.js` | 109 of 109 |
+| `tests/test-g6-studio.js` | 510 of 510 |
+| `tests/test-g6-studio-hw-bridge.py` (guard, bridge, end of a pass, the random model of the bench) | 749 of 749 |
+| Browser smoke (`g6_studio_smoke.py`) | 197 of 197 |
+| Simulated hardware pass, every option (`--range 4 --tee --dio 12 --dio-loop --d34 --windows --qwiic`) | 116 passed, 0 failed, 0 skipped |
+| Simulated hardware pass, the bench options (`--range 3 --strict --tee --dio 12 --dio-loop --no-trigger --expect-build arena-10-10-v2`) | 111 passed, 0 failed, 3 skipped |
+| `pixi run test` | 89 of 89 files (317.5 s) |
+
+**Against the firmware itself, without a controller** (2026-12-31 13:00, and again at 13:45 on the tree of this commit, with the same result): the simulator session built the
+firmware (`c4102ae`, host link version 2) to WebAssembly (`arena-sim-c4102ae` in the shared notes folder).
+The page's link, its frame file and the shared session with the boot gate ran against it in Node: Connect
+ends ready; feature bits 20 and 13 are set; firmware version and mode record decode; all on at range 3 and
+Stop; a refused command with its text; a command with `F5` and `F6` in its body; pattern 1 read in 443
+blocks, every one of its 81,338 bytes equal to the file; a streamed frame with every block byte `F5`; the
+link counters (version 2: 456 commands run, no bad or unfinished frame, no refused command, no byte and
+no reply dropped); the retired raw download refused by the link before anything is written. 19 of 19.
+The script is `g6-studio-frame-v2-2026-12-31/page-stack-vs-firmware-sim.js` in the planning notes folder
+(it needs the simulator's folder, so it is not a test of this repo). This is the first check in which the
+other side was not written by the author of the page's side.
+
+What these do not show: a real controller over USB, Chrome's own Web Serial path with the new link, and
+the page itself (its buttons and views) against the firmware simulator: the browser smoke and the
+simulated hardware pass use this repo's own simulated controller.
+
+What the page's side of the frame does not do, each a limit that is named, not a fault found in a test:
+
+- **A reply of more than 253 payload bytes** has no place in the reply form that the code above the link
+  reads. The link rejects its request (`ARENA_REPLY_TOO_LONG`). The page asks for blocks of 184 bytes
+  (the shared session's size; the spec lets G6 Studio start at 480), and for nothing else that long.
+- **A command of 255 bytes at most** (the spec's limit since 12:56, firmware `c4102ae`). It was 67 for an hour, which cut an I2C write
+  (`B1`) from 64 data bytes to 63: finding 8 in `frame-findings-2026-12-31.md`, answered by the firmware session. The shared
+  encoder's longest I2C write fits again; 255 is also the most the command form holds.
+- **Status 15** (a file upload is open, from another program): the page shows the controller's text for
+  the refused command. It does not send the cancel (`8D`) that the spec asks of a host with no upload of
+  its own. The upload ends by itself after 30 s, and Stop runs in any case. The simulated controller has
+  no upload and never answers 15.
+- **The 1 s after which the controller drops a reply that USB did not take** is not in the simulated
+  controller. The page's link reads all the time, so the case needs a browser that stops reading.
+- **The preview's download is not cancelled between two blocks** when the selection changes (the shared
+  session's read loop; the review of the 1a state named it). The page drops the result.
+- **The preview has no size limit of its own.** The shared session reads the size from the first block and
+  reads to the end; the page asks only for files the card's list names. Named by the second review.
+- **The hardware pass does not show how Chrome hands over a reply in pieces.** The bridge reads the
+  controller's bytes itself and gives the page whole replies. The link's own tests feed a reply a byte at
+  a time; a real USB port in Chrome is the open check.
+- **The link is generated from the shared link's text**, not written against an interface of the shared
+  session. The second review asks for an explicit transport interface; that is a change of the shared
+  session and was not made (no shared module is changed on this branch).
+- **The shared session's recovery tests no longer run against G6 Studio's link.** In step 1 they ran
+  against it through an alias file; with the frame the shared tests' fake controller speaks the wrong
+  form, and the alias file is removed. `tests/test-g6-studio-link.js` has its own cases for a read error,
+  a lost connection, a timed-out request and a reconnect, not the shared file's full list.
+
+### The output rule on the frame
+
+The rule that keeps two outputs off one loop cable ("Revision 13") had one gap that the host could not
+close: an old reply could be read as the answer to the bridge's own read of the other side. A reply now
+carries the number of its request, and the bridge uses it:
+
+- **The numbers are the bridge's.** The bridge owns the request numbers on the controller's side. A
+  request of the page is read as a frame, written again with the bridge's next number, and the page's
+  own number is kept with it and put back into the reply. So a number of the page can never be the
+  number of a request of the script.
+- **A read for the rule has a number that was never used.** The requests of the page and of the script
+  get 1 to 127, one up a request. The bridge's own reads of the other side get 128 to 255, and no number
+  twice with one opcode in a pass. (With one sequence of 255 numbers the 256th request had the number of
+  the first again, and a second copy of an old "inputs" reply could be read as the answer to a new read:
+  the blocking finding of the second review.) After 128 such reads with one opcode the next output
+  request is held back; a pass makes a few dozen. A reply that carries the number of an earlier read of
+  the bridge's own, with that read not open, puts replies out of step.
+- **A reply is an answer** only when its number and opcode are those of the oldest open request, and its
+  first byte came at or after the moment the device had taken that request whole. A reply with a number
+  that is not open and was not answered lately is dropped, counted and written into the wire trace; the
+  guard, the rule and the script do not see it.
+- **Out of step, on purpose strict:** a reply to an open request that is not the oldest, a second reply
+  to a request that was answered (the last 64 are remembered), and bytes that are no frame each mean
+  that replies are out of step. From then on no output request is written in that pass, and a running
+  trial of the rule ends.
+- **One reply that never comes does not leave the page without replies.** When the controller answers a
+  later request, the earlier ones will get no reply (it answers in order). They are no longer waited
+  for, the later reply goes to whoever asked, and the pass counts them ("requests that got no reply").
+  Replies are out of step all the same, so the output rule stays closed. Before, such a request stayed
+  in front for the rest of the pass, and every later reply was dropped.
+- **The bridge's own read:** its answer must be the reply with the number of that read, and from the
+  write of the read until 50 ms after the answer the controller must have sent exactly that one frame's
+  bytes. One byte more and the output request is not written.
+- **A frame position (`70`) is held back** while an earlier request has no reply. A refused or unread
+  controller info (`C2`) empties the guard's feature list; with nobody at the arena that ends the grants
+  for the digital ports, and the requirement is asked again at the bridge's own read and at the write.
+- **A command of 50 bytes** starts with the byte `32`, as a streamed frame does (an I2C write of 46 data
+  bytes). The guard tells the two by the length, in one function of the frame file; before, it judged
+  such a write as a display frame and held it back.
+- **What the page writes must be a frame of this form.** Bytes that are no frame, a frame that a new
+  marker ended, a frame with number 0 and a frame that this page's code would not write (a block read
+  with a 1-byte length) are refused by the guard and not passed on. A whole frame inside a file chunk is
+  not seen as a command: its marker is escaped.
+- The summary record holds the number of dropped replies, of bytes that were no frame, and of frames the
+  controller sent unasked (`observations.json`, `wire`).
+
+With version 2 the two limits that version 1 left (a cut reply waited for without a time limit; the rest
+of a cut reply holding a whole frame) are gone: the next marker ends a cut frame, and a marker inside
+data is escaped. No waiting time is left in the bridge's writing; the pause before a request of the
+script after replies went out of step is the bridge's own caution, not a rule of the format.
+
+### The reviews
+
+Two Codex reviews of the working tree ran on 2026-12-31 (the 1a state, and the version 2 state at
+13:02). Both ended with "request changes". The findings of the second one and what was done:
+
+| Finding | Done |
+|---|---|
+| After 255 requests the bridge reuses a request number, so an old reply can pass the output check (blocking) | Fixed: numbers 128 to 255 for the bridge's own reads, once each with one opcode. Tests: the exact case (300 requests, the old reply 85 ms before the real one), 128 reads and the 129th, and 60 long passes of the model, which find the fault with the old numbering |
+| One missing reply leaves the page without replies for the rest of a pass | Fixed (above) |
+| The link kept half an old reply after the wait at the open, and was "connected" during the wait | Fixed |
+| The guard kept a grant after a failed read of the feature list | Fixed |
+| A 46-byte I2C write was judged as a streamed frame | Fixed |
+| The simulated controller took a 7-byte block read and an offset past the end | Fixed |
+| The command limit was 67 | Fixed (255) |
+| Old comments ("a reply carries no request number") | Fixed |
+| The preview is not cancelled between blocks and has no size limit; the recovery tests; the 253-byte reply form; whole replies from the bridge; the generated link | Open, named above |
+| Keep a person at the arena for digital outputs | Kept (below) |
+
+**Codex reviews are on hold since 13:10** (Michael, for every session). The fixes above were made after
+the second review and have had no review. The commit is local and is listed in `CODEX-OWED.md` (shared
+notes folder); it is not pushed.
+
+### `--dio` and `--d34` with nobody at the arena
+
+Michael's rule of 2026-12-31 09:52: on today's form they stay attended only; on the frame, with the
+request-number rule, they may run without him, and the pass itself must be the gate. The gate
+(`outputs_without_person` in `g6_studio_hw.py`, `OUTPUT_RULE` and `OUTPUT_RULE_OPEN` in the bridge,
+`Guard.need_frame`):
+
+- The script refuses `--dio` and `--d34` on a real controller without `--attended` unless: it writes the
+  frame, the bridge's rule is the request-number one, and no point of the rule is listed as open.
+- In the pass, with nobody there, no digital port is granted unless the controller's feature list
+  (`C2`), read on the wire by the script, has bit 20 ("speaks the command frame"). The pass checks this
+  before it shows anything and ends when it is not so.
+- **The gate is closed today.** Open points: (1) no pass has run against a controller that speaks the frame; (2) both reviews said that a plain pass does not show the rule under faults, and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael has not answered (the question is in `FRAME-QUEUE-2026-12-31.md`). `--dio` / `--d34` run only with `--attended`, and `--attended` is given only when somebody is at the arena.**
+
+### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
+
+Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;
+panel firmware; recorded experiments; the card backup; the link counters (`9C`); telemetry. None of them
+was in the scope of this page. (Michael, 12:16: uploads through the Python library count for the gate of
+decision 2; upload from the G6 Studio page comes later.)
 
 ## Review (Michael, 2026-12-21)
 

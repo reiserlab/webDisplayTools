@@ -8,6 +8,7 @@ import asyncio
 import collections
 import os
 import queue
+import random
 import shutil
 import subprocess
 import threading
@@ -35,7 +36,7 @@ const ctl = Sim.createController({ rows: 4, cols: 10, patterns: Sim.defaultPatte
 // The wire form is the simulated controller's business (js/g6-studio-frame.js), not this script's.
 const stream = Sim.byteStream(ctl);
 process.stdin.on('data', (chunk) => {
-    for (const out of stream.feed(chunk)) process.stdout.write(Buffer.from(out.bytes));
+    for (const out of stream.feed(chunk)) if (out.bytes.length) process.stdout.write(Buffer.from(out.bytes));
 });
 process.stdin.on('end', () => process.exit(0));
 """
@@ -196,7 +197,7 @@ class SerialDevice:
         self.on_data = None
         self.halted = False  # set by the watchdog thread before it writes Stop itself (`halt`)
         self.wlock = threading.Lock()  # held for "is it halted?" and the write that follows, as one step
-        self.part_until = 0.0  # until this time the controller may hold a part of a request (set with each write that left a rest)
+        self.part_out = False  # a part of a request is out, and its rest is not (set with each write that left a rest)
 
     def open(self):
         held = port_holders(self.path)
@@ -258,21 +259,19 @@ class SerialDevice:
         within 0.5 s does not keep the watchdog from its Stop: the latch is set all the
         same.)
 
-        → seconds the watchdog must wait before it writes: when a part of a request is
-        out, a Stop written now would be read as the rest of that request (`02 FF` and
-        then `01 30` is "all on at range 1"). The controller drops an unfinished
-        request 0.25 s after its last byte and then wants 0.02 s of silence. What the
-        system took of that part and has not yet given to the device is thrown away
-        (`_drop_unsent`), so that it does not reach the controller later, right before
-        the Stop."""
+        → seconds the watchdog must wait before it writes: none (0.0). When a part of
+        a request is out, the marker of the Stop frame ends that unfinished frame (wire
+        format, reading rule 1: a marker always starts a new frame), and the Stop runs
+        at once. What the system took of that part and has not yet given to the device
+        is thrown away all the same (`_drop_unsent`): bytes of a request that was given
+        up are not meant to reach the controller."""
         got = self.wlock.acquire(timeout=0.5)
         self.halted = True
-        rest = self.part_until - time.monotonic()
-        if rest > 0:
+        if self.part_out:
             self._drop_unsent()
         if got:
             self.wlock.release()
-        return max(0.0, rest)
+        return 0.0
 
     def _put(self, view):
         """One write to the device, unless the watchdog has taken it. → bytes taken."""
@@ -280,7 +279,7 @@ class SerialDevice:
             if self.halted:
                 raise RuntimeError('the watchdog has taken the serial device: nothing more is written')
             n = self._sys_write(view)
-            self.part_until = time.monotonic() + self.PART_DROP if n < len(view) else 0.0
+            self.part_out = n < len(view)
             return n
 
     def _sys_write(self, view):
@@ -288,7 +287,6 @@ class SerialDevice:
 
     rechecks = True  # `write` asks `recheck` again while the device has taken no byte
     PART_STALL = 0.15  # s without a byte taken, with a part of a request out, after which the rest is not sent
-    PART_DROP = 0.35   # s after which the controller has dropped a part of a request and reads a new one (0.25 s + 0.02 s of silence, with a margin)
 
     async def write(self, data, timeout=3.0, recheck=None, sent=None, abandon=None):
         """All of `data`, or TimeoutError when the device takes no byte for `timeout` s.
@@ -303,10 +301,12 @@ class SerialDevice:
 
         With a part of the request out, the rest must follow without a pause of
         `PART_STALL`, whatever the pause comes from (a device that takes no byte, or
-        this process not running): the controller drops an unfinished request 0.25 s
-        after its last byte, and a rest that came later would be read as new requests.
-        This is asked before every further attempt; after such a pause the rest is
-        NOT sent (TimeoutError). The pause is counted from BEFORE the write that took
+        this process not running). The controller would wait for the rest as long as it
+        must (no reading rule has a time in it), and a rest that came late would finish
+        the request: it would run at a moment nobody chose. So this is asked before
+        every further attempt; after such a pause the rest is NOT sent (TimeoutError),
+        and the marker of the next request ends the unfinished one, which never runs.
+        The pause is counted from BEFORE the write that took
         the last bytes, so a stop of this process right after that write counts too.
         `abandon()` is asked before every further attempt as well (→ a reason: the rest
         is not sent, TimeoutError): for a request under the output rule, whose pass no
@@ -332,13 +332,13 @@ class SerialDevice:
             elif time.monotonic() - mark > self.PART_STALL:
                 self._drop_unsent()
                 raise TimeoutError('%.2f s passed with %d of %d bytes of a request out (the limit is %.2f s): the rest is not sent '
-                                   '(the controller drops an unfinished request after 0.25 s and would read a late rest as new requests)'
+                                   '(the next request ends the unfinished one, and it never runs)'
                                    % (time.monotonic() - mark, total - len(view), total, self.PART_STALL))
             else:
                 why = abandon() if abandon is not None else None
                 if why:
                     self._drop_unsent()
-                    raise TimeoutError('with %d of %d bytes of a request out: %s. The rest is not sent (the controller drops the unfinished request after 0.25 s)'
+                    raise TimeoutError('with %d of %d bytes of a request out: %s. The rest is not sent (the next request ends the unfinished one, and it never runs)'
                                        % (total - len(view), total, why))
             try:
                 before = time.monotonic()
@@ -354,7 +354,7 @@ class SerialDevice:
                 if len(view) != total:
                     self._drop_unsent()
                 raise TimeoutError('the serial device took the bytes too slowly')
-        self.part_until = 0.0
+        self.part_out = False
         if sent is not None:
             sent()
 
@@ -426,12 +426,35 @@ class SimDevice:
 
 
 class Asked:
-    """One request the device has taken whole: its command, and the reply frame that
-    answered it (the controller answers in the order it is asked)."""
-    __slots__ = ('op', 'reply')
+    """One request the device has taken whole: its opcode, the request number it was
+    written with, the number the page gave it (None: a request of the script or of the
+    bridge), how many bytes the controller had sent when the device had taken its last
+    byte (`rx_at`), and the reply that answered it. A reply is the answer when its
+    request number and its opcode are both this request's (the controller answers in the
+    order it is asked, so it is the oldest open one) and its first byte came after
+    `rx_at`."""
+    __slots__ = ('op', 'req_no', 'page_no', 'rx_at', 'reply')
 
-    def __init__(self, op):
-        self.op, self.reply = op, None
+    def __init__(self, op, req_no, page_no=None):
+        self.op, self.req_no, self.page_no, self.rx_at, self.reply = op, req_no, page_no, None, None
+
+
+# How the bridge tells the answer to its own read of the other side (`Bridge._gate`):
+# 'request-number' = by the request number and the opcode of the reply frame, with nothing
+# else from the controller around it. (Before the command frame it was 'order': the
+# next reply on a silent wire, which an old reply could stand in for.)
+OUTPUT_RULE = 'request-number' if wire.HAS_REQUEST_NUMBER else 'order'
+# Points of that rule a review left open, a sentence each. While there is one, a pass
+# makes no digital port an output on a real controller with nobody at the arena
+# (`outputs_without_person` in g6_studio_hw.py).
+OUTPUT_RULE_OPEN = (
+    'no pass has run against a controller that speaks the command frame: the rule is checked against the simulated controller, '
+    'a model of the bench and the test vectors only (take this line out after a plain pass on such a build)',
+    'the review of 2026-12-31 said that a plain pass does not show the rule under faults (the controller can restart or change state '
+    'between the read of the other side and the output request), and asked that a person stays until the controller itself refuses '
+    'two outputs on one cable or the test wiring has a fixed direction: Michael has not answered (FRAME-QUEUE-2026-12-31.md; '
+    'take this line out on his yes)',
+)
 
 
 class Bridge:
@@ -445,13 +468,31 @@ class Bridge:
     client that knows the `token` of this run (it is in the address the page is given)
     is taken as the page.
 
-    Every request to the device goes out through `_write`, in one order, and the bridge
-    keeps that order (`asked`): the controller answers in the order it is asked, one
-    reply a request, and a reply carries no request number. A request is open from the
-    moment the device has taken its last byte. A reply that is not the answer to the
-    oldest open request, bytes that come while no request is open, bytes that do not
-    read as frames, or a write the device took only a part of, mean that replies can
-    no longer be matched to requests (`order_lost`, for the rest of the pass).
+    Every request to the device goes out through `_write`, in one order, each with a
+    request number, and the bridge keeps that order (`asked`). The numbers on the
+    device's side are the bridge's, not the page's: 1 to 127, one more for each
+    request, from a random start, for the requests of the page and of the script; and
+    128 to 255 for the reads of the other side the bridge makes itself for the output
+    rule, each number once with one opcode in a pass (see ORDINARY_MAX). The page's own
+    number is put back into the reply the page gets. A request is open from the moment
+    the device has taken its last byte. A reply is the answer to a request when it
+    carries that request's number AND its opcode, the request is the oldest open one
+    (the controller answers in the order it is asked, one reply a request), and its
+    first byte came after the device had taken the request. A frame that answers no
+    open request and no request that was answered a short while ago is dropped, as the
+    wire format says (the late answer to a request that was given up, a frame the
+    controller sends unasked): it is counted and written to the trace (`stale`), and
+    neither the guard nor the output rule nor the script ever sees it. What means that
+    replies can no longer be matched to requests (`order_lost`, for the rest of the
+    pass; the guard is told, and it ends every grant and trial): a reply that answers
+    an open request that is not the oldest one (it is still given to whoever asked,
+    and the older requests are no longer waited for: one reply that never comes must
+    not leave the page without replies for the rest of the pass), a second reply to a
+    request that was already answered (which of the two is the answer is not known), a
+    reply with the number of an earlier read of the bridge's own, bytes that are no
+    frame or have a wrong check sum (`noise`: what the controller said in them is not
+    known), a write the device took only a part of, a request of the script without a
+    reply, a stream that had to be read afresh.
 
     A request that makes a digital port an output or drives it reaches the device on
     one path only, whoever sends it (the page, or this script at the end of the pass):
@@ -465,8 +506,15 @@ class Bridge:
     GATE_REPLY = 1.5   # s to wait for the reply to that read
     GATE_SETTLE = 0.05  # s without a byte before that read, and after its reply (the controller answers within a few ms)
     PAGE_WAIT = 0.4    # s after a request of the page came in within which the output rule lets it reach the device (the page gives a request up after 0.5 s)
-    WRITE_REST = 0.4   # s nothing is written after a write that failed (the controller drops an unfinished request after 0.25 s, then wants 0.02 s of silence)
     GONE = 'the page closed its port'        # for an output request of the page that still waited: it is dropped, not held back
+    # Request numbers. Every request but the bridge's own reads of the other side
+    # (`_gate`) gets one of 1 to ORDINARY_MAX, one up a request. Such a read gets one of
+    # the numbers above, and no number twice with one opcode in a pass: a reply that is
+    # taken as its answer cannot be the answer to any earlier request, however many
+    # requests lie between (with one sequence of 255 numbers, the 256th request had the
+    # number of the first again). With none left, the read is not made.
+    ORDINARY_MAX = 127
+    OWN_NUMBERS = 255 - ORDINARY_MAX
     INBOX_MAX = 64     # messages of the page that may wait for the device (the page sends one request and waits for its reply)
     MSG_MAX = 16       # requests in one message of the page (the page writes one a message)
 
@@ -486,10 +534,17 @@ class Bridge:
         self.write_failed = None
         self.last_rx = time.monotonic()
         self.rx = Frames()
+        self.next_no = random.randrange(1, self.ORDINARY_MAX + 1)  # the request number the next request to the device gets (not a read of the bridge's own)
+        self.own_from = random.randrange(self.OWN_NUMBERS)  # where the numbers of the bridge's own reads start
+        self.own_used = {}      # opcode → how many numbers reads of the bridge's own with this opcode have used up
+        self.no_reply = 0       # requests that got no reply: the controller answered a later one
+        self.last_no = None     # the request number of the last request written to the device
+        self.answered = collections.deque(maxlen=64)  # the numbers of the last requests that got their reply
+        self.stale = 0          # replies dropped because they answer no open request (another number, or another opcode)
+        self.noise = 0          # bytes of the controller that were no frame, as far as they were traced
+        self.unasked = 0        # frames the controller sent unasked (request number 0: debug text): traced, and no reply
         self.frames = []  # reply frames since the script's last request
         self.asked = collections.deque()  # the requests (`Asked`) the device has taken whole and that have no reply yet, oldest first
-        self.rest_until = 0.0   # no write before this time: a write failed, and the controller may still hold a part of that request
-        self.writing = None     # the command of a request the device has not yet taken whole (it is not open: no reply can be its answer)
         self.rx_bytes = 0       # bytes read from the device so far
         self.passed = None      # (request, rx_bytes): `_gate` let this one request through when the device had sent this much
         self.direct_state = None  # how the last `direct` ended: 'ok', 'refused', 'no reply', 'write failed', 'held'
@@ -516,38 +571,120 @@ class Bridge:
                 asyncio.ensure_future(self._close_ws(self.ws))
             return
         self.last_rx = time.monotonic()
+        base = self.rx_bytes - self.rx.partial  # the place in the stream of the first byte that is not yet read as a frame
         self.rx_bytes += len(data)
         self.trace.line('rx', data)
-        if not self.asked and not self.rx.partial:
-            # The start of a reply while no request is open. With a request that the device
-            # has not yet taken whole (`writing`), this is not its answer.
-            self._lose_order('the controller sent %d bytes while no request was open%s'
-                             % (len(data), '' if self.writing is None else ' (0x%02X was not yet out)' % self.writing))
-        got = self.rx.feed(data)
-        for reply in got:
-            echo = reply[1]
-            if self.asked and self.asked[0].op == echo:
+        # A reply is the answer to a request when its request number and its opcode are
+        # that request's, and its first byte came after the device had taken the request
+        # whole (a frame that began before that was not caused by it, whatever its number).
+        # A frame that answers nothing is dropped here (wire format, section 2): it is
+        # proof of nothing. The guard, the output rule and the script see the answers only.
+        got, to_page, gone = [], b'', []
+        for reply in self.rx.feed(data):
+            echo, first = reply[1], self.asked[0] if self.asked else None
+            mine = first is not None and first.op == echo and first.req_no == reply.req_no
+            later = None if mine else next((t for t in self.asked if t.op == echo and t.req_no == reply.req_no), None)
+            if mine and base + reply.at >= first.rx_at:
                 self.asked.popleft().reply = reply
+                self.answered.append(reply.req_no)
+                got.append(reply)
+                if first.page_no is not None:
+                    to_page += wire.reply_to_wire(reply[0], echo, reply[2], first.page_no)  # with the number the page gave its request
+            elif mine:
+                self.stale += 1
+                self.trace.line('..', 'dropped a reply with the number and opcode of the open request (number %d, opcode 0x%02X) whose first byte came before the device '
+                                'had taken that request: it is not its answer' % (reply.req_no, echo))
+            elif later is not None and base + reply.at >= later.rx_at:
+                # The controller answers in the order it is asked, so the requests before
+                # this one will get no reply (the controller did not read one as a frame,
+                # or its reply was lost). The output rule is closed for the rest of the
+                # pass, and nothing is armed or granted any more (`_lose_order`). But the
+                # reply is the answer to ITS request (its number, its opcode, after the
+                # device had taken it), and whoever asked gets it: the requests without a
+                # reply are no longer waited for. (Before, they stayed in front for good,
+                # and the page got no reply to anything it asked after them.)
+                self._lose_order('a reply (request number %d, opcode 0x%02X) answers an open request that is not the oldest one (0x%02X)'
+                                 % (reply.req_no, echo, self.asked[0].op))
+                while self.asked[0] is not later:
+                    lost = self.asked.popleft()
+                    self.no_reply += 1
+                    self.trace.line('..', 'no reply came to the request with the number %d (opcode 0x%02X), and a later one is answered: it is no longer waited for'
+                                    % (lost.req_no, lost.op))
+                    if lost.page_no is not None:
+                        gone.append((len(got), lost.op))  # for the guard, in the order of the wire
+                self.asked.popleft().reply = reply
+                self.answered.append(reply.req_no)
+                got.append(reply)
+                if later.page_no is not None:
+                    to_page += wire.reply_to_wire(reply[0], echo, reply[2], later.page_no)
+            elif later is not None:
+                self._lose_order('a reply (request number %d, opcode 0x%02X) has the number of an open request that is not the oldest one (0x%02X), and its first byte '
+                                 'came before the device had taken that request' % (reply.req_no, echo, self.asked[0].op))
+            elif reply.req_no in self.answered:
+                # Two replies with one request number: one of them is not the controller's
+                # answer to that request, and the first one was taken.
+                self._lose_order('a second reply came with the number of a request that was already answered (request number %d, opcode 0x%02X): '
+                                 'which of the two is the answer is not known' % (reply.req_no, echo))
+            elif self._own_had(echo, reply.req_no):
+                # A number the bridge used for a read of the other side, and that read is
+                # not open: its answer was taken, or it was given up. Whatever this is, a
+                # reply about the other side is on the wire that nobody asked for now.
+                self._lose_order('a reply came with the number of a read of the other side the bridge made earlier in this pass (request number %d, opcode 0x%02X), '
+                                 'and that read is not open: what it is the answer to is not known' % (reply.req_no, echo))
             else:
-                self._lose_order('a reply with the echo 0x%02X came that is not the answer to the oldest open request (%s)'
-                                 % (echo, '0x%02X' % self.asked[0].op if self.asked else 'none is open'))
-        if self.rx.suspect:
-            self._lose_order('the replies did not read as frames')
-        if got and not self.asked and self.rx.partial:
-            self._lose_order('the start of another reply came right after the last open request was answered')
+                self.stale += 1
+                self.trace.line('..', 'dropped a reply that answers no open request: request number %d, opcode 0x%02X, status %d (%s)'
+                                % (reply.req_no, echo, reply[0],
+                                   'open: number %d, opcode 0x%02X' % (self.asked[0].req_no, self.asked[0].op) if self.asked else 'none is open'))
+        for kind, body in self.rx.unasked:
+            self.unasked += 1
+            self.trace.line('..', 'a frame the controller sent unasked (kind 0x%02X): %s' % (kind, bytes(body[:120]).decode('utf-8', 'replace') if kind == 0x01 else bytes(body[:32]).hex(' ')))
+            to_page += wire.build_frame(wire.UNASKED, kind, body)
+        self.rx.unasked.clear()
+        if self.rx.stray != self.noise:
+            n, self.noise = self.rx.stray - self.noise, self.rx.stray
+            self.trace.line('..', '%d byte(s) from the controller were no frame (%d with a wrong check sum so far): dropped' % (n, self.rx.bad_sums))
+            # What the controller said in them is not known: a refusal (which ends a
+            # trial), a record about a port. Nothing is armed, granted or shown on it.
+            self._lose_order('the controller sent %d byte(s) that are no frame, or a frame with a wrong check sum: what it said in them is not known' % n)
         if self.guard:
-            for status, echo, payload in got:
+            for k, (status, echo, payload) in enumerate(got):
+                for _, op in (g for g in gone if g[0] == k):
+                    self.guard.no_reply(op)
                 self.guard.reply(status, echo, payload)
-            if self.rx.suspect:
-                self.guard.unsure()
+            for _, op in (g for g in gone if g[0] >= len(got)):
+                self.guard.no_reply(op)
         if self.own is not None:
             # The reply to a read the bridge made itself (`_gate`: nothing else is open on
             # the wire then). The page did not ask, so it does not get these bytes.
             self.own += got
         elif self.blocked:
             self.frames += got
-        elif self.ws:
-            asyncio.ensure_future(self._send(data))
+        elif self.ws and to_page:
+            # The page gets the answers to its own requests (and what the controller sent
+            # unasked), each as a frame of its own, never a part of one.
+            asyncio.ensure_future(self._send(to_page))
+
+    def upcoming_no(self, own=None):
+        """The request number the next request written to the device gets. `own` = an
+        opcode: the number the bridge's next read of its own with that opcode gets
+        (`_gate`), or None when none is left for it in this pass."""
+        if own is None:
+            return self.next_no
+        used = self.own_used.get(own, 0)
+        return None if used >= self.OWN_NUMBERS else self.ORDINARY_MAX + 1 + (self.own_from + used) % self.OWN_NUMBERS
+
+    def _number_used(self, op, req_no, own):
+        """A byte of a request with this number may be out: the number is not given again
+        (to a read of the bridge's own with this opcode: never in this pass)."""
+        if own:
+            self.own_used[op] = self.own_used.get(op, 0) + 1
+        else:
+            self.next_no = req_no % self.ORDINARY_MAX + 1
+
+    def _own_had(self, op, no):
+        """Did a read of the bridge's own with this opcode use this number before?"""
+        return no > self.ORDINARY_MAX and (no - self.ORDINARY_MAX - 1 - self.own_from) % self.OWN_NUMBERS < self.own_used.get(op, 0)
 
     def _lose_order(self, why):
         """Replies are not in step with requests. The guard keeps its own count of the
@@ -561,7 +698,7 @@ class Bridge:
             self.guard.unsure()
         if self.out_last is not None and time.monotonic() - self.out_last < self.OUT_DOUBT and self.out_doubt_why is None:
             # A request that makes a digital port an output or drives it was written on
-            # the strength of a reply, and now a reply came that nobody asked for: the one
+            # the strength of a reply, and now replies are out of step with requests: the one
             # it rested on may have been an old one. The pass ends here; its end puts the
             # ports back as it found them (Stop alone does not change a role).
             self.out_doubt_why = why
@@ -573,11 +710,11 @@ class Bridge:
             self.order_lost = why
             self.trace.line('!!', 'replies can no longer be matched to requests: ' + why)
 
-    async def _write(self, frame, recheck=None):
+    async def _write(self, frame, recheck=None, own=False):
         """One request to the device: the only place the bridge writes one. The caller
         holds `lock`. Its command is open (`asked`: the controller answers in order) from
-        the moment the device has taken its last byte; until then it is `writing`, and
-        what the controller sends is not its answer.
+        the moment the device has taken its last byte; until then what the controller
+        sends is not its answer, whatever number it has.
 
         The second half of the output rule is here, for every caller: a request that
         makes a digital port an output or drives it is written only with the pass that
@@ -588,14 +725,30 @@ class Bridge:
         taken no byte yet (`recheck` of the caller after it). Not so: HeldBack, and no
         byte of the request is out. Once the device has taken a first byte the request
         is finished, unless the device stops taking it (`SerialDevice.write`): then the
-        rest is not sent, and nothing is written for `WRITE_REST`.
+        rest is not sent. The marker of the next request that is written ends the
+        unfinished one (wire format, reading rule 1), so nothing has to be waited for.
 
         → the request's ticket (`Asked`): the reply that answers it is put there."""
         op = wire.opcode_of(frame)
-        ticket = Asked(op)
-        rest = self.rest_until - time.monotonic()
-        if rest > 0:
-            await asyncio.sleep(rest)
+        # The request number is the bridge's, one sequence for every request the device
+        # gets, whoever asked. (The page's own numbers and numbers of the bridge side by
+        # side could meet: a request of the bridge with the number of a page request
+        # of a moment ago, whose late reply would then read as its answer.) The page's
+        # number is kept on the ticket, for the reply the page gets. The number is used
+        # up as soon as a byte of the request may be out. `own`: a read of the other side
+        # the bridge makes itself. It gets a number no request with its opcode has had in
+        # this pass (see ORDINARY_MAX); with none left it is not written.
+        req_no = self.upcoming_no(op if own else None)
+        if req_no is None:
+            raise HeldBack('the bridge has made %d reads of the other side with the command 0x%02X in this pass, and each one has a request number of its own: '
+                           'none is left' % (self.own_used[op], op))
+
+        def used_up(done=[]):  # noqa: B006 — once for this request, whoever calls first
+            if not done:
+                done.append(True)
+                self._number_used(op, req_no, own)
+        ticket = Asked(op, req_no, getattr(frame, 'req_no', None))
+        on_wire = wire.command_to_wire(frame, req_no)
         rule = None
         if self.guard is not None and self.guard.output_side(frame) is not None:
             passed, self.passed = self.passed, None
@@ -618,33 +771,32 @@ class Bridge:
             return recheck() if recheck is not None else None
 
         def out():
-            self.writing = None
             if rule is not None:
                 self.out_last = time.monotonic()
+            ticket.rx_at = self.rx_bytes  # its answer begins after this many bytes of the controller
             self.asked.append(ticket)
+            self.last_no = req_no
+            used_up()
             if self.taken:
                 self.frames.clear()  # for the script: the frames since its last request
-            self.trace.line('tx', frame)
+            self.trace.line('tx', on_wire)
 
         why = ask()
         if why:
             raise HeldBack(why)
-        self.writing = op
         try:
             if getattr(self.dev, 'rechecks', False):
                 # (With a part out, a request under the output rule asks everything again:
                 # its pass, and what the caller asks, the grant, the page's time limit, the
                 # page's connection, the script taking the port. Any of them ends it.)
-                await self.dev.write(wire.command_to_wire(frame), recheck=ask, sent=out, **({'abandon': ask} if rule is not None else {}))
+                await self.dev.write(on_wire, recheck=ask, sent=out, **({'abandon': ask} if rule is not None else {}))
             else:
                 out()  # a device of this kind takes a request whole, at once
-                await self.dev.write(wire.command_to_wire(frame))
-        except HeldBack:
-            self.writing = None  # the device took no byte of it: it was not asked
+                await self.dev.write(on_wire)
+        except HeldBack:  # the device took no byte of it: it was not asked
             raise
         except Exception:
-            self.writing = None
-            self.rest_until = time.monotonic() + self.WRITE_REST
+            used_up()  # a part of it may be out under this number
             self.trace.line('!!', 'a write to the device failed; how much of this request it took is not known: ' + bytes(frame[:32]).hex(' '))
             self._lose_order('a write to the device failed: how much of the request it took is not known')
             raise
@@ -673,27 +825,26 @@ class Bridge:
         since.
 
           1. Wait until every earlier request has its reply, no reply is half read, and
-             no byte has come for `GATE_SETTLE` (a frame that an earlier request still
-             brings, and that nobody asked for, shows itself in that time). Not within
-             `GATE_QUIET`, or replies can no longer be matched to requests: the request
-             is held back.
-          2. The bridge sends ITS OWN read of the other side (`Guard.output_read`). The
-             wire was quiet, so the one reply frame that comes is the answer to this
-             read, made now. No reply within `GATE_REPLY`: held back (and never asked
-             again: a late reply could be taken for a later answer). A second frame,
-             or half of one, within `GATE_SETTLE` after it: held back too (the first
-             one may have been a stray frame, with the real answer behind it).
+             no byte has come for `GATE_SETTLE`. Not within `GATE_QUIET`, or replies can
+             no longer be matched to requests: the request is held back.
+          2. The bridge sends ITS OWN read of the other side (`Guard.output_read`), with
+             a request number of its own. The answer is the reply that carries that
+             number and the opcode of the read. No such reply within `GATE_REPLY`: held
+             back. And from the moment the read is handed to the device until
+             `GATE_SETTLE` after its answer, the controller must have sent that one
+             frame and NOT ONE BYTE more: a reply with another number, a second answer,
+             an unasked frame, half a frame, bytes that are no frame, all hold the
+             request back (the wire was quiet before, so nothing else has a reason to
+             come, and the rule does not guess what it was).
           3. `Guard.output_ok` decides on that reply alone.
 
-        What this rests on: the controller answers each request once, in the order it
-        is asked, and sends nothing by itself. What breaks this where it can be seen
-        closes this path for the rest of the pass: another echo than the oldest open
-        request, bytes while no request is open (also: before the device has taken the
-        bridge's read whole), bytes that are no frame. What cannot be seen: a frame
-        nobody asked for, with the echo of the bridge's read, that comes on a wire that
-        was silent for `GATE_SETTLE`, after the device has taken that read and before
-        its answer, while the answer itself is lost or later than `GATE_SETTLE`. And
-        nothing here can know of a controller that restarts between the read and the
+        What this rests on: the request number. A reply that is taken as the answer
+        names the bridge's own read by number and opcode, and that read has a number
+        no request with its opcode has had in this pass (`_write`, `own`), however
+        many requests lie between: the late answer to an earlier read, of the page or
+        of the bridge, is never taken for this one. A reply that carries the number of
+        an earlier read of the bridge's own puts replies out of step, which closes the
+        rule. What it cannot know: a controller that restarts between the read and the
         request.
 
         → None (write it now), or the reason it is held back. A request that needs no
@@ -742,9 +893,10 @@ class Bridge:
         self.own = []
         self.own_reads += 1
         self.trace.line('--', 'the bridge reads the other side itself (0x%02X) before %s' % (read[1], frame[:8].hex(' ')))
+        before = self.rx_bytes  # everything the controller sends from here on is counted
         try:
             try:
-                ticket = await self._write(read, recheck=self._matched)
+                ticket = await self._write(read, recheck=self._matched, own=True)
             except Exception as e:  # noqa: BLE001
                 return 'the read of the other side could not be written: %s' % (e if isinstance(e, HeldBack) else repr(e))
             # The answer is the frame that came for THIS request (its ticket), after the
@@ -756,16 +908,18 @@ class Bridge:
                 end = time.monotonic() + self.GATE_SETTLE
                 while len(self.own) == 1 and self._matched() is None and time.monotonic() < end:
                     await asyncio.sleep(0.002)
-            got, half = list(self.own), self.rx.partial
+            got, half, came = list(self.own), self.rx.partial, self.rx_bytes - before
         finally:
             self.own = None
         why = self._matched()
         if why:
             return why
-        if len(got) != 1 or got[0] is not ticket.reply:
-            return 'the read of the other side (0x%02X) got %s' % (read[1], 'no reply within %.1f s' % (time.monotonic() - t0) if not got else '%d replies' % len(got))
-        if half:
-            return 'half a reply came right after the answer to the read of the other side (0x%02X): what it is is not known' % read[1]
+        if ticket.reply is None:
+            return 'the read of the other side (0x%02X, request number %d) got no reply within %.1f s%s' % (
+                read[1], ticket.req_no, time.monotonic() - t0, ' (%d bytes came that are not its answer)' % came if came else '')
+        if len(got) != 1 or got[0] is not ticket.reply or half or came != ticket.reply.size:
+            return ('besides the answer to the read of the other side (0x%02X, request number %d) the controller sent %d byte(s) more%s: '
+                    'what they are is not asked, the request is not written' % (read[1], ticket.req_no, came - ticket.reply.size, ', half a frame among them' if half else ''))
         why = self.guard.output_ok(read, got[0][0], got[0][2])
         if why:
             return why
@@ -789,7 +943,7 @@ class Bridge:
         if why:
             self.guard.held_back(why, frame)
             return why
-        why = self.guard.at_write(frame)
+        why = self.guard.at_write(frame, len(self.asked))
         if why:
             self.passed = None
         return why
@@ -806,7 +960,7 @@ class Bridge:
         if self.guard.output_side(frame) is not None:
             if until is not None and time.monotonic() >= until:
                 return self.HELD + self._too_late()
-        return self.guard.at_write(frame)
+        return self.guard.at_write(frame, len(self.asked))
 
     async def _send(self, data):
         try:
@@ -1037,8 +1191,8 @@ class Bridge:
         """One request sent by this script itself, after `take`. → (acknowledged, payload,
         text of what came back). Acknowledged = a complete reply frame with this command's
         echo and status 0. The reply is the frame that answered THIS try of the request
-        (its ticket: the controller answers in the order it is asked). A frame that
-        only has the same command is not taken, and neither is the answer to an earlier
+        (its ticket: the request number and the opcode of this try). A frame that only
+        has the same command is not taken, and neither is the answer to an earlier
         try. One request is open at a time: a try that gets no reply in time puts
         replies out of step (its answer may still come), so the next request, a new
         try or another command, is written only after a fresh start (`_boundary`: a
@@ -1048,17 +1202,19 @@ class Bridge:
         under the same hold of the lock as its write. Held back there, it is not written:
         → (False, b'', HELD + the reason). Such a request is written ONCE: with its reply
         missing, what the controller did with it is not known, and a second one would
-        need a read of the other side that cannot be told from the late reply. Only the
-        reply of its own ticket counts, and nothing may come after it for `GATE_SETTLE`
-        (a second frame would mean that the first was not the answer).
+        need a second read of the other side. Only the reply of its own ticket counts
+        (its request number and its opcode), and from the write until `GATE_SETTLE`
+        after that reply the controller must have sent nothing else: a second frame,
+        half a frame, any byte more, and the reply is not taken ('unclear').
 
-        For EVERY request: a reply is taken as the answer only when replies were in
-        step with requests while it was asked. Out of step before it was written (no
-        pause, see `_boundary`), or anything within `GATE_SETTLE` after the reply that
-        is not the answer to an open request (a second frame with the same command,
-        half a frame): the reply is not taken ('unclear'). A request that can be
-        repeated is then asked again after a fresh start; this is what keeps an old
-        "no display is running" from standing for the state after a Stop.
+        For EVERY request: the answer is the reply with the request number and the
+        opcode of THIS try. A reply with another number (the late answer to an earlier
+        try, or to a request the page gave up) is dropped where it is read; this is
+        what keeps an old "no display is running" from standing for the state after a
+        Stop. A reply is not taken ('unclear') when replies were out of step before
+        the request was written (no pause, see `_boundary`), or when half a frame
+        came right after it. A request that can be repeated is then asked again after
+        a fresh start.
 
         `direct_state` says how it ended: 'ok', 'refused' (a reply with another status),
         'no reply', 'write failed' (how much the device took is not known), 'held' (the
@@ -1088,6 +1244,7 @@ class Bridge:
                     why = await self._gate(frame)
                     if why:
                         raise HeldBack(self.HELD + why)
+                    before = self.rx_bytes  # (nothing can come between the pass of `_gate` and the write: `_write` asks)
                     ticket = await self._write(frame)  # `frames` starts afresh at the moment it is out
             except HeldBack as e:
                 self.trace.line('!!', 'NOT WRITTEN, %s: %s' % (e, frame[:32].hex(' ')))
@@ -1110,12 +1267,17 @@ class Bridge:
                 self._lose_order('no reply to 0x%02X of the script within %.1f s' % (ticket.op, wait))
             else:
                 end = time.monotonic() + self.GATE_SETTLE
-                while time.monotonic() < end and not self.unsynced and not self.rx.partial and not (once and self.lost is not None):
+                while (time.monotonic() < end and not self.unsynced and not self.rx.partial
+                       and not (once and (self.lost is not None or self.rx_bytes - before != got.size))):
                     await asyncio.sleep(0.002)
             seen = ' / '.join('status %d, echo 0x%02X, %d bytes' % (f[0], f[1], len(f[2])) for f in self.frames) or 'no reply'
             # (A device that was reported lost and still answers in step: its replies count
-            # for a Stop or a read. Not for a request under the output rule.)
-            if got is not None and (self.unsynced or self.rx.partial or (once and (self.order_lost is not None or self.lost is not None))):
+            # for a Stop or a read. Not for a request under the output rule. And for such a
+            # request the controller must have sent its one answer and not one byte more.)
+            more = once and got is not None and self.rx_bytes - before != got.size
+            if more:
+                seen += ' / and %d byte(s) more' % (self.rx_bytes - before - got.size)
+            if got is not None and (self.unsynced or self.rx.partial or more or (once and (self.order_lost is not None or self.lost is not None))):
                 self.direct_state = 'unclear'
                 seen += ' (a reply came, and replies could not be matched to requests while it was asked: it is not taken as the answer'
                 if once:

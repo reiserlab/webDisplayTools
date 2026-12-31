@@ -34,7 +34,8 @@ class Watchdog(threading.Thread):
         self.sent = 0
         # The bytes of Stop as they go on the line, made now: when the watchdog fires,
         # nothing may be left that can fail before the write.
-        self.stop_bytes = bytes(wire.command_to_wire(STOP))
+        # (Request number 255: nobody reads the reply, the process ends.)
+        self.stop_bytes = bytes(wire.command_to_wire(STOP, 255))
 
     def beat(self):
         """The event loop is alive."""
@@ -62,8 +63,9 @@ class Watchdog(threading.Thread):
                 try:
                     rest = self.halt()
                     if isinstance(rest, (int, float)) and rest > 0:
-                        # A part of a request is out: a Stop written now would be read as
-                        # its rest. The controller drops the part first.
+                        # (A device that asks for a pause before the Stop. The serial
+                        # device asks for none: the marker of the Stop frame ends a
+                        # request that is out in part.)
                         time.sleep(min(float(rest), 1.0))
                 except Exception:  # noqa: BLE001
                     pass
@@ -90,7 +92,7 @@ def nothing_left():
 
 
 TABLE_REPLY_BYTES = 21  # a table read's payload: the panel's status byte and page 0 (`read_panel_table`)
-END_SETTLE = 0.25  # s after the last reading of the display in which a reply nobody asked for puts it in doubt
+END_SETTLE = 0.25  # s after the last reading of the display in which replies that go out of step put it in doubt
 
 
 async def leave_dark(bridge, fl, res=None):
@@ -281,15 +283,15 @@ async def leave_dark(bridge, fl, res=None):
         ok, rec, seen = await bridge.direct(GET_MODE, 'script reads the mode record again (0x1E)')
         res['record_after'] = read_mode_record(rec) if ok else None
     if res['stopped'] is True:
-        # "No display is running" rests on one reply. A reply that came after it and that
-        # no open request had asked for (an old record first, the real one later) puts it
+        # "No display is running" rests on one reply. Replies that go out of step with
+        # requests right after it (a write that failed, a request without a reply) put it
         # in doubt: the record is read once more after a fresh start, Stop is sent again
         # when it says "running", and what is read then stands. Still out of step after
         # that: not confirmed.
         await asyncio.sleep(END_SETTLE)
         if getattr(bridge, 'lose_count', 0) != n_lost:
             res['doubt'] = getattr(bridge, 'order_lost', None)
-            ok, rec, seen = await bridge.direct(GET_MODE, 'script reads the mode record once more: a reply came after its first reading that no request had asked for (0x1E)')
+            ok, rec, seen = await bridge.direct(GET_MODE, 'script reads the mode record once more: replies went out of step after its first reading (0x1E)')
             again = read_mode_record(rec) if ok else None
             if again is not None and again['running']:
                 await bridge.direct_stop()
@@ -355,7 +357,7 @@ async def own_stop(bridge, guard, fl, rep, limit=40.0):
         if left['twice']:
             rep.note('Stop was sent twice', 'the reply stream was not readable as frames when the script took the port, so one acknowledgment was not taken as proof: ' + left['reply'])
         if left.get('doubt'):
-            rep.note('the mode record was read once more', 'a reply came after its first reading that no request had asked for (%s); what is said below is the later reading' % left['doubt'])
+            rep.note('the mode record was read once more', 'replies went out of step with requests after its first reading (%s); what is said below is the later reading' % left['doubt'])
         if left['stopped'] is None:
             rep.check(False, 'after Stop the controller\'s mode record could be read. It could not: Stop was acknowledged, but THAT NO DISPLAY IS RUNNING IS NOT CONFIRMED', left.get('mode_record'))
         else:

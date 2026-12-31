@@ -85,11 +85,13 @@
      *                                  bench): while 3 / 4 are inputs they read the level
      *                                  that 1 / 2 drive as a programmable output
      */
-    // Feature bits 0 to 4 and 6 to 19: the build `arena-10-10-v2` without bit 5 (0x3A, which
+    // Feature bits 0 to 4 and 6 to 20: the build `arena-10-10-v2` without bit 5 (0x3A, which
     // this model does not answer). Bits 18 and 19 (LED scan, raw panel message) are set and
     // their commands are NOT answered: the page must send neither, and one that it sends
-    // is counted in `state.unknown`.
-    const DEFAULT_FEATURES = (0xfffff & ~(1 << 5)) >>> 0;
+    // is counted in `state.unknown`. Bit 20: the controller speaks wire format version 2
+    // (js/g6-studio-frame.js); the raw transfers 0x84, 0x8A, 0x85 and 0xE0 are retired and
+    // answered like any command this model does not have.
+    const DEFAULT_FEATURES = (0x1fffff & ~(1 << 5)) >>> 0;
 
     const SUPPLY_RIPPLE = [1, -0.5, 0.5, -1, 0];
 
@@ -875,7 +877,10 @@
                 case 0x8c: {
                     const idx = b[2] | (b[3] << 8);
                     const off = (b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)) >>> 0;
-                    const want = Math.min(184, b[8]);
+                    // The length is 8 bits in the command form and 16 bits on the wire
+                    // (js/g6-studio-frame.js gives the wide one when it does not fit in
+                    // one byte). The controller gives 4096 bytes at most.
+                    const want = Math.min(4096, b[0] >= 9 ? b[8] | (b[9] << 8) : b[8]);
                     // The firmware reads no pattern file while a display runs
                     // (CE_DISPLAY_ACTIVE, status 10, "Stop display first").
                     if (st.displayActive) {
@@ -884,15 +889,26 @@
                     }
                     const pat = patterns[idx - 1];
                     if (!pat) return reply(cmd, 1, 'No such file');
+                    // (An offset that is the size gives no bytes and status 0.)
+                    if (off > pat.bytes.length)
+                        return reply(cmd, 1, 'Offset past the end of the file');
                     st.blockReads = (st.blockReads || 0) + 1;
                     const data = pat.bytes.subarray(off, off + want);
-                    return reply(cmd, 0, [
+                    const head = [
                         ...le32(pat.bytes.length),
                         ...le32(off),
                         ...le16(1),
-                        ...le16(idx),
-                        ...data
-                    ]);
+                        ...le16(idx)
+                    ];
+                    // More than the reply form holds (253 bytes of payload): the frame
+                    // file writes this one from its parts.
+                    if (head.length + data.length > 253)
+                        return {
+                            status: 0,
+                            opcode: cmd,
+                            payload: Uint8Array.from([...head, ...data])
+                        };
+                    return reply(cmd, 0, [...head, ...data]);
                 }
                 default:
                     // The firmware draws an error glyph for a command it does not know.
@@ -998,8 +1014,8 @@
         // its wire form, by js/g6-studio-frame.js (the one place that knows the wire form).
         const stream = Frame.byteStream((command) => ctl.handle(command));
 
-        function feed(chunk) {
-            for (const out of stream.feed(chunk)) {
+        function answer(outs) {
+            for (const out of outs) {
                 // A reply goes to the connection that asked: one that comes after the port
                 // was closed, or opened again, is dropped.
                 const to = reader;
@@ -1011,6 +1027,9 @@
                     delayMs + (out.reply.lateMs || 0)
                 );
             }
+        }
+        function feed(chunk) {
+            answer(stream.feed(chunk));
         }
 
         const port = {

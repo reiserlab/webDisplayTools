@@ -111,8 +111,12 @@ class Guard:
     BLOCKS = (203, 53)  # bytes of one panel in a streamed frame, at 16 and at 2 levels
     PANELS_MAX = 48
 
-    def __init__(self, floor, ao=False, dio=(), d34=False, windows=False, qwiic=False):
+    def __init__(self, floor, ao=False, dio=(), d34=False, windows=False, qwiic=False, need_frame=False):
         self.floor = floor
+        # Nobody is at the arena: a digital port becomes an output only when the controller
+        # itself said, in a feature list this script read on the wire, that it speaks the
+        # command frame (what the output rule rests on: replies with a request number).
+        self.need_frame = bool(need_frame)
         self.dio = frozenset(int(x) for x in dio)
         self.d34 = bool(d34)
         self.may_drive = set()  # of Digital IO 1 / 2: granted by the pass for one check
@@ -147,10 +151,13 @@ class Guard:
         # refusal). "A reply after this point": the caller takes the count before its read
         # and gives it as `since`; a read that got no answer then grants nothing.
         self.mode_n = self.roles_n = self.d34_n = 0
-        # Reads of these three records that were written to the device and have no reply
-        # yet. A reply carries no request number: while one is unanswered, a reply that
-        # comes may be the answer to another read (the page's status poll asks the same
-        # once a second), so nothing is armed or granted then.
+        # Reads of these three records that the page asked, that were written to the
+        # device and have no reply yet. The bridge gives the guard only the reply that
+        # carries the number and the opcode of the oldest open request. While a read of
+        # a record is open, what the guard last saw of that record is older than a
+        # question that is already out (the page's status poll asks the same once a
+        # second), so nothing is armed or granted then. A read whose reply never comes
+        # is taken off here when a later request is answered (`no_reply`).
         self.open = {0x1E: 0, 0xAD: 0, 0xAF: 0}
         self.d34_there = False  # a reply about Digital IO 3 / 4 has said that the ports are there (never taken back)
         self.roles_answered = False  # the controller has answered a read of the roles of Digital IO 1 / 2 (the build has 0xAD)
@@ -240,6 +247,8 @@ class Guard:
             return 'a request of the page was held back before this: nothing is granted any more'
         if port not in self.dio:
             return 'Digital IO %d was not asked for' % port
+        if self.need_frame and not self.says_frame():
+            return self.NO_FRAME
         if self.may_d34:
             return 'Digital IO 3 / 4 may be outputs at this moment'
         if self.framing_lost:
@@ -273,6 +282,14 @@ class Guard:
     def revoke_dio(self, port):
         self.may_drive.discard(port)
 
+    NO_FRAME = ('nobody is at the arena (no --attended), and the controller has not said, in a feature list read on the wire, '
+                'that it speaks the command frame (bit %d of its 0xC2 reply): no digital port becomes an output' % wire.FEATURE_BIT)
+
+    def says_frame(self):
+        """Did the controller's last feature list (0xC2), read on the wire by this script,
+        say that it speaks the command frame?"""
+        return self.features is not None and bool(self.features >> wire.FEATURE_BIT & 1)
+
     def grant_d34(self, since=None, now=None):
         """Digital IO 3 / 4 may be outputs until `revoke_d34`, or until a reply about the
         roles of Digital IO 1 / 2 that does not say "no output". → None, or the reason it
@@ -283,6 +300,8 @@ class Guard:
             return 'a request of the page was held back before this: nothing is granted any more'
         if not self.d34:
             return 'Digital IO 3 / 4 were not asked for'
+        if self.need_frame and not self.says_frame():
+            return self.NO_FRAME
         if self.may_drive:
             return 'Digital IO %s may be an output at this moment' % ' and '.join(map(str, sorted(self.may_drive)))
         if self.framing_lost:
@@ -419,9 +438,15 @@ class Guard:
                 self.fw_first = bytes(payload)
             if (self.on_absence and self.d34_build() is not False) or (self.fw_dio34 and self.d34_seen and self.d34_seen[1] == 'none'):
                 self.may_drive.clear()  # the grant rested on "no such ports", and that is no longer what was read
-        elif echo == 0xC2 and ok:  # [version, capability, MAC (6), N, N feature bytes]
-            n = payload[8] if len(payload) >= 9 else 0
+        elif echo == 0xC2:  # [version, capability, MAC (6), N, N feature bytes]; a refusal leaves no list
+            n = payload[8] if ok and len(payload) >= 9 else 0
             self.features = int.from_bytes(payload[9:9 + min(n, 4)], 'little') if n and len(payload) >= 9 + n else None
+            if self.need_frame and not self.says_frame():
+                # Nobody is at the arena, and the last feature list does not say "command
+                # frame" (a refusal, no list, the bit clear): what was granted on an
+                # earlier list ends here.
+                self.may_drive.clear()
+                self.may_d34 = False
         if not ok:
             # The firmware shows the error on the arena, and that ends a trial: the range
             # the trial named is no longer in force (a refused frame position, a failed
@@ -436,6 +461,24 @@ class Guard:
             # does not end by itself, and only when no later trial request is still open.
             held = self.trials.popleft() if self.trials else False
             self.trial = 'live' if (ok and held and not self.trials) else 'none'
+
+    def no_reply(self, op):
+        """A request of the page with this opcode, written to the device, will get no
+        reply: the controller has answered a later one (it answers in the order it is
+        asked). The bridge has called `unsure` for it. Here the counts of what is still
+        open are put right, so that later replies are not taken for its answer."""
+        if op in self.open:
+            self.open[op] = max(0, self.open[op] - 1)
+        if op == 0xDC:
+            self.table_open = max(0, self.table_open - 1)
+            self.table_seen = None
+            if self.table_open == 0:
+                self.table_mixed = False
+        elif op == 0x08:
+            if self.trials:
+                self.trials.popleft()
+            self.trial = 'none'
+            self.trial_cut += 1
 
     def unsure(self):
         """The replies did not read as frames: what the controller accepted is not known,
@@ -456,7 +499,7 @@ class Guard:
         more), a level. Digital IO 3 / 4: the direction "outputs", a level, a PWM duty
         that is not 0. Not: a role that is no output, the direction "inputs", PWM off,
         the PWM period alone (they drive nothing, and they are the way back)."""
-        if frame[0] == 0x32 or len(frame) < 4:
+        if wire.is_stream(frame) or len(frame) < 4:
             return None
         n, op, a = frame[0], frame[1], frame[2]
         if (op == 0xAC and frame[3] >= 2) or (op == 0xAA and a in (1, 2)):
@@ -480,6 +523,8 @@ class Guard:
         side = self.output_side(frame)
         if side is None:
             return None, None, None
+        if self.need_frame and not self.says_frame():
+            return side, None, self.NO_FRAME  # asked again right before the write, whoever writes (the page or the script)
         if side == '34':
             if not self.roles_answered:
                 return side, None, ('the controller has not answered a read of the roles of Digital IO 1 / 2 in this pass, '
@@ -537,19 +582,24 @@ class Guard:
         closed, as after any request that is held back."""
         self._refuse(why, frame)
 
-    def at_write(self, frame):
+    def at_write(self, frame, waiting=0):
         """Asked by the bridge at the moment it writes a request that `judge` let through
         (and again when the device has not yet taken a byte of it): is what the request
         needs still there? A reply of the controller can end a grant or a trial between
         the two (several requests can come in one message of the page, and the reply to
         the bridge's own read of the other side is a reply too). For the digital ports
         this is the pass's permission only: the rule against two outputs on one cable
-        is `output_ok`, at the bridge's own read, and it is asked first.
+        is `output_ok`, at the bridge's own read, and it is asked first. `waiting`:
+        requests the device has taken that have no reply yet.
         → None, or the reason it is held back (the guard is closed then)."""
         why = None
-        if frame[0] != 0x32 and len(frame) >= 4:
+        if not wire.is_stream(frame) and len(frame) >= 4:
             op, a = frame[1], frame[2]
-            if op == 0xAC and a not in self.may_drive:
+            if self.need_frame and not self.says_frame() and op in (0xAC, 0xAA, 0xAE, 0x92):
+                # (Asked again here: a feature list read after the grant may have said
+                # something else, and nobody is at the arena.)
+                why = self.NO_FRAME
+            elif op == 0xAC and a not in self.may_drive:
                 why = 'a role of Digital IO %d: its grant ended before the request was written' % a
             elif op == 0xAA and ((a in (1, 2) and a not in self.may_drive) or (a in (3, 4) and not self.may_d34)):
                 why = 'a level on Digital IO %d: its grant ended before the request was written' % a
@@ -561,6 +611,13 @@ class Guard:
                 # Only a reply counts here. A later request of the same message that ends the
                 # trial (Stop) was judged before this one is written, and is written after it.
                 why = 'a frame position: a reply of the controller ended its trial before the request was written'
+            elif op == 0x70 and waiting:
+                # The page asks one command at a time, so an earlier request without a
+                # reply is one the page gave up. The controller may have refused it, and
+                # a refusal ends the trial (the next frame would be shown at the range
+                # stored in the file).
+                why = ('a frame position while %d earlier request%s no reply: whether the controller refused one (which ends the trial) is not known'
+                       % (waiting, ' has' if waiting == 1 else 's have'))
         if why:
             self._refuse(why, frame)
         return why
@@ -589,7 +646,7 @@ class Guard:
     def judge(self, frame):
         """One complete request → (why not, tag). `why not` is None when it may go to the
         device; then `tag` is given to `sent` at the moment it is written."""
-        if frame[0] == 0x32:  # STREAM_FRAME: 4 bytes, then one block a panel; its last byte is the range
+        if wire.is_stream(frame):  # STREAM_FRAME: 4 bytes, then one block a panel; its last byte is the range
             if not self.armed:
                 return 'a streamed frame before the pass has found the controller stopped and ready', None
             if not self.displays:
@@ -697,7 +754,7 @@ class Guard:
     def not_written(self, frame):
         """A request that `feed` let through never reached the device (dropped, or held
         back at the write). What judging it promised is taken back to the closed side."""
-        if frame and frame[0] != 0x32 and len(frame) > 1 and frame[1] == 0x08:
+        if frame and not wire.is_stream(frame) and len(frame) > 1 and frame[1] == 0x08:
             self._trial_off()
 
     def sent(self, tag):
@@ -741,6 +798,10 @@ class Guard:
             self.refused.append((why, bytes(frame[:16]).hex(' ')))
         self.buf.clear()
 
+    NOT_A_FRAME = {'outside': 'they do not start with the marker', 'unfinished': 'a frame that a new marker ended before it was whole',
+                   'escape': 'the escape byte before a byte other than 01 and 02', 'length': 'a length of 0 or above the limit',
+                   'sum': 'a wrong check sum'}
+
     def feed(self, data):
         """Bytes of the page → [(frame, why not, tag)] for each request that is complete,
         in order. A request is judged as soon as its length byte and command are there:
@@ -752,27 +813,35 @@ class Guard:
         self.buf += data
         out = []
         while self.buf:
-            span = wire.command_span(self.buf)  # the wire form is that file's business
-            if span is None:
-                break
-            total, n = span.total, span.n
-            if span.stream:
-                why = None if self._stream_block(n) else 'a streamed frame of %d bytes: its panel blocks cannot be told' % n
-            else:
-                why = 'a request without a command' if span.opcode is None else self._shape(n, span.opcode)
+            got = wire.take_frame(self.buf, wire.MAX_N_TO_CONTROLLER)  # the wire form is that file's business
             tag = None
-            if why is None:
-                if len(self.buf) < total:
+            if isinstance(got, wire.Dropped):
+                # The page's link writes whole frames and nothing else.
+                why, frame = 'bytes that are not a frame of the wire format (%s)' % self.NOT_A_FRAME[got.why], bytes(self.buf[:got.used])
+            else:
+                span = wire.command_span(self.buf)
+                if span is None:  # its length and its command are not there yet
                     break
-                frame = wire.command_from_wire(self.buf[:total])  # the command form, from here on
-                why, tag = self.judge(frame)
-            else:  # refused by its first bytes: what there is of it, as it was written
-                frame = bytes(self.buf[:total])
+                if span.stream:
+                    why = None if self._stream_block(span.n) else 'a streamed frame of %d bytes: its panel blocks cannot be told' % span.n
+                else:
+                    why = self._shape(span.n, span.opcode)
+                if why is not None:  # refused by its first bytes: what there is of it, as it was written
+                    frame = bytes(self.buf if got is None else self.buf[:got.used])
+                elif got is None:
+                    break
+                else:
+                    try:
+                        frame = wire.command_from_frame(got)  # the command form, from here on
+                    except wire.BadFrame as err:
+                        why, frame = 'a request that is not a frame of the wire format (%s)' % err, bytes(self.buf[:got.used])
+                    else:
+                        why, tag = self.judge(frame)
             if why:
                 self._refuse(why, frame)
                 out.append((frame, why, None))
                 break
-            del self.buf[:total]
+            del self.buf[:got.used]
             out.append((frame, None, tag))
         return out
 

@@ -41,6 +41,8 @@
             modes: has(F.MODES),
             power: has(F.POWER_INPUT),
             largerPattern: has(F.LARGER_PATTERN),
+            // GET_PATTERN_BLOCK 0x8C: the only way this page reads a pattern file.
+            blockRead: has(F.PATTERN_BLOCK_READ),
             // Named only: the page has no control for either (contract section 11).
             ledScan: has(F.LED_SCAN),
             panelRaw: has(F.PANEL_RAW),

@@ -1735,6 +1735,92 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
         [true, false]
     );
 
+    // A pattern file is read in blocks, and only when the controller says it has them.
+    check(
+        'the gate of a pattern preview is feature bit 13 (block read)',
+        [
+            Core.gates({ featureBits: 1 << 13 }, null).blockRead,
+            Core.gates({ featureBits: (0xffffffff & ~(1 << 13)) >>> 0 }, null).blockRead,
+            Core.gates(null, null).blockRead
+        ],
+        [true, false, false]
+    );
+    {
+        const page = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+        const gate = page.indexOf('if (!st.g.blockRead)');
+        const read = page.indexOf('session.readPatternFile(');
+        checkBool(
+            'the page asks that gate before it reads a pattern file, and reads one in one place only',
+            gate > 0 && read > gate && page.indexOf('session.readPatternFile(', read + 1) < 0
+        );
+        // The simulated controller reads a block with the 16-bit length of the wire: 1024
+        // bytes in one reply, more than the reply form holds, through the frame file.
+        const FrameFile = require('../js/g6-studio-frame.js');
+        const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+        const sim = Sim.createController({ patterns: pats });
+        const stream = Sim.byteStream(sim);
+        const size = pats[0].bytes.length;
+        const ask = (len, no) => {
+            const outs = stream.feed(
+                FrameFile.buildFrame(no, 0x8c, [1, 0, 0, 0, 0, 0, len & 0xff, len >>> 8])
+            );
+            const ev = FrameFile.reader(FrameFile.MAX_N_REPLY).feed(outs[0].bytes);
+            return ev.length === 1 && ev[0].frame ? ev[0].frame : null;
+        };
+        const want = Math.min(1024, size);
+        const blk = ask(1024, 40);
+        check(
+            'a block read of 1024 bytes over the wire gives that many bytes of the file',
+            [
+                size > 300,
+                blk && blk.reqNo,
+                blk && blk.opcode,
+                blk && blk.body[0],
+                blk && blk.body.length,
+                blk &&
+                    Buffer.from(blk.body.subarray(13)).equals(
+                        Buffer.from(pats[0].bytes.subarray(0, want))
+                    )
+            ],
+            [true, 40, 0x8c, 0, 13 + want, true]
+        );
+        const most = ask(0xffff, 41);
+        check(
+            'a length above 4096 gives 4096 bytes at most',
+            most && most.body.length,
+            13 + Math.min(4096, size)
+        );
+        const small = ask(184, 42);
+        check('and 184 bytes, as the page asks, give 184', small && small.body.length, 13 + 184);
+        // What the firmware refuses, the simulated controller refuses too.
+        const frameOf = (outs) => {
+            const ev = FrameFile.reader(FrameFile.MAX_N_REPLY).feed(outs[0].bytes);
+            return ev.length === 1 && ev[0].frame ? ev[0].frame : null;
+        };
+        const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+        const text = (f) => f && Buffer.from(f.body.subarray(1)).toString();
+        const short = frameOf(stream.feed(FrameFile.buildFrame(43, 0x8c, [1, 0, 0, 0, 0, 0, 184])));
+        check(
+            'a block read with a 1-byte length on the wire is refused (status 1)',
+            [short && short.body[0], /length u16/.test(text(short))],
+            [1, true]
+        );
+        const at = (off, no) =>
+            frameOf(stream.feed(FrameFile.buildFrame(no, 0x8c, [1, 0, ...le32(off), 184, 0])));
+        const end = at(size, 44);
+        check(
+            'an offset that is the size gives no bytes and status 0',
+            end && [end.body[0], end.body.length],
+            [0, 13]
+        );
+        const past = at(size + 1, 45);
+        check(
+            'an offset past the end of the file is refused (status 1)',
+            [past && past.body[0], /past the end/.test(text(past))],
+            [1, true]
+        );
+    }
+
     // The simulated controller: a build of 4 rows that drives 2, without feature bit 17.
     const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
     const old = Sim.createController({
@@ -2457,7 +2543,7 @@ console.log('\n=== one firmware build per board ===');
     }
     checkBool(
         'the hardware pass has a guard on the wire: an allow list with the range of the pass as its floor, armed by the pass',
-        /guard = Guard\(args\.range, ao=bool\(args\.ao or args\.tee\), dio=\[c for c in args\.dio if c in '12'\], d34=args\.d34, windows=args\.windows,\n\s+qwiic=bool\(args\.qwiic or args\.expect_qwiic\)\)/.test(
+        /guard = Guard\(args\.range, ao=bool\(args\.ao or args\.tee\), dio=\[c for c in args\.dio if c in '12'\], d34=args\.d34, windows=args\.windows,\n\s+qwiic=bool\(args\.qwiic or args\.expect_qwiic\), need_frame=alone\)/.test(
             hw
         ) &&
             hw.indexOf('io_pre = await dio_fresh()') > 0 &&

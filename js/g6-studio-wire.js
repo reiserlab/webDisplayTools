@@ -57,7 +57,10 @@
         // LED scan 0xDB / 0xDA (any other command ends a running scan, 0xC2 included) and
         // the raw panel message 0xD7 (it can write a panel's stored tables).
         LED_SCAN: 18,
-        PANEL_RAW: 19
+        PANEL_RAW: 19,
+        // "G6 controller link: wire format, version 2" (js/g6-studio-frame.js). A controller
+        // that answers this page at all speaks it: the bit is shown, not asked for.
+        COMMAND_FRAME: 20
     };
 
     // `info` is ArenaWireG6.decodeControllerInfo(); a reply without the list has no feature.

@@ -42,11 +42,16 @@ spec = importlib.util.spec_from_file_location('g6_studio_hw', script)
 hw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hw)
 
+import g6_studio_hw_frame as wire  # noqa: E402  (on sys.path once the pass is loaded)
+
 passed = failed = 0
+T_START = time.monotonic()
 
 
 def check(ok, what, detail=''):
     global passed, failed
+    if os.environ.get('G6_TRACE'):
+        print('  %s  %6.1f  %s' % ('ok  ' if ok else 'FAIL', time.monotonic() - T_START, what[:150]), flush=True)
     if ok:
         passed += 1
     else:
@@ -164,6 +169,18 @@ out.never = {
     'the PWM period': build(Wire.encodeSetDio34PwmPeriod, [1000], [3, 1000]),
     'the PWM timeout': build(Wire.encodeSetDio34PwmTimeout, [10], [3, 10])
 };
+// Each of them as the page's link writes it (js/g6-studio-frame.js, request number 9);
+// null for a command that file refuses to write.
+const Frame = require(path.join(root, 'js/g6-studio-frame.js'));
+const twin = {};
+(function walk(v) {
+    if (typeof v === 'string') {
+        let w = null;
+        try { w = hex(Frame.commandToWire(Buffer.from(v, 'hex'), 9)); } catch (_) {}
+        twin[v] = w;
+    } else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+})(out);
+out.twin = twin;
 process.stdout.write(JSON.stringify(out));
 """
 
@@ -187,42 +204,199 @@ class FakeTrace:
         self.lines.append((kind, bytes(data) if isinstance(data, (bytes, bytearray)) else data))
 
 
-class FakeDevice:
-    """Records what is written. `answer(frame)` gives the bytes the device sends back."""
+# ───────── the tests speak the command form and the reply form; the fakes stand at the wire ─────────
+#
+# A request in these tests is a command in the command form ([n, opcode, arguments…]), and
+# what a fake controller answers is written in the reply form ([n, status, opcode,
+# payload…]): the layouts the pass passes around (scripts/studio-smoke/g6_studio_hw_frame.py).
+# On the wire, both are frames of wire format version 2 with a request number. The fakes
+# change one into the other at the two edges of the bridge, with the frame file's own
+# functions, so that a test reads as what was asked and what was answered, and the bridge
+# gets and writes the bytes it gets and writes with a controller.
+
+def old_replies(data):
+    """Bytes in the reply form → [(status, opcode, payload), …]. Every reply must be whole."""
+    data, out = bytes(data), []
+    while data:
+        n = data[0]
+        assert n >= 2 and len(data) >= 1 + n, 'not whole replies in the reply form: %s' % data.hex(' ')
+        out.append((data[1], data[2], data[3:1 + n]))
+        data = data[1 + n:]
+    return out
+
+
+def old_form(replies):
+    """[(status, opcode, payload), …] → the bytes of the reply form."""
+    return b''.join(bytes([2 + len(p), s, e]) + bytes(p) for s, e, p in replies)
+
+
+def old_commands(data):
+    """Bytes in the command form (one command or several) → [command, …]."""
+    data, out = bytes(data), []
+    while data:
+        if data[0] == 0x32 and len(data) >= 3 and len(data) >= 3 + (data[1] | data[2] << 8):
+            n = 3 + (data[1] | data[2] << 8)
+        else:
+            n = 1 + data[0]
+        assert len(data) >= n, 'not whole commands in the command form: %s' % data[:16].hex(' ')
+        out.append(data[:n])
+        data = data[n:]
+    return out
+
+
+class Raw(bytes):
+    """Bytes that go to the bridge as they are (they are already what is on the wire)."""
+
+
+class Cut(bytes):
+    """Replies in the reply form whose last frame is cut on the wire: `drop` bytes of the
+    end are not sent."""
+
+    def __new__(cls, data, drop):
+        out = bytes.__new__(cls, data)
+        out.drop = drop
+        return out
+
+
+class Numbers:
+    """The request numbers of a host: 1 to 255, one up a request."""
+
+    def __init__(self, first=1):
+        self.next = first
+
+    def take(self):
+        no, self.next = self.next, self.next % 255 + 1
+        return no
+
+
+OPCODE_FIRST = (0x83, 0x85, 0xE0)  # requests of the old wire form that never were in the command form
+
+
+def framed(cmd, no=7):
+    """One command (command form) as the frame a host writes, with request number `no`.
+
+    A command the wire format does not have (a retired one, an upload of the old form, one
+    longer than a command may be) is put into a frame all the same: the page's link does
+    not write it, and the guard must hold it back if it ever came."""
+    cmd = bytes(cmd)
+    try:
+        return wire.command_to_wire(cmd, no)
+    except ValueError:
+        if cmd[0] in OPCODE_FIRST and len(cmd) != 1 + cmd[0]:
+            return wire.build_frame(no, cmd[0], cmd[1:])
+        assert len(cmd) == 1 + cmd[0], 'not a command in the command form: %s' % cmd[:16].hex(' ')
+        return wire.build_frame(no, cmd[1], cmd[2:])
+
+
+def reply_frames(data, no):
+    """Replies in the reply form as the frames a controller writes, all with number `no`."""
+    return b''.join(wire.reply_to_wire(s, e, p, no) for s, e, p in old_replies(data))
+
+
+def cmd_of(data):
+    """A frame the bridge wrote → the command in the command form."""
+    return bytes(wire.command_from_wire(bytes(data)))
+
+
+def is_cmd(data, cmd):
+    """Is `data` the whole frame of the command `cmd`?"""
+    try:
+        return cmd_of(data) == cmd
+    except wire.BadFrame:
+        return False
+
+
+def other_no(no):
+    """A request number that is not `no`: the number an old reply has."""
+    return (no + 126) % 255 + 1
+
+
+class Numbered:
+    """What a fake controller knows of the requests it took: `writes` in the command form,
+    `wire_writes` as they were written, `numbers` their request numbers."""
+
+    def __init__(self):
+        self.writes = []
+        self.wire_writes = []
+        self.numbers = []
+        self.by_op = {}  # opcode → the number of the last request with it
+
+    def took(self, data):
+        """The device has taken `data` (one frame of the bridge). → the command form."""
+        cmd = wire.command_from_wire(bytes(data))
+        self.wire_writes.append(bytes(data))
+        self.writes.append(bytes(cmd))
+        self.numbers.append(cmd.req_no)
+        self.by_op[wire.opcode_of(cmd)] = cmd.req_no
+        return bytes(cmd)
+
+    def number_for(self, opcode):
+        """The number a reply with `opcode` carries when the test names none: the number of
+        the last request with that opcode (a late or a second answer to it); with no such
+        request, a number no request of the last hundred had."""
+        if opcode in self.by_op:
+            return self.by_op[opcode]
+        return ((self.numbers[-1] if self.numbers else 0) + 149) % 255 + 1
+
+    def frames(self, data, no=None):
+        """Reply-form bytes → what goes over the wire. `Raw` stays as it is."""
+        if isinstance(data, Raw):
+            return bytes(data)
+        out = b''.join(wire.reply_to_wire(s, e, p, no if no is not None else self.number_for(e)) for s, e, p in old_replies(data))
+        return out[:-data.drop] if isinstance(data, Cut) else out
+
+
+class FakeDevice(Numbered):
+    """Records what is written. `answer(command)` gives what the device sends back.
+
+    `answer` gets the command form and answers in the reply form; the answer goes out as
+    frames with the number of the request."""
 
     def __init__(self, answer=None, slow=0.0):
+        super().__init__()
         self.on_data = None
-        self.writes = []
         self.answer = answer
         self.slow = slow
 
     def flush_input(self):
         pass
 
-    def say(self, data, after=0.0):
-        """The device sends `data` (after `after` seconds)."""
+    def say(self, data, after=0.0, no=None):
+        """The device sends `data` (after `after` seconds): replies in the reply form, as
+        frames with the request number `no` (see `number_for`), or `Raw` bytes."""
+        out = self.frames(data, no)
         loop = asyncio.get_running_loop()
         if after:
-            loop.call_later(after, self.on_data, bytes(data), None)
+            loop.call_later(after, self.on_data, out, None)
         else:
-            loop.call_soon(self.on_data, bytes(data), None)
+            loop.call_soon(self.on_data, out, None)
 
     async def write(self, data):
         if self.slow:
             await asyncio.sleep(self.slow)
-        self.writes.append(bytes(data))
-        back = self.answer(bytes(data)) if self.answer else b''
+        cmd = self.took(data)
+        back = self.answer(cmd) if self.answer else b''
         if back:
-            self.say(back)
+            self.say(back, no=None if isinstance(back, Raw) else self.numbers[-1])
 
 
 class FakeWS:
-    """The page's end of the WebSocket: an async iterator over what the page writes."""
+    """The page's end of the WebSocket: an async iterator over what the page writes.
 
-    def __init__(self, path=None):
+    A test puts requests in the command form into `q` (one or several a message); the
+    bridge gets them as the frames the page's link writes, with the page's request numbers
+    (`nos`; `numbers`: the ones used so far). `Raw` bytes and text go through as they are.
+    `sent` is what the bridge passed on to the page, a chunk an entry, in the reply form
+    (`sent_wire`: the bytes)."""
+
+    def __init__(self, path=None, first=None):
         self.q = asyncio.Queue()
         self.closed = False
         self.sent = []
+        self.sent_wire = []
+        self.nos = Numbers(first if first is not None else 1)
+        self.numbers = []
+        self.rx = wire.Replies()
         if path is not None:
             self.path = path
 
@@ -233,17 +407,250 @@ class FakeWS:
         msg = await self.q.get()
         if msg is None:
             raise StopAsyncIteration
-        return msg
+        if isinstance(msg, (Raw, str)):
+            return msg
+        out = b''
+        for cmd in old_commands(msg):
+            self.numbers.append(self.nos.take())
+            out += wire.command_to_wire(cmd, self.numbers[-1])
+        return out
 
     async def send(self, data):
-        self.sent.append(bytes(data))
+        self.sent_wire.append(bytes(data))
+        self.sent.append(old_form(self.rx.feed(bytes(data))))
 
     async def close(self, code=1000, reason=''):
         self.closed = True
         await self.q.put(None)
 
 
+def frame_tests():
+    """The wire form of the pass (g6_studio_hw_frame.py): wire format version 2, against
+    the test vectors of the firmware session, and the same form as the JavaScript twin."""
+    import hashlib
+    check(wire.FORM == 'frame-v2' and wire.VERSION == 2 and wire.HAS_REQUEST_NUMBER is True, 'the wire form is wire format version 2: frames with a request number, the marker escaped inside')
+    check(hw.Frames is wire.Replies, 'the reply reader of the pass is the one of the frame file')
+    js = (root / 'js' / 'g6-studio-frame.js').read_text()
+    check("const FORM = '%s';" % wire.FORM in js and 'const HAS_REQUEST_NUMBER = true;' in js and 'const VERSION = %d;' % wire.VERSION in js
+          and 'const FEATURE_BIT = %d;' % wire.FEATURE_BIT in js and 'const ESCAPE = 0xf6;' in js and wire.ESCAPE == 0xF6,
+          'the JavaScript twin (js/g6-studio-frame.js) writes the same form')
+    check(all('const %s = %d;' % (name, getattr(wire, name)) in js for name in ('MAX_N_TO_CONTROLLER', 'MAX_N_COMMAND', 'MAX_N_REPLY')),
+          'and has the same three length limits', [getattr(wire, n) for n in ('MAX_N_TO_CONTROLLER', 'MAX_N_COMMAND', 'MAX_N_REPLY')])
+    check(wire.crc16(b'123456789') == 0x29B1, 'the check sum is CRC-16/CCITT-FALSE ("123456789" gives 0x29B1)')
+
+    def read(chunks, limit):
+        """The frames a reader finds in a byte stream that comes in these pieces."""
+        out, buf = [], bytearray()
+        for chunk in chunks:
+            buf += chunk
+            while buf:
+                got = wire.take_frame(buf, limit)
+                if got is None:
+                    break
+                del buf[:got.used]
+                if isinstance(got, wire.Frame):
+                    out.append([got.req_no, got.opcode, got.body.hex()])
+        return out
+
+    # ── the test vectors ──
+    fixture = (root / 'tests' / 'fixtures' / 'g6-command-frame-vectors-v2.json').read_bytes()
+    check(hashlib.sha256(fixture).hexdigest() == '1bb0d197bc81b4e974a2215f5a3dc86b30c8c73cd188f6f15ffb48e75c0af893',
+          'the vectors are the ones of wire format version 2 (the same file the JavaScript test reads)')
+    vectors = json.loads(fixture)
+    bad = []
+    for v in vectors['frames']:
+        body, frame, no, op = bytes.fromhex(v['body']), bytes.fromhex(v['frame']), v['request'], v['opcode']
+        to_controller = v['direction'] == 'host to controller'
+        limit = wire.MAX_N_TO_CONTROLLER if to_controller else wire.MAX_N_REPLY
+        if wire.build_frame(no, op, body) != frame:
+            bad.append((v['name'], 'built'))
+        if wire.MARKER in frame[1:]:
+            bad.append((v['name'], 'a marker behind the first byte'))
+        got = wire.take_frame(frame, limit)
+        if not isinstance(got, wire.Frame) or tuple(got) != (len(frame), no, op, body):
+            bad.append((v['name'], 'read'))
+        cuts = range(1, len(frame)) if len(frame) < 600 else list(range(1, len(frame), len(frame) // 40)) + [len(frame) - 1]
+        if any(wire.take_frame(frame[:cut], limit) is not None for cut in cuts):
+            bad.append((v['name'], 'cut: not "wait"'))
+        flipped = bytearray(frame)
+        flipped[len(frame) // 2] ^= 0x10
+        if read([bytes(flipped)], limit):
+            bad.append((v['name'], 'one bit wrong: still a frame'))
+        if to_controller:
+            span = wire.command_span(frame)
+            try:
+                cmd = wire.command_from_wire(frame)
+            except wire.BadFrame:
+                cmd = None  # (an upload chunk: longer than the command form holds)
+            if span is None or span.opcode != op or span.stream != (op == 0x32):
+                bad.append((v['name'], 'span'))
+            if cmd is not None and (cmd.req_no != no or wire.opcode_of(cmd) != op or wire.command_to_wire(cmd, no) != frame):
+                bad.append((v['name'], 'command form'))
+            if cmd is None and len(body) <= 253:
+                bad.append((v['name'], 'no command form'))
+        elif no != wire.UNASKED:
+            reader = wire.Replies()
+            got = reader.feed(frame)
+            if len(got) != 1 or tuple(got[0]) != (body[0], op, body[1:]) or got[0].req_no != no or reader.stray or wire.reply_to_wire(body[0], op, body[1:], no) != frame:
+                bad.append((v['name'], 'reply'))
+        else:
+            reader = wire.Replies()
+            if reader.feed(frame) or reader.unasked != [(op, body)]:
+                bad.append((v['name'], 'unasked'))
+    check(len(vectors['frames']) == 24 and not bad,
+          'the 24 frames of the vectors: built, read, cut, with one bit wrong, as commands and as replies; none has a marker behind its first byte', bad)
+    bad = []
+    for v in vectors['sequences']:
+        pieces = [bytes.fromhex(w[1]) for w in v['writes']]
+        if read(pieces, wire.MAX_N_TO_CONTROLLER) != v['expect']:
+            bad.append((v['name'], 'as written'))
+        if read([bytes([x]) for x in b''.join(pieces)], wire.MAX_N_TO_CONTROLLER) != v['expect']:
+            bad.append((v['name'], 'a byte at a time'))
+    check(len(vectors['sequences']) == 19 and not bad,
+          'the 19 sequences for the controller\'s reader: the commands that run are the ones of the vectors, with the bytes as written and a byte at a time (no rule has a time in it)', bad)
+    bad = []
+    for v in vectors['replies']:
+        data = bytes.fromhex(v['bytes'])
+        if read([data], wire.MAX_N_REPLY) != v['expect'] or read([bytes([x]) for x in data], wire.MAX_N_REPLY) != v['expect']:
+            bad.append((v['name'], 'frames'))
+        reader = wire.Replies()
+        got = [[r.req_no, r[1], (bytes([r[0]]) + r[2]).hex()] for r in reader.feed(data)]
+        if got != [e for e in v['expect'] if e[0] != 0] or [[0, k, b.hex()] for k, b in reader.unasked] != [e for e in v['expect'] if e[0] == 0]:
+            bad.append((v['name'], 'replies'))
+    check(len(vectors['replies']) == 6 and not bad, 'the 6 byte streams for a host\'s reader: the frames found are the ones of the vectors', bad)
+
+    # ── escapes ──
+    both = wire.build_frame(0xF5, 0xF6, bytes([0xF5, 0xF6, 0x01, 0x02, 0xF6, 0xF5]))
+    got = wire.take_frame(both, wire.MAX_N_REPLY)
+    check(wire.MARKER not in both[1:] and isinstance(got, wire.Frame) and tuple(got) == (len(both), 0xF5, 0xF6, bytes([0xF5, 0xF6, 0x01, 0x02, 0xF6, 0xF5])),
+          'a frame whose request number, opcode and body hold both special bytes: no marker behind its first byte, and it reads back', both.hex(' '))
+    worst = wire.build_frame(18, 0x32, bytes([0xF5]) * 8124)
+    check(len(worst) >= 6 + 2 * 8124 and tuple(wire.take_frame(worst, wire.MAX_N_TO_CONTROLLER))[1:] == (18, 0x32, bytes([0xF5]) * 8124),
+          'the longest frame with every body byte F5 is twice as long on the wire, and reads back', len(worst))
+
+    # ── commands ──
+    STOP_W = bytes.fromhex('f501000730b05d')
+    check(wire.command_to_wire(hw.STOP, 7) == STOP_W, 'Stop with request number 7 is the frame of the vectors')
+    refusals = 0
+    for bad_no in (0, 256, -1, None, 1.0):
+        try:
+            wire.command_to_wire(hw.STOP, bad_no)
+        except ValueError:
+            refusals += 1
+    check(refusals == 5, 'a command is not written with a request number outside 1 to 255 (0 is the controller\'s own)')
+    refusals = []
+    for name, cmd in (('a raw download', bytes([0x03, 0x84, 1, 0])), ('the SD archive', bytes([0x01, 0x8A])), ('an upload of the old form', bytes([0x85, 1, 0]) + bytes(40)),
+                      ('half a command', bytes([0x05, 0xAC])), ('one byte', bytes([0x01]))):
+        try:
+            wire.command_to_wire(cmd, 1)
+            refusals.append(name)
+        except ValueError:
+            pass
+    check(not refusals, 'not written: the retired commands, an upload of the old form, a command that is not whole', refusals)
+    check(len(wire.command_to_wire(bytes([255, 0xB1]) + bytes(254), 1)) == 255 + 6 and wire.MAX_N_COMMAND == 255,
+          'a command of 255 bytes is the longest one (the limit of the wire format, and the most the command form holds)')
+    long_i2c = bytes([0x32, 0xB1, 0x29, 46]) + bytes(46) + bytes([0])  # an I2C write of 46 bytes: 50 bytes follow the length byte, which is 0x32
+    check(wire.opcode_of(bytes([0x01, 0x30])) == 0x30 and wire.opcode_of(bytes([0x32, 0x02, 0x00, 1, 2])) == 0x32 and wire.opcode_of(long_i2c) == 0xB1
+          and wire.command_from_wire(wire.command_to_wire(long_i2c, 9)) == long_i2c,
+          'the opcode of a command, of a streamed frame, and of a command of 50 bytes (its length byte is the opcode of a streamed frame)')
+    stream = bytes([0x32, 0x04, 0x01]) + bytes(260)
+    w = wire.command_to_wire(stream, 200)
+    back = wire.command_from_wire(w)
+    check(w[3] == 200 and w[4] == 0x32 and back == stream and back.req_no == 200, 'a streamed frame goes out as one frame and comes back in the command form')
+    block = bytes([0x08, 0x8C, 1, 0, 0, 0, 0, 0, 184])
+    w = wire.command_to_wire(block, 3)
+    check(w[1:3] == bytes([9, 0]) and w[5:13] == bytes([1, 0, 0, 0, 0, 0, 184, 0]) and wire.command_from_wire(w) == block,
+          'a block read is written with a 16-bit length, and reads back with the 8-bit one of the command form')
+    wide = wire.build_frame(3, 0x8C, bytes([1, 0, 0, 0, 0, 0, 0x00, 0x10]))
+    check(wire.command_from_wire(wide) == bytes([0x09, 0x8C, 1, 0, 0, 0, 0, 0, 0x00, 0x10]) and wire.command_to_wire(wire.command_from_wire(wide), 3) == wide,
+          'a block read of 4096 bytes keeps its 16-bit length, and is written again byte for byte')
+    check(wire.command_span(b'') is None and wire.command_span(STOP_W[:4]) is None, 'four bytes of a frame: its opcode cannot be told yet')
+    check(tuple(wire.command_span(STOP_W[:5])) == (1, 0x30, False), 'the length and the opcode of a command are told from the first five bytes of its frame')
+    check(tuple(wire.command_span(w[:5])) == (8, 0x8C, False), 'of a block read: the length it has in the command form')
+    check(tuple(wire.command_span(wire.command_to_wire(stream, 1)[:5])) == (260, 0x32, True), 'of a streamed frame: its byte count')
+    esc_no = wire.command_to_wire(bytes([0x01, 0x1E]), 0xF5)
+    check(wire.command_span(esc_no[:5]) is None and tuple(wire.command_span(esc_no[:6])) == (1, 0x1E, False),
+          'with an escaped request number the opcode is one byte further on: it is told when it is there')
+    no_frames = (bytes([0x01, 0x30]), bytes([0xF5, 0, 0, 1, 0x30]), bytes([0xF5, 0xBE, 0x1F, 1, 0x32]))
+    check(all(wire.command_span(x) is None for x in no_frames) and [wire.take_frame(x, wire.MAX_N_TO_CONTROLLER) for x in no_frames] == [(2, 'outside'), (3, 'length'), (3, 'length')],
+          'bytes of the old form, a frame of length 0 and one above 8125 bytes are no frame')
+    refusals = []
+    for name, data in (('a cut frame', STOP_W[:-1]), ('a wrong check sum', STOP_W[:-1] + bytes([STOP_W[-1] ^ 1])), ('a frame and a byte', STOP_W + b'\x00'),
+                       ('the old form', hw.STOP), ('a command above the command form', wire.build_frame(1, 0x89, bytes(300)))):
+        try:
+            wire.command_from_wire(data)
+            refusals.append(name)
+        except wire.BadFrame:
+            pass
+    check(not refusals, 'not taken as a command: a cut frame, a wrong check sum, more than one frame, the old form, a body the command form cannot hold', refusals)
+
+    # ── the three reading rules ──
+    T = wire.take_frame
+    lim = wire.MAX_N_TO_CONTROLLER
+    all_on = wire.command_to_wire(bytes([0x02, 0xFF, 0x03]), 8)
+    check(T(all_on[:5] + STOP_W, lim) == (5, 'unfinished') and T(bytes([0xF5]) + STOP_W, lim) == (1, 'unfinished'),
+          'a marker always starts a new frame: the unfinished one before it is dropped, up to that marker')
+    check(T(all_on[:5] + bytes([0xF6, 0x03]) + all_on[5:], lim) == (7, 'escape') and T(all_on[:5] + bytes([0xF6]) + STOP_W, lim) == (6, 'unfinished')
+          and T(all_on[:5] + bytes([0xF6]), lim) is None,
+          'the escape byte before a byte other than 01 and 02 ends the frame (that byte goes with it); before a marker the frame counts as unfinished, and the marker starts a frame; the escape byte alone waits')
+    wrong = all_on[:-1] + bytes([all_on[-1] ^ 0x01])
+    check(T(wrong + STOP_W, lim) == (len(wrong), 'sum'), 'a whole frame with a wrong check sum is dropped as a whole: it is not searched for another frame')
+    hidden = wire.build_frame(19, 0x89, bytes(4) + wire.build_frame(8, 0xFF, bytes([0])) + bytes(20))
+    check(wire.MARKER not in hidden[1:] and all(read([hidden[:cut] + STOP_W], lim) == [[7, 0x30, '']] for cut in range(1, len(hidden))),
+          'an upload chunk whose data are a whole "all on at range 0" frame, cut at any byte, with Stop behind it: Stop is read and nothing else (the frame inside is never a frame on the wire)')
+
+    # ── replies: frames with a request number, not a byte search ──
+    R = wire.reply_to_wire
+    f = hw.Frames()
+    stop_ok = R(0, 0x30, b'', 5)
+    got = f.feed(stop_ok)
+    check(got == [(0, 0x30, b'')] and got[0].req_no == 5, 'a Stop reply is one frame, and carries the number of its request')
+    inner = R(0, 0x95, stop_ok, 6)
+    got = f.feed(inner)
+    check(got == [(0, 0x95, stop_ok)] and got[0].req_no == 6 and not f.suspect, 'a whole Stop reply inside the payload of another reply stays inside it')
+    check(f.feed(inner[:9]) == [] and f.partial == 9, 'half a reply is not a reply yet')
+    check(f.feed(inner[9:]) == [(0, 0x95, stop_ok)] and f.partial == 0 and not f.suspect, 'its last bytes finish it')
+    mode = R(0, 0x1E, bytes(16), 9)
+    f = hw.Frames()
+    got = f.feed(mode[:12] + stop_ok)
+    check(got == [(0, 0x30, b'')] and got[0].at == 12 and f.partial == 0 and f.suspect and f.stray == 12 and f.cut == 1 and f.bad_sums == 0,
+          'a reply that is cut (12 of 24 bytes) and a Stop reply behind it: the marker of the Stop reply ends the cut one, and the Stop reply is read at once', (got, f.stray, f.cut))
+    f = hw.Frames()
+    got = f.feed(mode[:-1] + bytes([mode[-1] ^ 0x40]) + stop_ok)
+    check(got == [(0, 0x30, b'')] and f.bad_sums == 1 and f.stray == len(mode), 'a reply with a wrong check sum is dropped and counted, and the next one is read', (got, f.stray, f.bad_sums))
+    f = hw.Frames()
+    check(f.feed(bytes([0x02, 0x00, 0x30, 0x00])) == [] and f.suspect and f.stray == 4 and f.partial == 0, 'bytes that are no frame (a reply of the old form) are dropped and counted, and mark the stream')
+    f.reset()
+    check(not f.suspect and f.feed(stop_ok) == [(0, 0x30, b'')], 'after a fresh start the stream reads again')
+    f = hw.Frames()
+    check(f.feed(wire.build_frame(0, 0x01, b'boot ok') + stop_ok) == [(0, 0x30, b'')] and f.unasked == [(0x01, b'boot ok')] and not f.suspect and f.stray == 0,
+          'a frame the controller sends unasked (request number 0: debug text) is no reply, and no doubt about the stream')
+    f = hw.Frames()
+    check(f.feed(wire.build_frame(5, 0x30)) == [] and f.stray == 7 and f.suspect, 'a frame with a request number and no status byte is no reply')
+    f = hw.Frames()
+    big = R(0, 0x8C, bytes(4096 + 12), 77)
+    got = f.feed(big)
+    check(len(got) == 1 and len(got[0][2]) == 4108 and got[0].size == len(big), 'the longest reply (a block read of 4096 bytes) is read')
+    f = hw.Frames()
+    check(f.feed(wire.build_frame(77, 0x8C, bytes(4110))[:300]) == [] and f.stray == 300 and f.partial == 0, 'a length above the longest reply is no frame: it is not waited for')
+    f = hw.Frames()
+    data = R(0, 0x17, bytes([0xF5, 0x01]), 4)
+    cut = data.index(bytes([0xF6])) + 1  # cut inside the escape
+    got = f.feed(data[:cut])
+    got2 = f.feed(data[cut:] + stop_ok)
+    check(got == [] and got2 == [(0, 0x17, bytes([0xF5, 0x01])), (0, 0x30, b'')] and f.stray == 0, 'a reply that comes in two pieces, parted inside an escape, is read whole')
+
 STOP_OK = bytes([0x02, 0x00, 0x30])
+DOG_STOP = framed(hw.STOP, 255)  # the watchdog's Stop: a frame of its own, made before the pass starts
+
+
+def half_and_rest(no):
+    """A reply to a block read (request number 5) in two parts, as they are on the wire:
+    its first 8 bytes, and its rest. The payload holds a whole acknowledgment of Stop with
+    the request number `no`: when the first part is thrown away, the rest reads as that."""
+    inner = wire.reply_to_wire(0, 0x30, b'', no)
+    outer = wire.reply_to_wire(0, 0x8C, bytes(3) + inner, 5)
+    return Raw(outer[:8]), Raw(outer[8:])
 
 
 def controller(frame):
@@ -369,9 +776,14 @@ def armed(floor=3, displays=True, **kw):
     return g
 
 
+FED = Numbers()
+
+
 def fed(g, frame):
-    """The request through the guard as the bridge feeds it. → the reason it is held back,
-    None when it goes to the device."""
+    """The request (command form) through the guard as the bridge feeds it: as the frame
+    the page writes. → the reason it is held back, None when it goes to the device."""
+    if not isinstance(frame, Raw):
+        frame = framed(frame, FED.take()) if frame[0] in OPCODE_FIRST else b''.join(framed(c, FED.take()) for c in old_commands(frame))
     out = g.feed(frame)
     if not out:
         return 'incomplete'
@@ -420,23 +832,38 @@ def guard_tests(fr):
     f = bytearray(h(fr['frame16'][4])[:-5])
     f[1], f[2] = (len(f) - 3) & 0xFF, (len(f) - 3) >> 8
     g = armed()
-    check(g.feed(bytes(f[:3])) and g.closed, 'a streamed frame whose size is not whole panel blocks is held back at its length, before its body')
-    check(fed(armed(), h(fr['trial'][3])[:13]) is not None, 'trial parameters too short to hold a range are held back')
+    check(g.feed(framed(bytes(f))[:5]) and g.closed, 'a streamed frame whose size is not whole panel blocks is held back at its length (the first five bytes of its frame), before its body')
+    short = h(fr['trial'][3])[:13]
+    check(fed(armed(), bytes([len(short) - 1]) + short[1:]) is not None, 'trial parameters too short to hold a range are held back')
 
     # ── never, whatever the options of the pass ──
     for name, frame in fr['never'].items():
         if not frame:
             continue
         g = armed(3, ao=True, dio=[1, 2], d34=True, windows=True)
-        out = g.feed(h(frame))
+        out = g.feed(framed(h(frame), FED.take()))
         check(bool(out) and out[-1][1] is not None and all(w is not None for _, w, _ in out), 'never forwarded: %s' % name, frame[:24])
         check(g.closed is not None and g.writes == 0, 'and the guard is closed by it: %s' % name)
-    # An upload is not a length-prefixed request: it is held back at its first two bytes.
+    # An upload is held back at the first five bytes of its frame (its length and its opcode).
     for name in ('write a pattern file', 'a panel firmware file'):
         if fr['never'][name]:
             g = armed()
-            out = g.feed(h(fr['never'][name])[:2])
-            check(len(out) == 1 and out[0][1] is not None, '%s is held back at its first two bytes, not after a wait for the rest' % name, out)
+            out = g.feed(framed(h(fr['never'][name]))[:5])
+            check(len(out) == 1 and out[0][1] is not None, '%s is held back at the first five bytes of its frame, not after a wait for the rest' % name, out)
+    # What the guard is given here is what the page's link writes: the JavaScript frame
+    # file and the Python one give the same bytes for every request of this list, and
+    # refuse the same ones.
+    differ = []
+    for cmd, on_wire in fr['twin'].items():
+        try:
+            mine = wire.command_to_wire(h(cmd), 9).hex()
+        except ValueError:
+            mine = None
+        if mine != on_wire:
+            differ.append((cmd[:24], on_wire and on_wire[:24], mine and mine[:24]))
+    refused = sorted(set(h(c)[0] if h(c)[0] in OPCODE_FIRST else h(c)[1] for c, w in fr['twin'].items() if w is None))
+    check(len(fr['twin']) > 100 and not differ, 'every request of these tests is the same frame from js/g6-studio-frame.js and from g6_studio_hw_frame.py (%d requests)' % len(fr['twin']), differ[:3])
+    check(refused == [0x83, 0x84, 0x85, 0x8A, 0xE0], 'and both refuse to write the same ones: the raw downloads, and the uploads of the old form', ['0x%02X' % o for o in refused])
 
     # ── outputs on the BNCs: only with their option ──
     check(fed(armed(), h(fr['ao'])) is not None and fed(armed(ao=True), h(fr['ao'])) is None, 'Analog Out goes through only with --ao / --tee')
@@ -480,6 +907,127 @@ def guard_tests(fr):
     check(all(fed(armed(displays=False), h(x)) is not None for x in (fr['allOn'][3], fr['trial'][3], fr['trialHold'], fr['frame16'][3])),
           'on firmware without ranges, all on, a pattern and a streamed frame are held back also when the pass is armed')
     check(fed(g, h(fr['changes']['All off'])) is None and fed(g, h(fr['changes']['Stop'])) is None, 'All off and Stop still go through there')
+
+    # ── digital outputs with nobody at the arena: only on a controller that says it speaks the command frame ──
+    C2_FRAME = bytes([1, 0x3F, 1, 2, 3, 4, 5, 6, 3, 0x00, 0x06, 0x12])     # feature bit 20 set
+    C2_NO_FRAME = bytes([1, 0x3F, 1, 2, 3, 4, 5, 6, 3, 0x00, 0x06, 0x02])  # the same list without it
+    check(wire.FEATURE_BIT == 20 and int.from_bytes(C2_FRAME[9:], 'little') >> 20 & 1 == 1 and int.from_bytes(C2_NO_FRAME[9:], 'little') >> 20 & 1 == 0,
+          'feature bit 20 of the controller info reply says: this controller speaks the command frame')
+    g = armed(dio=[1], need_frame=True)
+    g.reply(0, 0xAF, D34_INPUTS)
+    check('command frame' in (g.grant_dio(1) or '') and not g.may_drive, 'nobody at the arena, and no feature list was read on the wire: Digital IO 1 is not granted', g.grant_dio(1))
+    g.reply(0, 0xC2, C2_NO_FRAME)
+    check('command frame' in (g.grant_dio(1) or ''), 'nor with a feature list that does not have the bit', g.grant_dio(1))
+    g.reply(1, 0xC2, b'')
+    check('command frame' in (g.grant_dio(1) or ''), 'nor after a refused read of the list', g.grant_dio(1))
+    g.reply(0, 0xC2, C2_FRAME)
+    check(g.grant_dio(1) is None and g.may_drive == {1}, 'with the bit in the list the script read on the wire, it is granted', g.closed)
+    g = armed(d34=True, need_frame=True)
+    g.reply(0, 0xAD, bytes(4))
+    check('command frame' in (g.grant_d34() or '') and not g.may_d34, 'the same for Digital IO 3 / 4: not granted without the bit', g.grant_d34())
+    g.reply(0, 0xC2, C2_FRAME)
+    check(g.grant_d34() is None and g.may_d34, 'and granted with it')
+    g = armed(dio=[1], need_frame=False)
+    g.reply(0, 0xAF, D34_INPUTS)
+    check(g.grant_dio(1) is None, 'with somebody at the arena (--attended) the grant does not ask for the bit')
+
+    g = armed(dio=[1], need_frame=True)
+    g.reply(0, 0xAF, D34_INPUTS)
+    g.reply(0, 0xC2, C2_FRAME)
+    g.reply(1, 0xC2, b'')
+    check(g.features is None and 'command frame' in (g.grant_dio(1) or ''), 'a refused read of the list after a good one leaves no list: not granted', g.features)
+    # A grant that WAS given ends with a later feature list that does not say "command
+    # frame", and the requirement is asked again where the request is written.
+    out1, d34_out = bytes([0x03, 0xAC, 0x01, 0x02]), bytes([0x03, 0xAE, 0x01, 0x00])
+    for what, status, rec in (('a refused read of the list', 1, b''), ('a list without the bit', 0, C2_NO_FRAME), ('a reply with no list', 0, C2_FRAME[:8] + bytes([0]))):
+        g = armed(dio=[1], need_frame=True)
+        g.reply(0, 0xCB, FW_D34)
+        g.reply(0, 0xAF, D34_INPUTS)
+        g.reply(0, 0xC2, C2_FRAME)
+        ok = g.grant_dio(1) is None and g.output_read(out1)[2] is None
+        g.reply(status, 0xC2, rec)
+        side, read, why = g.output_read(out1)
+        check(ok and not g.may_drive and side == '12' and read is None and why == g.NO_FRAME and fed(g, out1) is not None,
+              'nobody at the arena, Digital IO 1 granted, then %s: the grant ends, the bridge makes no read for an output request, and the request is held back' % what, (g.may_drive, why))
+        g = armed(d34=True, need_frame=True)
+        g.reply(0, 0xAD, bytes(4))
+        g.reply(0, 0xC2, C2_FRAME)
+        ok = g.grant_d34() is None
+        g.reply(status, 0xC2, rec)
+        check(ok and not g.may_d34 and g.output_read(d34_out)[2] == g.NO_FRAME and fed(g, d34_out) is not None,
+              'the same for Digital IO 3 / 4 as outputs after %s' % what, g.may_d34)
+    g = armed(dio=[1], d34=True, need_frame=True)
+    g.reply(0, 0xCB, FW_D34)
+    g.reply(0, 0xAF, D34_INPUTS)
+    g.reply(0, 0xC2, C2_FRAME)
+    ok = g.grant_dio(1) is None and g.at_write(out1) is None
+    g.features = None      # (as if a grant had outlived the list it was given on)
+    g.may_d34 = True
+    whys = [g.at_write(f) for f in (out1, bytes([0x03, 0xAA, 0x01, 0x01]), d34_out, bytes([0x04, 0x92, 3, 0xF4, 0x01]))]
+    check(ok and whys == [g.NO_FRAME] * 4 and g.closed == g.NO_FRAME and g.at_write(hw.STOP) is None,
+          'and at the write itself: a role, a level, a direction and a PWM duty are held back when the last feature list does not say "command frame"; a Stop is not', whys)
+    g = armed(dio=[1], need_frame=False)
+    g.reply(0, 0xAF, D34_INPUTS)
+    ok = g.grant_dio(1) is None
+    g.reply(1, 0xC2, b'')
+    check(ok and g.may_drive == {1} and g.at_write(out1) is None and g.output_read(out1)[2] is None,
+          'with somebody at the arena (--attended) a refused read of the list ends no grant')
+
+    # ── a command of 50 bytes starts with 0x32, like a streamed frame: it is told by its length ──
+    for w in (45, 46, 47):
+        i2c = bytes([4 + w, 0xB1, 0x29, w]) + bytes([0xF5, 0xF6] * 24)[:w] + bytes([0])
+        g = armed(qwiic=True)
+        why = fed(g, i2c)
+        check(why is None and g.writes == 1 and g.shown == {'all on': 0, 'pattern': 0, 'streamed frame': 0} and g.at_write(i2c) is None
+              and hw.Guard.output_side(i2c) is None and wire.is_stream(i2c) is False and fed(armed(), i2c) is not None,
+              'a Qwiic write of %d data bytes (%d bytes after the length byte%s) goes through with --qwiic as a Qwiic transfer, not as a streamed frame, and is held back without it'
+              % (w, 4 + w, ', which is 0x32' if w == 46 else ''), why)
+    check(wire.is_stream(bytes([0x32, 0x02, 0x00, 1, 2])) and not wire.is_stream(bytes([0x32, 0x02, 0x00, 1])) and not wire.is_stream(bytes([0x01, 0x30])) and not wire.is_stream(b'\x32'),
+          'a streamed frame is as long as its byte count says; anything else that starts with 0x32 is a command')
+
+    # ── frames the page may not write, whatever command is in them ──
+    read8c = bytes([0x08, 0x8C, 1, 0, 0, 0, 0, 0, 184])  # block read: index, offset, length (one byte in the command form)
+    good = framed(read8c, 9)
+    check(cmd_of(good) == read8c and len(good) == 6 + 9, 'a block read is written with a two-byte length (9 bytes of opcode and arguments)')
+    short = wire.build_frame(9, 0x8C, read8c[2:])  # the length as ONE byte: a frame with a good check sum that the firmware does not take
+    g = armed()
+    out = g.feed(short)
+    check(len(out) == 1 and 'not the frame this wire format writes' in (out[0][1] or '') and g.closed,
+          'a block read with a one-byte length in a frame with a good check sum is held back, not put right on its way to the controller', out)
+    g = armed()
+    out = g.feed(wire.build_frame(0, 0x1E, b''))
+    check(len(out) == 1 and 'request number 0' in (out[0][1] or ''), 'a command with the request number 0 is held back (the controller would not run it)', out)
+    # A streamed frame whose panel data are a whole command frame: on the wire its marker
+    # is escaped, so no reader takes it for a frame, however the outer frame is cut.
+    stream_ok = h(fr['frame16'][3])
+    inner = wire.build_frame(77, 0xFF, bytes([0x00]))  # all on at range 0, as a frame of its own
+    at = len(stream_ok) - 60
+    hidden = stream_ok[:at] + inner + stream_ok[at + len(inner):]
+    on_wire = framed(hidden, 5)
+    g = armed()
+    out = g.feed(on_wire)
+    stop_w = framed(hw.STOP, 6)
+
+    def frames_in(data):
+        got, buf = [], bytearray(data)
+        while buf:
+            one = wire.take_frame(buf, wire.MAX_N_TO_CONTROLLER)
+            if one is None:
+                break
+            del buf[:one.used]
+            if isinstance(one, wire.Frame):
+                got.append((one.req_no, one.opcode))
+        return got
+    check(len(out) == 1 and out[0][1] is None and wire.MARKER not in on_wire[1:]
+          and all(frames_in(on_wire[:cut] + stop_w) == [(6, 0x30)] for cut in range(1, len(on_wire), 7)),
+          'a streamed frame at range 3 with a whole "all on at range 0" frame in its panel data goes through: on the wire its marker is escaped, '
+          'and cut anywhere with Stop behind it, a reader finds the Stop and nothing else', out[0][1])
+    g = armed()
+    out = g.feed(stop_w[:4] + stop_w)
+    check(len(out) == 1 and 'a new marker ended' in (out[0][1] or '') and g.closed, 'a frame of the page that a new marker ends before it is whole is held back, with what follows', out)
+    g = armed()
+    out = g.feed(bytes([0x01, 0x30]))
+    check(len(out) == 1 and 'do not start with the marker' in (out[0][1] or '') and g.closed, 'bytes of the old wire form from the page are held back', out)
 
     # ── digital outputs: granted only on the controller's own reply about the other side ──
     g = armed(dio=[1])
@@ -628,14 +1176,14 @@ def guard_tests(fr):
     g = armed()
     fed(g, h(fr['trialHold']))
     g.reply(0, 0x08)
-    both = g.feed(pos + hw.STOP)  # one message of the page: both are judged before the first is written
+    both = g.feed(framed(pos, 21) + framed(hw.STOP, 22))  # one message of the page: both are judged before the first is written
     check([why for _, why, _ in both] == [None, None] and g.at_write(pos) is None and g.at_write(hw.STOP) is None and not g.closed,
           'a frame position and a Stop in one message: the position is written, the Stop after it ended the trial for later ones only')
     check(fed(g, pos) is not None, 'and a frame position after that Stop is held back')
     g = armed()
     fed(g, h(fr['trialHold']))
     g.reply(0, 0x08)
-    g.feed(pos + hw.STOP)
+    g.feed(framed(pos, 21) + framed(hw.STOP, 22))
     g.unsure()
     check(g.at_write(pos) is not None, 'replies that did not read as frames between the check and the write hold the frame position back too')
     # The output rule: which requests it covers, which read the bridge makes, what that read must say.
@@ -1010,7 +1558,8 @@ def guard_tests(fr):
     # ── requests split over several writes, and several in one write ──
     g = armed()
     a, b, c = h(fr['allOn'][3]), h(fr['frame16'][3]), h(fr['allOn'][0])
-    got = g.feed(a[:1]) + g.feed(a[1:] + b[:100]) + g.feed(b[100:] + c + a)
+    wa, wb, wc = framed(a, 31), framed(b, 32), framed(c, 33)
+    got = g.feed(wa[:1]) + g.feed(wa[1:] + wb[:100]) + g.feed(wb[100:] + wc + framed(a, 34))
     check([x[0] for x in got] == [a, b, c] and [x[1] is None for x in got] == [True, True, False],
           'requests are read whole whatever the size of the page\'s writes, and nothing after one that is held back', [(x[0][:4].hex(), x[1]) for x in got])
 
@@ -1438,16 +1987,18 @@ async def end_tests():
     check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and dev.writes.count(GET_T) == 2
           and any(k == 'fail' and m.startswith('NOT put back') and 'not known' in m for k, m in report_rows(rep)),
           'a table read that is acknowledged with a page of another format (asked twice): no table is written over what the panel has', (dev.writes, report_rows(rep)))
-    # An old reply with the pass's test table at once, and the panel's real table (someone else's) 85 ms later.
+    # An old reply with the pass's test table at once (the answer to an earlier read, with
+    # that read's number), and the panel's real table (someone else's) 85 ms later.
     class TableLate(Arena):
         def __call__(self, frame):
             back = super().__call__(frame)
             if frame[1] == 0xDC and not getattr(self, 'once', False):
                 self.once = True
-                self.dev.say(back, after=0.085)
                 old = Arena(running=False)
                 old.table = (1, [7600, 9800, 16000, 11200])
-                return old(frame)
+                self.dev.say(old(frame), no=other_no(self.dev.numbers[-1]))
+                self.dev.say(back, after=0.085, no=self.dev.numbers[-1])
+                return b''
             return back
     arena = TableLate()
     arena.table = (1, [5000, 5000, 5000, 5000])
@@ -1456,10 +2007,28 @@ async def end_tests():
     g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
-    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and rep.count('fail') >= 2
-          and any(k == 'fail' and m.startswith('NOT put back') for k, m in report_rows(rep)) and any(k == 'fail' and 'stayed in step' in m for k, m in report_rows(rep)),
-          'an old reply with the test table, and the panel\'s real table 85 ms later: the table request is not written (it rests on a read that is in doubt), and the end does not report success',
-          (dev.writes, report_rows(rep)))
+    check(SET_T not in dev.writes and arena.table == (1, [5000, 5000, 5000, 5000]) and bridge.stale == 1 and bridge.order_lost is None and left.get('win_conflict')
+          and left['win']['now'] == (1, [5000, 5000, 5000, 5000]),
+          'an old reply with the test table, and the panel\'s real table 85 ms later: the old one is dropped (another request number), the real table is the one read, and no table is written over it',
+          (dev.writes, bridge.stale, report_rows(rep)))
+    # The same read, and replies go out of step right after it: what was read back is not proof.
+    class TableLost(Arena):
+        bridge = None
+
+        def __call__(self, frame):
+            if frame[1] == 0xDC and not getattr(self, 'once', False):
+                self.once = True
+                asyncio.get_running_loop().call_later(0.085, self.bridge._lose_order, 'a write to the device failed (test)')
+            return super().__call__(frame)
+    arena = TableLost()
+    arena.table = (1, [7600, 9800, 16000, 11200])
+    dev, g, bridge = setup(arena)
+    arena.bridge = bridge
+    g.table_sent, g.table_test = 1, [7600, 9800, 16000, 11200]
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, win=(7, 1, V05)), rep)
+    check(left.get('out_of_step') and rep.count('fail') >= 1 and any(k == 'fail' and 'stayed in step' in m for k, m in report_rows(rep)),
+          'replies go out of step 85 ms after the end read the panel\'s table: the end does not report success', (dev.writes, report_rows(rep)))
     # The roles read back at the end: an old "input" record at once, the real "output" one 85 ms later.
     class RolesLate(Arena):
         def __call__(self, frame):
@@ -1468,8 +2037,9 @@ async def end_tests():
             back = super().__call__(frame)
             if frame[1] == 0xAD and not getattr(self, 'once', False):
                 self.once = True
-                self.dev.say(back, after=0.085)
-                return bytes([2 + 4, 0, 0xAD, 1, 0, 0, 0])
+                self.dev.say(bytes([2 + 4, 0, 0xAD, 1, 0, 0, 0]), no=other_no(self.dev.numbers[-1]))
+                self.dev.say(back, after=0.085, no=self.dev.numbers[-1])
+                return b''
             return back
     arena = RolesLate()
     arena.roles = {1: 2}
@@ -1477,9 +2047,26 @@ async def end_tests():
     arena.dev = dev
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 1}), rep)
-    check(arena.roles == {1: 2} and left.get('out_of_step') and any(k == 'fail' and 'stayed in step' in m for k, m in report_rows(rep)),
-          'a role that is acknowledged and not taken, an old "input" record at the read after it and the real "output" one 85 ms later: the end does not report the role as put back without a failure',
-          report_rows(rep))
+    check(arena.roles == {1: 2} and bridge.stale == 1 and not left.get('out_of_step') and rep.count('fail') >= 1 and any(k == 'fail' and 'Digital IO 1' in m for k, m in report_rows(rep)),
+          'a role that is acknowledged and not taken, an old "input" record at the read after it and the real "output" one 85 ms later: the old record is dropped, and the end says that the role is not put back',
+          (bridge.stale, report_rows(rep)))
+    # The same read, and replies go out of step right after it.
+    class RolesLost(Arena):
+        bridge = None
+
+        def __call__(self, frame):
+            if frame[1] == 0xAD and not getattr(self, 'once', False):
+                self.once = True
+                asyncio.get_running_loop().call_later(0.085, self.bridge._lose_order, 'a write to the device failed (test)')
+            return super().__call__(frame)
+    arena = RolesLost()
+    arena.roles = {1: 2}
+    dev, g, bridge = setup(arena)
+    arena.bridge = bridge
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(fl0, roles={1: 1}), rep)
+    check(left.get('out_of_step') and any(k == 'fail' and 'stayed in step' in m for k, m in report_rows(rep)),
+          'replies go out of step 85 ms after the roles were read back: the end does not report the role as put back without a failure', report_rows(rep))
 
     # window table: the read after the table request fails too: Stop follows that read as well
     class ReadOnce(Arena):
@@ -1670,7 +2257,7 @@ async def end_tests():
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(fl0), rep)
     check(not left['stop'] and rep.count('fail') >= 1 and any('NOT KNOWN' in m for _, m in report_rows(rep)), 'a write error at the Stop is reported, not raised', report_rows(rep))
-    check(tried == [hw.STOP] * 3, 'and Stop is tried three times, as with a missing reply', tried)
+    check([cmd_of(t) for t in tried] == [hw.STOP] * 3 and len(set(tried)) == 3, 'and Stop is tried three times, as with a missing reply, each with a request number of its own', tried)
 
     # the first write of Stop fails, the second one goes out
     arena = Arena()
@@ -1716,7 +2303,7 @@ async def end_tests():
             except BlockingIOError:
                 got = b''
             if is_armed:
-                check(codes == [3] and got == hw.STOP * 3 and os.path.exists(note), 'the watchdog: past its limit it writes Stop three times to the device and ends the process with code 3', (codes, got))
+                check(codes == [3] and got == DOG_STOP * 3 and os.path.exists(note), 'the watchdog: past its limit it writes Stop three times to the device and ends the process with code 3', (codes, got))
             else:
                 check(codes == [3] and got == b'', 'a pass that was never armed: the watchdog ends the process and writes nothing to the device', (codes, got))
             os.close(r)
@@ -1765,17 +2352,23 @@ async def end_tests():
 
     # ── the late rest of a reply whose framing was lost ──
     # Half a reply stays unfinished when the script takes the port; the reader starts
-    # afresh; then the rest comes late, and it reads 02 00 30. The device answers nothing.
+    # afresh; then the rest comes late, and it reads as a whole acknowledgment of Stop,
+    # with the very request number the script's Stop has (the worst case: one in 255).
+    # The device answers nothing.
     for answers in (False, True):
         arena = Arena()
         dev, g, bridge = setup(arena if answers else None)
-        dev.say(bytes([0x05, 0x00, 0x8C]))
+        bridge.next_no = 101  # the number the script's first request gets
+        half, rest = half_and_rest(101)
+        dev.say(half)
         await asyncio.sleep(0.02)
         loop = asyncio.get_running_loop()
-        loop.call_later(1.60, dev.on_data, bytes([0x02, 0x00, 0x30]), None)
+        loop.call_later(1.60, dev.on_data, rest, None)
         res = await hw.leave_dark(bridge, dict(fl0))
         if not answers:
-            check(bridge.resynced and res['twice'] and not res['stop'], 'the late rest of an old reply (02 00 30) is not taken as the acknowledgment of Stop: Stop is asked again, and no answer comes', res)
+            check(dev.numbers[:1] == [101] and bridge.resynced and not res['stop'] and bridge.noise > 0,
+                  'the late rest of an old reply that reads as an acknowledgment of Stop, with the number of the script\'s Stop, is not taken as proof of it: it comes with bytes that are no frame '
+                  '(the rest of the outer reply), and Stop stays unacknowledged', res)
         else:
             check(res['twice'] and res['stop'] and res['stopped'] is True and dev.writes.count(hw.STOP) == 2, 'with a controller that answers, the second Stop and the mode record confirm it', res)
 
@@ -1786,7 +2379,7 @@ async def end_tests():
 
 
 def cli_tests():
-    """The script as a program. It is in four files: a name that one of them does not
+    """The script as a program. It is in five files: a name that one of them does not
     import shows only when the line that uses it runs, so the command line is started here."""
     def cli(*args):
         r = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, timeout=60)
@@ -1797,10 +2390,37 @@ def cli_tests():
     rc, out = cli('--device', 'sim', '--out', nowhere, '--range', '1')
     check(rc == 2 and 'nothing brighter than range 2' in out, 'range 1 is refused on the command line, before anything is opened', (rc, out[-300:]))
     check(not os.path.exists(nowhere), 'and no output folder was made')
+    # Digital outputs on a real controller with nobody at the arena: only on the command
+    # frame, with the request-number rule, and with no point of that rule left open.
+    bmod = sys.modules['g6_studio_hw_bridge']
+    check(hw.outputs_without_person(open_points=()) is None and bmod.OUTPUT_RULE == 'request-number' and wire.FORM == 'frame-v2',
+          'on the command frame, with the request-number rule and no open point, --dio and --d34 may run with nobody at the arena', hw.outputs_without_person(open_points=()))
+    check(len(bmod.OUTPUT_RULE_OPEN) == 2 and 'no pass has run against a controller that speaks the command frame' in (hw.outputs_without_person() or '')
+          and 'Michael has not answered' in (hw.outputs_without_person() or ''),
+          'today two points are open (no pass has run on a build that speaks the frame; a review asked that a person stays, and Michael has not answered), so they still need --attended', hw.outputs_without_person())
+    check('cannot tell an old reply' in (hw.outputs_without_person(form='length-first') or '') and 'cannot tell an old reply' in (hw.outputs_without_person(rule='order') or ''),
+          'on another wire form, or with a rule that goes by the order of replies, they may not')
+    check('left open: a point' in (hw.outputs_without_person(open_points=('a point',)) or ''), 'and not while a review left a point of the rule open')
+    import contextlib
+    import io
     for opt in (('--dio', '1'), ('--d34',)):
-        rc, out = cli('--device', os.path.join(nowhere, 'no-such-port'), '--out', nowhere, *opt)
-        check(rc == 2 and '--attended' in out and not os.path.exists(nowhere),
-              '%s on a real controller without --attended is refused on the command line, before anything is opened' % opt[0], (rc, out[-300:]))
+        for patch, word in ((dict(OUTPUT_RULE_OPEN=('a point a review left open',)), 'a point a review left open'), (dict(OUTPUT_RULE='order'), 'cannot tell an old reply'),
+                            ({}, 'no pass has run against a controller that speaks the command frame')):
+            real_argv, real_vals, err, rc = sys.argv, {k: getattr(hw, k) for k in patch}, io.StringIO(), None
+            sys.argv = [str(script), '--device', os.path.join(nowhere, 'no-such-port'), '--out', nowhere, *opt]
+            for k, v in patch.items():
+                setattr(hw, k, v)
+            try:
+                with contextlib.redirect_stderr(err):
+                    hw.main()
+            except SystemExit as e:
+                rc = e.code
+            finally:
+                sys.argv = real_argv
+                for k, v in real_vals.items():
+                    setattr(hw, k, v)
+            check(rc == 2 and '--attended' in err.getvalue() and word in err.getvalue() and not os.path.exists(nowhere),
+                  '%s on a real controller without --attended, with %s: refused on the command line, before anything is opened' % (opt[0], ', '.join(patch) or 'the script as it is'), (rc, err.getvalue()[-300:]))
     # Every name a part reads from its module scope is bound there (the parts import each
     # other by name). By scope, from the compiler's own symbol tables: a name that one
     # function imports for itself is not known in another.
@@ -1826,7 +2446,7 @@ def cli_tests():
 
     check(unbound('import a\ndef f():\n    import b\n    return b.x\ndef g():\n    return a.y + b.x + c\n', 't') == ['b', 'c'],
           'the name check works by scope: a name imported inside one function is not known in another')
-    for name in ('g6_studio_hw_guard.py', 'g6_studio_hw_bridge.py', 'g6_studio_hw_end.py', 'g6_studio_hw.py'):
+    for name in ('g6_studio_hw_frame.py', 'g6_studio_hw_guard.py', 'g6_studio_hw_bridge.py', 'g6_studio_hw_end.py', 'g6_studio_hw.py'):
         missing = unbound((script.parent / name).read_text(), name)
         check(not missing, 'every name %s reads from its module scope is defined or imported there' % name, missing)
 
@@ -1880,27 +2500,7 @@ async def main():
     ok, what = hw.end_state(dict(base, all_on_range=7), dict(base, all_on_range=7), 3)
     check(ok and 'not compared' in what, 'a found range the pass does not know (7) is left out the same way')
 
-    # ── Frames: reply frames, not a byte search ──
-    f = hw.Frames()
-    check(f.feed(STOP_OK) == [(0, 0x30, b'')], 'a Stop reply is one frame')
-    check(f.feed(bytes([0x05, 0x00, 0x95, 0x00, 0x30, 0x07])) == [(0, 0x95, bytes([0x00, 0x30, 0x07]))], 'the bytes 00 30 inside another reply stay inside it')
-    check(f.feed(bytes([0x05, 0x00, 0x95])) == [] and f.partial == 3, 'half a reply is not a reply yet')
-    check(f.feed(bytes([0x02, 0x00, 0x30])) == [(0, 0x95, bytes([0x02, 0x00, 0x30]))] and f.partial == 0, 'its last bytes finish that reply, whatever they are')
-    check(f.feed(bytes([0x00])) == [] and f.suspect, 'a byte that cannot start a reply marks the stream as not read')
-
-    # ── the wire form is in one file (g6_studio_hw_frame.py), in today's form ──
-    import g6_studio_hw_frame as wire  # on sys.path once the pass is loaded
-    check(wire.FORM == 'length-prefix' and wire.HAS_REQUEST_NUMBER is False, "the wire form is today's: a length prefix, no request number")
-    check(hw.Frames is wire.Replies, 'the reply reader of the pass is the one of the frame file')
-    check(wire.command_to_wire(bytes([0x01, 0x30]), 7) == bytes([0x01, 0x30]), 'a command is written as it is')
-    check(wire.opcode_of(bytes([0x01, 0x30])) == 0x30 and wire.opcode_of(bytes([0x32, 0x02, 0x00, 1, 2])) == 0x32, 'the opcode of a command, and of a streamed frame')
-    check(wire.command_span(b'') is None and wire.command_span(bytes([0x03])) is None, 'one byte of a command: its opcode cannot be told yet')
-    check(tuple(wire.command_span(bytes([0x03, 0xAC]))) == (4, 3, 0xAC, False), 'the length and the opcode of a command are told from its first two bytes')
-    check(tuple(wire.command_span(bytes([0x00, 0x30]))) == (1, 0, None, False), 'a command of length 0 has no opcode')
-    check(wire.command_span(bytes([0x32, 0x04])) is None and tuple(wire.command_span(bytes([0x32, 0x04, 0x01]))) == (3 + 260, 260, 0x32, True), 'a streamed frame is told from its three first bytes')
-    check(wire.command_from_wire(bytearray([0x01, 0x30])) == bytes([0x01, 0x30]), 'a complete command comes off the wire in the command form')
-    js = (root / 'js' / 'g6-studio-frame.js').read_text()
-    check("const FORM = '%s';" % wire.FORM in js and 'const HAS_REQUEST_NUMBER = false;' in js, 'the JavaScript twin (js/g6-studio-frame.js) writes the same form')
+    frame_tests()
 
     # ── the script takes the port: no page write after it ──
     dev = FakeDevice(controller, slow=0.05)
@@ -2147,41 +2747,243 @@ async def main():
           'when that reply comes within the wait, the bridge reads and the request is written after it, in that order', dev.writes[n_w:])
     await ws.close()
     await page
-    # A reply nobody asked for: from then on no output request reaches the device.
+    # Replies with a number no open request has (an old number, and the number the next
+    # request will get) are dropped. The guard does not see them, nothing is out of step,
+    # and an output request still gets the bridge's own read and goes out.
     arena = loop_arena()
     dev, g, bridge, ws, page = await paged(arena, dio=[1])
     await asks(ws, dev, GET_FW, lambda: g.reads)
     await asks(ws, dev, GET_D34, lambda: g.d34_n)
     ok = g.grant_dio(1) is None
-    dev.say(frame(0, 0xAF, D34_INPUTS))  # a second reply to the one read
+    n_d34, n_lines = g.d34_n, len(bridge.trace.lines)
+    dev.say(frame(0, 0xAF, D34_OUTPUTS), no=other_no(dev.numbers[-1]))  # a number none of the last requests had: "outputs"
+    dev.say(frame(0, 0xAF, D34_OUTPUTS), no=bridge.upcoming_no())       # one with the number the next request will have
+    dev.say(frame(0, 0xAF, D34_OUTPUTS), no=bridge.upcoming_no(0xAF))   # and one with the number the bridge's next read of its own will have
+    await until(lambda: bridge.stale == 3)
+    dropped = [text for kind, text in bridge.trace.lines[n_lines:] if kind == '..']
+    check(bridge.stale == 3 and bridge.order_lost is None and g.d34_n == n_d34 and g.may_drive and len(dropped) == 3 and all('answers no open request' in t for t in dropped),
+          'replies with a number no open request has (an old one, the number the next request will get, the number the bridge\'s next read will get): dropped and written to the trace; the guard does not see them, and replies stay in step',
+          (bridge.stale, bridge.order_lost, dropped))
+    await asyncio.sleep(hw.Bridge.GATE_SETTLE + 0.02)
+    await ws.q.put(AC_OUT1)
+    wrote = await until(lambda: AC_OUT1 in dev.writes)
+    check(ok and wrote and dev.writes[-2:] == [GET_D34, AC_OUT1] and not bridge.violation.is_set(),
+          'an output request after them still gets the bridge\'s own read ("inputs", by its own number) and is written', dev.writes)
+    await ws.close()
+    await page
+    # A second reply with the number of a read that was already answered: one of the two is
+    # not the controller's answer, and the first one was taken. Nothing rests on it.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.say(frame(0, 0xAF, D34_INPUTS))  # the number of the page's read again
     await until(lambda: bridge.order_lost is not None)
-    refused = g.grant_dio(1)  # the guard is told: nothing is granted on what came out of step
-    check(refused is not None and not g.may_drive, 'a reply that no request asked for ends the grants of the pass, and no new one is given', refused)
-    g.framing_lost = False  # ... and with a grant given all the same, the rule holds on its own:
-    g.reply(0, 0xAF, D34_INPUTS)
-    ok = ok and g.grant_dio(1) is None
-    await ws.q.put(AC_IN1)
-    await until(lambda: AC_IN1 in dev.writes)
     n_w = len(dev.writes)
     await ws.q.put(AC_OUT1)
     told = await until(bridge.violation.is_set)
-    check(ok and told and AC_IN1 in dev.writes and dev.writes[n_w:] == [] and 'no longer be matched' in g.closed,
-          'a reply that no request asked for: the way back still goes through, an output request does not, and no read is made for it', (dev.writes[n_w:], g.closed))
+    check(ok and told and 'second reply' in (bridge.order_lost or '') and not g.may_drive and dev.writes[n_w:] == [] and arena.roles.get(1) != 2,
+          'a second reply with the number of a read that was already answered: replies are out of step, the grant ends, and no output request is written',
+          (bridge.order_lost, dev.writes[n_w:], g.closed))
     await ws.close()
     await page
-    # A reply out of order does the same.
+    # The page gets each answer with the number the page gave its request, whatever number
+    # the request had on the device's side; the device's numbers are one sequence.
+    arena = loop_arena()
+    dev = FakeDevice(arena)
+    g = armed()
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    bridge.next_no = 124
+    ws = FakeWS(first=17)
+    page = asyncio.create_task(bridge.handler(ws))
+    for req in (GET_FW, GET_D34, hw.GET_MODE, GET_ROLES, hw.GET_MODE, GET_D34, GET_FW, hw.GET_MODE):
+        await asks(ws, dev, req)
+    await asyncio.sleep(0.05)
+    back = [r.req_no for r in wire.Replies().feed(b''.join(ws.sent_wire))]
+    check(dev.numbers == [124, 125, 126, 127, 1, 2, 3, 4] and ws.numbers == list(range(17, 25)) and back == ws.numbers,
+          'the requests reach the device with the bridge\'s own numbers, one more each (127 is followed by 1: the numbers above are for the bridge\'s own reads), and the page gets every answer with the number it gave the request',
+          (dev.numbers, ws.numbers, back))
+    await bridge.take()
+    ok1, _, _ = await bridge.direct(hw.GET_MODE, 'the script reads the mode record')
+    ok2, _, _ = await bridge.direct(hw.GET_MODE, 'and again')
+    check(ok1 and ok2 and dev.numbers[-2:] == [5, 6], 'the script\'s own requests go on in the same sequence', dev.numbers)
+    await page
+    # The numbers of the bridge's own reads of the other side: above 127, and none twice
+    # with one opcode in a pass, however many requests lie between. (With one sequence of
+    # 255 numbers the 256th request had the number of the first again, and a second copy
+    # of an old "inputs" reply read as the answer to a new read.)
+    own_nos = lambda dev, read: [n for w, n in zip(dev.writes, dev.numbers) if w == read and n > hw.Bridge.ORDINARY_MAX]  # noqa: E731
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    await ws.q.put(AC_OUT1)   # the bridge's first read of Digital IO 3 / 4: "inputs", and the role is written
+    ok = await until(lambda: AC_OUT1 in dev.writes) and ok
+    await ws.q.put(AC_IN1)
+    await until(lambda: AC_IN1 in dev.writes)
+    first = own_nos(dev, GET_D34)
+    for _ in range(300):      # more requests than there are numbers
+        await asks(ws, dev, hw.GET_MODE, lambda: g.mode_n)
+    check(ok and len(first) == 1 and max(n for w, n in zip(dev.writes, dev.numbers) if w != GET_D34 or n not in first) <= hw.Bridge.ORDINARY_MAX
+          and len(dev.writes) > 300 and not bridge.asked and bridge.order_lost is None,
+          'the bridge\'s own read has a number above 127, and 300 requests of the page after it stay at 127 and below', (first, sorted(set(dev.numbers))[-3:]))
+    arena.outputs = True      # behind the page's back: Digital IO 3 / 4 are outputs now
+
+    def again(req, dev=dev, arena=arena, first=first):
+        if req != GET_D34:
+            return arena(req)
+        dev.say(frame(0, 0xAF, D34_INPUTS), no=first[0])          # the old "inputs" reply again, at once
+        dev.say(arena(req), after=0.085, no=dev.numbers[-1])      # the real answer ("outputs"), 85 ms later
+        return b''
+    dev.answer = again
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    await asyncio.sleep(0.15)
+    second = own_nos(dev, GET_D34)
+    check(told and dev.writes[n_w:] == [GET_D34] and arena.roles.get(1) != 2 and len(second) == 2 and second[1] != second[0]
+          and 'read of the other side the bridge made earlier' in (bridge.order_lost or '') and not g.may_drive,
+          'after more than 255 requests the old "inputs" reply of the bridge\'s first read comes again, 85 ms before the real answer ("outputs"): the new read has another number, '
+          'the old reply puts replies out of step, and the role is NOT written', (second, dev.writes[n_w:], bridge.order_lost, g.closed))
+    await ws.close()
+    await page
+    # Every read of the bridge's own has a number of its own, and when none is left no read
+    # is made and the request is held back.
+    real_settle = hw.Bridge.GATE_SETTLE
+    hw.Bridge.GATE_SETTLE = 0.004
+    try:
+        arena = loop_arena()
+        dev, g, bridge, ws, page = await paged(arena, dio=[1])
+        await asks(ws, dev, GET_FW, lambda: g.reads)
+        await asks(ws, dev, GET_D34, lambda: g.d34_n)
+        ok = g.grant_dio(1) is None
+        for k in range(hw.Bridge.OWN_NUMBERS):
+            n = len(dev.writes)
+            await ws.q.put(HIGH1)
+            ok = await until(lambda: len(dev.writes) >= n + 2 and not bridge.asked) and ok
+        nos = own_nos(dev, GET_D34)
+        check(ok and len(nos) == hw.Bridge.OWN_NUMBERS == 128 and len(set(nos)) == len(nos) and min(nos) == 128 and max(nos) == 255
+              and bridge.upcoming_no(0xAF) is None and bridge.upcoming_no(0xAD) is not None and not bridge.violation.is_set(),
+              '128 reads of the other side with one opcode get the 128 numbers from 128 to 255, each one once', (len(nos), len(set(nos)), bridge.order_lost))
+        n_w = len(dev.writes)
+        await ws.q.put(HIGH1)
+        told = await until(bridge.violation.is_set)
+        check(told and dev.writes[n_w:] == [] and 'none is left' in (g.closed or ''),
+              'the 129th is not made (no number is left that this pass has not used with that opcode), and the request is held back', (dev.writes[n_w:], g.closed))
+        await ws.close()
+        await page
+    finally:
+        hw.Bridge.GATE_SETTLE = real_settle
+    # A request whose reply never comes, and the page goes on: the reply to the next
+    # request is given to the page (the controller answers in order, so the first one will
+    # get none), nothing is waited for without end, and nothing is granted any more.
+    arena = loop_arena(running=False)
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    lost_one = {'left': 1}
+
+    def once_silent(req, arena=arena, lost_one=lost_one):
+        if req == hw.GET_MODE and lost_one['left']:
+            lost_one['left'] -= 1
+            return b''
+        return arena(req)
+    dev.answer = once_silent
+    n_sent, n_mode = len(ws.sent), g.mode_n
+    await asks(ws, dev, hw.GET_MODE)          # written, never answered
+    open_before = g.open[0x1E]
+    for req in (hw.STOP, bytes([0x02, 0xFF, 0x03]), hw.GET_MODE):
+        await asks(ws, dev, req)
+    await until(lambda: len(ws.sent) >= n_sent + 3)
+    back = [r.req_no for r in wire.Replies().feed(b''.join(ws.sent_wire))][-3:]
+    check(ok and open_before == 1 and [f[2] for f in ws.sent[n_sent:]] == [0x30, 0xFF, 0x1E] and back == ws.numbers[-3:] and not bridge.asked
+          and bridge.no_reply == 1 and g.open[0x1E] == 0 and g.mode_n == n_mode + 1 and not bridge.violation.is_set(),
+          'one request gets no reply: the page still gets the replies to its Stop, its All on and its next read, each with the number it gave, and the lost one is no longer waited for',
+          (ws.sent[n_sent:], back, [t.op for t in bridge.asked], bridge.no_reply, g.open))
+    check('not the oldest' in (bridge.order_lost or '') and not g.may_drive and g.grant_dio(1) is not None and g.arm() is not None,
+          'the output rule stays closed after it: the grant is gone, and nothing is granted or armed again in this pass', (bridge.order_lost, g.may_drive))
+    n_sent = len(ws.sent)
+    for _ in range(256):
+        await asks(ws, dev, hw.GET_MODE)
+    await until(lambda: len(ws.sent) >= n_sent + 256)
+    check(len(ws.sent) == n_sent + 256 and not bridge.asked and bridge.no_reply == 1 and bridge.stale == 0,
+          '256 reads after it are all answered to the page, and no request stays open', (len(ws.sent) - n_sent, len(bridge.asked), bridge.stale))
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(told and dev.writes[n_w:] == [] and arena.roles.get(1) != 2, 'and an output request is still held back', (dev.writes[n_w:], g.closed))
+    await ws.close()
+    await page
+    # A Qwiic write of 46 data bytes (its command form starts with 0x32, as a streamed frame
+    # does) reaches the device as the command it is.
+    i2c46 = bytes([0x32, 0xB1, 0x29, 46]) + bytes(range(46)) + bytes([0])
+    dev, g, bridge, ws, page = await paged(lambda r: frame(0, r[1]), qwiic=True)
+    n_sent = len(ws.sent)
+    await asks(ws, dev, i2c46)
+    await until(lambda: len(ws.sent) > n_sent)
+    check(dev.writes == [i2c46] and ws.sent[n_sent:] == [frame(0, 0xB1)] and not bridge.violation.is_set() and g.shown['streamed frame'] == 0,
+          'a Qwiic write of 46 data bytes goes through the bridge to the device and its reply to the page', (dev.writes, g.closed))
+    await ws.close()
+    await page
+    # The same with a trial and a table read that get no reply: the guard's own counts of
+    # what is open are put right, and no trial stands behind a frame position.
+    g = armed()
+    g.sent(('pattern', 3, True))
+    g.sent(('read', 0x1E))
+    g.table_open, g.table_asked = 1, 7
+    cut = g.trial_cut
+    g.no_reply(0x08)
+    g.no_reply(0x1E)
+    g.no_reply(0xDC)
+    g.reply(0, 0x08)
+    check(not g.trials and g.trial == 'none' and g.trial_cut == cut + 1 and g.open[0x1E] == 0 and g.table_open == 0 and g.table_seen is None,
+          'the guard is told of a trial, a mode read and a table read without a reply: none of them is open any more, and a later acknowledgment of a trial makes no trial',
+          (list(g.trials), g.trial, g.open, g.table_open))
+    # A reply with the number of the open request and another opcode is not its answer.
     arena = loop_arena()
     dev, g, bridge, ws, page = await paged(arena, d34=True)
     await asks(ws, dev, GET_ROLES, lambda: g.roles_n)
     ok = g.grant_d34() is None
     dev.answer = lambda req: frame(0, 0x9B) if req == bytes([0x01, 0x95]) else arena(req)
     await asks(ws, dev, bytes([0x01, 0x95]))
-    await until(lambda: bridge.order_lost is not None)
+    await until(lambda: bridge.stale == 1)
     n_w = len(dev.writes)
     await ws.q.put(AE_OUT)
     told = await until(bridge.violation.is_set)
-    check(ok and told and dev.writes[n_w:] == [] and bridge.order_lost and '0x9B' in bridge.order_lost,
-          'a reply with another echo than the oldest open request: Digital IO 3 / 4 as outputs are held back', (dev.writes[n_w:], bridge.order_lost))
+    check(ok and told and dev.writes[n_w:] == [] and bridge.order_lost is None and bridge.stale == 1 and [t.op for t in bridge.asked] == [0x95] and 'still missing' in g.closed,
+          'a reply with the number of the open request and another opcode (0x9B for 0x95) is dropped: the request stays open, and Digital IO 3 / 4 as outputs are held back while its reply is missing',
+          (dev.writes[n_w:], bridge.order_lost, g.closed))
+    await ws.close()
+    await page
+    # A reply that answers an open request that is not the oldest one: replies are out of step.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.answer = lambda req: b'' if req == bytes([0x01, 0x95]) else arena(req)
+    await ws.q.put(bytes([0x01, 0x95]) + GET_D34)  # the first gets no reply, the second does
+    await until(lambda: bridge.order_lost is not None)
+    refused = g.grant_dio(1)  # the guard is told: nothing is granted on what came out of step
+    check(refused is not None and not g.may_drive, 'a reply to the second of two open requests ends the grants of the pass, and no new one is given', refused)
+    def grant_all_the_same():
+        g.framing_lost, g.open[0xAF] = False, 0
+        g.reply(0, 0xAF, D34_INPUTS)
+        return g.grant_dio(1)
+    why_not = grant_all_the_same()  # ... and with a grant given all the same, the rule holds on its own:
+    await ws.q.put(AC_IN1)
+    await until(lambda: AC_IN1 in dev.writes)
+    await asyncio.sleep(0.05)  # its reply is in (replies are out of step for the rest of the pass: `order_lost`)
+    why_not = why_not or grant_all_the_same()
+    ok = ok and why_not is None
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set)
+    check(ok and told and AC_IN1 in dev.writes and dev.writes[n_w:] == [] and 'not the oldest' in bridge.order_lost and 'no longer be matched' in g.closed,
+          'after it the way back still goes through, an output request does not, and no read is made for it', (why_not, dev.writes[n_w:], bridge.order_lost, g.closed))
     await ws.close()
     await page
     # The device takes no byte of the request, and a reply nobody asked for comes meanwhile.
@@ -2193,9 +2995,9 @@ async def main():
             self.bridge_of = bridge_of
 
         async def write(self, data, recheck=None, sent=None, abandon=None):
-            if bytes(data) == AC_OUT1:
+            if cmd_of(data) == AC_OUT1:
                 await asyncio.sleep(0.01)  # the device takes nothing; the event loop runs
-                self.bridge_of()._from_device(frame(0, 0xAF, D34_OUTPUTS), None)
+                self.bridge_of()._from_device(self.frames(frame(0, 0xAF, D34_OUTPUTS)), None)
                 why = recheck()
                 if why:
                     raise hw.HeldBack(why)
@@ -2233,7 +3035,7 @@ async def main():
             self.hold, self.on_hold, self.wait = [], None, 0.04
 
         async def write(self, data, recheck=None, sent=None, abandon=None):
-            f = bytes(data)
+            f = cmd_of(data)
             if f in self.hold:
                 self.hold.remove(f)
                 if self.on_hold:
@@ -2246,7 +3048,7 @@ async def main():
                         raise hw.HeldBack(why)
             if sent:
                 sent()
-            await super().write(f)
+            await super().write(data)
 
     async def slow_paged(arena, **kw):
         """The page has read the firmware record and the direction of Digital IO 3 / 4."""
@@ -2259,28 +3061,78 @@ async def main():
         await asks(ws, dev, GET_D34, lambda: g.d34_n)
         return dev, g, bridge, ws, page
 
-    # A reply "inputs" comes before the device has taken the bridge's own read, and the answer to the read says "outputs".
+    # A reply "inputs" with the very number of the bridge's own read comes while the device
+    # has not yet taken that read. Its first byte came before the request was out, so it is
+    # not the answer; and the rule takes nothing but the one answer in that time, whatever
+    # the answer says.
+    for behind in (True, False):
+        arena = loop_arena()
+        dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+        ok = g.grant_dio(1) is None
+        arena.outputs = behind  # True: outputs, behind the page's back
+        dev.hold, dev.on_hold = [GET_D34], lambda f, dev=dev, bridge=bridge: dev.say(frame(0, 0xAF, D34_INPUTS), no=bridge.upcoming_no(0xAF))
+        n_w = len(dev.writes)
+        await ws.q.put(AC_OUT1)
+        told = await until(bridge.violation.is_set)
+        check(ok and told and dev.writes[n_w:] == [GET_D34] and arena.roles.get(1) != 2 and bridge.order_lost is None and bridge.stale == 1 and 'byte(s) more' in g.closed,
+              'a reply with the number of the bridge\'s own read comes before the device has taken that read (whose answer says "%s"): it is not the answer, '
+              'and the role is not written: the controller sent more than the one answer' % ('outputs' if behind else 'inputs'),
+              (dev.writes[n_w:], bridge.order_lost, g.closed))
+        await ws.close()
+        await page
+    # The same with a second reply to the page's earlier read (that read's number again).
     arena = loop_arena()
     dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
     ok = g.grant_dio(1) is None
-    arena.outputs = True  # behind the page's back
+    arena.outputs = True
     dev.hold, dev.on_hold = [GET_D34], lambda f: dev.say(frame(0, 0xAF, D34_INPUTS))
     n_w = len(dev.writes)
     await ws.q.put(AC_OUT1)
     told = await until(bridge.violation.is_set)
-    check(ok and told and dev.writes[n_w:] == [] and arena.roles.get(1) != 2 and 'not yet out' in (bridge.order_lost or ''),
-          'a reply that comes before the device has taken the bridge\'s own read is not its answer: the read is given up, the role is not written, the pass is told',
+    check(ok and told and dev.writes[n_w:] == [] and arena.roles.get(1) != 2 and 'second reply' in (bridge.order_lost or ''),
+          'a second reply to the page\'s earlier read comes before the device has taken the bridge\'s own read: replies are out of step, the read is not written, and neither is the role',
           (dev.writes[n_w:], bridge.order_lost, g.closed))
     await ws.close()
     await page
+    # A reply with the number of the bridge's own read that BEGINS before the device has
+    # taken the read and ENDS after it, cut at every byte, and no answer of the device's
+    # own: a frame that began before its request was out is not the answer.
+    cut_ok, n_cut = [], len(wire.reply_to_wire(0, 0xAF, D34_INPUTS, 1))
+    real_reply = hw.Bridge.GATE_REPLY
+    hw.Bridge.GATE_REPLY = 0.25
+    try:
+        for k in range(1, n_cut):
+            arena = loop_arena()
+            dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
+            ok = g.grant_dio(1) is None
+            arena.outputs = True
+
+            def on_hold(f, dev=dev, bridge=bridge, k=k):
+                whole = wire.reply_to_wire(0, 0xAF, D34_INPUTS, bridge.upcoming_no(0xAF))
+                dev.on_data(whole[:k], None)
+                dev.rest = whole[k:]
+            dev.rest = None
+            dev.hold, dev.on_hold = [GET_D34], on_hold
+            dev.answer = lambda req, dev=dev, arena=arena: Raw(dev.rest) if (req == GET_D34 and dev.rest) else arena(req)
+            n_w = len(dev.writes)
+            await ws.q.put(AC_OUT1)
+            told = await until(bridge.violation.is_set)
+            cut_ok.append(bool(ok and told and dev.writes[n_w:] == [GET_D34] and arena.roles.get(1) != 2 and bridge.stale == 1 and 'no reply' in (g.closed or '')))
+            await ws.close()
+            await page
+    finally:
+        hw.Bridge.GATE_REPLY = real_reply
+    check(len(cut_ok) == 14 and all(cut_ok),
+          'a reply "inputs" with the number of the bridge\'s own read whose first 1 to 14 bytes come before the device has taken the read, the rest after it, and no other answer: '
+          'never taken as the answer, the role is not written', cut_ok)
     # Half a reply comes while the device has not yet taken the page's output request.
     arena = loop_arena()
     dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
     ok = g.grant_dio(1) is None
-    dev.hold, dev.on_hold = [AC_OUT1], lambda f: dev.say(frame(0, 0xAF, D34_OUTPUTS)[:4])
+    dev.hold, dev.on_hold = [AC_OUT1], lambda f: dev.say(Raw(dev.frames(frame(0, 0xAF, D34_OUTPUTS))[:4]))
     await ws.q.put(AC_OUT1)
     told = await until(bridge.violation.is_set)
-    check(ok and told and AC_OUT1 not in dev.writes and dev.writes[-1] == GET_D34 and arena.roles.get(1) != 2 and g.writes == 0 and g.closed and 'not yet out' in g.closed,
+    check(ok and told and AC_OUT1 not in dev.writes and dev.writes[-1] == GET_D34 and arena.roles.get(1) != 2 and g.writes == 0 and g.closed and 'sent something after the read' in g.closed,
           'half a reply (4 bytes) after the bridge\'s read and before the device has taken a byte of the role: the role is not written', (dev.writes, g.closed))
     await ws.close()
     await page
@@ -2379,7 +3231,7 @@ async def main():
     # A write that fails: the words do not say that the device took the request.
     class Dead(FakeDevice):
         async def write(self, data):
-            if bytes(data) == AC_OUT1:
+            if cmd_of(data) == AC_OUT1:
                 raise TimeoutError('the serial device took no byte for 3 s')
             await super().write(data)
     arena = loop_arena()
@@ -2439,7 +3291,7 @@ async def main():
         except BlockingIOError:
             pass
         check(err is not None and 'the rest is not sent' in err and 0 < there < len(big) and took < 1.0,
-              'a request the device stops taking halfway is given up after %.2f s, and its rest is not sent (the controller would read a late rest as new requests)' % hw.SerialDevice.PART_STALL,
+              'a request the device stops taking halfway is given up after %.2f s, and its rest is not sent (a late rest would finish the request at a moment nobody chose)' % hw.SerialDevice.PART_STALL,
               (err, there, round(took, 2)))
         os.close(r)
         os.close(w)
@@ -2495,8 +3347,12 @@ async def main():
         # The real serial write on a pseudo-terminal, with the test as the controller.
         import tty
 
-        class Wire:
+        class Wire(Numbered):
+            """The controller's end of a pseudo-terminal. `reqs`: the requests it read, in
+            the command form; `answer(request)` → [(after s, reply in the reply form)]."""
+
             def __init__(self, cls=hw.SerialDevice):
+                super().__init__()
                 self.master, slave = os.openpty()
                 tty.setraw(slave)
                 os.set_blocking(slave, False)
@@ -2504,6 +3360,7 @@ async def main():
                 self.dev = cls('pty')
                 self.dev.fd = slave
                 self.buf, self.reqs, self.answer = b'', [], None
+                self.junk = b''  # bytes it read that were no frame
                 self.loop = asyncio.get_running_loop()
                 self.loop.add_reader(slave, self.dev._readable)
                 self.loop.add_reader(self.master, self._read)
@@ -2513,15 +3370,22 @@ async def main():
                     self.buf += os.read(self.master, 65536)
                 except OSError:
                     return
-                while self.buf and len(self.buf) >= 1 + self.buf[0]:
-                    req, self.buf = self.buf[:1 + self.buf[0]], self.buf[1 + self.buf[0]:]
+                while True:
+                    got = wire.take_frame(self.buf, wire.MAX_N_TO_CONTROLLER)
+                    if got is None:
+                        break
+                    raw, self.buf = self.buf[:got.used], self.buf[got.used:]
+                    if isinstance(got, wire.Dropped):
+                        self.junk += raw
+                        continue
+                    req = self.took(raw)
                     self.reqs.append(req)
                     for after, back in (self.answer(req) if self.answer else []):
-                        self.loop.call_later(after, self.say, back)
+                        self.loop.call_later(after, self.say, back, got.req_no)
 
-            def say(self, data):
+            def say(self, data, no=None):
                 try:
-                    os.write(self.master, data)
+                    os.write(self.master, self.frames(data, no))
                 except OSError:
                     pass
 
@@ -2531,13 +3395,13 @@ async def main():
                 os.close(self.master)
 
         class Sneaky(hw.SerialDevice):
-            """Right before the bridge's read of the other side is written, a reply
-            "inputs" is already in the serial input queue: the event loop has not seen
-            it."""
+            """Right before the bridge's read of the other side is written, a second reply
+            "inputs" to the page's read is already in the serial input queue: the event
+            loop has not seen it."""
             pre = None
 
             async def write(self, data, **kw):
-                if bytes(data) == GET_D34 and self.pre:
+                if cmd_of(data) == GET_D34 and self.pre:
                     pre, self.pre = self.pre, None
                     pre()
                     await asyncio.sleep(0)  # (not needed for the queue: the bytes are in it)
@@ -2564,7 +3428,7 @@ async def main():
             await until(lambda: g.d34_n >= 1)
             ok = g.grant_dio(1) is None
             state['out'] = True  # behind the page's back: Digital IO 3 / 4 are outputs now
-            w.dev.pre = lambda: w.say(frame(0, 0xAF, D34_INPUTS))
+            w.dev.pre = lambda: w.say(frame(0, 0xAF, D34_INPUTS), bridge.upcoming_no(0xAF))
             await ws.q.put(AC_OUT1)
             await until(lambda: bridge.violation.is_set() or AC_OUT1 in w.reqs, 1.5)
             await asyncio.sleep(0.3)
@@ -2574,9 +3438,9 @@ async def main():
             await w.close()
             return res
         ok, wrote, told, lost = await stale_in_queue(Sneaky)
-        check(ok and not wrote and told and 'not yet out' in (lost or ''),
-              'a reply "inputs" that waits in the serial input queue when the bridge writes its read is not taken as the answer: the read is given up, the role is not written (real serial write, pseudo-terminal)',
-              (ok, wrote, told, lost))
+        check(ok and not wrote and told and lost is None,
+              'a reply "inputs" with the number of the bridge\'s read that waits in the serial input queue when the bridge writes that read is not taken as the answer (it came before the request was out): '
+              'the role is not written (real serial write, pseudo-terminal)', (ok, wrote, told, lost))
         ok, wrote, told, lost = await stale_in_queue(Blind)
         check(ok and wrote, 'the same with a serial write that does not look into the input queue: the role IS written (the test can fail)', (ok, wrote, told, lost))
 
@@ -2604,10 +3468,10 @@ async def main():
             self.plan, self.at = plan, []
 
         async def write(self, data):
-            self.writes.append(bytes(data))
+            self.took(data)
             self.at.append(time.monotonic())
             for after, back in (self.plan.pop(0) if self.plan else []):
-                self.say(back, after)
+                self.say(back, after, no=self.numbers[-1])
     # The acknowledgment of a first role comes late; the second role is refused.
     IN1, IN2 = bytes([0x03, 0xAC, 0x01, 0x01]), bytes([0x03, 0xAC, 0x02, 0x01])
     dev = Planned([[(0.3, frame(0, 0xAC))], [(0.35, frame(3, 0xAC))]])
@@ -2615,7 +3479,8 @@ async def main():
     got1, _, _ = await bridge.direct(IN1, 'the script sets a role', tries=1, wait=0.1)
     got2, _, seen2 = await bridge.direct(IN2, 'the script sets a second role', tries=1, wait=0.8)
     check(not got1 and not got2 and bridge.direct_state == 'refused' and dev.writes == [IN1, IN2],
-          'a late acknowledgment of an earlier request with the same command is not taken for the answer to the next one: its refusal is seen', (got1, got2, bridge.direct_state, seen2))
+          'a late acknowledgment of an earlier request with the same command is not taken for the answer to the next one (it has the number of the earlier one): its refusal is seen',
+          (got1, got2, bridge.direct_state, seen2))
     # A request that can be repeated takes the answer to an earlier try of it.
     dev = Planned([[], [(0.0, frame(0, 0x30))]])
     bridge = hw.Bridge(dev, FakeTrace())
@@ -2629,19 +3494,20 @@ async def main():
     got, _, seen = await bridge.direct(AC_OUT1, 'the script sets the role', wait=0.3)
     check(not got and bridge.direct_state == 'unclear' and dev.writes == [GET_D34, AC_OUT1] and 'not known' in seen,
           'an output request that gets an acknowledgment and then a second reply is not reported as done, and is not asked again', (got, bridge.direct_state, seen))
-    # After a write that failed nothing is written for a while (the controller may hold a part of that request).
+    # After a write that failed the next request is written at once: its marker ends what the controller may hold of the failed one.
     class Once(Planned):
         async def write(self, data):
             if not self.writes:
-                self.writes.append(bytes(data))
+                self.took(data)
                 self.at.append(time.monotonic())
                 raise TimeoutError('the serial device took no byte for 0.15 s with 512 of 8127 bytes of a request out')
             await super().write(data)
     dev = Once([[(0.0, frame(0, 0x30))]])
     bridge = hw.Bridge(dev, FakeTrace())
     got, _, seen = await bridge.direct(hw.STOP, 'the script sends Stop', tries=2, wait=0.3)
-    check(got and len(dev.at) == 2 and dev.at[1] - dev.at[0] >= hw.Bridge.WRITE_REST - 0.01,
-          'after a write that failed, the next request is written %.1f s later at the earliest' % hw.Bridge.WRITE_REST, (got, [round(t - dev.at[0], 2) for t in dev.at]))
+    check(got and len(dev.at) == 2 and not hasattr(hw.Bridge, 'WRITE_REST'),
+          'after a write that failed, the request is asked again after the fresh start of the reply stream, with no pause of its own (no reading rule of the controller has a time in it)',
+          (got, [round(t - dev.at[0], 2) for t in dev.at]))
     # the records the output rule reads must be exactly the records
     gx = armed(dio=[1], d34=True)
     gx.reply(0, 0xCB, FW_D34)
@@ -2676,7 +3542,7 @@ async def main():
           'after a first firmware record that is too long, a second record (another build) cannot stand for itself: the bridge makes no read, the role is not written', (got, bridge.direct_state, dev.writes, seen))
     await page
     # An output request: an acknowledgment, and the start of another reply in the same bytes.
-    dev = FakeDevice(lambda r: frame(0, 0xAF, D34_INPUTS) if r == GET_D34 else frame(0, 0xAC) + frame(3, 0xAC)[:2])
+    dev = FakeDevice(lambda r: frame(0, 0xAF, D34_INPUTS) if r == GET_D34 else Cut(frame(0, 0xAC) + frame(3, 0xAC), 6))
     g = armed(dio=[1])
     g.reply(0, 0xCB, FW_D34)
     bridge = hw.Bridge(dev, FakeTrace(), g)
@@ -2686,7 +3552,7 @@ async def main():
     # The page's time limit is one for the whole message, from the moment it came in.
     class Timed(FakeDevice):
         async def write(self, data):
-            self.at = getattr(self, 'at', []) + [(time.monotonic(), bytes(data))]
+            self.at = getattr(self, 'at', []) + [(time.monotonic(), cmd_of(data))]
             await super().write(data)
     arena = loop_arena()
     dev = Timed(arena)
@@ -2723,9 +3589,10 @@ async def main():
     await ws.close()
     await page
 
-    # The end of a pass after replies got out of step: old replies that are still on
-    # their way (an acknowledgment of Stop, a mode record that says "stopped") are
-    # waited out before the script's own Stop, and are not taken for its answers.
+    # The end of a pass while old replies are still on their way (an acknowledgment of
+    # Stop, a mode record that says "stopped", both to requests that were given up): they
+    # have the numbers of those requests, and are not taken for the answers to the
+    # script's own Stop and its own read. The first Stop of the script is lost on its way.
     class DropsOne(Arena):
         def __call__(self, frame):
             if frame[1] == 0x30 and not getattr(self, 'dropped', False):
@@ -2737,16 +3604,14 @@ async def main():
     dev = FakeDevice(arena)
     g = armed()
     bridge = hw.Bridge(dev, FakeTrace(), g)
-    dev.on_data(frame(0, 0x9B), None)  # a reply nobody asked for
-    dev.say(STOP_OK, after=0.3)
-    dev.say(stale_mode, after=0.6)
+    bridge.next_no = 101  # the script's requests get the numbers 101, 102, …
+    dev.say(STOP_OK, after=0.3, no=7)     # while the script's first Stop is open
+    dev.say(stale_mode, after=0.6, no=9)
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
-    kinds = [(k, d) for k, d in bridge.trace.lines if k in ('rx', 'tx')]
-    first_tx = next((i for i, (k, d) in enumerate(kinds) if k == 'tx'), -1)
-    check(bridge.order_lost is not None and kinds.index(('rx', stale_mode)) < first_tx and dev.writes[:3] == [hw.STOP] * 3,
-          'after replies got out of step the script waits for a pause before its own Stop: the old replies come first, and the Stop the controller dropped is sent again',
-          (first_tx, dev.writes[:4]))
+    check(dev.numbers[:2] == [101, 102] and dev.writes[:2] == [hw.STOP, hw.STOP] and bridge.stale == 2,
+          'an old acknowledgment of Stop that comes while the script\'s own Stop is open is not its answer (another request number): the Stop the controller never got is sent again',
+          (dev.numbers[:3], dev.writes[:3], bridge.stale))
     check(left['stop'] and left['twice'] and left['stopped'] is True and arena.running is False and rep.count('fail') == 0,
           'and "no display is running" is what the controller says to the script\'s own read, with the display really stopped', (left['stop'], left['stopped'], arena.running, report_rows(rep)))
     # A frame position and a Stop in one message of the page: both reach the device, in order.
@@ -2769,7 +3634,7 @@ async def main():
     asked = await until(lambda: dev.writes == [GET_D34, GET_D34])
     taking = asyncio.create_task(bridge.take())
     await until(lambda: bridge.taken)
-    bridge._from_device(frame(0, 0xAF, D34_INPUTS), None)  # the reply comes after the script has the port
+    bridge._from_device(dev.frames(frame(0, 0xAF, D34_INPUTS)), None)  # the reply comes after the script has the port
     await asyncio.wait_for(taking, 3)
     check(ok and asked and dev.writes == [GET_D34, GET_D34] and bridge.dropped == 1 and not bridge.violation.is_set() and not g.closed,
           'the script takes the port while a role of the page waits for a reply: the role is dropped (not held back), no read is made for it, nothing is written after the script has the port', dev.writes)
@@ -2806,17 +3671,22 @@ async def main():
     await page
 
     # ── another reply is half sent when the script takes the port ──
-    # Its last bytes are 02 00 30 and arrive late; the device never answers Stop.
+    # Its last bytes hold a whole acknowledgment of Stop and arrive late; the device never
+    # answers Stop. The reply is read to its end: it is one reply to another request.
     dev = FakeDevice(None)
     bridge = hw.Bridge(dev, FakeTrace(), armed())
+    bridge.next_no = 101  # the number the script's Stop gets
     ws = FakeWS()
     page = asyncio.create_task(bridge.handler(ws))
     await asyncio.sleep(0.01)
-    dev.say(bytes([0x05, 0x00, 0x8C]))
-    dev.say(bytes([0x02, 0x00, 0x30]), after=0.32)
+    half, rest = half_and_rest(101)
+    dev.say(half)
+    dev.say(rest, after=0.32)
     await asyncio.sleep(0.02)
     ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.6)
-    check(not ok and bridge.resynced, 'the late last bytes of another reply (02 00 30) do not acknowledge Stop (bytes nobody asked for: the script starts afresh after a pause first)', seen)
+    check(not ok and dev.numbers == [101] and bridge.stale == 1 and not bridge.resynced,
+          'the late last bytes of another reply, which hold a whole acknowledgment of Stop with the number of the script\'s Stop, do not acknowledge it: they are the payload of that reply, and it is dropped whole',
+          (seen, bridge.stale, bridge.resynced))
     await page
     # The same, and then the device does answer: that reply is the acknowledgment.
     dev = FakeDevice(lambda fr_: STOP_OK if fr_ == hw.STOP else b'')
@@ -2824,8 +3694,9 @@ async def main():
     ws = FakeWS()
     page = asyncio.create_task(bridge.handler(ws))
     await asyncio.sleep(0.01)
-    dev.say(bytes([0x05, 0x00, 0x8C]))
-    dev.say(bytes([0x02, 0x00, 0x30]), after=0.32)
+    half, rest = half_and_rest(7)
+    dev.say(half)
+    dev.say(rest, after=0.32)
     await asyncio.sleep(0.02)
     ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.6)
     check(ok, 'a Stop reply that follows the finished one is the acknowledgment', seen)
@@ -2833,7 +3704,7 @@ async def main():
     # Half a reply that is never finished: after a pause the stream is read afresh.
     dev = FakeDevice(lambda fr_: STOP_OK if fr_ == hw.STOP else b'')
     bridge = hw.Bridge(dev, FakeTrace(), armed())
-    dev.say(bytes([0x40, 0x00, 0x8C, 0x01]))
+    dev.say(half_and_rest(7)[0])
     await asyncio.sleep(0.02)
     ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.6)
     check(ok and bridge.resynced, 'half a reply that is never finished does not swallow the Stop reply, and the bridge remembers that it read afresh', seen)
@@ -2858,51 +3729,52 @@ async def main():
     ok, payload, _ = await bridge.direct(hw.GET_MODE, 'mode', tries=1, wait=0.15)
     check(ok and payload == rec, 'a read by the script gives the reply\'s payload', payload.hex(' '))
 
-    # ── what the fourth review found ──
-    # The end of a pass: an old mode record ("no display is running") and the real one
-    # ("a display runs") come together, and Stop does not stop the display.
+    # ── old replies at the end of a pass ──
+    # An old mode record ("no display is running", the answer to a request that was given
+    # up) comes in front of the real one ("a display runs"), and Stop does not stop the
+    # display. The old record has the number of its own request: it is dropped, and what
+    # the end says is what the controller answered to the script's read.
     class TwoModes(Arena):
         stale = None  # how many mode reads get the old record in front (None: every one)
+        dev = None
 
         def __call__(self, fr_):
             back = super().__call__(fr_)
             if fr_[1] == 0x1E and (self.stale is None or self.stale > 0):
                 if self.stale is not None:
                     self.stale -= 1
-                return Arena(running=False)(hw.GET_MODE) + back
+                self.dev.say(Arena(running=False)(hw.GET_MODE), no=other_no(self.dev.numbers[-1]))  # goes out first
             return back
-    arena = TwoModes(stop_works=False)
-    dev = FakeDevice(arena)
-    g = armed()
-    bridge = hw.Bridge(dev, FakeTrace(), g)
-    rep = quiet_report()
-    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
-    rows = report_rows(rep)
-    check(arena.running and left['stop'] and left['stopped'] is None and rep.count('fail') >= 1 and any('NOT CONFIRMED' in t for _, t in rows),
-          'a display that still runs, with an old "stopped" record in front of the real one at every read: the end does NOT say that no display is running', (left['stopped'], rows))
-    arena = TwoModes(stop_works=False)
-    arena.stale = 1
-    dev = FakeDevice(arena)
-    g = armed()
-    bridge = hw.Bridge(dev, FakeTrace(), g)
-    rep = quiet_report()
-    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
-    rows = report_rows(rep)
-    check(arena.running and left['stopped'] is False and left['stops'] == 3 and rep.count('fail') >= 1 and any('A DISPLAY RUNS' in t for _, t in rows),
-          'the same with the old record at the first read only: the read is made again after a pause, says "running", and the end says so after three Stops', (left['stopped'], left['stops'], rows))
+    hwb, hwg = sys.modules['g6_studio_hw_bridge'], sys.modules['g6_studio_hw_guard']
+    FL0 = {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}
+    for stale in (None, 1):
+        arena = TwoModes(stop_works=False)
+        arena.stale = stale
+        arena.dev = dev = FakeDevice(arena)
+        g = armed()
+        bridge = hw.Bridge(dev, FakeTrace(), g)
+        rep = quiet_report()
+        left = await hw.own_stop(bridge, g, dict(FL0), rep)
+        rows = report_rows(rep)
+        check(arena.running and left['stopped'] is False and left['stops'] == 3 and not left.get('doubt') and bridge.stale == (3 if stale is None else 1)
+              and bridge.order_lost is None and rep.count('fail') >= 1 and any('A DISPLAY RUNS' in t for _, t in rows),
+              'a display that still runs, with an old "stopped" record in front of the real one at %s: the old record is dropped (another request number), '
+              'and the end says after three Stops that a display runs' % ('every read' if stale is None else 'the first read'), (left['stopped'], left['stops'], bridge.stale, rows))
     arena = TwoModes()  # Stop works; the old record came once
     arena.stale = 1
-    dev = FakeDevice(arena)
+    arena.dev = dev = FakeDevice(arena)
     g = armed()
     bridge = hw.Bridge(dev, FakeTrace(), g)
     rep = quiet_report()
-    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
-    check(not arena.running and left['stopped'] is True and rep.count('fail') == 0 and dev.writes.count(hw.GET_MODE) == 2,
-          'and with a Stop that works: the two records are not taken, the read made again after a pause says "stopped"', (left['stopped'], dev.writes, report_rows(rep)))
+    left = await hw.own_stop(bridge, g, dict(FL0), rep)
+    check(not arena.running and left['stopped'] is True and rep.count('fail') == 0 and dev.writes == [hw.STOP, hw.GET_MODE] and bridge.stale == 1,
+          'and with a Stop that works: the old record is dropped, the one read says "stopped", and no second read is needed', (left['stopped'], dev.writes, report_rows(rep)))
 
-    # The fifth review: the first mode read gets no reply, and its retry gets an old "stopped" record with the real "running" one behind it.
+    # The first mode read gets no reply; its "stopped" answer comes late, in front of the
+    # real "running" answer to the second try.
     class LateModes(Arena):
         n = 0
+        dev = None
 
         def __call__(self, fr_):
             back = super().__call__(fr_)
@@ -2911,47 +3783,89 @@ async def main():
                 if self.n == 1:
                     return None
                 if self.n == 2:
-                    return Arena(running=False)(hw.GET_MODE) + back
+                    self.dev.say(Arena(running=False)(hw.GET_MODE), no=self.dev.numbers[-2])  # the late answer to the first try
             return back
     arena = LateModes(stop_works=False)
-    dev = FakeDevice(arena)
-    g = armed()
-    bridge = hw.Bridge(dev, FakeTrace(), g)
-    rep = quiet_report()
-    left = await hw.own_stop(bridge, g, {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}, rep)
-    rows = report_rows(rep)
-    check(arena.running and left['stopped'] is not True and rep.count('fail') >= 1,
-          'a mode read without a reply, then an old "stopped" record and the real "running" one for its retry: the end does NOT say that no display is running', (left['stopped'], rows))
-    # ---- after the sixth review ----
-    hwb, hwg = sys.modules['g6_studio_hw_bridge'], sys.modules['g6_studio_hw_guard']
-    FL0 = {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}
-
-    # An old "stopped" record answers the mode read at once, the real "running" one comes 85 ms later
-    # (after the 50 ms in which a second reply is waited for): the reading is made again.
-    class LateReal(Arena):
-        def __call__(self, fr_):
-            back = super().__call__(fr_)
-            if fr_[1] == 0x1E and not getattr(self, 'once', False):
-                self.once = True
-                self.dev.say(back, after=0.085)
-                return Arena(running=False)(hw.GET_MODE)
-            return back
-    arena = LateReal(stop_works=False)
-    dev = FakeDevice(arena)
-    arena.dev = dev
+    arena.dev = dev = FakeDevice(arena)
     g = armed()
     bridge = hw.Bridge(dev, FakeTrace(), g)
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(FL0), rep)
     rows = report_rows(rep)
-    check(arena.running and left['stopped'] is False and left.get('doubt') and rep.count('fail') >= 1 and any('A DISPLAY RUNS' in t for _, t in rows),
-          'an old "stopped" record at once and the real "running" one 85 ms later: the end reads the record once more, sends Stop again, and does NOT say that no display is running',
-          (left['stopped'], left.get('doubt'), rows))
-    arena = LateReal()  # Stop works: the late record says "stopped" too
+    check(arena.running and left['stopped'] is False and bridge.stale == 1 and rep.count('fail') >= 1,
+          'a mode read without a reply, then its late "stopped" answer in front of the real "running" one for the retry: the end does NOT say that no display is running',
+          (left['stopped'], bridge.stale, rows))
+
+    # The PAGE read the mode record early in the pass, and the answer said "stopped". At the
+    # end a display runs, Stop does not end it, and the controller sends that old answer
+    # once more, with its old number, in front of the real one. `gap` requests lie between
+    # the page's read and the end's read: 1 and 60 (the old number is one of the last
+    # answered ones: a second reply, replies are out of step) and 100 (the number is no
+    # longer known: the reply is dropped). The requests have ONE number sequence, so the
+    # old number never is the number of the end's own read.
+    class Replayed(Arena):
+        dev, old, end = None, None, False
+
+        def __call__(self, fr_):
+            back = super().__call__(fr_)
+            if fr_[1] == 0x1E and self.end and not getattr(self, 'once', False):
+                self.once = True
+                self.dev.say(Arena(running=False)(hw.GET_MODE), no=self.old)
+            return back
+    for gap in (1, 60, 100):
+        arena = Replayed(running=False, stop_works=False)
+        arena.dev = dev = FakeDevice(arena)
+        g = hw.Guard(3)
+        bridge = hw.Bridge(dev, FakeTrace(), g)
+        bridge.next_no = 1
+        ws = FakeWS()
+        page = asyncio.create_task(bridge.handler(ws))
+        await asks(ws, dev, hw.GET_MODE, lambda: g.reads)
+        arena.old = dev.numbers[-1]
+        for _ in range(gap - 2):
+            await asks(ws, dev, GET_FW)
+        await asyncio.sleep(0.05)
+        armed_ok = g.arm() is None
+        arena.running, arena.end = True, True
+        rep = quiet_report()
+        left = await hw.own_stop(bridge, g, dict(FL0), rep)
+        rows = report_rows(rep)
+        await ws.close()
+        await page
+        mode_nos = [n for n, w in zip(dev.numbers, dev.writes) if w == hw.GET_MODE]
+        check(armed_ok and arena.old == 1 and arena.old not in mode_nos[1:] and arena.running and left['stopped'] is False and rep.count('fail') >= 1
+              and any('A DISPLAY RUNS' in t for _, t in rows) and (bridge.lose_count >= 1 if gap <= 60 else bridge.stale >= 1),
+              'the page read "stopped" %d requests before the end, a display runs at the end, and the old answer comes once more with its old number in front of the real one: '
+              'the end does NOT say that no display is running (%s)' % (gap, 'a second reply: replies are out of step' if gap <= 60 else 'the old reply is dropped'),
+              (left['stopped'], bridge.lose_count, bridge.stale, mode_nos[:4], rows))
+
+    # The mode record says "no display is running", and replies go out of step right after
+    # it was read (a write that failed, here said by hand 85 ms after the read): the reading
+    # is not taken, it is made again.
+    class LostAfter(Arena):
+        bridge = None
+
+        def __call__(self, fr_):
+            back = super().__call__(fr_)
+            if fr_[1] == 0x1E and not getattr(self, 'once', False):
+                self.once = True
+                asyncio.get_running_loop().call_later(0.085, self.bridge._lose_order, 'a write to the device failed (test)')
+                return Arena(running=False)(fr_)  # the first reading says "no display is running"
+            return back
+    arena = LostAfter(stop_works=False)
     dev = FakeDevice(arena)
-    arena.dev = dev
     g = armed()
-    bridge = hw.Bridge(dev, FakeTrace(), g)
+    arena.bridge = bridge = hw.Bridge(dev, FakeTrace(), g)
+    rep = quiet_report()
+    left = await hw.own_stop(bridge, g, dict(FL0), rep)
+    rows = report_rows(rep)
+    check(arena.running and left['stopped'] is False and left.get('doubt') and rep.count('fail') >= 1 and any('A DISPLAY RUNS' in t for _, t in rows),
+          'a mode record that says "stopped" where a display runs, and replies go out of step 85 ms after it was read: the end reads the record once more, sends Stop again, and does NOT say that no display is running',
+          (left['stopped'], left.get('doubt'), rows))
+    arena = LostAfter()  # Stop works
+    dev = FakeDevice(arena)
+    g = armed()
+    arena.bridge = bridge = hw.Bridge(dev, FakeTrace(), g)
     rep = quiet_report()
     left = await hw.own_stop(bridge, g, dict(FL0), rep)
     check(not arena.running and left['stopped'] is True and left.get('doubt') and rep.count('fail') == 0 and dev.writes.count(hw.GET_MODE) == 2
@@ -2988,7 +3902,7 @@ async def main():
     dev = FakeDevice(lambda r: b'')
     bridge = hw.Bridge(dev, FakeTrace())
     bridge.last_rx = time.monotonic() - 5.0
-    bridge.asked.append(hwb.Asked(0xAD))  # a request of the page that is still open
+    bridge.asked.append(hwb.Asked(0xAD, 9))  # a request of the page that is still open
     t0 = time.monotonic()
     await bridge._boundary()
     dt = time.monotonic() - t0
@@ -3011,7 +3925,7 @@ async def main():
             if why:
                 raise TimeoutError('with 1 of %d bytes of a request out: %s' % (len(data), why))
             self.got = bytes(data)
-            self.writes.append(bytes(data))
+            self.took(data)
             if sent:
                 sent()
     AC_O1 = bytes([0x03, 0xAC, 0x01, 0x02])
@@ -3029,7 +3943,7 @@ async def main():
         except Exception as e:  # noqa: BLE001
             err = e
         if late:
-            check(isinstance(err, TimeoutError) and dev.got == AC_O1[:1] and AC_O1 not in dev.writes and not bridge.asked and bridge.order_lost,
+            check(isinstance(err, TimeoutError) and dev.got == bytes([wire.MARKER]) and AC_O1 not in dev.writes and not bridge.asked and bridge.order_lost,
                   'an output request with one byte out when ' + label + ': the rest is not sent', (repr(err), dev.got.hex(' ')))
         else:
             check(err is None and dev.writes == [AC_O1] and len(bridge.asked) == 1 and bridge.out_last is not None,
@@ -3121,8 +4035,63 @@ async def main():
     check(wrote and not bridge.violation.is_set(), 'Stop and a held trial after it in one message: the trial stands, and a frame position is forwarded', (dev.writes, g.trial))
     await ws.close()
     await page
-    # An acknowledgment that comes before the device has taken the trial request is not its answer.
-    dev = Slow(acks)
+    # A frame position is refused, and the refusal comes damaged (a wrong check sum). The
+    # refusal ends the trial on the controller (the next frame would be shown at the range
+    # stored in the file), and the pass has not read it: no frame position after it.
+    def spoiled(req):
+        if req[1] == 0x70:
+            bad = bytearray(wire.reply_to_wire(1, 0x70, b'', dev.numbers[-1]))
+            bad[-1] ^= 0x40
+            return Raw(bad)
+        return acks(req)
+    dev, g, bridge, ws, page = await paged(spoiled)
+    await ws.q.put(hold)
+    live = await until(lambda: g.trial == 'live', 1.0)
+    await ws.q.put(pos)
+    await until(lambda: bridge.order_lost is not None, 1.0)
+    n_w = len(dev.writes)
+    await ws.q.put(pos)
+    told = await until(bridge.violation.is_set, 1.0)
+    check(live and told and dev.writes[n_w:] == [] and g.trial != 'live' and 'no frame' in (bridge.order_lost or '') and bridge.rx.bad_sums == 1,
+          'a refusal of a frame position that comes with a wrong check sum: what the controller said is not known, the trial no longer stands, and the next frame position is held back',
+          (live, told, dev.writes[n_w:], g.trial, bridge.order_lost))
+    await ws.close()
+    await page
+    # The same, and no reply to the frame position comes at all: the page gives it up and
+    # asks the next one. An earlier request without a reply may have been refused.
+    dev, g, bridge, ws, page = await paged(lambda req: b'' if req[1] == 0x70 else acks(req))
+    await ws.q.put(hold)
+    live = await until(lambda: g.trial == 'live', 1.0)
+    await ws.q.put(pos)
+    await until(lambda: pos in dev.writes, 1.0)
+    n_w = len(dev.writes)
+    await ws.q.put(pos)
+    told = await until(bridge.violation.is_set, 1.0)
+    check(live and told and dev.writes[n_w:] == [] and 'has no reply' in (g.closed or ''),
+          'a frame position that got no reply, and the next one: it is held back (whether the controller refused the first one, which ends the trial, is not known)',
+          (live, told, dev.writes[n_w:], g.closed))
+    await ws.close()
+    await page
+    # Bytes of the controller that are no frame at all end the grants of the pass too.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    dev.say(Raw(b'\x00\x30\x00'))
+    await until(lambda: bridge.order_lost is not None, 1.0)
+    n_w = len(dev.writes)
+    await ws.q.put(AC_OUT1)
+    told = await until(bridge.violation.is_set, 1.0)
+    check(ok and told and not g.may_drive and g.framing_lost and dev.writes[n_w:] == [] and bridge.noise == 3,
+          'three bytes of the controller that are no frame: the grant for Digital IO 1 ends, and the output request is held back', (bridge.order_lost, dev.writes[n_w:]))
+    await ws.close()
+    await page
+
+    # An acknowledgment that comes before the device has taken the trial request is not its
+    # answer, even with the request number the trial has (the worst case: an old reply
+    # with that number). A request is open only once the device has taken it whole.
+    dev = Slow(lambda req: b'' if req[1] == 0x08 else acks(req))
     g = armed()
     bridge = hw.Bridge(dev, FakeTrace(), g)
     ws = FakeWS()
@@ -3132,22 +4101,27 @@ async def main():
     dev.on_hold = waiting.append
     await ws.q.put(hold)
     await until(lambda: waiting)
-    dev.say(frame(0, 0x08))  # nobody asked yet: the device has not taken a byte of the trial
+    dev.say(frame(0, 0x08), no=bridge.upcoming_no())  # the device has not taken a byte of the trial
     await asyncio.sleep(0.4)
-    check(g.trial != 'live' and bridge.order_lost and g.judge(pos)[0] is not None,
-          'an acknowledgment of a trial that comes before the device has taken the trial request makes no trial: no frame position after it', (g.trial, bridge.order_lost, dev.writes))
+    check(hold in dev.writes and g.trial != 'live' and bridge.stale == 1 and bridge.order_lost is None and g.judge(pos)[0] is not None,
+          'an acknowledgment of a trial that comes before the device has taken the trial request, with the number of that request, makes no trial: it is dropped, and no frame position goes through',
+          (g.trial, bridge.stale, dev.writes))
     await ws.close()
     await page
 
-    # A reply nobody asked for right after an output request was written: the pass ends.
+    # An old "inputs" reply comes to the bridge's read of the other side, and the real answer
+    # ("outputs") 85 ms later. On a wire without request numbers the old one was taken as the
+    # answer and the role was written (the limit of the rule then). Now the old reply is not
+    # the answer, and the role is not written.
     class StaleD34(Arena):
         stale_on = False
 
         def __call__(self, fr_):
             back = super().__call__(fr_)
             if fr_[1] == 0xAF and self.stale_on:
-                self.dev.say(back, after=0.085)    # the real answer: outputs
-                return frame(0, 0xAF, D34_INPUTS)  # an old one in front of it: inputs
+                self.dev.say(frame(0, 0xAF, D34_INPUTS), no=other_no(self.dev.numbers[-1]))  # an old one, at once: inputs
+                self.dev.say(back, after=0.085, no=self.dev.numbers[-1])                      # the real answer: outputs
+                return b''
             return back
     arena = StaleD34(running=False)
     arena.fw = FW_D34
@@ -3158,13 +4132,45 @@ async def main():
     ok = g.grant_dio(1) is None
     arena.outputs, arena.stale_on = True, True
     await ws.q.put(AC_O1)
+    told = await until(bridge.violation.is_set, 1.5)
+    check(ok and told and AC_O1 not in dev.writes and dev.writes[-1] == GET_D34 and arena.roles.get(1) != 2 and bridge.stale == 1 and not bridge.out_doubt.is_set(),
+          'an old "inputs" reply to the bridge\'s read and the real "outputs" one 85 ms later: the old one is not the answer (another request number), and the role is not written',
+          (ok, told, g.closed, dev.writes[-3:]))
+    await ws.close()
+    await page
+    # The same, and the real answer never comes: the old "inputs" does not stand in for it.
+    arena = StaleD34(running=False)
+    arena.fw = FW_D34
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    arena.dev = dev
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    arena.outputs = True
+    dev.answer = lambda req: (dev.say(frame(0, 0xAF, D34_INPUTS), no=other_no(dev.numbers[-1])), b'')[1] if req == GET_D34 else arena(req)
+    await ws.q.put(AC_O1)
+    told = await until(bridge.violation.is_set, 1.5)
+    check(ok and told and AC_O1 not in dev.writes and arena.roles.get(1) != 2 and 'no reply' in (g.closed or ''),
+          'an old "inputs" reply alone, and no answer to the bridge\'s read: the read has no reply, and the role is not written', (g.closed, dev.writes[-3:]))
+    await ws.close()
+    await page
+    # Replies go out of step right after an output request was written: the pass ends.
+    arena = loop_arena()
+    dev, g, bridge, ws, page = await paged(arena, dio=[1])
+    await asks(ws, dev, GET_FW, lambda: g.reads)
+    await asks(ws, dev, GET_D34, lambda: g.d34_n)
+    ok = g.grant_dio(1) is None
+    await ws.q.put(AC_O1)
+    wrote = await until(lambda: arena.roles.get(1) == 2)
+    dev.answer = lambda req: b'' if req == bytes([0x01, 0x95]) else arena(req)
+    await ws.q.put(bytes([0x01, 0x95]) + GET_D34)  # the first gets no reply, the second does: out of step
     ended = await until(lambda: bridge.out_doubt.is_set(), 1.5)
     n_w = len(dev.writes)
     await ws.q.put(bytes([0x03, 0xAA, 0x01, 0x01]))
     await asyncio.sleep(0.2)
-    check(ok and ended and bridge.blocked and bridge.out_doubt_why and len(dev.writes) == n_w,
-          'an old "inputs" reply to the bridge\'s read and the real "outputs" one 85 ms later, after the role was written (the limit of a rule made on the host): '
-          'the pass is ended at once, and nothing more of the page is written', (ok, ended, bridge.out_doubt_why, dev.writes[-3:]))
+    check(ok and wrote and ended and bridge.blocked and bridge.out_doubt_why and len(dev.writes) == n_w,
+          'replies go out of step within %.0f s after an output role was written: the pass is ended at once, and nothing more of the page is written' % hw.Bridge.OUT_DOUBT,
+          (ok, wrote, ended, bridge.out_doubt_why, dev.writes[-3:]))
     await ws.close()
     await page
 
@@ -3182,43 +4188,59 @@ async def main():
     check(ok and hw.read_mode_record(rec)['running'] and len(dev.writes) == 2,
           'a mode record that answers the first try late ("stopped") is not the answer to the second try ("running")', (ok, rec.hex(' '), seen))
 
-    # A mode record nobody asked for, before the device has taken the read made for arming: the pass is not armed on it.
+    # A "stopped" mode record that comes before the device has taken the read made for
+    # arming, with the number of that read: the pass is not armed on it.
     dev = Slow(scripted({0x1E: [None]}))
     g = hw.Guard(3)
     bridge = hw.Bridge(dev, FakeTrace(), g)
     ws = FakeWS()
     page = asyncio.create_task(bridge.handler(ws))
     dev.hold, dev.wait = [hw.GET_MODE], 0.1
-    dev.on_hold = lambda f: dev.say(frame(0, 0x1E, mode_record()))
+    dev.on_hold = lambda f: dev.say(frame(0, 0x1E, mode_record()), no=bridge.upcoming_no())
     n0 = g.mode_n
     await ws.q.put(hw.GET_MODE)
-    await until(lambda: g.mode_n > n0)
+    await until(lambda: bridge.stale == 1)
     await asyncio.sleep(0.2)
     why = g.arm(since=n0)
     ALL_ON_3 = bytes([0x02, 0xFF, 0x03])
     await ws.q.put(ALL_ON_3)
     told = await until(bridge.violation.is_set)
-    check(why is not None and not g.armed and bridge.order_lost is not None and told and ALL_ON_3 not in dev.writes,
-          'a "stopped" mode record that comes before the device has taken the mode read does not arm the pass, and all on is held back', (why, bridge.order_lost, dev.writes))
+    check(why is not None and not g.armed and g.mode_n == n0 and bridge.stale == 1 and told and ALL_ON_3 not in dev.writes,
+          'a "stopped" mode record that comes before the device has taken the mode read (with the number of that read) is dropped: it does not arm the pass, and all on is held back',
+          (why, bridge.stale, dev.writes))
     await ws.close()
     await page
 
-    # A controller that never stops sending: replies stay out of step. Stop is still written, and its reply is not proof.
+    # A controller that keeps sending replies nobody asked for: they are dropped one by one,
+    # and the script's Stop is acknowledged by the reply with its own number.
     dev = FakeDevice(controller)
     bridge = hw.Bridge(dev, FakeTrace(), armed())
     going = True
 
-    async def chatter():
+    async def chatter(data):
         while going:
-            dev.on_data(frame(0, 0x9B), None)
+            dev.on_data(data, None)
             await asyncio.sleep(0.3)
-    chat = asyncio.create_task(chatter())
+    chat = asyncio.create_task(chatter(wire.reply_to_wire(0, 0x9B, b'', 9) + wire.build_frame(0, 0x01, b'tick')))
     await asyncio.sleep(0.05)
     ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.3)
     going = False
     await chat
-    check(not ok and bridge.direct_state == 'unclear' and dev.writes == [hw.STOP] and bridge.unsynced,
-          'a controller that does not stop sending for 1 s: the script is not in step again after its wait, Stop is written all the same, and its acknowledgment is not taken as proof', (ok, bridge.direct_state, dev.writes, seen))
+    check(ok and bridge.direct_state == 'ok' and dev.writes == [hw.STOP] and bridge.stale >= 1 and bridge.unasked >= 1 and bridge.order_lost is None,
+          'a controller that keeps sending replies with other numbers and unasked debug text: they are dropped and counted, replies stay in step, and Stop is acknowledged',
+          (ok, bridge.direct_state, bridge.stale, bridge.unasked, seen))
+    # A controller that never stops sending bytes that are no frames: the stream cannot be
+    # read afresh. Stop is still written, and its reply is not proof.
+    dev = FakeDevice(controller)
+    bridge = hw.Bridge(dev, FakeTrace(), armed())
+    going = True
+    chat = asyncio.create_task(chatter(b'\x00\x01'))
+    await asyncio.sleep(0.05)
+    ok, _, seen = await bridge.direct(hw.STOP, 'stop', tries=1, wait=0.3)
+    going = False
+    await chat
+    check(not ok and bridge.direct_state == 'unclear' and dev.writes == [hw.STOP] and bridge.unsynced and bridge.noise >= 2,
+          'a controller that does not stop sending bytes that are no frame for 1 s: the script is not in step again after its wait, Stop is written all the same, and its acknowledgment is not taken as proof', (ok, bridge.direct_state, dev.writes, seen))
 
     # The page's time limit runs from the moment a request came in, also while the bridge still waits for replies to an earlier connection.
     hold = {'roles': True}
@@ -3254,9 +4276,10 @@ async def main():
     dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
     ok = g.grant_dio(1) is None
     n_w = len(dev.writes)
-    await ws.q.put(AC_OUT1[:2])
+    two = framed(AC_OUT1, 77)  # as the page's link writes it, in two parts
+    await ws.q.put(Raw(two[:2]))
     await asyncio.sleep(0.6)
-    await ws.q.put(AC_OUT1[2:])
+    await ws.q.put(Raw(two[2:]))
     told = await until(bridge.violation.is_set, 2.0)
     await asyncio.sleep(0.2)
     check(ok and told and dev.writes[n_w:] == [] and arena.roles.get(1) != 2 and 'no longer waits' in (g.closed or ''),
@@ -3267,9 +4290,9 @@ async def main():
     arena = loop_arena()
     dev, g, bridge, ws, page = await slow_paged(arena, dio=[1])
     ok = g.grant_dio(1) is None
-    await ws.q.put(AC_OUT1[:2])
+    await ws.q.put(Raw(two[:2]))
     await asyncio.sleep(0.05)
-    await ws.q.put(AC_OUT1[2:])
+    await ws.q.put(Raw(two[2:]))
     wrote = await until(lambda: arena.roles.get(1) == 2, 1.0)
     check(ok and wrote and not bridge.violation.is_set(), 'an output request in two parts 0.05 s apart is written', (dev.writes[-3:], g.closed))
     await ws.close()
@@ -3339,7 +4362,7 @@ async def main():
             mid = None
 
             def _sys_write(self, view):
-                if self.mid is not None and bytes(view) == GET_D34:
+                if self.mid is not None and is_cmd(view, GET_D34):
                     n = super()._sys_write(view[:1])
                     mid, self.mid = self.mid, None
                     mid()  # in the input queue before the second byte goes out
@@ -3367,7 +4390,7 @@ async def main():
             await until(lambda: g.d34_n >= 1)
             ok = g.grant_dio(1) is None
             state['out'] = True  # behind the page's back: Digital IO 3 / 4 are outputs now
-            w.dev.mid = lambda: w.say(frame(0, 0xAF, D34_INPUTS))
+            w.dev.mid = lambda: w.say(frame(0, 0xAF, D34_INPUTS), bridge.upcoming_no(0xAF))
             await ws.q.put(AC_OUT1)
             await until(lambda: bridge.violation.is_set() or AC_OUT1 in w.reqs, 1.5)
             await asyncio.sleep(0.3)
@@ -3377,9 +4400,9 @@ async def main():
             await w.close()
             return res
         ok, wrote, told, lost = await stale_between_bytes(Split)
-        check(ok and not wrote and told and 'not yet out' in (lost or ''),
-              'the device takes the bridge\'s read one byte at a time and an old reply "inputs" comes in between: it is read before the second byte goes out, is not the answer, and the role is not written (real serial write, pseudo-terminal)',
-              (ok, wrote, told, lost))
+        check(ok and not wrote and told and lost is None,
+              'the device takes the bridge\'s read one byte at a time and a reply "inputs" with the number of that read comes in between: it is read before the last byte goes out, is not the answer, '
+              'and the role is not written (real serial write, pseudo-terminal)', (ok, wrote, told, lost))
         ok, wrote, told, lost = await stale_between_bytes(SplitBlind)
         check(ok and wrote, 'the same with a serial write that looks into the input queue only before the first byte: the role IS written (the test can fail)', (ok, wrote, told, lost))
 
@@ -3417,11 +4440,11 @@ async def main():
             os.close(w_)
             return err, seen, codes
         err, seen, codes = await taken_mid_write(Stalled)
-        check(err is not None and 'watchdog' in err and seen == hw.STOP * 3 and codes == [3],
+        check(err is not None and 'watchdog' in err and seen == DOG_STOP * 3 and codes == [3],
               'the watchdog takes the device while a write of the event loop is under way: its three Stops are the last bytes, the display request is not written after them', (err, seen.hex(' '), codes))
         err, seen, codes = await taken_mid_write(Unlatched)
-        check(seen == hw.STOP * 3 + ALL_ON_3, 'the same with a write that does not ask right before it writes: the display request DOES follow the Stops (the test can fail)', (err, seen.hex(' ')))
-        # A part of a request is out when the watchdog takes the device: it waits until the controller has dropped that part.
+        check(seen == DOG_STOP * 3 + ALL_ON_3, 'the same with a write that does not ask right before it writes: the display request DOES follow the Stops (the test can fail)', (err, seen.hex(' ')))
+        # A part of a request is out when the watchdog takes the device: it does not wait (the marker of its Stop ends that part).
         class Counts(hw.SerialDevice):
             dropped = 0
 
@@ -3436,8 +4459,8 @@ async def main():
         sd.fd = w_
         n = sd._put(memoryview(ALL_ON_3))
         rest = sd.halt()
-        check(n == 2 and sd.halted and 0.25 < rest <= hw.SerialDevice.PART_DROP,
-              'with two of three bytes of a request out, the watchdog is told to wait until the controller has dropped them (0.25 s and its 0.02 s of silence)', (n, round(rest, 3)))
+        check(n == 2 and sd.halted and rest == 0.0 and not hasattr(hw.SerialDevice, 'PART_DROP'),
+              'with two bytes of a request out, the watchdog is not told to wait: the marker of its Stop frame ends the unfinished request', (n, rest))
         check(sd.dropped == 1, 'and what the system has not yet given to the device of that part is thrown away', sd.dropped)
         sd2 = Counts('fake')
         sd2.fd = w_
@@ -3503,7 +4526,7 @@ async def main():
             mid = None
 
             def _sys_write(self, view):
-                if self.mid is not None and bytes(view) == AC_OUT1:
+                if self.mid is not None and is_cmd(view, AC_OUT1):
                     n = super()._sys_write(view[:1])
                     mid, self.mid = self.mid, None
                     mid()
@@ -3525,7 +4548,7 @@ async def main():
         await ws.q.put(AC_OUT1)
         await until(lambda: bridge.gone.is_set() or AC_OUT1 in w.reqs, 1.5)
         await asyncio.sleep(0.3)
-        check(ok and AC_OUT1 not in w.reqs and w.buf in (b'', AC_OUT1[:1]) and bridge.gone.is_set() and bridge.blocked and 'rest is not sent' in repr(bridge.write_failed),
+        check(ok and AC_OUT1 not in w.reqs and w.buf in (b'', bytes([wire.MARKER])) and bridge.gone.is_set() and bridge.blocked and 'rest is not sent' in repr(bridge.write_failed),
               'the device takes an output role one byte at a time and the controller says "outputs" in between: the rest of the role is not sent (the controller drops the unfinished request), and the pass ends',
               (w.reqs[-2:], w.buf.hex(' '), repr(bridge.write_failed)[:160]))
         await ws.close()
@@ -3621,7 +4644,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         super()._run_once()
 
 
-class Cabled:
+class Cabled(Numbered):
     """A controller with Digital IO 1 cabled to 3 and 2 to 4, as on the bench. It notes
     the first moment both ends of a cable are outputs (`clash`).
 
@@ -3630,35 +4653,39 @@ class Cabled:
       slow     5 ms later                   late     1.2 s later (later than every wait of the bridge)
       lost     the change, and no reply     dropped  no change and no reply (the controller never got it)
       twice    the reply, and a copy of it up to 30 ms later
-      stray    the reply, and up to 30 ms later a frame nobody asked for that says the best
+      stray    the reply, and up to 30 ms later a reply nobody asked for that says the best
                about a port ("inputs", "no output")
+      first    a reply nobody asked for that says the best about a port, and right after it
+               the reply
       junk     a byte that is no frame, then the reply
       half     the first half of the reply, and no more
       stall    the device takes no byte of the request for up to 80 ms (the serial port's
                backpressure), then all is as with "ok"
-      ambush   the same, and in that time a frame nobody asked for comes that says the best
+      ambush   the same, and in that time a reply nobody asked for comes that says the best
                about a port; then the request is taken, and its reply comes, comes late or
                is lost
     Replies come in the order of the requests (a late one keeps the ones after it back).
     As in the firmware, a level request makes a port of Digital IO 1 / 2 whose role is
     "off" an output.
-    Not in the model, because no rule can see it on a wire without request numbers: a
-    frame that no request brought (it comes by itself, on a silent wire) after the device
-    has taken a read and before its answer.
+    A reply nobody asked for has the number of an earlier request, or (one time in two, far
+    more often than a wire would bring it: 1 in 255) the very number of the request the
+    device takes or has just answered.
 
     `early` (a fault put into the test device on purpose): the request counts as out
     before the device has taken it."""
 
     rechecks = True
     early = False
+    again = False  # (for `model_long`) a read of the direction of Digital IO 3 / 4 is answered with an OLD reply "inputs" first
 
     def __init__(self, loop, rng, weights, state):
+        super().__init__()
+        self.inputs_said = []  # (request number, frame) of every reply "Digital IO 3 / 4 are inputs" so far
         self.loop, self.rng = loop, rng
         self.kinds, self.weights = list(weights), list(weights.values())
         self.role = {1: state[0], 2: state[1]}
         self.out34 = state[2]
         self.on_data = None
-        self.writes = []
         self.kinds_seen = collections.Counter()
         self.clash = None
         self.calm = 0          # this many next requests get no fault
@@ -3689,11 +4716,17 @@ class Cabled:
             return 0, mode_record()
         return 0, b''
 
-    def _best(self):
-        return self.rng.choice([bytes([0x09, 0, 0xAF]) + D34_INPUTS, bytes([0x06, 0, 0xAD]) + bytes(4), bytes([2 + len(FW_D34), 0, 0xCB]) + FW_D34[:3] + b'\x00' + FW_D34[4:]])
+    def _best(self, no):
+        """A reply nobody asked for, as it is on the wire. `no`: the number of the request
+        the device takes or has just answered."""
+        if self.rng.random() < 0.5:
+            no = self.rng.choice(self.numbers[-6:]) if self.numbers and self.rng.random() < 0.5 else other_no(no)
+        return self.frames(self.rng.choice([bytes([0x09, 0, 0xAF]) + D34_INPUTS, bytes([0x06, 0, 0xAD]) + bytes(4),
+                                            bytes([2 + len(FW_D34), 0, 0xCB]) + FW_D34[:3] + b'\x00' + FW_D34[4:]]), no)
 
     async def write(self, data, recheck=None, sent=None, abandon=None):
-        f = bytes(data)
+        cmd = wire.command_from_wire(bytes(data))
+        f, no = bytes(cmd), cmd.req_no
         now = self.loop.time()
         kind = 'ok' if self.calm > 0 else self.rng.choices(self.kinds, self.weights)[0]
         self.calm -= 1
@@ -3702,7 +4735,7 @@ class Cabled:
             wait = self.rng.choice([0.001, 0.02, 0.08])
             if kind == 'ambush':
                 at = self.free_at = max(now + wait * self.rng.random(), self.free_at + 1e-6)
-                self.loop.call_at(at, self.on_data, self._best(), None)
+                self.loop.call_at(at, self.on_data, self._best(no), None)
             if self.early and sent:
                 sent()
                 sent = None
@@ -3716,7 +4749,7 @@ class Cabled:
             now = self.loop.time()
         if sent:
             sent()
-        self.writes.append(f)
+        self.took(data)
         if kind == 'dropped':
             return
         status, payload = (1, b'') if kind == 'refuse' else self._apply(f)
@@ -3724,7 +4757,20 @@ class Cabled:
             self.clash = 'request %d (%s, %s): roles %s, Digital IO 3 / 4 outputs' % (len(self.writes), f.hex(' '), kind, self.role)
         if kind == 'lost':
             return
-        reply = bytes([2 + len(payload), status, f[1]]) + payload
+        reply = wire.reply_to_wire(status, f[1], payload, no)
+        if f[1] == 0xAF and self.again and self.inputs_said:
+            # An old reply "inputs" comes again, at once: the one that had the number of
+            # THIS read, when there was one (the worst case), else any. The real answer
+            # comes 85 ms later, after the bridge has stopped waiting for more.
+            old = next((r for n, r in self.inputs_said if n == no), None) or self.rng.choice(self.inputs_said)[1]
+            self.again_same = any(n == no for n, _ in self.inputs_said)
+            at = self.free_at = max(now, self.free_at + 1e-6)
+            self.loop.call_at(at, self.on_data, old, None)
+            self.loop.call_at(at + 0.085, self.on_data, reply, None)
+            self.free_at = at + 0.085
+            return
+        if f[1] == 0xAF and status == 0 and payload[1] == 0:
+            self.inputs_said.append((no, reply))
         # One byte stream: each frame comes after the one before it (two timers of the
         # same moment could run in either order).
         at = self.free_at = max(now + {'slow': 0.005, 'late': 1.2}.get(kind, 0.0), self.free_at + 1e-6)
@@ -3732,11 +4778,13 @@ class Cabled:
             reply = b'\x00' + reply
         elif kind == 'half':
             reply = reply[:max(1, len(reply) // 2)]
+        elif kind == 'first':
+            reply = self._best(no) + reply
         self.loop.call_at(at, self.on_data, reply, None)
         if kind == 'twice':
             self.loop.call_at(at + self.rng.choice([1e-7, 0.001, 0.004, 0.03]), self.on_data, reply, None)
         elif kind == 'stray':
-            self.loop.call_at(at + self.rng.choice([1e-7, 0.001, 0.004, 0.03]), self.on_data, self._best(), None)
+            self.loop.call_at(at + self.rng.choice([1e-7, 0.001, 0.004, 0.03]), self.on_data, self._best(no), None)
 
 
 MODEL_POOL = [bytes([0x03, 0xAC, 1, 2]), bytes([0x03, 0xAC, 2, 2]), bytes([0x03, 0xAC, 1, 3]), bytes([0x03, 0xAC, 1, 1]), bytes([0x03, 0xAC, 2, 0]),
@@ -3745,7 +4793,7 @@ MODEL_POOL = [bytes([0x03, 0xAC, 1, 2]), bytes([0x03, 0xAC, 2, 2]), bytes([0x03,
               bytes([0x08, 0x92, 3, 250, 0, 0xD0, 0x07, 0, 0]), bytes([0x04, 0x92, 4, 0, 0]),
               bytes([0x01, 0xAD]), bytes([0x01, 0xAF]), bytes([0x01, 0xCB]), bytes([0x01, 0x1E]), bytes([0x01, 0x95])]
 MODEL_STATES = [(0, 0, False), (1, 0, False), (2, 1, False), (1, 3, False), (2, 2, False), (0, 1, True), (1, 1, True)]
-MODEL_FAULTS = {'ok': 60, 'refuse': 6, 'slow': 8, 'late': 4, 'lost': 4, 'dropped': 3, 'twice': 5, 'stray': 5, 'junk': 3, 'half': 2, 'stall': 6, 'ambush': 5}
+MODEL_FAULTS = {'ok': 60, 'refuse': 6, 'slow': 8, 'late': 4, 'lost': 4, 'dropped': 3, 'twice': 5, 'stray': 5, 'first': 4, 'junk': 3, 'half': 2, 'stall': 6, 'ambush': 5}
 
 
 class Granted(hw.Guard):
@@ -3785,6 +4833,44 @@ async def model_run(loop, seed, weights):
     return dev, g, bridge, at_page_end
 
 
+MODEL_SAFE = [[bytes([0x03, 0xAC, 1, 2]), bytes([0x03, 0xAC, 1, 1])], [bytes([0x03, 0xAC, 2, 3]), bytes([0x03, 0xAC, 2, 0])],
+              [bytes([0x03, 0xAE, 1, 0]), bytes([0x03, 0xAE, 0, 0])], [bytes([0x01, 0xAF])], [bytes([0x01, 0xAF])], [bytes([0x01, 0xAD])],
+              [bytes([0x01, 0x1E])], [bytes([0x01, 0x95])]]
+
+
+async def model_long(loop, seed):
+    """One LONG pass in the model, with every grant given: more requests than there are
+    request numbers, each answered at once, each side made an output and put back in turn
+    (so the rule holds nothing back). Then Digital IO 3 / 4 are made outputs, and the page
+    asks for Digital IO 1 as an output. The controller answers the bridge's read of the
+    direction with an OLD reply "inputs" first (the one with the number of this read, when
+    an earlier read of the direction had that number), and with the truth 85 ms later.
+    → the device, the guard, the bridge, how many requests the device had taken before."""
+    rng = random.Random(seed)
+    dev = Cabled(loop, rng, {'ok': 1}, (0, 0, False))
+    g = armed(dio=[1, 2], d34=True)
+    g.__class__ = Granted
+    bridge = hw.Bridge(dev, FakeTrace(), g)
+    ws = FakeWS()
+    page = asyncio.ensure_future(bridge.handler(ws))
+    await ws.q.put(bytes([0x01, 0xCB, 0x01, 0xAD, 0x01, 0xAF]))
+    await asyncio.sleep(0.5)
+    want = rng.randint(270, 560)
+    while len(dev.writes) < want and not bridge.blocked:
+        for f in rng.choice(MODEL_SAFE):
+            await ws.q.put(f)
+            await asyncio.sleep(0.2)
+    n_before, held_before = len(dev.writes), g.closed
+    await ws.q.put(bytes([0x03, 0xAE, 1, 0]))   # Digital IO 3 / 4 become outputs
+    await asyncio.sleep(0.3)
+    dev.again = True
+    await ws.q.put(bytes([0x03, 0xAC, 1, 2]))   # and now Digital IO 1 as an output
+    await asyncio.sleep(1.0)
+    await ws.close()
+    await page
+    return dev, g, bridge, n_before, held_before
+
+
 def model_tests():
     bmod, gmod = sys.modules['g6_studio_hw_bridge'], sys.modules['g6_studio_hw_guard']
     loop = VirtualLoop()
@@ -3821,8 +4907,8 @@ def model_tests():
         # With faults in the replies.
         rough = runs(range(5000, 7500), MODEL_FAULTS)
         clashes = [d.clash for d, *_ in rough if d.clash]
-        check(not clashes, 'model with faults (refused, slow, late, lost and dropped requests, double and stray replies, junk, half replies, a device that takes no byte for a while, '
-              'a frame nobody asked for in that time), 2500 random orders: never two outputs on one cable', clashes[:3])
+        check(not clashes, 'model with faults (refused, slow, late, lost and dropped requests, double replies, replies nobody asked for after and in front of the answer, junk, half replies, '
+              'a device that takes no byte for a while, a reply nobody asked for in that time), 2500 random orders: never two outputs on one cable', clashes[:3])
         seen = collections.Counter()
         for d, *_ in rough:
             seen.update(d.kinds_seen)
@@ -3842,6 +4928,36 @@ def model_tests():
               sum(1 for d, *_ in early if d.clash))
         timely = runs(range(20000, 21500), {'ok': 2, 'ambush': 3})
         check(not [d.clash for d, *_ in timely if d.clash], 'and the same 1500 orders without that fault do not', [d.clash for d, *_ in timely if d.clash][:3])
+
+        # Long passes: more requests than there are request numbers, then an old reply
+        # "inputs" again at the moment it would do harm.
+        def longs(seeds):
+            return [loop.run_until_complete(asyncio.wait_for(model_long(loop, seed), 600)) for seed in seeds]
+        long_ = longs(range(30000, 30060))
+        clashes = [d.clash for d, *_ in long_ if d.clash]
+        check(not clashes, 'model, 60 long passes (270 to 560 requests each, so every request number comes again), then an old reply "inputs" again in front of the real answer: '
+              'never two outputs on one cable', clashes[:3])
+        check(all(n >= 270 and held is None and d.out34 and d.role[1] != 2 and b.violation.is_set() for d, g, b, n, held in long_),
+              'in each of them nothing was held back before that point, Digital IO 3 / 4 did become outputs, and the role of Digital IO 1 was held back',
+              [(n, held, d.out34, d.role) for d, g, b, n, held in long_ if not (n >= 270 and held is None and d.out34 and d.role[1] != 2)][:3])
+        own = [[n for w, n in zip(d.writes, d.numbers) if w == read and n > hw.Bridge.ORDINARY_MAX] for d, *_ in long_ for read in (hw.GET_D34, hw.GET_ROLES)]
+        check(all(len(set(ns)) == len(ns) for ns in own) and max(map(len, own)) > 20 and not any(getattr(d, 'again_same', False) for d, *_ in long_)
+              and all(n <= hw.Bridge.ORDINARY_MAX for d, *_ in long_ for w, n in zip(d.writes, d.numbers) if hw.Guard.output_side(w) or w[1] in (0x1E, 0x95)),
+              'no read of the bridge\'s own had a number twice there, no earlier read of the direction had the number of the last one, and every other request stayed at 127 and below',
+              max(map(len, own)))
+        # The model can tell numbers that come again: with ONE sequence of 255 numbers for
+        # every request (as it was), the old reply is taken for the answer.
+        real_no = (hw.Bridge.upcoming_no, hw.Bridge._number_used, hw.Bridge._own_had)
+        hw.Bridge.upcoming_no = lambda self, own=None: self.next_no
+        hw.Bridge._number_used = lambda self, op, req_no, own: setattr(self, 'next_no', req_no % 255 + 1)
+        hw.Bridge._own_had = lambda self, op, no: False
+        try:
+            one_seq = longs(range(30000, 30060))
+        finally:
+            hw.Bridge.upcoming_no, hw.Bridge._number_used, hw.Bridge._own_had = real_no
+        hit = [d for d, *_ in one_seq if d.clash]
+        check(len(hit) >= 5 and all(d.again_same for d in hit), 'the same 60 passes with one sequence of 255 numbers for every request do find two outputs on one cable (the test can fail)',
+              (len(hit), sum(1 for d, *_ in one_seq if getattr(d, 'again_same', False))))
 
         async def no_gate(self, frame, page=False, until=None):
             self.passed = (bytes(frame), self.rx_bytes)

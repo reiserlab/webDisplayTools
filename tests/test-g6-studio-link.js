@@ -1,283 +1,847 @@
 #!/usr/bin/env node
 /**
- * G6 Studio's own copy of the link (js/g6-studio-link.js) and of the wire form
- * (js/g6-studio-frame.js): decision of 2026-12-31, command frame, choice 8.
+ * Tests for js/g6-studio-link.js: G6 Studio's own Web Serial link, which speaks "G6
+ * controller link: wire format, version 2" (js/g6-studio-frame.js).
  *
- * 1. The frame functions, in today's form.
- * 2. The copy against the shared file it was made from: its code differs only where it
- *    calls the frame functions, and js/arena-link.js still has the content the copy was
- *    made from (a change there must be looked at for the copy too).
- * 3. The shared link's own test files, run against the copy.
+ * Run: node tests/test-g6-studio-link.js
+ *
+ *   1. The file is what scripts/make-g6-studio-link.js makes from js/arena-link.js: the
+ *      connection code is the shared link's, line for line, and a change of the shared
+ *      file reaches the copy (or stops the script).
+ *   2. The page's wiring: the page loads the frame file and the link, gives the link to
+ *      the session, and the three other pages do not load either.
+ *   3. The request number: 1 to 255, one more for each command, a random start at every
+ *      open, and what is written is the frame of the wire format.
+ *   4. Whose reply it is: request number AND opcode. The case the old form could not
+ *      tell: a late reply with the opcode of the request in flight.
+ *   5. The reader: the reply vectors, a damaged, a cut and a doubled reply, stray bytes,
+ *      frames the controller sends by itself.
+ *   6. What the wire format does not have: the raw download, retired opcodes.
+ *   7. The connection: close and a read error with a request in flight, connect again.
+ *
+ * A fake reader / writer / port and an injected `navigator.serial`: no browser, no
+ * hardware. Exits 0 on PASS, 1 on any FAIL.
  */
 'use strict';
+
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
-const { spawnSync } = require('child_process');
+
+const Frame = require('../js/g6-studio-frame.js');
+const Link = require('../js/g6-studio-link.js');
+const Wire = require('../js/arena-wire-g6.js');
+const Maker = require('../scripts/make-g6-studio-link.js');
 
 const root = path.join(__dirname, '..');
-const Frame = require(path.join(root, 'js', 'g6-studio-frame.js'));
-const Link = require(path.join(root, 'js', 'g6-studio-link.js'));
-const Wire = require(path.join(root, 'js', 'arena-wire-g6.js'));
+const V = JSON.parse(
+    fs.readFileSync(path.join(__dirname, 'fixtures', 'g6-command-frame-vectors-v2.json'), 'utf8')
+);
 
 let passed = 0;
 let failed = 0;
-function check(name, got, want) {
-    const ok = JSON.stringify(got) === JSON.stringify(want);
+function checkBool(name, ok, info) {
     if (ok) passed++;
     else {
         failed++;
-        console.log(
-            '  FAIL ' +
-                name +
-                '\n       got  ' +
-                JSON.stringify(got) +
-                '\n       want ' +
-                JSON.stringify(want)
-        );
+        console.log('  FAIL  ' + name + (info ? ' — ' + info : ''));
     }
 }
-const checkBool = (name, ok) => check(name, !!ok, true);
-const u8 = (a) => Uint8Array.from(a);
+function check(name, got, want) {
+    const a = JSON.stringify(got);
+    const b = JSON.stringify(want);
+    checkBool(name, a === b, 'got ' + String(a).slice(0, 240) + ', expected ' + b.slice(0, 240));
+}
+async function rejects(name, promise, re, code) {
+    let err = null;
+    try {
+        await promise;
+    } catch (e) {
+        err = e;
+    }
+    const ok =
+        err !== null &&
+        (!re || re.test(err.message || String(err))) &&
+        (code === undefined || err.code === code);
+    checkBool(
+        name,
+        ok,
+        err === null ? 'did not reject' : (err.message || String(err)) + ' / code ' + err.code
+    );
+}
+const hex = (b) => Buffer.from(b).toString('hex');
+const un = (h) => Uint8Array.from(Buffer.from(h.replace(/\s+/g, ''), 'hex'));
 const arr = (b) => Array.from(b);
+const flush = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
-// ───────────────────────── 1. the frame functions ─────────────────────────
-console.log('=== the wire form (today: length prefix) ===');
-{
-    check('the form is named', Frame.FORM, 'length-prefix');
-    check('and has no request number', Frame.HAS_REQUEST_NUMBER, false);
-
-    const stop = [1, 0x30];
-    check('a command is written as it is', arr(Frame.commandToWire(stop, 7)), stop);
-    check('a plain array gives bytes', Frame.commandToWire(stop) instanceof Uint8Array, true);
-    const stream = [0x32, 4, 0, 9, 8, 7, 6];
-    check('a streamed frame is written as it is', arr(Frame.commandToWire(stream)), stream);
-
-    // host side: replies
-    check('no bytes: nothing yet', Frame.replyFromWire(u8([])), null);
-    check('half a reply: nothing yet', Frame.replyFromWire(u8([4, 0, 0x30])), null);
-    const one = Frame.replyFromWire(u8([2, 0, 0x30, 9, 9]));
-    check('a reply is taken', [one.used, arr(one.reply), one.reqNo], [3, [2, 0, 0x30], undefined]);
-    const src = u8([3, 0, 0x30, 5]);
-    const copy = Frame.replyFromWire(src).reply;
-    src[1] = 9;
-    check('the reply is an independent copy', copy[1], 0);
-    check(
-        'stray short runs are skipped together',
-        Frame.replyFromWire(u8([0, 0, 1, 65, 2, 0, 0x30])),
-        {
-            used: 4,
-            stray: 3
+// ───────────────────────── fakes ─────────────────────────
+class FakeReader {
+    constructor() {
+        this.waiters = [];
+        this.queue = [];
+        this.canceled = false;
+        this.error = null;
+    }
+    read() {
+        if (this.error) return Promise.reject(this.error);
+        if (this.queue.length) return Promise.resolve(this.queue.shift());
+        if (this.canceled) return Promise.resolve({ value: undefined, done: true });
+        return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
+    }
+    push(chunk) {
+        const item = { value: Uint8Array.from(chunk), done: false };
+        if (this.waiters.length) this.waiters.shift().resolve(item);
+        else this.queue.push(item);
+    }
+    fail(err) {
+        this.error = err;
+        const ws = this.waiters;
+        this.waiters = [];
+        ws.forEach((w) => w.reject(err));
+    }
+    async cancel() {
+        this.canceled = true;
+        const ws = this.waiters;
+        this.waiters = [];
+        ws.forEach((w) => w.resolve({ value: undefined, done: true }));
+    }
+    releaseLock() {}
+}
+class FakeWriter {
+    constructor() {
+        this.writes = [];
+    }
+    async write(bytes) {
+        this.writes.push(Uint8Array.from(bytes));
+    }
+    releaseLock() {}
+}
+function setup() {
+    const state = { reader: new FakeReader(), writer: new FakeWriter(), opens: 0 };
+    const port = {
+        async open() {
+            state.opens++;
+            // a real port has a new stream at every open
+            state.reader = new FakeReader();
+        },
+        async close() {},
+        getInfo: () => ({}),
+        get readable() {
+            return { getReader: () => state.reader };
+        },
+        get writable() {
+            return { getWriter: () => state.writer };
         }
-    );
-    check('a stray run that is not complete waits', Frame.replyFromWire(u8([1])), null);
-    check('a stray run stops before one that is not complete', Frame.replyFromWire(u8([0, 1])), {
-        used: 1,
-        stray: 1
-    });
-    const long = [255, 0, 0x8c].concat(new Array(253).fill(1));
-    check('a reply of the largest length', Frame.replyFromWire(u8(long)).used, 256);
-
-    // controller side: commands
-    check('one byte of a command: nothing yet', Frame.commandFromWire(u8([1])), null);
-    const cmd = Frame.commandFromWire(u8([1, 0x30, 1, 0x00]));
-    check('a command is taken', [cmd.used, arr(cmd.command), cmd.reqNo], [2, [1, 0x30], undefined]);
-    check('two bytes of a streamed frame: nothing yet', Frame.commandFromWire(u8([0x32, 4])), null);
-    check(
-        'a streamed frame waits for its bytes',
-        Frame.commandFromWire(u8([0x32, 4, 0, 1, 2, 3])),
-        null
-    );
-    const sf = Frame.commandFromWire(u8(stream.concat([1, 0x30])));
-    check('a streamed frame is taken', [sf.used, arr(sf.command)], [7, stream]);
-    check('a reply is written as it is', arr(Frame.replyToWire([2, 0, 0x30], 7)), [2, 0, 0x30]);
-
-    // a controller as a byte stream
-    const seen = [];
-    const stream2 = Frame.byteStream((c) => {
-        seen.push(arr(c));
-        return u8([2, 0, c[0] === 0x32 ? 0x32 : c[1]]);
-    });
-    check('half a command gives no reply', stream2.feed(u8([1])).length, 0);
-    check('and is kept', stream2.partial, 1);
-    const outs = stream2.feed(u8([0x30, 0x32, 2, 0, 5, 6, 1]));
-    check(
-        'two commands in one write give two replies, in order',
-        outs.map((o) => arr(o.bytes)),
-        [
-            [2, 0, 0x30],
-            [2, 0, 0x32]
-        ]
-    );
-    check('the handler got the command form', seen, [
-        [1, 0x30],
-        [0x32, 2, 0, 5, 6]
-    ]);
-    stream2.reset();
-    check('reset drops half a command', stream2.partial, 0);
-
-    // against the shared encoders and decoder: the forms are the ones they use
-    const stopCmd = Wire.encodeStop();
-    check('the shared Stop encoder builds [1, 0x30]', arr(stopCmd), [1, 0x30]);
-    const wireStop = Frame.commandFromWire(Frame.commandToWire(stopCmd));
-    check(
-        'a shared encoder goes out and comes back as the same command',
-        arr(wireStop.command),
-        arr(stopCmd)
-    );
-    const reply = Frame.replyFromWire(Frame.replyToWire([4, 0, 0x30, 79, 75])).reply;
-    const decoded = Wire.decodeResponse(reply);
-    check(
-        'the reply form is what the shared decoder reads',
-        [decoded.status, decoded.echoCmd, arr(decoded.payload)],
-        [0, 0x30, [79, 75]]
-    );
-}
-
-// ───────────────────────── 2. the copy and the shared file ─────────────────────────
-console.log('\n=== js/g6-studio-link.js against js/arena-link.js ===');
-{
-    // line ends as in the repository (LF), whatever the checkout made of them
-    const lf = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
-    const shared = lf(path.join(root, 'js', 'arena-link.js'));
-    const copy = lf(path.join(root, 'js', 'g6-studio-link.js'));
-    const sha = crypto.createHash('sha256').update(shared).digest('hex');
-    const recorded = (copy.match(/made from js\/arena-link\.js, SHA-256 ([0-9a-f]{64})/) || [])[1];
-    check(
-        'js/arena-link.js is the file the copy was made from (if it changed: does the change belong in js/g6-studio-link.js too? then record the new sum there)',
-        recorded,
-        sha
-    );
-
-    // The code of both, from the first line of the module to the end, line by line:
-    // every line of the shared file is in the copy, in order, except the lines the frame
-    // calls replace; the copy adds only the lines listed here.
-    const body = (text, start) => text.slice(text.indexOf(start)).split('\n');
-    const a = body(shared, 'const ArenaLink = (function () {');
-    const b = body(copy, 'const G6StudioLink = (function () {');
-    const onlyShared = [];
-    const onlyCopy = [];
-    // longest common subsequence, on trimmed lines
-    const n = a.length;
-    const m = b.length;
-    const lcs = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
-    for (let i = n - 1; i >= 0; i--)
-        for (let j = m - 1; j >= 0; j--)
-            lcs[i][j] =
-                a[i] === b[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
-    for (let i = 0, j = 0; i < n || j < m;) {
-        if (i < n && j < m && a[i] === b[j]) {
-            i++;
-            j++;
-        } else if (j < m && (i === n || lcs[i][j + 1] >= lcs[i + 1][j]))
-            onlyCopy.push(b[j++].trim());
-        else onlyShared.push(a[i++].trim());
-    }
-    const code = (lines) => lines.filter((l) => l && !l.startsWith('//'));
-    check('lines of the shared link that the copy does not have (code only)', code(onlyShared), [
-        'const ArenaLink = (function () {',
-        'await Promise.race([this._writer.write(payload), settled]);',
-        'await Promise.race([this._writer.write(payload), settled]);',
-        'const claimedLen = this._rxBuf[0];',
-        'const totalNeeded = 1 + claimedLen;',
-        'if (this._rxBuf.length < totalNeeded) break;',
-        'if (claimedLen < 2) {',
-        'let at = 0;',
-        'const buf = this._rxBuf;',
-        'while (at < buf.length && buf[at] < 2 && at + buf[at] < buf.length) {',
-        'at += 1 + buf[at];',
-        'runts++;',
-        '}',
-        'this._rxBuf = buf.slice(at);',
-        'const frame = this._rxBuf.slice(0, totalNeeded);',
-        'this._rxBuf = this._rxBuf.slice(totalNeeded);',
-        'module.exports = ArenaLink;',
-        'window.ArenaLink = ArenaLink;'
-    ]);
-    check('lines of the copy that the shared link does not have (code only)', code(onlyCopy), [
-        'const G6StudioLink = (function () {',
-        'const Frame =',
-        "typeof module !== 'undefined' && module.exports",
-        "? require('./g6-studio-frame.js')",
-        ": typeof window !== 'undefined'",
-        '? window.G6StudioFrame',
-        ': undefined;',
-        "if (!Frame) throw new Error('g6-studio-link.js: js/g6-studio-frame.js is not loaded');",
-        'await Promise.race([this._writer.write(Frame.commandToWire(payload)), settled]);',
-        'await Promise.race([this._writer.write(Frame.commandToWire(payload)), settled]);',
-        'const got = Frame.replyFromWire(this._rxBuf);',
-        'if (!got) break;',
-        'this._rxBuf = this._rxBuf.slice(got.used);',
-        'if (!got.reply) {',
-        'runts += got.stray;',
-        'const frame = got.reply;',
-        'module.exports = G6StudioLink;',
-        'window.G6StudioLink = G6StudioLink;'
-    ]);
-    checkBool(
-        "the copy is a class with the shared link's methods",
-        ['send', 'sendBulkRead', 'connect', 'reconnect', 'close', 'flushRx'].every(
-            (k) => typeof Link.prototype[k] === 'function'
-        )
-    );
-    checkBool('and says whether Web Serial is there', typeof Link.isSupported === 'function');
-
-    const html = fs.readFileSync(path.join(root, 'g6_studio.html'), 'utf8');
-    checkBool('the page does not load the shared link', !/src="js\/arena-link\.js/.test(html));
-    checkBool(
-        'the page loads the frame file before its link',
-        html.indexOf('src="js/g6-studio-frame.js') > 0 &&
-            html.indexOf('src="js/g6-studio-frame.js') < html.indexOf('src="js/g6-studio-link.js')
-    );
-    checkBool(
-        'and its link before the session',
-        html.indexOf('src="js/g6-studio-link.js') < html.indexOf('src="js/arena-session.js')
-    );
-    checkBool(
-        "the session is made with the page's own link",
-        /ArenaSession\.shared\(\{\s*LinkClass:\s*window\.G6StudioLink\s*\}\)/.test(html)
-    );
-    for (const f of ['arena_studio.html', 'arena_console.html', 'experiment_designer_v3.html']) {
-        const other = fs.readFileSync(path.join(root, f), 'utf8');
-        checkBool(
-            f + " does not load G6 Studio's link or frame file",
-            !/g6-studio-(link|frame)\.js/.test(other)
-        );
-    }
-}
-
-// ───────────────────────── 3. the shared link's tests, against the copy ─────────────────────────
-console.log("\n=== the shared link's own tests, run against the copy ===");
-{
-    const alias = path.join(__dirname, 'g6-studio-link-alias.cjs');
-    for (const [file, least] of [
-        ['test-arena-link.js', 75],
-        ['test-arena-link-recovery.js', 550],
-        ['test-arena-boot-gate.js', 692]
-    ]) {
-        const run = spawnSync(
-            process.execPath,
-            [...process.execArgv, '--require', alias, path.join(__dirname, file)],
-            {
-                cwd: root,
-                encoding: 'utf8',
-                maxBuffer: 64 * 1024 * 1024
+    };
+    // (Node has a `navigator` of its own, with a getter only.)
+    Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {
+            serial: {
+                requestPort: async () => port,
+                getPorts: async () => [port],
+                addEventListener() {},
+                removeEventListener() {}
             }
-        );
-        const out = (run.stdout || '') + (run.stderr || '');
-        const handed = Number(
-            (out.match(/G6-LINK-ALIAS handed out js\/g6-studio-link\.js (\d+) time/) || [])[1] || 0
-        );
-        const counts = out.match(/(\d+) \/ (\d+) checks passed/);
-        checkBool(file + ' ran against the copy (the copy was handed out)', handed >= 1);
-        check(file + ' exits with 0', run.status, 0);
+        }
+    });
+    const logs = [];
+    const lost = [];
+    const link = new Link({
+        onLog: (...a) => logs.push(a.join(' ')),
+        onDisconnect: (info) => lost.push(info)
+    });
+    return {
+        link,
+        logs,
+        lost,
+        port,
+        state,
+        get reader() {
+            return state.reader;
+        },
+        get writer() {
+            return state.writer;
+        },
+        // the frame the link wrote last, read back
+        last() {
+            const w = state.writer.writes[state.writer.writes.length - 1];
+            const ev = Frame.reader(Frame.MAX_N_TO_CONTROLLER).feed(w);
+            return ev.length === 1 && ev[0].frame ? ev[0].frame : null;
+        },
+        // the controller's answer to the frame written last
+        answer(replyForm, reqNo) {
+            const sent = this.last();
+            state.reader.push(
+                Frame.replyToWire(replyForm, reqNo === undefined ? sent.reqNo : reqNo)
+            );
+        }
+    };
+}
+const STOP_OK = [4, 0, 0x30, 79, 75];
+const INFO_OK = [4, 0, 0xc2, 2, 0x11];
+
+async function main() {
+    // ───────────────────────── 1. the copy is what the script makes ─────────────────────────
+    console.log('=== js/g6-studio-link.js is made from js/arena-link.js ===');
+    {
+        const lf = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n');
+        const shared = lf(path.join(root, 'js', 'arena-link.js'));
+        const copy = lf(path.join(root, 'js', 'g6-studio-link.js'));
+        let made = null;
+        let why = '';
+        try {
+            made = Maker.make(shared);
+        } catch (e) {
+            why = e.message;
+        }
         checkBool(
-            file + ': every check passes, and no fewer than when the copy was made (' + least + ')',
-            counts && counts[1] === counts[2] && Number(counts[2]) >= least
+            'scripts/make-g6-studio-link.js still finds every place it changes in js/arena-link.js',
+            made !== null,
+            why
         );
-        if (run.status !== 0 || !counts) console.log(out.split('\n').slice(-25).join('\n'));
+        checkBool(
+            'js/g6-studio-link.js is exactly what the script makes (after a change of js/arena-link.js or of the script: pixi run node scripts/make-g6-studio-link.js --write)',
+            made !== null && made.text === copy
+        );
+        check(
+            'the replaced reply matching of the shared file is the one that was read',
+            made && made.matchingSha,
+            Maker.MATCHING_SHA256
+        );
+        // What the script must not leave behind, and what it must put in.
+        const code = copy
+            .split('\n')
+            .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l))
+            .join('\n');
+        checkBool('no late-reply window is set', !/_lateUntil\.set\(/.test(code));
+        checkBool('no desync error is made', !/ARENA_LINK_DESYNC/.test(code));
+        checkBool(
+            'a command is written as a frame of the frame file',
+            /Frame\.commandToWire\(payload, reqNo\)/.test(code) &&
+                /this\._writer\.write\(wire\)/.test(code)
+        );
+        checkBool(
+            'the raw download of the shared file cannot be reached',
+            /sendBulkRead\(\) \{/.test(code) && !/this\._sendOneBulkRead\(/.test(code)
+        );
+        checkBool(
+            "the bytes received go to the frame file's reader, and into no buffer of the link",
+            /for \(const got of this\._frames\.feed\(chunk\)\)/.test(code) &&
+                /this\._frames = Frame\.replyReader\(\)/.test(code) &&
+                !/merged\.set\(chunk/.test(code)
+        );
+        checkBool(
+            'the rule: request number and opcode',
+            /got\.reqNo !== entry\.reqNo \|\| opcode !== entry\.expectedCmd/.test(code)
+        );
+        // A change in the shared file's connection code reaches the copy.
+        const probe = shared.replace('const DEFAULT_TIMEOUT_MS', 'const DEFAULT_TIMEOUT_MS_X');
+        checkBool(
+            'a change of the shared connection code reaches the copy',
+            probe !== shared && /DEFAULT_TIMEOUT_MS_X/.test(Maker.make(probe).text)
+        );
+        // A change in the replaced part stops the script.
+        let stopped = '';
+        try {
+            Maker.make(
+                shared.replace(
+                    'const claimedLen = this._rxBuf[0];',
+                    'const claimedLen = this._rxBuf[0]; '
+                )
+            );
+        } catch (e) {
+            stopped = e.message;
+        }
+        checkBool(
+            'a change of the shared reply matching stops the script',
+            /reply matching of js\/arena-link\.js changed/.test(stopped),
+            stopped
+        );
     }
+
+    // ───────────────────────── 2. the page's wiring ─────────────────────────
+    console.log('\n=== the page ===');
+    {
+        const html = fs.readFileSync(path.join(root, 'g6_studio.html'), 'utf8');
+        const at = (name) => html.indexOf('src="js/' + name);
+        checkBool(
+            'the page loads wire, frame, link, runner, session in this order',
+            at('arena-wire-g6.js') >= 0 &&
+                at('arena-wire-g6.js') < at('g6-studio-frame.js') &&
+                at('g6-studio-frame.js') < at('g6-studio-link.js') &&
+                at('g6-studio-link.js') < at('arena-runner-g6.js') &&
+                at('arena-runner-g6.js') < at('arena-session.js')
+        );
+        checkBool('the page does not load js/arena-link.js', at('arena-link.js') < 0);
+        checkBool(
+            'the session gets the link as its LinkClass',
+            /ArenaSession\.shared\(\{ LinkClass: window\.G6StudioLink \}\)/.test(html)
+        );
+        checkBool(
+            'a pattern file is read in blocks on every host (the link has no raw download)',
+            /const opts = \{ blocks: true, background: true/.test(html) &&
+                !/if \(sim\) opts\.blocks = true/.test(html)
+        );
+        checkBool('the page reads no archive', !/readSdArchive|sendBulkRead/.test(html));
+        checkBool(
+            'no answer at Connect: the text of the wire format, and the old form is not tried',
+            html.includes(
+                "'The controller does not answer. Its firmware may be older than this program, or another program may be using it.'"
+            ) && /e\.code === 'ARENA_NO_REPLY'\) notice\(NO_ANSWER, 'err'\)/.test(html)
+        );
+        for (const f of [
+            'arena_studio.html',
+            'arena_console.html',
+            'experiment_designer_v3.html'
+        ]) {
+            const other = fs.readFileSync(path.join(root, f), 'utf8');
+            checkBool(
+                f + " does not load G6 Studio's link or frame file",
+                !/g6-studio-(link|frame)\.js/.test(other)
+            );
+        }
+    }
+
+    // ───────────────────────── 3. the request number ─────────────────────────
+    console.log('\n=== the request number ===');
+    {
+        const t = setup();
+        const random = Math.random;
+        Math.random = () => 0.5;
+        await t.link.connect();
+        Math.random = random;
+        const first = t.link.send(Wire.encodeStop());
+        await flush();
+        const one = t.last();
+        check('the first command: opcode, no arguments', [one.opcode, one.body.length], [0x30, 0]);
+        checkBool('its number is 1 to 255', one.reqNo >= 1 && one.reqNo <= 255);
+        check(
+            'what is written is the frame of the wire format, in one write',
+            [t.writer.writes.length, hex(t.writer.writes[0])],
+            [1, hex(Frame.commandToWire(Wire.encodeStop(), one.reqNo))]
+        );
+        t.answer(STOP_OK);
+        check('the reply comes back in the reply form', arr(await first), STOP_OK);
+
+        const second = t.link.send(Wire.encodeGetControllerInfo());
+        await flush();
+        check('the next command has the next number', t.last().reqNo, one.reqNo + 1);
+        t.answer(INFO_OK);
+        await second;
+
+        // 255 goes to 1
+        t.link._reqNo = 253;
+        const seen = [];
+        for (let i = 0; i < 4; i++) {
+            const p = t.link.send(Wire.encodeStop());
+            await flush();
+            seen.push(t.last().reqNo);
+            t.answer(STOP_OK);
+            await p;
+        }
+        check('253 is followed by 254, 255, 1, 2: never 0', seen, [254, 255, 1, 2]);
+        await t.link.close();
+
+        // a random start at every open
+        const starts = [];
+        for (const r of [0, 0.25, 0.999999]) {
+            const u = setup();
+            Math.random = () => r;
+            await u.link.connect();
+            Math.random = random;
+            const p = u.link.send(Wire.encodeStop());
+            await flush();
+            starts.push(u.last().reqNo);
+            u.answer(STOP_OK);
+            await p;
+            await u.link.close();
+        }
+        checkBool(
+            'the start differs with the random number',
+            new Set(starts).size === 3,
+            String(starts)
+        );
+        checkBool(
+            'and is 1 to 255 at both ends',
+            starts.every((n) => n >= 1 && n <= 255),
+            String(starts)
+        );
+    }
+
+    // ───────────────────────── 4. whose reply it is ─────────────────────────
+    console.log("\n=== a reply is the link's own when number and opcode both match ===");
+    {
+        const t = setup();
+        await t.link.connect();
+
+        // the right opcode with another number
+        let p = t.link.send(Wire.encodeStop(), { timeoutMs: 400 });
+        await flush();
+        let n = t.last().reqNo;
+        t.answer(STOP_OK, n === 255 ? 1 : n + 1);
+        t.answer(STOP_OK, n === 1 ? 255 : n - 1);
+        await flush();
+        check('a reply with another number is dropped, the request waits', t.link._dropped, 2);
+        t.answer([4, 0, 0x30, 1, 2]);
+        check('the reply with its number resolves it', arr(await p), [4, 0, 0x30, 1, 2]);
+
+        // the right number with another opcode: dropped, and no desync error
+        p = t.link.send(Wire.encodeStop(), { timeoutMs: 400 });
+        await flush();
+        t.answer(INFO_OK);
+        await flush();
+        check('a reply with the number and another opcode is dropped', t.link._dropped, 3);
+        t.answer(STOP_OK);
+        check('and the request is answered by its own reply', arr(await p), STOP_OK);
+
+        // THE case of the old form: pattern 1's info is given up, its reply comes while
+        // pattern 2's info is in flight. Same opcode, another number.
+        const slow = t.link.send(Wire.encodeGetPatternInfo(1), { timeoutMs: 60 });
+        await flush();
+        const slowNo = t.last().reqNo;
+        await rejects('the info of pattern 1 times out', slow, /response timeout/);
+        const two = t.link.send(Wire.encodeGetPatternInfo(2), { timeoutMs: 400 });
+        await flush();
+        const twoNo = t.last().reqNo;
+        t.reader.push(Frame.replyToWire([4, 0, 0x88, 20, 0], slowNo)); // 20 frames: pattern 1
+        await flush();
+        checkBool(
+            'the late reply of pattern 1 does not answer pattern 2',
+            t.link._inflight !== null
+        );
+        t.reader.push(Frame.replyToWire([4, 0, 0x88, 16, 0], twoNo)); // 16 frames: pattern 2
+        check(
+            'pattern 2 gets its own reply (16 frames, not 20)',
+            arr(await two),
+            [4, 0, 0x88, 16, 0]
+        );
+        check('the late one was dropped and counted', t.link._dropped, 4);
+        checkBool(
+            'one log line says so',
+            t.logs.some((l) => /dropped 1 unsolicited frame/.test(l))
+        );
+
+        // a reply with nothing in flight
+        t.reader.push(Frame.replyToWire(STOP_OK, 9));
+        await flush();
+        check('a reply with nothing in flight is dropped', t.link._dropped, 5);
+
+        // a reply of a connection before this one: after a new open the number is another
+        await t.link.close();
+        const random = Math.random;
+        Math.random = () => 0.1;
+        await t.link.connect();
+        Math.random = random;
+        p = t.link.send(Wire.encodeStop(), { timeoutMs: 400 });
+        await flush();
+        n = t.last().reqNo;
+        t.reader.push(Frame.replyToWire(STOP_OK, twoNo === n ? n + 1 : twoNo));
+        await flush();
+        checkBool(
+            'a reply with a number of the connection before does not answer',
+            t.link._inflight !== null
+        );
+        t.answer(STOP_OK);
+        await p;
+        await t.link.close();
+    }
+
+    // ───────────────────────── 5. the reader ─────────────────────────
+    console.log('\n=== the reader ===');
+    {
+        const t = setup();
+        await t.link.connect();
+
+        // the reply rows of the vectors, each as the answer to a command with its number
+        for (const f of V.frames) {
+            if (f.direction !== 'controller to host' || f.request === 0) continue;
+            t.link._reqNo = f.request === 1 ? 255 : f.request - 1;
+            const body = un(f.body);
+            const p = t.link.send([1, f.opcode], { timeoutMs: 400 });
+            await flush();
+            check('vector "' + f.name + '": the command has its number', t.last().reqNo, f.request);
+            t.reader.push(un(f.frame));
+            check('vector "' + f.name + '": read as status, opcode, payload', arr(await p), [
+                1 + body.length,
+                body[0],
+                f.opcode,
+                ...body.slice(1)
+            ]);
+        }
+
+        const ask = async () => {
+            const p = t.link.send(Wire.encodeStop(), { timeoutMs: 300 });
+            p.catch(() => {});
+            await flush();
+            return { p };
+        };
+        const reply = () => Frame.replyToWire(STOP_OK, t.last().reqNo);
+
+        // byte by byte
+        let q = await ask();
+        for (const b of reply()) t.reader.push([b]);
+        check('a reply in single bytes', arr(await q.p), STOP_OK);
+
+        // damaged, then whole
+        q = await ask();
+        const damaged = reply();
+        damaged[7] ^= 0x40;
+        t.reader.push(damaged);
+        await flush();
+        checkBool('a damaged reply answers nothing', t.link._inflight !== null);
+        t.reader.push(reply());
+        check('the whole one behind it does', arr(await q.p), STOP_OK);
+        checkBool(
+            'the damaged bytes are counted as stray',
+            t.logs.some((l) => /ignored \d+ stray byte/.test(l))
+        );
+
+        // doubled
+        const before = t.link._dropped;
+        q = await ask();
+        const twice = reply();
+        t.reader.push([...twice, ...twice]);
+        check('a doubled reply answers once', arr(await q.p), STOP_OK);
+        await flush();
+        check('its second copy is dropped', t.link._dropped, before + 1);
+        q = await ask();
+        t.answer([4, 0, 0x30, 9, 9]);
+        check('and the next request is not answered by it', arr(await q.p), [4, 0, 0x30, 9, 9]);
+
+        // cut: the request times out, the rest comes later and answers nothing
+        q = await ask();
+        const whole = reply();
+        t.reader.push(whole.subarray(0, 6));
+        await rejects('a cut reply: the request times out', q.p, /response timeout/);
+        q = await ask();
+        t.reader.push(whole.subarray(6)); // the rest of the old reply
+        await flush();
+        checkBool('the rest of the cut reply answers nothing', t.link._inflight !== null);
+        t.answer(STOP_OK);
+        check('the next request is answered by its own reply', arr(await q.p), STOP_OK);
+
+        // old-form bytes and noise in front of a reply
+        q = await ask();
+        t.reader.push([4, 0, 0x30, 79, 75, 0, 0, 1, 9]);
+        t.reader.push(reply());
+        check('bytes that are no frame in front of the reply', arr(await q.p), STOP_OK);
+
+        // A megabyte of markers in front of a reply. (The first copy of this link kept a
+        // receive buffer and copied it for every marker: 64 KiB of them took 250 ms.)
+        const flood = new Uint8Array(1 << 20).fill(0xf5);
+        const slow = t.link.send(Wire.encodeStop(), { timeoutMs: 5000 });
+        await flush();
+        const t0 = Date.now();
+        for (let at = 0; at < flood.length; at += 65536)
+            t.reader.push(flood.subarray(at, at + 65536));
+        t.reader.push(reply());
+        check('1 MiB of markers in front of a reply: the reply is read', arr(await slow), STOP_OK);
+        checkBool('in well under a second', Date.now() - t0 < 700, Date.now() - t0 + ' ms');
+
+        // unasked frames
+        q = await ask();
+        t.reader.push(Frame.buildFrame(0, Frame.UNASKED_DEBUG_TEXT, Buffer.from('[12] loop 3 ms')));
+        t.reader.push(Frame.buildFrame(0, 0x7e, [1, 2, 3]));
+        await flush();
+        checkBool(
+            'a frame the controller sends by itself answers nothing',
+            t.link._inflight !== null
+        );
+        checkBool(
+            'debug text is logged',
+            t.logs.some((l) => l.includes('dbg [12] loop 3 ms'))
+        );
+        t.reader.push(reply());
+        await q.p;
+
+        // a reply too long for the reply form
+        q = await ask();
+        t.reader.push(Frame.buildFrame(t.last().reqNo, 0x30, [0, ...new Array(300).fill(1)]));
+        await rejects(
+            'a reply too long for the reply form rejects its request',
+            q.p,
+            /too long/,
+            'ARENA_REPLY_TOO_LONG'
+        );
+
+        // a quiet request is not traced
+        const lines = t.logs.length;
+        const quiet = t.link.send(Wire.encodeStop(), { timeoutMs: 300, quiet: true });
+        await flush();
+        t.answer(STOP_OK);
+        await quiet;
+        check('a quiet request and its reply are not logged', t.logs.length, lines);
+        await t.link.close();
+    }
+
+    // ───────────────────────── 6. what the wire format does not have ─────────────────────────
+    console.log('\n=== not on this wire form ===');
+    {
+        const t = setup();
+        await t.link.connect();
+        await rejects(
+            'the raw download is refused',
+            t.link.sendBulkRead(Wire.encodeGetPatternFile(1)),
+            /no raw download/,
+            'ARENA_NOT_SENT'
+        );
+        await rejects(
+            'a retired opcode is refused',
+            t.link.send(Wire.encodeGetPatternFile(1)),
+            /retired/,
+            'ARENA_NOT_SENT'
+        );
+        await rejects(
+            'a command that is no command',
+            t.link.send([5, 0x30]),
+            /length/,
+            'ARENA_NOT_SENT'
+        );
+        check('nothing was written for any of them', t.writer.writes.length, 0);
+        const p = t.link.send(Wire.encodeStop());
+        await flush();
+        t.answer(STOP_OK);
+        check('and the link goes on', arr(await p), STOP_OK);
+
+        // a streamed frame: the caller names the opcode to wait for, as with the shared link
+        const body = [0x46, 0x52, 0, 0, 1, 2, 3, 4];
+        const s = t.link.send([0x32, body.length, 0, ...body], { expectedCmd: 0x32 });
+        await flush();
+        check(
+            'a streamed frame goes out with opcode 0x32 and its bytes',
+            [t.last().opcode, arr(t.last().body)],
+            [0x32, body]
+        );
+        t.answer([2, 0, 0x32]);
+        check('and its reply comes back', arr(await s), [2, 0, 0x32]);
+
+        // a block read: 16-bit length on the wire
+        const b = t.link.send(Wire.encodeGetPatternBlock(1, 0, 184));
+        await flush();
+        check(
+            'a block read has a 16-bit length on the wire',
+            hex(t.last().body),
+            '0100' + '00000000' + 'b800'
+        );
+        t.answer([2, 4, 0x8c]);
+        await b;
+        await t.link.close();
+    }
+
+    // ───────────────────────── 7. the connection ─────────────────────────
+    console.log('\n=== the connection ===');
+    {
+        const t = setup();
+        await t.link.connect();
+        // background waits for foreground
+        const order = [];
+        const a = t.link.send(Wire.encodeStop());
+        const bg = t.link.send(Wire.encodeGetControllerInfo(), { background: true });
+        const fg = t.link.send([2, 0xff, 3]);
+        for (let i = 0; i < 3; i++) {
+            await flush();
+            const l = t.last();
+            order.push(l.opcode);
+            t.answer([2, 0, l.opcode]);
+        }
+        await Promise.all([a, bg, fg]);
+        check('the foreground lane goes first', order, [0x30, 0xff, 0xc2]);
+
+        // close with a request in flight
+        const p = t.link.send(Wire.encodeStop(), { timeoutMs: 2000 });
+        p.catch(() => {});
+        await flush();
+        const closing = t.link.close();
+        await rejects('close rejects the request in flight', p);
+        await closing;
+        checkBool('the link is closed', !t.link.connected);
+        await rejects(
+            'a send on a closed link is refused',
+            t.link.send(Wire.encodeStop()),
+            /not connected/,
+            'ARENA_NOT_SENT'
+        );
+
+        // connect again, a read error with a request in flight
+        await t.link.connect();
+        const q = t.link.send(Wire.encodeStop(), { timeoutMs: 2000 });
+        q.catch(() => {});
+        await flush();
+        const err = new Error('Break received');
+        err.name = 'BreakError';
+        t.reader.fail(err);
+        await rejects('a read error rejects the request in flight', q);
+        await flush(30);
+        checkBool('the connection ended', !t.link.connected);
+        checkBool('and was reported as lost', t.lost.length >= 1);
+
+        // and again: works without a reload
+        await t.link.connect();
+        const r = t.link.send(Wire.encodeStop());
+        await flush();
+        t.answer(STOP_OK);
+        check('Connect on the same port works again', arr(await r), STOP_OK);
+        await t.link.close();
+    }
+
+    // ───────────────────────── 8. old input at the open ─────────────────────────
+    // The wire format, "What a host does": to forget old input, read until 20 ms bring
+    // nothing (a computer can hold about 1 MB of replies that nobody read).
+    console.log('\n=== old input is forgotten at the open ===');
+    {
+        const t = setup();
+        let t0 = Date.now();
+        await t.link.connect();
+        const plain = Date.now() - t0;
+        checkBool(
+            'with no input the open takes its 20 ms and little more',
+            plain >= 20 && plain < 200,
+            plain + ' ms'
+        );
+        await t.link.close();
+
+        // Old replies arrive for about 100 ms after the port opened. The gaps between
+        // them are this test's own timers: a run in which one of them was 15 ms or more
+        // (a busy computer) shows nothing and is made again.
+        let run = null;
+        for (let attempt = 0; attempt < 5 && !(run && run.steady); attempt++) {
+            if (run) await t.link.close();
+            const dropped0 = t.link._dropped;
+            const logs0 = t.logs.length;
+            let done = false;
+            const opening = t.link.connect().then(() => (done = true));
+            await flush(1); // the port is open and the read loop runs
+            let lastAt = Date.now();
+            let steady = true;
+            const doneWhile = [];
+            for (let i = 0; i < 12; i++) {
+                if (Date.now() - lastAt >= 15) steady = false;
+                t.reader.push(Frame.replyToWire(STOP_OK, 1 + i));
+                t.reader.push(Frame.replyToWire(INFO_OK, 100 + i));
+                lastAt = Date.now();
+                doneWhile.push(done);
+                await flush(8);
+            }
+            await opening;
+            run = {
+                steady,
+                doneWhile,
+                after: Date.now() - lastAt,
+                dropped: t.link._dropped - dropped0,
+                logs: t.logs.slice(logs0)
+            };
+        }
+        checkBool('old input arrived without a gap of 15 ms (the test itself)', run.steady);
+        checkBool(
+            'the open is not done while old input arrives',
+            run.doneWhile.every((d) => !d),
+            JSON.stringify(run.doneWhile)
+        );
+        checkBool(
+            'and is done 20 ms after the last byte',
+            run.after >= 20 && run.after < 200,
+            run.after + ' ms'
+        );
+        check('the old replies were dropped and counted', run.dropped, 24);
+        checkBool(
+            'and the log says how many',
+            run.logs.some((l) => l.includes('dropped 24 old frame(s) at the open'))
+        );
+        const p = t.link.send(Wire.encodeStop());
+        await flush();
+        t.answer(STOP_OK);
+        check('the first request after it is answered by its own reply', arr(await p), STOP_OK);
+        await t.link.close();
+
+        // Half an old reply during the wait, its rest after the first request: the old
+        // reply has the number and the opcode of that request, and must not answer it.
+        {
+            const random = Math.random;
+            Math.random = () => 0.5;
+            const old = Frame.replyToWire([4, 0, 0x30, 1, 2], 129); // not the real answer
+            let joined = false;
+            const first = t.link.connect();
+            await flush(1);
+            t.reader.push(old.subarray(0, 6));
+            const second = t.link.connect().then(() => (joined = true));
+            await flush(4);
+            checkBool(
+                'while old input is dropped the link is not connected, and a second connect() waits',
+                !t.link.connected && !joined
+            );
+            await rejects(
+                'a request in that time is not written',
+                t.link.send(Wire.encodeStop()),
+                /not connected/,
+                'ARENA_NOT_SENT'
+            );
+            await first;
+            await second;
+            Math.random = random;
+            checkBool('then both are done and the link is connected', t.link.connected && joined);
+            const writes = t.writer.writes.length;
+            const q = t.link.send(Wire.encodeStop(), { timeoutMs: 400 });
+            await flush();
+            check('the first request has the number of the old reply', t.last().reqNo, 129);
+            check('one request was written', t.writer.writes.length, writes + 1);
+            t.reader.push(old.subarray(6)); // the rest of the old reply
+            await flush(20);
+            checkBool('the rest of the old reply does not answer it', t.link._inflight !== null);
+            t.answer(STOP_OK);
+            check('its own reply does', arr(await q), STOP_OK);
+            await t.link.close();
+        }
+
+        // a controller that never stops sending is waited for 2 s, not longer
+        t0 = Date.now();
+        let open2 = false;
+        const never = t.link.connect().then(() => (open2 = true));
+        await flush(1);
+        while (!open2 && Date.now() - t0 < 4000) {
+            t.reader.push(Frame.buildFrame(0, Frame.UNASKED_DEBUG_TEXT, Buffer.from('tick')));
+            await flush(5);
+        }
+        await never;
+        const took = Date.now() - t0;
+        checkBool(
+            'input that never stops: the open is done after 2 s',
+            took >= 2000 && took < 2600,
+            took + ' ms'
+        );
+        checkBool(
+            'and the log says that old input may still arrive',
+            t.logs.some((l) => l.includes('did not stop sending for 2000 ms'))
+        );
+        await t.link.close();
+
+        // the connection ends during the wait
+        const ending = t.link.connect();
+        await flush(1);
+        const err = new Error('Break received');
+        err.name = 'BreakError';
+        t.reader.fail(err);
+        await rejects('a read error during the wait: the open fails', ending, /closed while/);
+        await flush(30);
+        checkBool('and the connection has ended', !t.link.connected);
+        const closing = t.link.connect();
+        await flush(1);
+        await t.link.close();
+        await rejects('a close during the wait: the open fails', closing, /closed while/);
+        checkBool('and the link is closed', !t.link.connected);
+        await t.link.connect();
+        const r = t.link.send(Wire.encodeStop());
+        await flush();
+        t.answer(STOP_OK);
+        check('and Connect works again', arr(await r), STOP_OK);
+        await t.link.close();
+    }
+
+    console.log('\n' + passed + ' / ' + (passed + failed) + ' checks passed');
+    process.exit(failed ? 1 : 0);
 }
 
-console.log('\n' + passed + ' / ' + (passed + failed) + ' checks passed');
-process.exit(failed ? 1 : 0);
+main().catch((e) => {
+    console.log('FAIL  the test ended with an error: ' + (e && e.stack ? e.stack : e));
+    process.exit(1);
+});

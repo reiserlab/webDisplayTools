@@ -12,10 +12,15 @@ Everything above the port is the page's real code: session, boot gate, link, run
 What this does NOT check: Chrome's own Web Serial path (on macOS the page reads pattern
 files in blocks because of it). That needs a person to pick the port in a real Chrome.
 
-Safety (the pass is made to run with nobody at the arena, EXCEPT with `--dio` or `--d34`:
-on a real controller those two need `--attended`, because the rule that keeps two
-outputs off one cable lowers that risk and cannot rule it out from the host; see
-"Revision 13" and "Left open" in docs/development/g6-studio-feature-table.md):
+The page, the bridge and this script speak wire format version 2 (the command frame:
+`g6_studio_hw_frame.py`). A controller on the older wire form does not answer them.
+
+Safety (the pass is made to run with nobody at the arena. `--dio` and `--d34` on a real
+controller run without `--attended` only when `outputs_without_person` says so: the
+wire form is the command frame, the bridge tells the answer to its own read by the
+request number, no point of that rule is left open by a review, and the controller's
+feature list, read on the wire, says that it speaks the frame. Else they need
+`--attended`; see docs/development/g6-studio-feature-table.md):
   - `--device` is required; nothing is discovered. The port is refused when another
     process holds it (lsof) and is opened exclusively.
   - Every display is at `--range` (default 3) or dimmer, and the script refuses a range
@@ -29,9 +34,10 @@ outputs off one cable lowers that risk and cannot rule it out from the host; see
     keeps that, in the bridge (`Bridge._gate` and `Bridge._write`): every request that
     makes a digital port an output or drives it, from the page or from this script at
     the end, is written only right after a read of the other side that the bridge made
-    itself on a silent wire, that says "no output", and after which the controller has
-    sent nothing. A read that fails, a reply that is missing, or replies that can no
-    longer be matched to requests count as "do not drive". The
+    itself on a silent wire, that says "no output" in the reply with the request number
+    of that read, and around which the controller has sent nothing else. A read that
+    fails, a reply that is missing, a byte more than that one reply, or replies that can
+    no longer be matched to requests count as "do not drive". The
     option alone lets no output through either: the pass grants a port for the one
     check and takes the grant back when the port is an input again.
     A controller found with Digital IO 1 / 2 and 3 / 4 both as outputs is left alone.
@@ -52,8 +58,8 @@ outputs off one cable lowers that risk and cannot rule it out from the host; see
     ports before one is made an output, are read ON THE WIRE BY THIS SCRIPT: what the
     page makes of them does not count. A record that said "a display runs" at any
     time before, or replies that did not read as frames, keep the pass from arming.
-    Pattern files are read in blocks (0x8C); a raw file stream (0x84) is held back,
-    because its answer is not reply frames. After arming: Stop, All off, all on / a pattern / a
+    Pattern files are read in blocks (0x8C); a raw file stream (0x84) is retired in
+    this wire form and is held back. After arming: Stop, All off, all on / a pattern / a
     streamed frame with a range named in the request and no brighter than `--range`,
     the mode, the panel identity read, and what was asked for (BNC outputs, Qwiic). A
     frame position goes through only inside a held pattern of this pass that the
@@ -103,7 +109,8 @@ wire trace (`wire.log`: every byte to and from the controller, with times) and
 `as-found.json` (what the pass found before it changed it, written at that moment: it
 is there also when the script ends without its own end).
 
-The script is in four files: this one (the pass, its report, the command line),
+The script is in five files: this one (the pass, its report, the command line),
+`g6_studio_hw_frame.py` (how a command and a reply are written on the wire),
 `g6_studio_hw_guard.py` (the allow list on the wire, the readers of the controller's
 records), `g6_studio_hw_bridge.py` (the serial device, the bridge to the page, the wire
 trace) and `g6_studio_hw_end.py` (the script's own Stop and what it puts back, the watchdog).
@@ -127,7 +134,9 @@ from cdp import find_chrome, open_page  # noqa: E402
 from static_server import serve  # noqa: E402
 # The parts of this script: what the pass uses itself.
 from g6_studio_hw_guard import RANGE_MAX, RANGE_MIN, Guard  # noqa: E402
-from g6_studio_hw_bridge import REPO, SHIM_JS, Bridge, SerialDevice, SimDevice, Trace, Writer, free_port  # noqa: E402
+from g6_studio_hw_bridge import (OUTPUT_RULE, OUTPUT_RULE_OPEN, REPO, SHIM_JS, Bridge, SerialDevice, SimDevice, Trace, Writer,  # noqa: E402
+                                 free_port)
+import g6_studio_hw_frame as wire  # noqa: E402
 from g6_studio_hw_end import Watchdog, own_stop  # noqa: E402
 # Names that tests/test-g6-studio-hw-bridge.py reads from this module (it loads the script
 # by its path). Not an interface for other programs: the parts are internal to the pass.
@@ -330,8 +339,12 @@ async def run(args, flags=None):
         await dev.start()
     else:
         dev.open()
+    # Digital outputs with nobody at the arena: only on a controller that says it speaks the command frame.
+    # (Asked of the simulated controller too: the same lines run in a pass without hardware.)
+    alone = bool(args.dio or args.d34) and not args.attended
     guard = Guard(args.range, ao=bool(args.ao or args.tee), dio=[c for c in args.dio if c in '12'], d34=args.d34, windows=args.windows,
-                  qwiic=bool(args.qwiic or args.expect_qwiic))
+                  qwiic=bool(args.qwiic or args.expect_qwiic), need_frame=alone)
+    obs['outputs'] = {'attended': bool(args.attended), 'wire_form': wire.FORM, 'output_rule': OUTPUT_RULE, 'controller_must_say_frame': alone}
     # Only the page of this run may use the bridge: its origin, and a token in the address.
     token = secrets.token_hex(16)
     bridge = Bridge(dev, trace, guard, token=token)
@@ -631,6 +644,14 @@ async def run(args, flags=None):
                       'the page names the build %s (log and the board\'s tooltip)' % args.expect_build, build_line or await title('#stBoard'))
         if not planned:
             raise RuntimeError('this is not the controller firmware the pass was planned for: nothing is shown on it')
+        if guard.need_frame:
+            # Asked for digital outputs and nobody is at the arena. The output rule rests on
+            # replies with a request number, so the controller itself must have said that it
+            # speaks the command frame, in a feature list this script read on the wire.
+            if not rep.check(guard.says_frame(), 'nobody is at the arena (no --attended): the controller says, in the feature list this script read on the wire, '
+                             'that it speaks the command frame (bit %d): digital outputs rest on the request number of each reply' % wire.FEATURE_BIT,
+                             'feature list read on the wire: %s' % ('0x%08X' % guard.features if guard.features is not None else 'none')):
+                raise RuntimeError('digital outputs were asked for with nobody at the arena, and the controller has not said that it speaks the command frame: nothing is shown or driven')
         # The state the pass starts from must be known, from the controller itself: its mode
         # record, read now, says that no display is running. Without that record the pass
         # cannot know it, and it changes nothing (it ends here, having only read).
@@ -1641,6 +1662,8 @@ async def run(args, flags=None):
         if bridge.own_reads:
             rep.note('reads the bridge made itself', '%d: the other side of a possible loop cable, right before each request that makes a digital port an output or drives it'
                      % bridge.own_reads)
+        if bridge.no_reply:
+            rep.note('requests that got no reply', '%d: the controller answered a later request, so these are no longer waited for (the page got the later replies)' % bridge.no_reply)
         if bridge.order_lost:
             rep.note('replies could not be matched to requests from some point on', bridge.order_lost + '. From then on no request that makes a digital port an output or drives it was written')
         rec_end = (left or {}).get('record_after') or (left or {}).get('record')
@@ -1681,7 +1704,12 @@ async def run(args, flags=None):
         obs['bytes_from_controller'] = trace.rx
         obs['wire'] = {'shown': guard.shown, 'brightest_range': guard.brightest, 'refused': guard.refused, 'held_back': guard.held,
                        'armed': guard.armed, 'reads': guard.reads, 'requests_that_are_not_reads': guard.writes,
-                       'reads_of_the_bridge_itself': bridge.own_reads, 'reply_order_lost': bridge.order_lost}
+                       'reads_of_the_bridge_itself': bridge.own_reads, 'reply_order_lost': bridge.order_lost, 'requests_without_a_reply': bridge.no_reply,
+                       'replies_dropped_that_answer_no_open_request': bridge.stale, 'bytes_dropped_that_are_no_frame': bridge.noise,
+                       'frames_the_controller_sent_unasked': bridge.unasked}
+        if bridge.stale or bridge.noise:
+            rep.note('dropped on the wire', '%d repl%s that answered no open request (another request number or opcode), %d byte(s) that were no frame; see wire.log'
+                     % (bridge.stale, 'y' if bridge.stale == 1 else 'ies', bridge.noise))
         obs['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
         trace.close()
         obs['trace_lines_not_written'] = trace.failed
@@ -1720,6 +1748,24 @@ NOT_COVERED = """
 """
 
 
+def outputs_without_person(form=None, rule=None, open_points=None):
+    """May `--dio` / `--d34` run on a real controller with nobody at the arena? → None, or
+    why not. They may when this script writes the command frame (wire format version 2),
+    the bridge tells the answer to its read of the other side by the request number, and
+    no point of that rule is left open by a review. The pass then asks one thing more of
+    the controller, on the wire: its feature list must say that it speaks the frame
+    (`Guard.need_frame`)."""
+    form = wire.FORM if form is None else form
+    rule = OUTPUT_RULE if rule is None else rule
+    open_points = OUTPUT_RULE_OPEN if open_points is None else open_points
+    if form != 'frame-v2' or rule != 'request-number':
+        return ('on this wire form (%s) the check that keeps two outputs off one cable cannot tell an old reply from the answer to its own read (rule: %s): '
+                'it lowers that risk and cannot rule it out from the host' % (form, rule))
+    if open_points:
+        return 'the check that keeps two outputs off one cable has points a review left open: ' + '; '.join(open_points)
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--device', required=True, help='serial device of the controller, or "sim" for the simulated controller')
@@ -1744,7 +1790,8 @@ def main():
     ap.add_argument('--dio-loop', action='store_true', help='Digital IO 1 is cabled to 3 and 2 to 4: check the level on the input (with --dio)')
     ap.add_argument('--max-power', type=float, default=0.25, help='do not play a pattern above this fraction of full arena power (default 0.25)')
     ap.add_argument('--d34', action='store_true', help='switch Digital IO 3 / 4 to outputs and set PWM (off by default)')
-    ap.add_argument('--attended', action='store_true', help='somebody is at the arena and can pull a cable: needed for --dio and --d34 on a real controller')
+    ap.add_argument('--attended', action='store_true', help='somebody is at the arena and can pull a cable. Without it, --dio and --d34 on a real controller run only on the '
+                    'command frame (replies with a request number) and a controller that says it speaks it')
     ap.add_argument('--windows', action='store_true', help='apply and revert a session-only window table on one panel (off by default)')
     ap.add_argument('--strict', action='store_true', help='a check that cannot be made (a missing measurement, a control that is switched off) fails the pass; only the opt-ins that were not asked for are still skipped')
     ap.add_argument('--chrome', help='Chrome/Edge executable (default: auto-detect or $CHROME)')
@@ -1752,10 +1799,10 @@ def main():
     if os.path.exists(os.path.join(args.out, 'wire.log')):
         ap.error('--out %s already holds a pass (its wire.log): name a new directory, so that the record of that pass is kept' % args.out)
     if args.device != 'sim' and (args.dio or args.d34) and not args.attended:
-        ap.error('--dio and --d34 on a real controller need --attended: Digital IO 1 / 2 may be cabled to 3 / 4, and the check that keeps '
-                 'two outputs off one cable lowers that risk and cannot rule it out from the host (docs/development/g6-studio-feature-table.md, '
-                 '"Revision 13" and "Left open"). '
-                 'Give --attended only when somebody is at the arena')
+        why = outputs_without_person()
+        if why:
+            ap.error('--dio and --d34 on a real controller need --attended: Digital IO 1 / 2 may be cabled to 3 / 4, and ' + why +
+                     ' (docs/development/g6-studio-feature-table.md). Give --attended only when somebody is at the arena')
     if not RANGE_MIN <= args.range <= 6:
         ap.error('--range must be %d to 6: this pass shows nothing brighter than range %d (all LEDs on at range 0 or 1 is too much load to release at once on a USB-C contract)' % (RANGE_MIN, RANGE_MIN))
 
