@@ -609,7 +609,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). What comes back is split into frames and text lines by the frame parser of `arena_interface` (`FrameReader`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
 | `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
-| `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`. |
+| `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test` (about 15 minutes). The file is in sections. To run one, at the repository root: `pixi run python tests/test-rig-bringup.py --section NAME`; `--list` names them. |
 | `bringup/patfile.py` | Reads a pattern file and checks every byte of it. |
 | `bringup/patterns/` | The test patterns for the SD card and the script that makes them. |
 | `tests/test-rig-bringup-patterns.py` (repository root) | The tests of the patterns. No hardware. |

@@ -5,6 +5,16 @@ Run by `pixi run test` at the repository root (scripts/run-tests.py finds tests/
 Standalone, no pytest. Needs Node.js (the root environment has it): the simulated controller
 is the JavaScript one of G6 Studio (js/g6-studio-sim.js). NO SERIAL PORT IS OPENED.
 
+The checks wait on the real clock (a watch of a PWM output takes its seconds), and the whole
+file takes about 15 minutes. It is in sections:
+
+    python tests/test-rig-bringup.py                      all sections, one after another (about 15 minutes)
+    python tests/test-rig-bringup.py --section test-kit   one section (--list names them)
+
+A section is a function with `@section(seconds)`. What two sections use is at module level,
+above the first section. A section must leave the modules it changes as it found them: the
+next one may run without it.
+
 What it pins:
   1. The catalog (checks.toml) is sound and covers what the plan asks for.
   2. the lab's Python interface (arena_interface) builds every request, and rig/bringup/records.py
@@ -22,6 +32,7 @@ What it pins:
 """
 from __future__ import annotations
 
+import argparse
 import builtins
 import copy
 import contextlib
@@ -323,15 +334,394 @@ def run_main(argv: list[str]) -> tuple[int, str]:
     return rc, out.getvalue()
 
 
-def main() -> int:
-    node = shutil.which("node")
-    if not node:
-        print("FAIL: Node.js is needed for this test (the simulated controller is JavaScript).")
-        return 1
+# ── Shared by the sections ──
+# Each section below is a function, and it can run alone (`--section`). What two sections
+# use is here. `cat` and `node` are set by setup().
 
+cat: dict = {}
+node = ""
+
+# The whole runs of the first sections use the real interval and tolerance of the metronome
+# check (`real_rate=True`). The many runs of the other sections use a short interval, so the
+# tolerance is wide; the rate cases pin it. run_here() sets it for each section.
+REAL_RATE = (checks.RATE_INTERVAL_S, checks.RATE_TOLERANCE)
+SHORT_RATE = (0.25, 0.25)
+
+# The sections, in the order of the file. name: (the function, about how many seconds it takes,
+# real_rate). The seconds only decide which section starts first when they run side by side;
+# --list shows them.
+SECTIONS: dict[str, tuple] = {}
+
+
+def section(seconds: int, real_rate: bool = False):
+    """Marks a function as a section of this file. Its name on the command line is the
+    function's, with hyphens."""
+
+    def register(fn):
+        SECTIONS[fn.__name__.replace("_", "-")] = (fn, seconds, real_rate)
+        return fn
+
+    return register
+
+
+# replies that are cut or changed
+def cut_to(reply: bytes, n: int) -> bytes:
+    """The same reply with only the first n bytes of its payload."""
+    return bytes([2 + n]) + reply[1:3] + reply[3 : 3 + n]
+
+
+
+def set_byte(at: int, value: int):
+    def fn(p: bytearray) -> None:
+        p[at] = value
+
+    return fn
+
+
+
+def or_byte(at: int, bits: int):
+    def fn(p: bytearray) -> None:
+        p[at] |= bits
+
+    return fn
+
+
+
+def on_second(fn):
+    def patch(p: bytearray, link) -> None:
+        if sum(1 for f in link.sent if f[1] == 0x95) >= 2:
+            fn(p)
+
+    return patch
+
+
+
+def add32(at: int, n: int):
+    def fn(p: bytearray) -> None:
+        p[at : at + 4] = ((int.from_bytes(p[at : at + 4], "little") + n) & 0xFFFFFFFF).to_bytes(4, "little")
+
+    return fn
+
+
+
+# a person at the keyboard
+class Tty:
+    def isatty(self) -> bool:
+        return True
+
+
+
+def typed(replies: dict, fn, default=""):
+    """Run fn() as on a terminal. replies: {words of a question: the answer typed}; an
+    answer that is an exception is raised (end of input). Other questions get `default`."""
+    real_tty, old_input = sys.stdin, builtins.input
+
+    def fake_input(prompt=""):
+        for words, reply in replies.items():
+            if words in prompt:
+                if isinstance(reply, Exception):
+                    raise reply
+                return reply
+        return default
+
+    builtins.input, sys.stdin = fake_input, Tty()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fn()
+    finally:
+        builtins.input, sys.stdin = old_input, real_tty
+
+
+
+def namespace(**kw):
+    base = dict(have="cable", rig="r", by="b", board="10-10-v2", rows=2, yes=False, sim=False, panel_query=False, display=False, kit=None)
+    base.update(kw)
+    return bringup.argparse.Namespace(**base)
+
+
+
+# The bench of 2026-12-30: 4 rows driven, panels in rows 1 and 2. The dark frames at start-up
+# go out before the scan, so the empty positions have bad replies.
+def bad_on(panels, total=None):
+    def fn(p: bytearray) -> None:
+        n = 2 * len(panels) if total is None else total
+        p[4:8] = (int.from_bytes(p[4:8], "little") + n + 100).to_bytes(4, "little")
+        p[8:12] = (int.from_bytes(p[8:12], "little") + 100).to_bytes(4, "little")
+        p[16:20] = n.to_bytes(4, "little")  # class "none": nothing drove the return line
+        for q in panels:
+            p[69 + 2 * (q - 1) : 71 + 2 * (q - 1)] = (2).to_bytes(2, "little")
+
+    return fn
+
+
+bench = {"uniform": True, "rows": 4, "absent": list(range(21, 41))}
+two_rows = {**ANSWERS, "rows": 2}
+
+
+def pairs_of_40(p: bytearray) -> None:  # the firmware counts the pairs of the positions it drives; the simulator those of the panels that answer
+    p[12] = 20
+
+
+
+def run_bench(d4=None, more=None, answers=None, sim=None):
+    patches = {0x1E: pairs_of_40, **(more or {})}
+    if d4:
+        patches[0xD4] = d4
+    return run_patched(cat, sim_options=sim or bench, patches=patches, answers=answers or two_rows)
+
+
+
+def failed(res_) -> list:
+    return [r.id for r in res_.values() if r.status == "fail"]
+
+
+NO_RECORD_YET = "2026-12-21T00:00:00.000000Z"
+
+# a run of the display checks
+SHOWN = {"connect", "firmware", "features", "board", "mode-after-boot", "active-rows", "panels-present"}
+DISPLAY_ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": False, "display": True}
+
+
+def ops(link) -> list[int]:
+    """The commands sent so far; a streamed frame counts as 0x32."""
+    return [0x32 if f[0] == 0x32 and len(f) > 1000 else f[1] for f in link.sent]
+
+
+
+def display_run(only, patches=None, dead=None, raw=None, sim_options=None, answers=None, simulated=True, person=None, late=None):
+    """The checks that fill the state, then the checks named in `only`."""
+    sub = copy.deepcopy(cat)
+    for c in sub["checks"]:
+        c["built"] = c["built"] and c["id"] in SHOWN | set(only)
+    # A controller that has been up for a second: its 1 ms samples reach back past the window of the supply current.
+    link = PatchLink(SimLink({"upMs": 1000, **(sim_options or {"uniform": True})}), patches, dead, late, simulated=simulated, raw=raw)
+    try:
+        ctx = checks.Context(link, answers or dict(DISPLAY_ANSWERS))
+        ctx.person = person
+        res = checks.run_checks(ctx, sub)
+    finally:
+        try:
+            link.end = end_state(link.inner)
+        except Exception:
+            link.end = None
+        link.close()
+    return res, link, ctx
+
+
+
+def end_state(inner) -> dict:
+    """What the simulated controller itself says after a run, asked past the patches: the
+    directions, Analog Out, the PWM. (What the commands of a run say is not proof: a
+    command can be refused or lost.)"""
+    inner.resync()
+
+    def ask(frame: bytes):
+        return records.decode_response(inner.request(frame, 2.0))
+
+    pair, roles, ao = records.decode_dio34(ask(cmd.get_dio34())), records.decode_dio_role(ask(cmd.get_dio_role())), records.decode_ao_voltage(ask(cmd.get_ao_voltage()))
+    pwm = records.decode_dio34_pwm(ask(cmd.get_dio34_pwm()))
+    mode = records.decode_operating_mode(ask(cmd.get_operating_mode()))
+    return {
+        "d34": pair["mode_code"],
+        "r1": roles[0]["role_code"],
+        "r2": roles[1]["role_code"],
+        "ao": ao["mv"],
+        "period": pwm["period_us"] if pwm else None,
+        "duty": (pwm["duty3"], pwm["duty4"]) if pwm else None,
+        "standard": bool(mode and not mode["custom"] and mode["mode"] == 0),
+        "running": bool(mode and mode["running"]),
+    }
+
+
+
+def refuse(text: str):
+    return lambda reply: bytes([2 + len(text), 1, reply[2]]) + text.encode()
+
+
+no_current = {"uniform": True, "features": 0x3FFFF & ~(1 << 5) & ~(1 << 16)}
+
+
+def display_at(n: int):  # the n-th health record says that a display runs
+    seen = []
+
+    def patch(p):
+        seen.append(1)
+        if len(seen) == n:
+            p[1] |= 0x04
+
+    return patch
+
+
+
+# a run of the checks of the test kit
+KIT_IDS = ["cabling", "analog-out", "analog-in", "dio-12-out", "dio-12-in", "dio-34", "dio-34-pwm"]
+KIT_ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": False, "display": True, "kit": "plain"}
+
+
+def kit_run(only, patches=None, dead=None, raw=None, sim=None, answers=None, simulated=True, person=None, late=None):
+    return display_run(only, patches, dead, raw, {"uniform": True, "kit": "plain", "tee": True, **(sim or {})}, answers or dict(KIT_ANSWERS), simulated, person, late)
+
+
+
+def left(link_) -> dict:
+    """What the commands of a run leave: the direction of each port and the level of Analog Out."""
+    st_ = {"d34": None, "r1": None, "r2": None, "ao": None}
+    for f in link_.sent:
+        if f[1] == 0xAE:
+            st_["d34"] = f[2]
+        elif f[1] == 0xAC:
+            st_[f"r{f[2]}"] = f[3]
+        elif f[1] == 0xA0:
+            st_["ao"] = int.from_bytes(f[2:4], "little")
+    return st_
+
+
+SAFE = {"d34": 0, "r1": 1, "r2": 1, "ao": 0}
+
+
+def drove(link_) -> list[str]:
+    """The commands that put a level on a connector: Analog Out above 0 V, a port made an output, a level, PWM."""
+    return [bytes(f).hex(" ") for f in link_.sent if (f[1] == 0xA0 and int.from_bytes(f[2:4], "little") > 0) or (f[1] == 0xAC and f[3] >= 2) or (f[1] == 0xAE and f[2] == 1) or f[1] in (0xAA, 0x92)]
+
+
+
+def both_ends(link_) -> bool:
+    """True when the commands ever made both ends of a cable outputs: Digital IO 3 and 4 while port 1 or 2 was not an input."""
+    r, d34 = {1: None, 2: None}, None
+    for f in link_.sent:
+        if f[1] == 0xAC:
+            r[f[2]] = f[3]
+        elif f[1] == 0xAE:
+            d34 = f[2]
+        if d34 == 1 and (r[1] != 1 or r[2] != 1):
+            return True
+    return False
+
+
+
+def last_ao(link_) -> int:
+    sent = [f for f in link_.sent if f[1] == 0xA0]
+    return int.from_bytes(sent[-1][2:4], "little") if sent else 0
+
+
+
+def summaries(res_, ids) -> str:
+    return str({k: f"{res_[k].status}: {res_[k].summary[:110]}" for k in ids if k in res_})
+
+
+
+def two_outputs(link_) -> bool:
+    """True when the commands ever made Digital IO 1 and 2 outputs at the same time."""
+    r = {1: 1, 2: 1}
+    for f in link_.sent:
+        if f[1] == 0xAC:
+            r[f[2]] = f[3]
+            if r[1] >= 2 and r[2] >= 2:
+                return True
+    return False
+
+
+
+def accepted(reply: bytes) -> bytes:
+    return bytes([2, 0, reply[2]]) if reply[1] else reply
+
+
+
+class DeadAfter:
+    """Opcodes that get no reply from the first time `trigger` is sent."""
+
+    def __init__(self, trigger: int, opcodes: set) -> None:
+        self.trigger, self.opcodes, self.on = trigger, opcodes, False
+
+    def __contains__(self, op: int) -> bool:
+        if op == self.trigger:
+            self.on = True
+        return self.on and op in self.opcodes
+
+
+
+def other_mode(p: bytearray) -> None:
+    p[1] = 1
+
+
+
+# the PWM check
+def slow_reads(p: bytearray) -> None:
+    time.sleep(0.025)  # every edge of the 100 ms period is still seen, with fewer reads than the check asks for
+
+
+
+def no_periods(p: bytearray) -> None:
+    p[10:14] = bytes(4)
+
+
+
+def wave(cycle, step=0.002, took=0.0005, seconds=2.0, start=0.002, skip=()):
+    """Reads of a line whose periods are `cycle`, (high s, low s), taken in turn. `skip`: times of reads to leave out."""
+    parts, at, k = [], 0.0, 0
+    while at <= seconds + 1:
+        high, low = cycle[k % len(cycle)]
+        parts.append((at, at + high))
+        at, k = at + high + low, k + 1
+    out, when, i = [], start, 0
+    while when <= seconds + 1e-9:
+        while i + 1 < len(parts) and parts[i + 1][0] <= when + 1e-12:
+            i += 1
+        level = int(parts[i][0] <= when + 1e-12 < parts[i][1] - 1e-12)
+        if not any(abs(when - x) < step / 4 for x in skip):
+            out.append((when, level, level, when - took))
+        when += step
+    return out
+
+
+one_short = [(0.05, 0.05)] * 5 + [(0.03, 0.07)] + [(0.05, 0.05)] * 30  # one short pulse in the whole watch
+
+
+def n93(link_) -> int:
+    return len([f for f in link_.sent if f[1] == 0x93])
+
+
+PWM_STEPS = {cmd.set_dio34_pwm(3, 500, 100000): 1, cmd.set_dio34_pwm(4, 250): 2, cmd.set_dio34_pwm(3, 500, 1000): 3}
+
+
+def where(link_) -> tuple[int, str, int]:
+    """Which request for the PWM record this is: (step 1 to 3 or 0, "before" or "after"
+    the watch, which watch of the step: 2 is the repeat). Told by the last PWM command, so
+    a watch that this computer repeats by itself does not move the place."""
+    at = max((i for i, f in enumerate(link_.sent) if f[1] == 0x92), default=None)
+    if at is None:
+        return (0, "", 0)
+    n = len([f for f in link_.sent[at + 1 :] if f[1] == 0x93])  # this request is one of them
+    return (PWM_STEPS.get(bytes(link_.sent[at]), 0), "before" if n % 2 else "after", (n + 1) // 2)
+
+
+
+def late_count(p: bytearray, link_) -> None:
+    if where(link_) == (1, "after", 1):
+        time.sleep(0.5)  # this computer stops before it gets the count of periods after the first watch
+
+
+
+def field(at: int, size: int, value: int):
+    return lambda p: p.__setitem__(slice(at, at + size), value.to_bytes(size, "little"))
+
+
+
+# the up-time of the controller
+def restarted_late(p: bytearray, link_) -> None:
+    if len([f for f in link_.sent if f[1] == 0xCA]) >= 2:
+        p[2:6] = (300).to_bytes(4, "little")
+
+
+
+def uptime_frozen(p: bytearray) -> None:
+    p[2:6] = (5000).to_bytes(4, "little")
+
+
+@section(1, real_rate=True)
+def catalog() -> None:
     # ── 1. the catalog ──
     print("== checks.toml")
-    cat = checks.load_catalog()
     problems = checks.catalog_problems(cat)
     check("the catalog has no problems", not problems, "; ".join(problems))
     # The run plan (owner, 2026-12-21): 15 minutes, 25 with an AD3, each kit connected once.
@@ -412,6 +802,9 @@ def main() -> int:
     check("the review table has one row per check", len(rows) == len(ids), f"{len(rows)} rows, {len(ids)} checks")
     check("every table row has eleven cells, the time in the run among them", all(len(re.split(r"(?<!\\)\|", ln)) == 13 for ln in rows) and "Time in the run" in md)
 
+
+@section(1, real_rate=True)
+def wire_and_records() -> None:
     # ── 2. the library's requests and records.py against the JavaScript wire ──
     print("== arena_interface and records.py against js/arena-wire-g6.js and js/g6-studio-wire.js")
     steps = [
@@ -744,9 +1137,6 @@ def main() -> int:
     check("a refused reply gives its reason", records.refusal_text(bytes([5, 1, 0x1D]) + b"no!") == "no!" and records.decode_operating_mode(bytes([5, 1, 0x1D]) + b"no!") is None)
 
     # where the library and the JavaScript read a reply differently (see the head of records.py)
-    def cut_to(reply: bytes, n: int) -> bytes:
-        """The same reply with only the first n bytes of its payload."""
-        return bytes([2 + n]) + reply[1:3] + reply[3 : 3 + n]
 
     own = SimLink({"uniform": True, "crash": "fault", "kit": "plain"})
     try:
@@ -930,8 +1320,12 @@ def main() -> int:
         bringup.library_problem, bringup.SimLink = real_problem, real_sim
     check("a run with another commit of the library than the pinned one ends before the link is opened, with status 2 and what to do", rc == 2 and "not the commit that the repository pins" in out and not opened and "Traceback" not in out, f"rc {rc} opened {opened} {out[-200:]}")
 
+
+@section(12, real_rate=True)
+def sim_runs() -> None:
     # ── 3. whole runs against the simulated controller ──
     print("== pixi run bringup -- --sim")
+    built = [c for c in cat["checks"] if c["built"]]
     tmp = Path(tempfile.mkdtemp(prefix="bringup-test-"))
     try:
         rc, out, run_dir = run_bringup(["--sim", "--by", "tester"], tmp / "a")
@@ -1032,12 +1426,11 @@ def main() -> int:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
+
+@section(30)
+def verdicts() -> None:
     # ── 4. the verdict of each check when the controller reports a fault ──
     print("== verdicts")
-
-    # The whole runs above used the real interval and tolerance of the metronome check. The
-    # many runs below use a short interval, so the tolerance is wide; the rate cases pin it.
-    checks.RATE_INTERVAL_S, checks.RATE_TOLERANCE = 0.25, 0.25
 
     def verdict(cid: str, **kw) -> str:
         res, _link, _ctx = run_patched(cat, **kw)
@@ -1045,18 +1438,6 @@ def main() -> int:
 
     res, link, _ = run_patched(cat)
     check("a uniform simulated arena: nothing fails", all(r.status != "fail" for r in res.values()), str({k: r.summary for k, r in res.items() if r.status == "fail"}))
-
-    def set_byte(at: int, value: int):
-        def fn(p: bytearray) -> None:
-            p[at] = value
-
-        return fn
-
-    def or_byte(at: int, bits: int):
-        def fn(p: bytearray) -> None:
-            p[at] |= bits
-
-        return fn
 
     res, link, _ = run_patched(cat, patches={0x1E: or_byte(7, 0x01)})
     check(
@@ -1097,18 +1478,6 @@ def main() -> int:
     check("a firmware built from changed code is CHECK", verdict("firmware", patches={0xCB: or_byte(3, 0x01)}) == "check")
     # The metronome verdict is about the time between its two readings. What the counters
     # held before is CHECK (the panel scan and the identity query can add to them).
-    def on_second(fn):
-        def patch(p: bytearray, link) -> None:
-            if sum(1 for f in link.sent if f[1] == 0x95) >= 2:
-                fn(p)
-
-        return patch
-
-    def add32(at: int, n: int):
-        def fn(p: bytearray) -> None:
-            p[at : at + 4] = ((int.from_bytes(p[at : at + 4], "little") + n) & 0xFFFFFFFF).to_bytes(4, "little")
-
-        return fn
 
     res, _, _ = run_patched(cat, patches={0x95: set_byte(7, 1)})
     check("a lost tick from before the measurement is CHECK and is named", res["metronome-rest"].status == "check" and "1 lost ticks" in res["metronome-rest"].summary, res["metronome-rest"].summary)
@@ -1236,6 +1605,9 @@ def main() -> int:
         str(after),
     )
 
+
+@section(86)
+def review_cases() -> None:
     # ── 4b. the cases of the review of 2026-12-21 ──
     print("== review cases")
 
@@ -1477,34 +1849,6 @@ def main() -> int:
     )
 
     # The question for the panel query: only a typed yes allows it.
-    class Tty:
-        def isatty(self) -> bool:
-            return True
-
-    def typed(replies: dict, fn, default=""):
-        """Run fn() as on a terminal. replies: {words of a question: the answer typed}; an
-        answer that is an exception is raised (end of input). Other questions get `default`."""
-        real_tty, old_input = sys.stdin, builtins.input
-
-        def fake_input(prompt=""):
-            for words, reply in replies.items():
-                if words in prompt:
-                    if isinstance(reply, Exception):
-                        raise reply
-                    return reply
-            return default
-
-        builtins.input, sys.stdin = fake_input, Tty()
-        try:
-            with contextlib.redirect_stdout(io.StringIO()):
-                return fn()
-        finally:
-            builtins.input, sys.stdin = old_input, real_tty
-
-    def namespace(**kw):
-        base = dict(have="cable", rig="r", by="b", board="10-10-v2", rows=2, yes=False, sim=False, panel_query=False, display=False, kit=None)
-        base.update(kw)
-        return bringup.argparse.Namespace(**base)
 
     def asked(reply) -> bool:
         return typed({"arena idle": "y", "panel identity query": reply}, lambda: bringup.gather_answers(namespace()))["panel_query"]
@@ -1795,35 +2139,6 @@ def main() -> int:
         res["panel-replies"].summary,
     )
 
-    # The bench of 2026-12-30: 4 rows driven, panels in rows 1 and 2. The dark frames at start-up
-    # go out before the scan, so the empty positions have bad replies.
-    def bad_on(panels, total=None):
-        def fn(p: bytearray) -> None:
-            n = 2 * len(panels) if total is None else total
-            p[4:8] = (int.from_bytes(p[4:8], "little") + n + 100).to_bytes(4, "little")
-            p[8:12] = (int.from_bytes(p[8:12], "little") + 100).to_bytes(4, "little")
-            p[16:20] = n.to_bytes(4, "little")  # class "none": nothing drove the return line
-            for q in panels:
-                p[69 + 2 * (q - 1) : 71 + 2 * (q - 1)] = (2).to_bytes(2, "little")
-
-        return fn
-
-    bench = {"uniform": True, "rows": 4, "absent": list(range(21, 41))}
-    two_rows = {**ANSWERS, "rows": 2}
-
-    def pairs_of_40(p: bytearray) -> None:  # the firmware counts the pairs of the positions it drives; the simulator those of the panels that answer
-        p[12] = 20
-
-    def run_bench(d4=None, more=None, answers=None, sim=None):
-        patches = {0x1E: pairs_of_40, **(more or {})}
-        if d4:
-            patches[0xD4] = d4
-        return run_patched(cat, sim_options=sim or bench, patches=patches, answers=answers or two_rows)
-
-    def failed(res_) -> list:
-        return [r.id for r in res_.values() if r.status == "fail"]
-
-    NO_RECORD_YET = "2026-12-21T00:00:00.000000Z"
     res, _, ctx = run_bench()
     check(
         "the bench set-up with nothing wrong: no failed check, the panel checks pass, Arena shape is the one CHECK, and that CHECK keeps the run from becoming the rig's record",
@@ -2093,9 +2408,13 @@ def main() -> int:
         res["panel-identity"].summary,
     )
 
+
+@section(65)
+def review_cases_card() -> None:
     # ── Test patterns on the card ──
     # These cases are about the check of the test patterns alone: the other checks that read the
     # card (the card as a whole, old files, the read-back) have their own cases further down.
+    print("== review cases: the test patterns on the card, the Qwiic jack")
     tp_cat = copy.deepcopy(cat)
     for c in tp_cat["checks"]:
         c["built"] = c["built"] and c["id"] not in ("sd-card", "old-patterns", "sd-readback")
@@ -2901,7 +3220,6 @@ def main() -> int:
     rc = subprocess.run([sys.executable, str(ROOT / "rig" / "bringup" / "bringup.py"), "--sim", "--pa"], capture_output=True, text=True)
     check("a flag cut short (--pa for --panel-query) is refused", rc.returncode == 2 and "unrecognized arguments" in rc.stderr, rc.stderr[-200:])
 
-
     def contract_of_nothing(p: bytearray) -> None:
         p[10:14] = bytes(4)
 
@@ -3007,6 +3325,9 @@ def main() -> int:
     check("an inventory whose second page repeats the first is refused", read_inv(lambda f: inventory_page(40, 0, 32)) is None)
     check("an inventory whose pages disagree on the count is refused", read_inv(lambda f: inventory_page(40 if len(f) == 2 else 39, f[2] if len(f) > 2 else 0, 32 if len(f) == 2 else 7)) is None)
 
+
+@section(116)
+def display_checks() -> None:
     # ── 4b. the display checks (section C of checks.py) ──
     print("== display checks")
     check("the supply current is read only after the display has been as it is for longer than the mean reaches back", checks.SETTLE_S * 1000 > checks.SUPPLY_WINDOW_MS)
@@ -3053,61 +3374,10 @@ def main() -> int:
     # The verdicts, on the simulated controller with short waits (its current follows the display at once).
     slow = {k: getattr(checks, k) for k in ("SETTLE_S", "TEST_FRAME_S", "LOOK_S", "BANK_LOOK_S", "PLAY_S", "PLAY_WATCH_S", "STOPPED_TRIAL_S")}
     checks.SETTLE_S, checks.TEST_FRAME_S, checks.LOOK_S, checks.BANK_LOOK_S, checks.PLAY_S, checks.PLAY_WATCH_S, checks.STOPPED_TRIAL_S = 0.0, 0.3, 0.0, 0.0, 2.0, 1.5, 0.4
-    SHOWN = {"connect", "firmware", "features", "board", "mode-after-boot", "active-rows", "panels-present"}
-    DISPLAY_ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": False, "display": True}
-
-    def ops(link) -> list[int]:
-        """The commands sent so far; a streamed frame counts as 0x32."""
-        return [0x32 if f[0] == 0x32 and len(f) > 1000 else f[1] for f in link.sent]
-
-    def display_run(only, patches=None, dead=None, raw=None, sim_options=None, answers=None, simulated=True, person=None, late=None):
-        """The checks that fill the state, then the checks named in `only`."""
-        sub = copy.deepcopy(cat)
-        for c in sub["checks"]:
-            c["built"] = c["built"] and c["id"] in SHOWN | set(only)
-        # A controller that has been up for a second: its 1 ms samples reach back past the window of the supply current.
-        link = PatchLink(SimLink({"upMs": 1000, **(sim_options or {"uniform": True})}), patches, dead, late, simulated=simulated, raw=raw)
-        try:
-            ctx = checks.Context(link, answers or dict(DISPLAY_ANSWERS))
-            ctx.person = person
-            res = checks.run_checks(ctx, sub)
-        finally:
-            try:
-                link.end = end_state(link.inner)
-            except Exception:
-                link.end = None
-            link.close()
-        return res, link, ctx
-
-    def end_state(inner) -> dict:
-        """What the simulated controller itself says after a run, asked past the patches: the
-        directions, Analog Out, the PWM. (What the commands of a run say is not proof: a
-        command can be refused or lost.)"""
-        inner.resync()
-
-        def ask(frame: bytes):
-            return records.decode_response(inner.request(frame, 2.0))
-
-        pair, roles, ao = records.decode_dio34(ask(cmd.get_dio34())), records.decode_dio_role(ask(cmd.get_dio_role())), records.decode_ao_voltage(ask(cmd.get_ao_voltage()))
-        pwm = records.decode_dio34_pwm(ask(cmd.get_dio34_pwm()))
-        mode = records.decode_operating_mode(ask(cmd.get_operating_mode()))
-        return {
-            "d34": pair["mode_code"],
-            "r1": roles[0]["role_code"],
-            "r2": roles[1]["role_code"],
-            "ao": ao["mv"],
-            "period": pwm["period_us"] if pwm else None,
-            "duty": (pwm["duty3"], pwm["duty4"]) if pwm else None,
-            "standard": bool(mode and not mode["custom"] and mode["mode"] == 0),
-            "running": bool(mode and mode["running"]),
-        }
 
     def set_supply(payload, ma) -> None:
         for i in range(payload[10]):
             payload[11 + 7 * i + 4 : 11 + 7 * i + 6] = int(ma).to_bytes(2, "little")
-
-    def refuse(text: str):
-        return lambda reply: bytes([2 + len(text), 1, reply[2]]) + text.encode()
 
     def stop_then_mode(link) -> bool:
         """The run's last display command is followed by Stop and the mode record that confirms it."""
@@ -3191,7 +3461,6 @@ def main() -> int:
     check("a person who says yes is asked once, while all-on is shown, and the note about nobody looking is gone", res["all-on-off"].status == "pass" and len(asked) == 1 and "every panel lit" in asked[0] and not res["all-on-off"].notes, str(res["all-on-off"].notes))
     res, link, ctx = display_run(["all-on-off"], person=says(False))
     check("a person who saw a dark panel fails the check, whatever the current says", res["all-on-off"].status == "fail" and "stayed dark" in res["all-on-off"].summary, res["all-on-off"].summary)
-    no_current = {"uniform": True, "features": 0x3FFFF & ~(1 << 5) & ~(1 << 16)}
     res, link, ctx = display_run(["all-on-off", "range"], sim_options=no_current)
     check(
         "a board without a supply current reading, and nobody to look: all-on, all-off is for a person to check, and the range check shows nothing",
@@ -3357,16 +3626,6 @@ def main() -> int:
     # was seen is somebody else's.
     res, link, ctx = display_run(["all-on-off"], sim_options=no_current, simulated=False)
     health_reads = ops(link)[: ops(link).index(0xFF)].count(0xCA)
-
-    def display_at(n: int):  # the n-th health record says that a display runs
-        seen = []
-
-        def patch(p):
-            seen.append(1)
-            if len(seen) == n:
-                p[1] |= 0x04
-
-        return patch
 
     for real in (True, False):
         res, link, ctx = display_run(["all-on-off", "range"], sim_options=no_current, patches={0xCA: display_at(health_reads)}, simulated=not real)
@@ -3904,50 +4163,11 @@ def main() -> int:
     for k, v in slow.items():
         setattr(checks, k, v)
 
+
+@section(75)
+def test_kit() -> None:
     # ── 4e. the checks of the test kit, Stop, the range limits, the mode rules, health and the card ──
     print("== the test kit: outputs and inputs")
-    KIT_IDS = ["cabling", "analog-out", "analog-in", "dio-12-out", "dio-12-in", "dio-34", "dio-34-pwm"]
-    KIT_ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": False, "display": True, "kit": "plain"}
-
-    def kit_run(only, patches=None, dead=None, raw=None, sim=None, answers=None, simulated=True, person=None, late=None):
-        return display_run(only, patches, dead, raw, {"uniform": True, "kit": "plain", "tee": True, **(sim or {})}, answers or dict(KIT_ANSWERS), simulated, person, late)
-
-    def left(link_) -> dict:
-        """What the commands of a run leave: the direction of each port and the level of Analog Out."""
-        st_ = {"d34": None, "r1": None, "r2": None, "ao": None}
-        for f in link_.sent:
-            if f[1] == 0xAE:
-                st_["d34"] = f[2]
-            elif f[1] == 0xAC:
-                st_[f"r{f[2]}"] = f[3]
-            elif f[1] == 0xA0:
-                st_["ao"] = int.from_bytes(f[2:4], "little")
-        return st_
-
-    SAFE = {"d34": 0, "r1": 1, "r2": 1, "ao": 0}
-
-    def drove(link_) -> list[str]:
-        """The commands that put a level on a connector: Analog Out above 0 V, a port made an output, a level, PWM."""
-        return [bytes(f).hex(" ") for f in link_.sent if (f[1] == 0xA0 and int.from_bytes(f[2:4], "little") > 0) or (f[1] == 0xAC and f[3] >= 2) or (f[1] == 0xAE and f[2] == 1) or f[1] in (0xAA, 0x92)]
-
-    def both_ends(link_) -> bool:
-        """True when the commands ever made both ends of a cable outputs: Digital IO 3 and 4 while port 1 or 2 was not an input."""
-        r, d34 = {1: None, 2: None}, None
-        for f in link_.sent:
-            if f[1] == 0xAC:
-                r[f[2]] = f[3]
-            elif f[1] == 0xAE:
-                d34 = f[2]
-            if d34 == 1 and (r[1] != 1 or r[2] != 1):
-                return True
-        return False
-
-    def last_ao(link_) -> int:
-        sent = [f for f in link_.sent if f[1] == 0xA0]
-        return int.from_bytes(sent[-1][2:4], "little") if sent else 0
-
-    def summaries(res_, ids) -> str:
-        return str({k: f"{res_[k].status}: {res_[k].summary[:110]}" for k in ids if k in res_})
 
     # consent, and what comes first
     res, link, ctx = kit_run(KIT_IDS + ["stop"], answers={**KIT_ANSWERS, "kit": None})
@@ -4197,16 +4417,6 @@ def main() -> int:
         if p[3]:
             p[4] = 1  # Digital IO 4 reads high whenever Digital IO 3 does
 
-    def two_outputs(link_) -> bool:
-        """True when the commands ever made Digital IO 1 and 2 outputs at the same time."""
-        r = {1: 1, 2: 1}
-        for f in link_.sent:
-            if f[1] == 0xAC:
-                r[f[2]] = f[3]
-                if r[1] >= 2 and r[2] >= 2:
-                    return True
-        return False
-
     res, link, ctx = kit_run(["cabling", "dio-12-out"], patches={0xAF: shorted})
     check(
         "Digital IO 4 that follows Digital IO 3: cabling fails, and the outputs check does not set the two ports to different levels",
@@ -4224,18 +4434,12 @@ def main() -> int:
         res["dio-12-in"].summary,
     )
 
-    def accepted(reply: bytes) -> bytes:
-        return bytes([2, 0, reply[2]]) if reply[1] else reply
-
     res, link, ctx = kit_run(["cabling", "dio-34"], raw={0xAA: accepted})
     check(
         "a level for Digital IO 3 that is accepted while the pair is inputs fails, and nothing more is driven in the check",
         res["dio-34"].status == "fail" and "took a level for Digital IO 3" in res["dio-34"].summary and left(link) == SAFE,
         res["dio-34"].summary,
     )
-
-    def no_periods(p: bytearray) -> None:
-        p[10:14] = bytes(4)
 
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: no_periods})
     check(
@@ -4296,16 +4500,6 @@ def main() -> int:
     )
 
     # the link fails while an output is on
-    class DeadAfter:
-        """Opcodes that get no reply from the first time `trigger` is sent."""
-
-        def __init__(self, trigger: int, opcodes: set) -> None:
-            self.trigger, self.opcodes, self.on = trigger, opcodes, False
-
-        def __contains__(self, op: int) -> bool:
-            if op == self.trigger:
-                self.on = True
-            return self.on and op in self.opcodes
 
     res, link, ctx = kit_run(KIT_IDS[:4], dead=DeadAfter(0xAA, {0xAA}), simulated=False)
     check(
@@ -4333,6 +4527,9 @@ def main() -> int:
     page = report.build_html({"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": False, "board": "10-10-v2", "rows": None, "have": [], "script": "s", "kit": "plain"}, cat, res_left, ctx_left.trace, ctx_left.state)
     check("the report of that run starts with a card that says an output may still be driven", 0 < page.find("An output may still be driven") < page.find('id="checklist"'))
 
+
+@section(46)
+def stop_range_mode() -> None:
     # ── Stop, the range limits and the mode rules ──
     print("== Stop, range limits, mode rules")
     res, link, ctx = kit_run(["cabling", "stop"])
@@ -4391,9 +4588,6 @@ def main() -> int:
     res, link, ctx = display_run(["mode-standard"])
     counted = re.search(r"The controller sent (\d+\.\d) frames per second", res["mode-standard"].summary)
     check("Standard mode: the record and 400 frames per second, counted by the controller", res["mode-standard"].status == "pass" and counted and abs(float(counted.group(1)) - 400) <= 4 and ended(link), res["mode-standard"].summary)
-
-    def other_mode(p: bytearray) -> None:
-        p[1] = 1
 
     res, link, ctx = display_run(["mode-standard"], patches={0x1D: other_mode})
     check("a controller that answers the selection of Standard with another mode fails, and nothing is shown", res["mode-standard"].status == "fail" and "After Standard was selected" in res["mode-standard"].summary and 0xFF not in ops(link), res["mode-standard"].summary)
@@ -4856,6 +5050,9 @@ def main() -> int:
         f"{res['mode-locks'].summary} / {res['play-pattern'].summary}",
     )
 
+
+@section(55)
+def first_review() -> None:
     # ── what the review of 2026-12-30 found ──
     print("== the kit, the modes and the card: faults the review found")
     DIO_IDS = ["dio-12-out", "dio-12-in", "dio-34", "dio-34-pwm"]
@@ -4975,11 +5172,6 @@ def main() -> int:
     check("a calibration method the script does not know: CHECK, with its number", res["analog-cal-check"].status == "check" and "method 9" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
 
     # PWM
-    def slow_reads(p: bytearray) -> None:
-        time.sleep(0.025)  # every edge of the 100 ms period is still seen, with fewer reads than the check asks for
-
-    def no_periods(p: bytearray) -> None:
-        p[10:14] = bytes(4)
 
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: slow_reads})
     check(
@@ -5139,26 +5331,8 @@ def main() -> int:
     v = judged([(0.02 * (i + 1), i % 2, i % 2, 0.02 * (i + 1) - 0.001) for i in range(100)])
     check("pwm: 100 reads that change every time show a period of 40 ms: wrong, though the reads are few", v["verdict"] == "wrong" and 39 < v["period_ms"][0] < 40 < v["period_ms"][1] < 41, str(v))
 
-    def wave(cycle, step=0.002, took=0.0005, seconds=2.0, start=0.002, skip=()):
-        """Reads of a line whose periods are `cycle`, (high s, low s), taken in turn. `skip`: times of reads to leave out."""
-        parts, at, k = [], 0.0, 0
-        while at <= seconds + 1:
-            high, low = cycle[k % len(cycle)]
-            parts.append((at, at + high))
-            at, k = at + high + low, k + 1
-        out, when, i = [], start, 0
-        while when <= seconds + 1e-9:
-            while i + 1 < len(parts) and parts[i + 1][0] <= when + 1e-12:
-                i += 1
-            level = int(parts[i][0] <= when + 1e-12 < parts[i][1] - 1e-12)
-            if not any(abs(when - x) < step / 4 for x in skip):
-                out.append((when, level, level, when - took))
-            when += step
-        return out
-
     v = judged(wave([(0.045, 0.045), (0.055, 0.055)]))
     check("pwm: periods of 90 ms and 110 ms in turn have the right mean, and are wrong: each period is judged alone too", v["verdict"] == "wrong" and any(w.startswith("one period of") for w in v["why"]) and 99 < v["period_ms"][0] < 101, str(v))
-    one_short = [(0.05, 0.05)] * 5 + [(0.03, 0.07)] + [(0.05, 0.05)] * 30  # one short pulse in the whole watch
     v, w = judged(wave(one_short)), judged(wave(one_short, skip=(0.530, 0.532, 0.534)))
     check(
         "pwm: one pulse of 30 ms among pulses of 50 ms is wrong; with the three reads after it taken away (no gap over 10 ms) the pulse can be 38 ms, so it is not judged: not ok",
@@ -5185,6 +5359,11 @@ def main() -> int:
         v["verdict"] == "unsure" and not v["qualified"] and v["marginal"] >= 1 and v["share_hi"] - v["share_lo"] < 0.1,
         str(v),
     )
+
+
+@section(48)
+def first_review_pwm_counts() -> None:
+    print("== the kit, the modes and the card: faults the review found (PWM: counts and samples)")
     cv = checks._count_verdict
     check("count: 20 periods in a time known to 20.0 to 20.1 periods is ok; 23 is wrong", cv(20, 20.0, 20.1, absolute=2) == "ok" and cv(23, 20.0, 20.1, absolute=2) == "wrong")
     check("count: 23 periods when a pause makes the time 20 to 21.5 periods is not ok and not wrong", cv(23, 20.0, 21.5, absolute=2) == "unsure")
@@ -5210,25 +5389,6 @@ def main() -> int:
         and checks._stayed_low([(0.35, 0, 0, 0.0)]) == "unsure"
         and checks._stayed_low([(0.35, 1, 0, 0.0)]) == "high",
     )
-
-    def n93(link_) -> int:
-        return len([f for f in link_.sent if f[1] == 0x93])
-
-    PWM_STEPS = {cmd.set_dio34_pwm(3, 500, 100000): 1, cmd.set_dio34_pwm(4, 250): 2, cmd.set_dio34_pwm(3, 500, 1000): 3}
-
-    def where(link_) -> tuple[int, str, int]:
-        """Which request for the PWM record this is: (step 1 to 3 or 0, "before" or "after"
-        the watch, which watch of the step: 2 is the repeat). Told by the last PWM command, so
-        a watch that this computer repeats by itself does not move the place."""
-        at = max((i for i, f in enumerate(link_.sent) if f[1] == 0x92), default=None)
-        if at is None:
-            return (0, "", 0)
-        n = len([f for f in link_.sent[at + 1 :] if f[1] == 0x93])  # this request is one of them
-        return (PWM_STEPS.get(bytes(link_.sent[at]), 0), "before" if n % 2 else "after", (n + 1) // 2)
-
-    def late_count(p: bytearray, link_) -> None:
-        if where(link_) == (1, "after", 1):
-            time.sleep(0.5)  # this computer stops before it gets the count of periods after the first watch
 
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: late_count})
     check(
@@ -5262,7 +5422,11 @@ def main() -> int:
         f"{r3.summary} {r3.table['rows'][0]}",
     )
 
+
+@section(87)
+def first_review_pwm_record() -> None:
     # the PWM record must stay as the check set it, both ports, at both counts of every watch
+    print("== the kit, the modes and the card: faults the review found (PWM: the record stays as set)")
     def not_as_set(step: int, when: str, change):
         def patch(p: bytearray, link_) -> None:
             if where(link_)[:2] == (step, when):
@@ -5272,9 +5436,6 @@ def main() -> int:
 
     def flag_off(bit: int):
         return lambda p: p.__setitem__(1, p[1] & ~bit)
-
-    def field(at: int, size: int, value: int):
-        return lambda p: p.__setitem__(slice(at, at + size), value.to_bytes(size, "little"))
 
     for rows_run, when, change, what in (
         (1, "after", flag_off(0x04), "no longer runs after the first watch"),
@@ -5377,7 +5538,11 @@ def main() -> int:
             f"{rp.summary} {[r[4] for r in rp.table['rows']]}",
         )
 
+
+@section(64)
+def first_review_pwm_as_found() -> None:
     # two reads of the record before the first PWM command that give two periods
+    print("== the kit, the modes and the card: faults the review found (PWM: the record as found, Stop)")
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], sim={"pwmPeriodUs": 2000})
     first_92 = next(i for i, f in enumerate(link.sent) if f[1] == 0x92)
     as_found = len([f for f in link.sent[:first_92] if f[1] == 0x93]) - 1  # the read "as found" is the one before the last of these
@@ -5538,7 +5703,11 @@ def main() -> int:
         f"{summaries(res, ['dio-34-pwm', 'sd-card'])} {ctx.state.get('link_failed')}",
     )
 
+
+@section(5)
+def first_review_modes_card() -> None:
     # range limits without a current reading
+    print("== the kit, the modes and the card: faults the review found (range limits, the mode, the card)")
     def supply_held(p: bytearray) -> None:
         for i in range(p[10]):
             p[11 + 7 * i + 6] |= 0x04
@@ -5629,6 +5798,9 @@ def main() -> int:
         f"{res['sd-demo-patterns'].summary} / {res['sd-readback'].summary}",
     )
 
+
+@section(44)
+def second_review() -> None:
     # ── what the second review of 2026-12-30 found ──
     print("== the kit, the modes and the card: faults the second review found")
 
@@ -5855,6 +6027,9 @@ def main() -> int:
         f"{res['sd-card'].summary} / {res['sd-demo-patterns'].summary} / {ctx.state.get('link_failed')}",
     )
 
+
+@section(7)
+def health_and_card() -> None:
     # ── health, and the card as a whole ──
     print("== health and the SD card")
     res, link, ctx = display_run(["health"])
@@ -5874,20 +6049,13 @@ def main() -> int:
         f"{res['health'].status}: {res['health'].summary} / {ctx.state.get('link_failed')}",
     )
 
-    def restarted_late(p: bytearray, link_) -> None:
-        if len([f for f in link_.sent if f[1] == 0xCA]) >= 2:
-            p[2:6] = (300).to_bytes(4, "little")
-
     res, link, ctx = display_run(["health"], patches={0xCA: restarted_late})
     check("an up-time that goes back during the run fails: the controller restarted", res["health"].status == "fail" and "restarted during this run" in res["health"].summary, res["health"].summary)
-
-    def frozen(p: bytearray) -> None:
-        p[2:6] = (5000).to_bytes(4, "little")
 
     real_slack = checks.UPTIME_SLACK_MS
     try:
         checks.UPTIME_SLACK_MS = -1  # any reading that did not grow with the clock counts
-        res, link, ctx = display_run(["health"], patches={0xCA: frozen})
+        res, link, ctx = display_run(["health"], patches={0xCA: uptime_frozen})
     finally:
         checks.UPTIME_SLACK_MS = real_slack
     check("an up-time that does not grow with the clock is taken as a restart", res["health"].status == "fail" and "restarted during this run" in res["health"].summary, res["health"].summary)
@@ -5967,6 +6135,9 @@ def main() -> int:
     res, link, ctx = display_run(["sd-readback"], sim_options={"uniform": True, "testPatterns": False})
     check("no test pattern on the card: the read-back is NOT RUN and says why", res["sd-readback"].status == "not_run" and "No test pattern is on the card" in res["sd-readback"].summary, res["sd-readback"].summary)
 
+
+@section(41)
+def third_review() -> None:
     # ── what the third review of 2026-12-30 found ──
     print("== the kit, the modes and the card: faults the third review found")
 
@@ -6082,7 +6253,7 @@ def main() -> int:
     real_span = checks.UPTIME_MIN_SPAN_S
     try:
         checks.UPTIME_MIN_SPAN_S = 0.0  # this run is shorter than a second
-        res, link, ctx = display_run(["health"], patches={0xCA: frozen})
+        res, link, ctx = display_run(["health"], patches={0xCA: uptime_frozen})
     finally:
         checks.UPTIME_MIN_SPAN_S = real_span
     check("an up-time that stands still through the run fails, with the tolerance of a real run", res["health"].status == "fail" and "did not grow" in res["health"].summary, res["health"].summary)
@@ -6104,6 +6275,9 @@ def main() -> int:
     res, link, ctx = display_run(["sd-card"], raw={0x88: refused_info})
     check("pattern info that is refused: the card check fails with the controller's answer and does not call the card damaged on one run", res["sd-card"].status == "fail" and "busy" in res["sd-card"].summary and "When a second run says the same" in res["sd-card"].summary, res["sd-card"].summary)
 
+
+@section(55)
+def fourth_review() -> None:
     # ── what the fourth review of 2026-12-30 found ──
     print("== the kit, the modes and the card: faults the fourth review found")
 
@@ -6231,9 +6405,13 @@ def main() -> int:
     check("Enter alone at the kit question means no", kit_asked("") is None and kit_asked(EOFError()) is None)
     check("a typed y allows the kit checks, and --kit plain is not asked again", kit_asked("y") == "plain" and typed({"arena idle": "y"}, lambda: bringup.gather_answers(namespace(kit="plain")))["kit"] == "plain")
 
+
+@section(9)
+def serial_link() -> None:
     # ── 4c. SerialLink against a stand-in for pyserial (no port is opened) ──
     print("== SerialLink (stand-in for pyserial)")
-    link_mod.RESYNC_QUIET_S, link_mod.RESYNC_MAX_S = 0.02, 0.2
+    real_resync = (link_mod.RESYNC_QUIET_S, link_mod.RESYNC_MAX_S)
+    link_mod.RESYNC_QUIET_S, link_mod.RESYNC_MAX_S = 0.02, 0.2  # put back at the end of this section
 
     class InterruptedSerial(FakeSerialModule):
         def read(self, n: int = 1) -> bytes:
@@ -7161,7 +7339,11 @@ def main() -> int:
     except LinkError as e:
         refused = "could not open" in str(e)
     check("a port that cannot be opened is a LinkError that names it", refused)
+    link_mod.RESYNC_QUIET_S, link_mod.RESYNC_MAX_S = real_resync
 
+
+@section(16)
+def hardware_record() -> None:
     # ── 4d. the rig's hardware record: when a run may replace it ──
     print("== hardware record")
     real_serial = bringup.SerialLink
@@ -7275,6 +7457,9 @@ def main() -> int:
     res, _, _ = run_patched(cat, dead={0xC2})
     check("no answer at all: Connect fails and the rest is NOT RUN", res["connect"].status == "fail" and all(r.status == "not_run" for k, r in res.items() if k != "connect"))
 
+
+@section(1)
+def report_and_imports() -> None:
     # ── 5. report helpers, and what the module scope imports ──
     print("== report and imports")
     check("text is escaped and backticks become code", report.rich("a <b> `x<y`") == "a &lt;b&gt; <code>x&lt;y</code>")
@@ -7301,9 +7486,51 @@ def main() -> int:
         str({n: (rc, err[-300:]) for n, (rc, err) in got.items()}),
     )
 
-    failed = [r for r in results if not r[1]]
-    print(f"\n{len(results) - len(failed)} of {len(results)} checks pass")
-    return 1 if failed else 0
+
+def setup() -> str:
+    """What every section needs: Node.js and the catalog. Returns what is missing, or ""."""
+    global cat, node
+    node = shutil.which("node") or ""
+    if not node:
+        return "Node.js is needed for this test (the simulated controller is JavaScript)."
+    cat = checks.load_catalog()
+    return ""
+
+
+def run_here(names: list[str]) -> int:
+    """These sections, one after another, each with the metronome interval it is written for
+    (see REAL_RATE)."""
+    for name in names:
+        fn, _seconds, real_rate = SECTIONS[name]
+        checks.RATE_INTERVAL_S, checks.RATE_TOLERANCE = REAL_RATE if real_rate else SHORT_RATE
+        before = len(results)
+        fn()
+        if len(results) == before:  # a section that ends early must not look like a pass
+            results.append((f"the section {name} runs at least one check", False, "it ran none"))
+            print(f"  FAIL  {results[-1][0]} -- {results[-1][2]}")
+    bad = [r for r in results if not r[1]]
+    print(f"\n{len(results) - len(bad)} of {len(results)} checks pass")
+    return 1 if bad or not results else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="The tests of the G6 arena bring-up. No hardware. With no option: every section, one after another (about 15 minutes).")
+    ap.add_argument("--section", action="append", metavar="NAME", help="run only this section (may be given more than once; they run in the order of the file; see --list)")
+    ap.add_argument("--list", action="store_true", help="name the sections and about how many seconds each takes")
+    args = ap.parse_args(argv)
+    names = list(SECTIONS)
+    if args.list:
+        for name in names:
+            print(f"{name:28s} {SECTIONS[name][1]:4d} s")
+        return 0
+    unknown = [n for n in args.section or [] if n not in SECTIONS]
+    if unknown:
+        ap.error(f"no section named {', '.join(unknown)} (--list names them)")
+    missing = setup()
+    if missing:
+        print("FAIL: " + missing)
+        return 1
+    return run_here([n for n in names if not args.section or n in args.section])
 
 
 if __name__ == "__main__":
