@@ -2405,9 +2405,9 @@ def cli_tests():
     bmod = sys.modules['g6_studio_hw_bridge']
     check(hw.outputs_without_person(open_points=()) is None and bmod.OUTPUT_RULE == 'request-number' and wire.FORM == 'frame-v2',
           'on the command frame, with the request-number rule and no open point, --dio and --d34 may run with nobody at the arena', hw.outputs_without_person(open_points=()))
-    check(len(bmod.OUTPUT_RULE_OPEN) == 2 and 'no pass has run against a controller that speaks the command frame' in (hw.outputs_without_person() or '')
+    check(len(bmod.OUTPUT_RULE_OPEN) == 1 and 'no pass has run' not in (hw.outputs_without_person() or 'no pass has run')
           and 'Michael has not answered' in (hw.outputs_without_person() or ''),
-          'today two points are open (no pass has run on a build that speaks the frame; a review asked that a person stays, and Michael has not answered), so they still need --attended', hw.outputs_without_person())
+          'today one point is open (a review asked that a person stays, and Michael has not answered), so they still need --attended', hw.outputs_without_person())
     check('cannot tell an old reply' in (hw.outputs_without_person(form='length-first') or '') and 'cannot tell an old reply' in (hw.outputs_without_person(rule='order') or ''),
           'on another wire form, or with a rule that goes by the order of replies, they may not')
     check('left open: a point' in (hw.outputs_without_person(open_points=('a point',)) or ''), 'and not while a review left a point of the rule open')
@@ -2415,7 +2415,7 @@ def cli_tests():
     import io
     for opt in (('--dio', '1'), ('--d34',)):
         for patch, word in ((dict(OUTPUT_RULE_OPEN=('a point a review left open',)), 'a point a review left open'), (dict(OUTPUT_RULE='order'), 'cannot tell an old reply'),
-                            ({}, 'no pass has run against a controller that speaks the command frame')):
+                            ({}, 'Michael has not answered')):
             real_argv, real_vals, err, rc = sys.argv, {k: getattr(hw, k) for k in patch}, io.StringIO(), None
             sys.argv = [str(script), '--device', os.path.join(nowhere, 'no-such-port'), '--out', nowhere, *opt]
             for k, v in patch.items():

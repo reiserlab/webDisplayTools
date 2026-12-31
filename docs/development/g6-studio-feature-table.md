@@ -1433,7 +1433,7 @@ command's; every other frame is dropped.
 
 Checked on 2026-12-31 (the last full run: 14:03 to 14:14, on the tree with the block reader), **without hardware**. The bench build is in today's form; the firmware session
 ran its new-frame build (`a67f2ce`) on the bench for its own tests from 12:24 to 12:28 and flashed
-`eea938a` back. No page and no pass of G6 Studio has talked to a controller in this form.
+`eea938a` back. The first pass of G6 Studio on a controller in this form is hardware run 11, below.
 
 | Check | Result |
 |---|---|
@@ -1461,9 +1461,32 @@ The script is `g6-studio-frame-v2-2026-12-31/page-stack-vs-firmware-sim.js` in t
 (it needs the simulator's folder, so it is not a test of this repo). This is the first check in which the
 other side was not written by the author of the page's side.
 
-What these do not show: a real controller over USB, Chrome's own Web Serial path with the new link, and
-the page itself (its buttons and views) against the firmware simulator: the browser smoke and the
-simulated hardware pass use this repo's own simulated controller.
+What these do not show: Chrome's own Web Serial path with the new link, and the page itself (its
+buttons and views) against the firmware simulator: the browser smoke and the simulated hardware pass
+use this repo's own simulated controller. A real controller over USB: hardware run 11, next.
+
+**Hardware run 11** (2026-12-31 14:15 to 14:17, Michael's bench offer of 14:00 and his "Yes leave both"
+of 14:05; nobody asked to stay, so the limits for an empty room applied): the first time the page talked
+to a controller in this form. Board 10-10 v2, 20 of 40 panels, firmware `5f83de0` (branch
+`claude/fw-command-frame`, feature list `0x1FFFFF`, bit 20 set), page at `6f4cf49`. Options:
+`--range 3 --strict --tee --no-trigger --expect-build arena-10-10-v2 --expect-sha 5f83de0`.
+**105 passed, 0 failed, 4 skipped** (the opt-ins not asked for: Qwiic, Digital IO 1 / 2 as outputs,
+Digital IO 3 / 4 with PWM, window tables). Run 10 had 112 checks: its Qwiic sensor (2) is not asked for
+here, and the all-on range found was 3 already, so the 5 checks of putting it back did not apply.
+
+| What | Read |
+|---|---|
+| Connect | the session reports ready; build named `arena-10-10-v2` from the board id and features; bit 13 and bit 20 seen |
+| On the wire | 5122 reads and 33 other requests of the page. No request without a reply, no reply that answered no open request, no byte that was not part of a frame, no frame the controller sent unasked |
+| Displays | 6 x all on, 4 x pattern, 3 x streamed frame; none brighter than range 3; no late or skipped frame |
+| Pattern preview | `bringup_06_bank_cycle_4f.pat`, 32,522 bytes, read with G6 Studio's own reader in 68 blocks of 480 (0.31 s), drawn with lit pixels |
+| Analog Out to Analog In 1 and 2 (tee) | five levels, both inputs on a straight line within 3 mV |
+| A protocol run | finished, every step in the log, none refused |
+| End | Stop acknowledged; no display running; supply current at the stopped level; Analog Out 0 V; mode, all-on range and Digital IO roles as found (Digital IO 1 was an output when the pass began and was left so); the controller did not restart; Disconnect and Connect again work |
+
+Record: `g6-studio-hw-10-10-2026-12-31-run11-frame-v2` in the planning notes folder. What it does not
+show: Chrome's own Web Serial path (the page talks to the pass's bridge), any digital port as an output,
+window tables, Qwiic, an upload, and the link under faults (a lost byte, a restart of the controller).
 
 What the page's side of the frame does not do, each a limit that is named, not a fault found in a test:
 
@@ -1580,7 +1603,7 @@ request-number rule, they may run without him, and the pass itself must be the g
 - In the pass, with nobody there, no digital port is granted unless the controller's feature list
   (`C2`), read on the wire by the script, has bit 20 ("speaks the command frame"). The pass checks this
   before it shows anything and ends when it is not so.
-- **The gate is closed today.** Open points: (1) no pass has run against a controller that speaks the frame; (2) both reviews said that a plain pass does not show the rule under faults, and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael has not answered (the question is in `FRAME-QUEUE-2026-12-31.md`). `--dio` / `--d34` run only with `--attended`, and `--attended` is given only when somebody is at the arena.**
+- **The gate is closed today.** One point is open (the other, "no pass has run against a controller that speaks the frame", was taken out after hardware run 11): both reviews said that a plain pass does not show the rule under faults, and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael has not answered (the question is in `FRAME-QUEUE-2026-12-31.md`). `--dio` / `--d34` run only with `--attended`, and `--attended` is given only when somebody is at the arena.**
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
