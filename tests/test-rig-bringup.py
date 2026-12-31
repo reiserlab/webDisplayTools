@@ -3581,7 +3581,7 @@ def main() -> int:
     ao_levels = sorted({int.from_bytes(f[2:4], "little") for f in link.sent if f[1] == 0xA0})
     check("Analog Out is set to each of its five levels and to the 4.5 V of the cabling check, and to no level above 5 V", ao_levels == [0, 1000, 2500, 3000, 4000, 4500, 5000], str(ao_levels))
     pwm_table = res["dio-34-pwm"].table["rows"]
-    check("the PWM check counts about 20 edges of a 100 ms period on the other end of each cable", len(pwm_table) == 4 and all(row[-1] == "ok" for row in pwm_table) and "rising edges" in pwm_table[0][2], str(pwm_table))
+    check("the PWM check times the pulses of a 100 ms period on the other end of each cable, and sees the port with duty 0 stay low", len(pwm_table) == 4 and all(row[-1] == "ok" for row in pwm_table) and "pulses of" in pwm_table[0][2] and "Digital IO 2 low" in pwm_table[0][2] and re.search(r"Digital IO 2: \d+ pulses of", pwm_table[1][2]) is not None, str(pwm_table))
 
     # the kit as it can be connected
     res, link, ctx = kit_run(KIT_IDS[:3], sim={"tee": False})
@@ -4084,8 +4084,534 @@ def main() -> int:
 
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: slow_reads})
     check(
-        "a computer that reads too slowly to see every edge: CHECK, and the check says that the controller's own values are right",
-        res["dio-34-pwm"].status == "check" and "too slowly" in res["dio-34-pwm"].summary and "counts its periods right" in res["dio-34-pwm"].summary and left(link) == SAFE,
+        "a computer that reads too slowly to see every edge: CHECK, and the check says that the controller's own values are in limits",
+        res["dio-34-pwm"].status == "check" and "too slowly" in res["dio-34-pwm"].summary and "nothing that could be judged is wrong" in res["dio-34-pwm"].summary and left(link) == SAFE,
+        res["dio-34-pwm"].summary,
+    )
+    paused = []
+
+    def one_pause(p: bytearray, link_) -> None:
+        if not paused and any(f[1] == 0x92 for f in link_.sent):
+            paused.append(1)
+            time.sleep(0.5)  # this computer stops for five periods, once, while it watches the PWM
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: one_pause})
+    check(
+        "one long pause of this computer in the first watch: the watch is repeated, and the check passes with a note that says so",
+        res["dio-34-pwm"].status == "pass"
+        and [r[4] for r in res["dio-34-pwm"].table["rows"]] == ["ok", "ok", "ok", "ok"]
+        and len([n for n in res["dio-34-pwm"].notes if "was made again" in n and "Digital IO 3: duty 50 %, period 100 ms: watch 1" in n]) == 1
+        and {k: link.end[k] for k in SAFE} == SAFE
+        and link.end["duty"] == (0, 0),
+        f"{res['dio-34-pwm'].summary} {res['dio-34-pwm'].notes} {res['dio-34-pwm'].table['rows']} {link.end}",
+    )
+    many = []
+
+    def pause_often(p: bytearray, link_) -> None:
+        many.append(1)
+        if len(many) % 100 == 0:
+            time.sleep(0.03)  # this computer stops for 30 ms at every hundredth read: every watch has such a pause
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: pause_often})
+    r_often = res["dio-34-pwm"]
+    n_reads = int(re.search(r"\((\d+) reads in", r_often.table["rows"][0][2]).group(1))  # the reads of the first slow watch
+    check(
+        "a pause of 30 ms in every watch, also in the repeated one: CHECK, not FAIL and not PASS, though hundreds of reads were made in each watch",
+        r_often.status == "check"
+        and "too slowly or with a pause, in each of up to 3 watches" in r_often.summary
+        and "nothing that could be judged is wrong" in r_often.summary
+        and "the limit is 10 ms" in r_often.summary
+        and n_reads > 300
+        and "not judged" in r_often.table["rows"][0][4]
+        and "not judged" in r_often.table["rows"][1][4]
+        and r_often.table["rows"][2][4] == "ok"
+        and {k: link.end[k] for k in SAFE} == SAFE
+        and link.end["duty"] == (0, 0),
+        f"{r_often.summary} {n_reads} {r_often.table['rows']} {link.end}",
+    )
+
+    # the judgment of the waveform alone, on made-up reads: a 100 ms period at 50 %, read every 2 ms for 2 s
+    def reads(duty=500, period=0.1, missing=(), holes=(), start=0.002, stuck=None, step=0.002, seconds=2.0, took=0.0005, drop=None, widths=None):
+        """(time of the reply, level, level, time the request left) samples of a line with
+        `duty` and `period`. `missing`: periods (by number) with no pulse. `holes`: (from, to)
+        times with no read. `stuck`: a level the line never leaves. `took`: request to reply.
+        `drop`: fn(place in the period 0..1, level, number of the period), true for a read to
+        leave out. `widths`: duties that the pulses take in turn."""
+        out, t = [], start
+        while t <= seconds + 1e-9:
+            if not any(a <= t < b for a, b in holes):
+                n, phase = int(t / period), (t % period) / period
+                this = (widths[n % len(widths)] if widths else duty) / 1000
+                level = stuck if stuck is not None else int(phase < this and n not in missing)
+                if not (drop and drop(phase, level, n)):
+                    out.append((t, level, level, t - took))
+            t += step
+        return out
+
+    def judged(samples, duty=500):
+        """Judged as a PWM that was set to `duty` at 100 ms and watched for 2 s (the line itself is what `reads` was given)."""
+        return checks._edge_verdict(samples, 1, duty, 100000, 2.0)
+
+    def pulses_gone(*periods):
+        return lambda phase, level, n: bool(level) and n in periods
+
+    def all_three(*cases) -> bool:
+        """Every (samples, duty, verdict) gives that verdict."""
+        return all(judged(smp, duty)["verdict"] == want for smp, duty, want in cases)
+
+    v = judged(reads())
+    check(
+        "pwm: a good 50 % read without a pause is ok: 19 whole pulses of about 50 ms, 19 periods of 100 ms",
+        v["verdict"] == "ok" and v["qualified"] and not v["rough"] and v["pulses"] == 19 and 46 < v["high_ms"][0] < 50 < v["high_ms"][1] < 54 and 99.8 < v["period_ms"][0] < 100 < v["period_ms"][1] < 100.2 and not v["why"],
+        str(v),
+    )
+    v = judged(reads(duty=250), duty=250)
+    check("pwm: so is a good 25 %", v["verdict"] == "ok" and 20 < v["high_ms"][0] < 25 < v["high_ms"][1] < 30 and 0.15 < v["share_lo"] < 0.25 < v["share_hi"] < 0.35, str(v))
+    v = judged(reads(step=0.0025, took=0.001))
+    check("pwm: reads as on the bench (2.5 ms apart, 1 ms from request to reply): ok, each pulse known to about 8 ms", v["verdict"] == "ok" and 6 < v["high_ms"][1] - v["high_ms"][0] < 9, str(v))
+    v, w = judged(reads()), judged([x[:3] for x in reads()])
+    check("pwm: reads without the time of the request are taken as sent as early as can be: wider bounds, never narrower", w["verdict"] == "ok" and w["high_ms"][0] < v["high_ms"][0] and w["high_ms"][1] > v["high_ms"][1] and w["share_lo"] < v["share_lo"] and w["share_hi"] > v["share_hi"], f"{v} {w}")
+    check("pwm: the first read taken away from a good watch changes nothing", judged(reads(seconds=2.001)[1:])["verdict"] == "ok")
+    # what ends the judgment of a good line: not ok, not wrong
+    v = judged(reads(holes=[(0.6, 0.63)]))
+    check("pwm: one pause of 30 ms is longer than the 10 ms the check resolves: not judged, and it says that a repeat can help", v["verdict"] == "unsure" and not v["qualified"] and v["rough"] and 30 < v["longest_ms"] < 34, str(v))
+    v = judged(reads(holes=[(0.71, 1.215)]))
+    check("pwm: one pause of 505 ms: not judged; the edges before it and after it are two chains, and nothing is concluded across it", v["verdict"] == "unsure" and 500 < v["longest_ms"] < 512 and v["periods"] < 10, str(v))
+    v = judged(reads(start=0.505))
+    check("pwm: a first read that comes 505 ms late: the watch is not the 2 s that were asked for, so it is not judged", v["verdict"] == "unsure" and not v["qualified"] and v["window_s"][1] < 1.5, str(v))
+    check(
+        "pwm: a good line is never wrong because reads are missing: pauses in a high part, in a low part, across an edge, a late start, sparse reads, late replies, one read",
+        all_three(
+            (reads(holes=[(0.045, 0.105), (1.045, 1.105)]), 500, "unsure"),
+            (reads(holes=[(0.070, 0.130), (1.070, 1.130)]), 500, "unsure"),
+            (reads(holes=[(0.6, 0.71)]), 500, "unsure"),
+            (reads(start=1.2), 500, "unsure"),
+            (reads(step=0.03), 500, "unsure"),
+            (reads(duty=250, step=0.1 / 3, drop=lambda phase, level, n: not (0.3 <= phase < 0.95)), 250, "unsure"),
+            ([(t, a, b, sent - 0.060) if i % 10 == 0 else (t, a, b, sent) for i, (t, a, b, sent) in enumerate(reads())], 500, "unsure"),
+            (reads()[:1], 500, "unsure"),
+            (reads(seconds=0.02), 500, "unsure"),
+        ),
+    )
+    check(
+        "pwm: a duty that is in tolerance is never wrong because reads are missing: 45 % for 50 % and 20 % for 25 %, whole and with the reads of three pulses taken away",
+        all_three(
+            (reads(duty=450), 500, "ok"),
+            (reads(duty=450, drop=pulses_gone(3, 9, 15)), 500, "unsure"),
+            (reads(duty=200), 250, "ok"),
+            (reads(duty=200, drop=pulses_gone(3, 9, 15)), 250, "unsure"),
+            (reads(widths=(420, 580)), 500, "ok"),
+        ),
+    )
+    # faults
+    v = judged(reads(missing=(3,)))
+    check("pwm: one pulse that is not there is wrong: the line was low for 148 ms or more, and 63 ms is the longest in tolerance (60 % of a period 5 % long)", v["verdict"] == "wrong" and any("low for 14" in w and "longest low part in tolerance is 63 ms" in w for w in v["why"]), str(v))
+    two = reads(start=0.0006, step=0.002001, seconds=2.002, missing=(3, 8))
+    check("pwm: two missing pulses are wrong, with and without the first read", judged(two)["verdict"] == "wrong" and judged(two[1:])["verdict"] == "wrong")
+    check(
+        "pwm: missing pulses stay wrong with pauses elsewhere in the reads (reads taken away never make a fault pass)",
+        all_three((reads(missing=(3, 8, 14), holes=[(0.070, 0.130), (1.070, 1.130)]), 500, "wrong"), (reads(missing=(3, 8, 14), holes=[(0.045, 0.105), (1.045, 1.105)]), 500, "wrong"), (reads(missing=(3, 8, 14), start=0.2), 500, "wrong")),
+    )
+    v = judged(reads(period=0.087))
+    check("pwm: a period of 87 ms where 100 ms was set is wrong, by the time between the first rising edge and the last", v["verdict"] == "wrong" and 86.5 < v["period_ms"][0] < 87 < v["period_ms"][1] < 87.5 and any("100 ms set" in w for w in v["why"]), str(v))
+    check(
+        "pwm: that period is not ok with its first 43 reads taken away, with one gap of 46.5 ms, or (80 ms) with the reads of three pulses taken away",
+        all(judged(x)["verdict"] != "ok" for x in (reads(period=0.087)[43:], reads(period=0.087, holes=[(0.6, 0.6465)]), reads(period=0.08, drop=pulses_gone(3, 9, 15)))),
+    )
+    check("pwm: the period has 5 %: 96 ms is ok, 94 ms is wrong", judged(reads(period=0.096))["verdict"] == "ok" and judged(reads(period=0.094))["verdict"] == "wrong")
+    v = judged(reads(duty=700))
+    check("pwm: 70 % where 50 % was set is wrong: every pulse is longer than the longest in tolerance", v["verdict"] == "wrong" and v["high_ms"][0] > 60 and v["share_lo"] > 0.6, str(v))
+    v = judged(reads(duty=620))
+    check("pwm: 62 % where 50 % was set, 2 points over the limit, is not ok; the reads do not measure it closely enough to call it wrong, and a repeat would not help", v["verdict"] == "unsure" and v["qualified"] and not v["rough"] and v["share_lo"] < 0.6 < v["share_hi"], str(v))
+    check(
+        "pwm: a duty over the limit is never ok: 62 % with pauses in its high parts, 62 % with the first 16 ms of high reads of every pulse taken away, 61 % with a late start",
+        all(
+            judged(x)["verdict"] != "ok"
+            for x in (reads(duty=620, holes=[(0.102, 0.160), (1.002, 1.060)]), reads(duty=620, drop=lambda phase, level, n: level and phase < 0.16), reads(duty=610, start=0.9615, seconds=2.002, took=0.0001))
+        ),
+    )
+    v = judged(reads(widths=(200, 800)))
+    check("pwm: pulses of 20 ms and 80 ms in turn have the right mean and the right count, and are wrong", v["verdict"] == "wrong" and 0.45 < v["share_lo"] < v["share_hi"] < 0.55 and v["pulses"] == 19, str(v))
+    check(
+        "pwm: a line that never moves is wrong: read without a pause, low or high with a long pause, and with few reads (100 in 2 s) when no 40 ms pulse fits between two",
+        all_three((reads(stuck=0), 500, "wrong"), (reads(stuck=0, holes=[(0.71, 1.215)]), 500, "wrong"), (reads(stuck=1, holes=[(0.71, 1.215)]), 500, "wrong"), (reads(stuck=0, step=0.02), 500, "wrong")),
+    )
+    check("pwm: a line that never moves, read too rarely for a 15 ms pulse of the 25 % step, is not judged", judged(reads(stuck=0, step=0.033), duty=250)["verdict"] == "unsure")
+    v = judged([(0.02 * (i + 1), i % 2, i % 2, 0.02 * (i + 1) - 0.001) for i in range(100)])
+    check("pwm: 100 reads that change every time show a period of 40 ms: wrong, though the reads are few", v["verdict"] == "wrong" and 39 < v["period_ms"][0] < 40 < v["period_ms"][1] < 41, str(v))
+
+    def wave(cycle, step=0.002, took=0.0005, seconds=2.0, start=0.002, skip=()):
+        """Reads of a line whose periods are `cycle`, (high s, low s), taken in turn. `skip`: times of reads to leave out."""
+        parts, at, k = [], 0.0, 0
+        while at <= seconds + 1:
+            high, low = cycle[k % len(cycle)]
+            parts.append((at, at + high))
+            at, k = at + high + low, k + 1
+        out, when, i = [], start, 0
+        while when <= seconds + 1e-9:
+            while i + 1 < len(parts) and parts[i + 1][0] <= when + 1e-12:
+                i += 1
+            level = int(parts[i][0] <= when + 1e-12 < parts[i][1] - 1e-12)
+            if not any(abs(when - x) < step / 4 for x in skip):
+                out.append((when, level, level, when - took))
+            when += step
+        return out
+
+    v = judged(wave([(0.045, 0.045), (0.055, 0.055)]))
+    check("pwm: periods of 90 ms and 110 ms in turn have the right mean, and are wrong: each period is judged alone too", v["verdict"] == "wrong" and any(w.startswith("one period of") for w in v["why"]) and 99 < v["period_ms"][0] < 101, str(v))
+    one_short = [(0.05, 0.05)] * 5 + [(0.03, 0.07)] + [(0.05, 0.05)] * 30  # one short pulse in the whole watch
+    v, w = judged(wave(one_short)), judged(wave(one_short, skip=(0.530, 0.532, 0.534)))
+    check(
+        "pwm: one pulse of 30 ms among pulses of 50 ms is wrong; with the three reads after it taken away (no gap over 10 ms) the pulse can be 38 ms, so it is not judged: not ok",
+        v["verdict"] == "wrong" and any("high for less than" in x for x in v["why"]) and w["verdict"] == "unsure" and w["qualified"] and w["at_limit"] >= 1 and w["marginal"] >= 1 and w["longest_ms"] < 10,
+        f"{v} {w}",
+    )
+    check(
+        "pwm: duty and period at the far ends of their tolerances together are not wrong: 16 % at 104.5 ms for 25 %, and 59.9 % at 104.9 ms for 50 % read as on the bench",
+        judged(reads(period=0.1045, duty=160), duty=250)["verdict"] != "wrong" and judged(reads(period=0.1049, duty=599, step=0.0025, took=0.001))["verdict"] != "wrong",
+    )
+    check("pwm: 45 % at a period of 103 ms where 50 % at 100 ms was set: both in tolerance, ok", judged(reads(period=0.103, duty=450))["verdict"] == "ok")
+    # period errors that add up: each period alone and the mean of all fit, a few together do not
+    for cycle, what in (([(0.046, 0.046)] * 3 + [(0.054, 0.054)] * 3, "three periods of 92 ms, then three of 108 ms"), ([(0.046, 0.046)] * 5 + [(0.054, 0.054)] * 5, "five periods of 92 ms, then five of 108 ms")):
+        every, half = judged(wave(cycle)), judged(wave(cycle)[1::2])
+        check(
+            f"pwm: {what}, again and again: wrong, and still wrong with every second read taken away (the mean period is 100 ms)",
+            every["verdict"] == "wrong" and half["verdict"] == "wrong" and half["qualified"] and any("periods that took" in x or x.startswith("one period of") for x in half["why"]) and 99 < half["period_ms"][0] < 101,
+            f"{every} {half}",
+        )
+    check("pwm: a period that changes by 2 % (98 ms and 102 ms in turn) is ok", judged(wave([(0.049, 0.049), (0.051, 0.051)]))["verdict"] == "ok")
+    v = judged(reads(duty=580, holes=((0.51, 0.53),)))
+    check(
+        "pwm: 58 % where 50 % was set, with a pause of 20 ms inside one pulse: not judged, and the high time counts as at the edge of its limits (the pause did not make it)",
+        v["verdict"] == "unsure" and not v["qualified"] and v["marginal"] >= 1 and v["share_hi"] - v["share_lo"] < 0.1,
+        str(v),
+    )
+    cv = checks._count_verdict
+    check("count: 20 periods in a time known to 20.0 to 20.1 periods is ok; 23 is wrong", cv(20, 20.0, 20.1, absolute=2) == "ok" and cv(23, 20.0, 20.1, absolute=2) == "wrong")
+    check("count: 23 periods when a pause makes the time 20 to 21.5 periods is not ok and not wrong", cv(23, 20.0, 21.5, absolute=2) == "unsure")
+    check("count: 0 periods is wrong whatever the pause", cv(0, 20.0, 25.0, absolute=2) == "wrong")
+    check("count: 20 periods with a pause of 5 periods is not judged (22 could be the right number)", cv(20, 20.0, 25.0, absolute=2) == "unsure")
+    check("count: the fast period, 1002 periods in 1.00 to 1.16 s: not judged, not wrong; in 1.000 to 1.005 s: ok", cv(1002, 1000, 1160, relative=0.05) == "unsure" and cv(1002, 1000, 1005, relative=0.05) == "ok")
+    sv = checks._sample_verdict
+    check(
+        "the fast period, the share of high reads as a sample: 40 to 60 % ok, under 30 % or over 70 % wrong, between them and with fewer than 150 reads not judged",
+        [sv(x, 400) for x in (0.40, 0.50, 0.60)] == ["ok"] * 3
+        and [sv(x, 400) for x in (0.30, 0.39, 0.61, 0.70)] == ["unsure"] * 4
+        and [sv(x, 400) for x in (0.0, 0.29, 0.71, 1.0)] == ["wrong"] * 4
+        and [sv(x, 149) for x in (0.5, 1.0)] == ["unsure"] * 2
+        and sv(0.5, 150) == "ok",
+    )
+    quiet = lambda step, n, high=None: [(step * (i + 1), int(i == high), 0, step * (i + 1) - 0.0005) for i in range(n)]  # noqa: E731
+    check(
+        "the lines after duty 0: low needs 20 reads or more, no two further apart than 25 ms; one high read is high; one late read says nothing",
+        checks._stayed_low(quiet(0.002, 150)) == "low"
+        and checks._stayed_low(quiet(0.002, 150, high=70)) == "high"
+        and checks._stayed_low(quiet(0.03, 10)) == "unsure"
+        and checks._stayed_low(quiet(0.002, 19)) == "unsure"
+        and checks._stayed_low([(0.35, 0, 0, 0.0)]) == "unsure"
+        and checks._stayed_low([(0.35, 1, 0, 0.0)]) == "high",
+    )
+
+    def n93(link_) -> int:
+        return len([f for f in link_.sent if f[1] == 0x93])
+
+    PWM_STEPS = {wire.encode_set_dio34_pwm(3, 500, 100000): 1, wire.encode_set_dio34_pwm_duty(4, 250): 2, wire.encode_set_dio34_pwm(3, 500, 1000): 3}
+
+    def where(link_) -> tuple[int, str, int]:
+        """Which request for the PWM record this is: (step 1 to 3 or 0, "before" or "after"
+        the watch, which watch of the step: 2 is the repeat). Told by the last PWM command, so
+        a watch that this computer repeats by itself does not move the place."""
+        at = max((i for i, f in enumerate(link_.sent) if f[1] == 0x92), default=None)
+        if at is None:
+            return (0, "", 0)
+        n = len([f for f in link_.sent[at + 1 :] if f[1] == 0x93])  # this request is one of them
+        return (PWM_STEPS.get(bytes(link_.sent[at]), 0), "before" if n % 2 else "after", (n + 1) // 2)
+
+    def late_count(p: bytearray, link_) -> None:
+        if where(link_) == (1, "after", 1):
+            time.sleep(0.5)  # this computer stops before it gets the count of periods after the first watch
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: late_count})
+    check(
+        "one pause of this computer while it reads the controller's count of periods: the watch is repeated, and the check passes with a note",
+        res["dio-34-pwm"].status == "pass" and any("was made again" in n and "the count read within 5" in n for n in res["dio-34-pwm"].notes) and n93(link) >= 10,
+        f"{res['dio-34-pwm'].summary} {res['dio-34-pwm'].notes} {n93(link)}",
+    )
+
+    def late_counts(p: bytearray, link_) -> None:
+        if where(link_)[0] and where(link_)[1] == "after":
+            time.sleep(0.5)  # ... and at every count after a watch
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: late_counts})
+    check(
+        "such a pause at every count: the time between two counts is never known well, so no count is judged: CHECK, not FAIL",
+        res["dio-34-pwm"].status == "check" and "while it read the controller's count of periods (Digital IO 3: duty 50 %" in res["dio-34-pwm"].summary and "count of periods at the 1000 us period" in res["dio-34-pwm"].summary and n93(link) >= 13,
+        f"{res['dio-34-pwm'].summary} {n93(link)}",
+    )
+
+    def three_more_late(p: bytearray, link_) -> None:
+        if where(link_)[0] and where(link_)[1] == "after":
+            p[10:14] = (int.from_bytes(p[10:14], "little") + 3).to_bytes(4, "little")
+            time.sleep(0.15)
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: three_more_late})
+    r3 = res["dio-34-pwm"]
+    check(
+        "a count that is 3 periods too high at every watch does not pass because its reply came 150 ms late: that step is not ok, and the result names the count",
+        r3.table["rows"][0][4] != "ok"
+        and ((r3.status == "check" and "while it read the controller's count of periods (Digital IO 3: duty 50 %" in r3.summary) or (r3.status == "fail" and "the controller counted" in r3.summary)),  # which step says so depends on where in a period the watch began
+        f"{r3.summary} {r3.table['rows'][0]}",
+    )
+
+    # the PWM record must stay as the check set it, both ports, at both counts of every watch
+    def not_as_set(step: int, when: str, change):
+        def patch(p: bytearray, link_) -> None:
+            if where(link_)[:2] == (step, when):
+                change(p)
+
+        return patch
+
+    def flag_off(bit: int):
+        return lambda p: p.__setitem__(1, p[1] & ~bit)
+
+    def field(at: int, size: int, value: int):
+        return lambda p: p.__setitem__(slice(at, at + size), value.to_bytes(size, "little"))
+
+    for rows_run, when, change, what in (
+        (1, "after", flag_off(0x04), "no longer runs after the first watch"),
+        (1, "before", flag_off(0x04), "does not run before the first watch"),
+        (1, "after", field(4, 2, 750), "has another duty on the other port (Digital IO 4) after the first watch"),
+        (1, "after", field(6, 4, 50000), "has another period after the first watch"),
+        (1, "after", lambda p: p.__setitem__(1, p[1] | 0x08), "has timed out after the first watch"),
+        (2, "after", field(2, 2, 0), "has duty 0 on the other port (Digital IO 3) after the second watch"),
+        (2, "after", flag_off(0x02), "says that the pair is not outputs after the second watch"),
+        (3, "after", field(4, 2, 750), "has another duty on Digital IO 4 after the watch of the fast period"),
+    ):
+        res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: not_as_set(rows_run, when, change)})
+        rp = res["dio-34-pwm"]
+        cmds = [f for f in link.sent if f[1] == 0x92]
+        with_duty = [i for i, f in enumerate(cmds) if int.from_bytes(f[3:5], "little")]  # the PWM commands with a duty: one for each step that ran
+        check(
+            f"a PWM record that {what}: FAIL, the count of periods does not save it, and the check sets no more PWM, only duty 0 and the period as found",
+            rp.status == "fail"
+            and "did not stay as it was set" in rp.summary
+            and len(rp.table["rows"]) == rows_run + 1
+            and rp.table["rows"][rows_run - 1][4] == "WRONG"
+            and with_duty == list(range(1, rows_run + 1))
+            and link.end["duty"] == (0, 0)
+            and {k: link.end[k] for k in SAFE} == SAFE,
+            f"{rp.summary} {[bytes(f).hex() for f in cmds]} {rp.table['rows']} {link.end}",
+        )
+
+    def reply_says(to: bytes, change):
+        def patch(p: bytearray, link_) -> None:
+            if bytes(link_.sent[-1]) == to:
+                change(p)
+
+        return patch
+
+    for to, change, at_row, what in (
+        (wire.encode_set_dio34_pwm_duty(4, 250), field(2, 2, 100), 1, "the reply to the duty of Digital IO 4 says that Digital IO 3 now has 10 %"),
+        (wire.encode_set_dio34_pwm(3, 500, 100000), field(4, 2, 750), 0, "the reply to the first step says that Digital IO 4 runs at 75 %"),
+        (wire.encode_set_dio34_pwm_duty(4, 0), field(4, 2, 750), 0, "the reply to duty 0 for Digital IO 4, before the first step, says 75 %"),
+        (wire.encode_set_dio34_pwm(3, 500, 100000), flag_off(0x01), 0, "the reply to the first step says that the board has no PWM"),
+    ):
+        res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: reply_says(to, change)})
+        rp = res["dio-34-pwm"]
+        cmds = [bytes(f) for f in link.sent if f[1] == 0x92]
+        after = cmds[cmds.index(to) + 1 :]
+        check(
+            f"{what}: FAIL at that step, nothing is watched, and no PWM command with a duty follows",
+            rp.status == "fail"
+            and "the reply to the command is not what was commanded" in rp.summary
+            and rp.table["rows"][at_row][4] == "WRONG"
+            and len(rp.table["rows"]) == at_row + 2
+            and all(int.from_bytes(f[3:5], "little") == 0 for f in after)
+            and link.end["duty"] == (0, 0)
+            and {k: link.end[k] for k in SAFE} == SAFE,
+            f"{rp.summary} {[f.hex() for f in cmds]} {rp.table['rows']}",
+        )
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: reply_says(wire.encode_set_dio34_pwm_duty(3, 0), field(2, 2, 500))})
+    rp = res["dio-34-pwm"]
+    check(
+        "the reply to duty 0 for Digital IO 3, at the end, says 50 %: FAIL, though the last reply and the lines say that all is off",
+        rp.status == "fail" and "the replies: duty of Digital IO 3 500, not 0" in rp.summary and rp.table["rows"][3][4] == "WRONG" and [r[4] for r in rp.table["rows"][:3]] == ["ok", "ok", "ok"],
+        f"{rp.summary} {rp.table['rows']}",
+    )
+
+    def thin_after_stop(p: bytearray, link_) -> None:
+        before = next((f[1] for f in reversed(link_.sent[:-1]) if f[1] != 0xAD), None)
+        if before == 0x93:
+            time.sleep(0.035)  # the reads of the lines that follow a read of the PWM record: about 8 in 0.3 s
+
+    res, link, ctx = kit_run(["cabling", "stop"], patches={0xAD: thin_after_stop})
+    stop_rows = [" ".join(str(c) for c in r) for r in res["stop"].table["rows"]]
+    check(
+        "Stop: the lines after Stop were read too rarely to show that they stayed low, three times: FAIL, not PASS, and all is left safe",
+        res["stop"].status == "fail" and any("too few or too far apart" in r for r in stop_rows) and left(link) == SAFE,
+        f"{res['stop'].summary} {stop_rows}",
+    )
+
+    # the two commands that set the period back, at the very end: their replies are judged whole too
+    back_3, off_4 = wire.encode_set_dio34_pwm(3, 0, 1000), wire.encode_set_dio34_pwm_duty(4, 0)
+
+    def last_off_4(change):
+        def patch(p: bytearray, link_) -> None:
+            if bytes(link_.sent[-1]) == off_4 and len([f for f in link_.sent if bytes(f) == off_4]) == 3:
+                change(p)
+
+        return patch
+
+    for patch, what, said in (
+        (reply_says(back_3, field(2, 2, 500)), "the reply to the command that sets the period back says duty 50 % on Digital IO 3", "duty of Digital IO 3 500, not 0"),
+        (reply_says(back_3, field(6, 4, 2000)), "the reply to the command that sets the period back says another period", "period 2000, not 1000"),
+        (last_off_4(lambda p: p.__setitem__(1, p[1] | 0x04)), "the last reply of the check says that the PWM runs", "running 1, not 0"),
+        (reply_says(back_3, lambda p: (field(4, 2, 250)(p), p.__setitem__(1, p[1] | 0x04))), "the reply to the command that sets the period back says that Digital IO 4 runs at 25 % (a record that agrees with itself)", "duty of Digital IO 4 250, not 0"),
+        (last_off_4(lambda p: p.__setitem__(1, p[1] | 0x08)), "the last reply of the check says that the PWM timed out", "timed out 1, not 0"),
+    ):
+        res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: patch})
+        rp = res["dio-34-pwm"]
+        check(
+            f"{what}: FAIL 'could not be set back', though every step before it is ok",
+            rp.status == "fail" and "could not be set back" in rp.summary and said in rp.summary and [r[4] for r in rp.table["rows"]] == ["ok", "ok", "ok", "ok"] and link.end["duty"] == (0, 0),
+            f"{rp.summary} {[r[4] for r in rp.table['rows']]}",
+        )
+
+    # two reads of the record before the first PWM command that give two periods
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], sim={"pwmPeriodUs": 2000})
+    first_92 = next(i for i, f in enumerate(link.sent) if f[1] == 0x92)
+    as_found = len([f for f in link.sent[:first_92] if f[1] == 0x93]) - 1  # the read "as found" is the one before the last of these
+
+    def found_says_1000(p: bytearray, link_) -> None:
+        if n93(link_) == as_found:
+            field(6, 4, 1000)(p)
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], sim={"pwmPeriodUs": 2000}, patches={0x93: found_says_1000})
+    rp = res["dio-34-pwm"]
+    check(
+        "the PWM record read twice before the first command gives 1000 us, then 2000 us: FAIL, no PWM command is sent, and the period stays the 2000 us the controller has",
+        as_found >= 1 and rp.status == "fail" and "two periods: 1000 us, then 2000 us" in rp.summary and not [f for f in link.sent if f[1] == 0x92] and link.end["period"] == 2000 and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{rp.summary} {link.end} {as_found}",
+    )
+    seen_93 = []
+
+    def refuse_the_next(reply: bytes) -> bytes:
+        seen_93.append(1)
+        return refuse("Busy")(reply) if len(seen_93) == as_found + 1 else reply
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], sim={"pwmPeriodUs": 2000}, patches={0x93: found_says_1000}, raw={0x93: refuse_the_next})
+    rp = res["dio-34-pwm"]
+    check(
+        "the first read of the PWM record gives a wrong period and the second is refused: FAIL, no PWM command is sent, and the wrong period is not written",
+        rp.status == "fail" and not [f for f in link.sent if f[1] == 0x92] and link.end["period"] == 2000 and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{rp.summary} {link.end}",
+    )
+
+    def base_not_present(p: bytearray, link_) -> None:
+        if n93(link_) == as_found + 1:
+            p[1] &= ~0x03
+            field(4, 2, 65535)(p)
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: base_not_present})
+    rp = res["dio-34-pwm"]
+    check(
+        "the PWM record after the pair was made outputs says 'no PWM', 'not outputs' and a duty of 65535: FAIL, and no PWM command is sent",
+        rp.status == "fail" and "is not one the firmware can give" in rp.summary and "duty of Digital IO 4 65535" in rp.summary and not [f for f in link.sent if f[1] == 0x92] and {k: link.end[k] for k in SAFE} == SAFE,
+        f"{rp.summary} {link.end}",
+    )
+    for bad_period in (99, 1000001):
+        res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: field(6, 4, bad_period)})
+        rp = res["dio-34-pwm"]
+        check(
+            f"a PWM record that gives a period of {bad_period} us: FAIL before anything is driven, and no PWM command is sent",
+            rp.status == "fail" and f"a period of {bad_period} us, which the firmware cannot have" in rp.summary and not [f for f in link.sent if f[1] == 0x92] and {k: link.end[k] for k in SAFE} == SAFE,
+            f"{rp.summary} {link.end}",
+        )
+
+    # a pulse at the edge of its limits in a watch that also had too few reads: the watch made again does not undo it
+    real_watch, calls = checks._watch_12, []
+
+    def short_pulse_once(ctx_, seconds, what):
+        calls.append(what)
+        if "while PWM runs (Digital IO 3: duty 50 %" in what and len([c for c in calls if c == what]) == 1:
+            time.sleep(seconds)
+            return [(at, level, 0, left_at) for at, level, _, left_at in wave(one_short, skip=(0.530, 0.532, 0.534))]
+        return real_watch(ctx_, seconds, what)
+
+    checks._watch_12 = short_pulse_once
+    try:
+        res, link, ctx = kit_run(["cabling", "dio-34-pwm"])
+    finally:
+        checks._watch_12 = real_watch
+    rp = res["dio-34-pwm"]
+    check(
+        "a pulse of 30 ms that the reads cannot tell from 38 ms, in a watch that was made again: CHECK 'at the edge of its limits' with that watch named, not PASS",
+        rp.status == "check" and "A value is at the edge of its limits" in rp.summary and "watch 1" in rp.summary and any("was made again" in n for n in rp.notes) and [r[4] for r in rp.table["rows"]] == ["ok", "ok", "ok", "ok"],
+        f"{rp.status} {rp.summary} {rp.notes[-1]} {[r[4] for r in rp.table['rows']]}",
+    )
+
+    # Stop: the record after Stop says that the PWM still runs, and the read of the lines is then refused
+    def runs_after_stop(p: bytearray, link_) -> None:
+        seq = [f[1] for f in link_.sent if f[1] in (0x30, 0x92)]
+        if 0x92 in seq and seq[-1] == 0x30:  # the Stop that follows the PWM commands of the Stop check
+            p[1] |= 0x04
+            field(2, 2, 500)(p)
+            field(4, 2, 500)(p)
+
+    watched = []
+    real_watch_12 = checks._watch_12
+
+    def refused_watch(ctx_, seconds, what):
+        if "after Stop" in what:
+            watched.append(what)
+            if len(watched) == 2:
+                raise checks._Refused("Digital IO 1 and 2 after Stop: refused (status 1: Busy)")
+            time.sleep(seconds)
+            return [(seconds, 0, 0, 0.0)]  # one read: too few to show that the lines stayed low
+        return real_watch_12(ctx_, seconds, what)
+
+    checks._watch_12 = refused_watch
+    try:
+        res, link, ctx = kit_run(["cabling", "stop"], patches={0x93: runs_after_stop})
+    finally:
+        checks._watch_12 = real_watch_12
+    stop_rows = [" ".join(str(c) for c in r) for r in res["stop"].table["rows"]] if res["stop"].table else []
+    check(
+        "Stop: the PWM record after Stop says 'running', and the second read of the lines is refused: FAIL as a failed Stop (nothing more is shown or driven), not as a refused read",
+        res["stop"].status == "fail" and "Stop or all-off did not do what it must" in res["stop"].summary and any("Stop with PWM" in r and "running" in r for r in stop_rows) and len(watched) == 2 and left(link) == SAFE,
+        f"{res['stop'].summary} {stop_rows} {watched}",
+    )
+
+    def step_now(link_) -> int:
+        pwm = [f for f in link_.sent if f[1] == 0x92]
+        return PWM_STEPS.get(bytes(pwm[-1]), 0) if pwm else 0
+
+    def io2_high_in_step_1(p: bytearray, link_) -> None:
+        if step_now(link_) == 1:
+            p[3] = 1  # Digital IO 2 reads high while only port 3 has a duty
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: io2_high_in_step_1})
+    check(
+        "Digital IO 2 reads high in the first step, where port 4 has duty 0: FAIL (the other cable is judged too)",
+        res["dio-34-pwm"].status == "fail" and "Digital IO 2 read high though its port has duty 0" in res["dio-34-pwm"].summary and res["dio-34-pwm"].table["rows"][0][4] == "WRONG",
+        res["dio-34-pwm"].summary,
+    )
+
+    def io1_low_in_step_2(p: bytearray, link_) -> None:
+        if step_now(link_) == 2:
+            p[1] = 0  # Digital IO 1 no longer sees port 3 while both ports run
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: io1_low_in_step_2})
+    check(
+        "Digital IO 1 stays low in the second step, where both ports run: FAIL, though Digital IO 2 sees its 25 %",
+        res["dio-34-pwm"].status == "fail" and "Digital IO 1: low for" in res["dio-34-pwm"].summary and res["dio-34-pwm"].table["rows"][1][4] == "WRONG" and res["dio-34-pwm"].table["rows"][0][4] == "ok",
+        res["dio-34-pwm"].summary,
+    )
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x93: lambda p, link_: (late_count(p, link_), no_periods(p))[0]})
+    check(
+        "that pause does not hide a period counter that stands still: FAIL",
+        res["dio-34-pwm"].status == "fail" and "the controller counted 0 periods" in res["dio-34-pwm"].summary,
         res["dio-34-pwm"].summary,
     )
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: slow_reads, 0x93: no_periods})
@@ -4299,10 +4825,31 @@ def main() -> int:
     )
 
     # PWM
+    meta_real = {"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": False, "board": "10-10-v2", "rows": None, "have": [], "script": "s", "kit": "plain"}
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], sim={"pwmPeriodUs": 2000}, late={0x92}, simulated=False)
-    page = report.build_html({"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": False, "board": "10-10-v2", "rows": None, "have": [], "script": "s", "kit": "plain"}, cat, res, ctx.trace, ctx.state)
+    page = report.build_html(meta_real, cat, res, ctx.trace, ctx.state)
     check(
-        "a real port: the reply to the first PWM command is lost: the ports are made inputs, and the check and the report say that the period may be changed",
+        "a real port: the reply to the first PWM command (port 4 to duty 0, no period) is lost: the ports are made inputs, and nothing says that the period was changed, because no period was sent",
+        res["dio-34-pwm"].status == "fail"
+        and not any("could not set it back" in n for n in res["dio-34-pwm"].notes)
+        and "The PWM period of Digital IO 3 and 4 may be changed" not in page
+        and really(link) == SAFE
+        and link.end["period"] == 2000
+        and link.end["duty"] == (0, 0)
+        and len([f for f in link.sent if f[1] == 0x92]) == 1
+        and not ctx.state.get("outputs_left_on"),
+        f"{res['dio-34-pwm'].summary} {res['dio-34-pwm'].notes} {link.end}",
+    )
+    second = []
+
+    def cut_second_pwm(reply: bytes) -> bytes:
+        second.append(1)
+        return bytes([2 + 4]) + reply[1:7] if len(second) == 2 else reply
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], sim={"pwmPeriodUs": 2000}, raw={0x92: cut_second_pwm}, simulated=False)
+    page = report.build_html(meta_real, cat, res, ctx.trace, ctx.state)
+    check(
+        "a real port: the reply to the first PWM command with a period is cut short: the ports are made inputs, and the check and the report say that the period may be changed",
         res["dio-34-pwm"].status == "fail"
         and any("could not set it back to the 2000 us" in n for n in res["dio-34-pwm"].notes)
         and "The PWM period of Digital IO 3 and 4 may be changed" in page
@@ -4321,8 +4868,38 @@ def main() -> int:
     res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0x92: fast_reads_off})
     check(
         "a PWM record that reads back duty 0 and not running at the fast period fails, whatever the other end saw",
-        res["dio-34-pwm"].status == "fail" and "read back duty 0 %" in res["dio-34-pwm"].summary and "not running" in res["dio-34-pwm"].summary,
+        res["dio-34-pwm"].status == "fail" and "the reply to the command is not what was commanded" in res["dio-34-pwm"].summary and "running 0, not 1" in res["dio-34-pwm"].summary and "duty of Digital IO 3 0, not 500" in res["dio-34-pwm"].summary,
         res["dio-34-pwm"].summary,
+    )
+
+    # the fast period: the share of high reads is a sample of the duty
+    def in_fast_watch(link_) -> bool:
+        pwm = [f for f in link_.sent if f[1] == 0x92]
+        return bool(pwm) and bytes(pwm[-1]) == wire.encode_set_dio34_pwm(3, 500, 1000)
+
+    def always_high_fast(p: bytearray, link_) -> None:
+        if in_fast_watch(link_):
+            p[1] = 1
+
+    fast_reads = []
+
+    def more_high_fast(p: bytearray, link_) -> None:
+        if in_fast_watch(link_):
+            fast_reads.append(1)
+            p[1] = int(len(fast_reads) % 3 != 0)  # two reads of three are high, whatever the line does: 67 %
+
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: always_high_fast})
+    check(
+        "the fast period: a line that reads high every time fails",
+        res["dio-34-pwm"].status == "fail" and "high in 100 % of the reads" in res["dio-34-pwm"].summary and res["dio-34-pwm"].table["rows"][2][4] == "WRONG",
+        res["dio-34-pwm"].summary,
+    )
+    res, link, ctx = kit_run(["cabling", "dio-34-pwm"], patches={0xAD: more_high_fast})
+    row = res["dio-34-pwm"].table["rows"][2]
+    check(
+        "the fast period: a share of high reads between the limit and twice the limit is not judged (a sample): CHECK, and the result gives the share",
+        res["dio-34-pwm"].status == "check" and "not judged" in row[4] and "Digital IO 1 high in 67 % of the reads (50 % set)" in res["dio-34-pwm"].summary and "oscilloscope or an AD3" in res["dio-34-pwm"].summary and "fewer programs" not in res["dio-34-pwm"].summary,
+        f"{res['dio-34-pwm'].summary} {row}",
     )
 
     # refusals for the right reason

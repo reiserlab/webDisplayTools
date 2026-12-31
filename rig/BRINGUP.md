@@ -209,9 +209,50 @@ What the script does around them:
   **ANALOG OUT OR A DIGITAL IO PORT MAY STILL BE DRIVEN**, and the report shows it in red. The
   run ends there: no later check shows light, changes the mode or drives anything, and on a
   real controller the script sends no more commands. It exits with status 1.
-- The PWM check is CHECK, not FAIL, when this computer read the ports too slowly to see every
-  edge. What the controller itself reports (the read-back, its count of periods, PWM off) is
-  judged all the same, and a fault there fails the check.
+- The PWM check reads the other end of each cable about 400 times a second. The controller
+  reads a level at some moment between the request and the reply. So the script knows the
+  least and the most time that each pulse and each gap took, and when each rising edge was,
+  to within the time between two reads. Both cables are judged in every step: a port with
+  duty 0 must stay low. What the check can say at the 100 ms period:
+  - FAIL needs reads that no PWM in tolerance gives. In tolerance is a duty within 10 points
+    and a period within 5 %, both at once: at 50 % and 100 ms a pulse of 38 to 63 ms. So: a
+    pulse or a gap that is longer than the longest in tolerance or shorter than the shortest
+    (a missing pulse is a long gap), rising edges that no periods in tolerance fit (each
+    edge is known to lie between two reads; the edges of a run are taken together, so
+    errors that add up over a few periods show), a high time out of tolerance whatever the line did in the time not known, or a count of
+    periods that is wrong for every time the controller's two counts can be apart. A gap in
+    the reads that can hold a whole pulse ends what the script concludes there: nothing is
+    concluded across it.
+  - PASS needs a watch of the whole 2 s with no two reads more than 10 ms apart. Then every
+    pulse and every gap longer than 10 ms was read at least once. Nothing in it is a FAIL,
+    every whole pulse and gap is inside its limits for all the time it can have taken, the
+    period between the first rising edge and the last is in tolerance, and the high time
+    is in tolerance with the time between a low and a high read counted as not known. A
+    pulse or a gap shorter than 10 ms may not be seen: that is the resolution of this check.
+    A single period is known only to about two read times. So single periods that are out
+    by less than that, and cancel over a few periods, can pass: the mean period and the
+    high time are still right then. An AD3 or an oscilloscope measures more closely.
+  - Everything between is CHECK, and the result names what was not judged. A watch that
+    cannot be judged because this computer paused is made again, up to three watches; a note
+    says so. What an earlier watch showed at the edge of its limits is kept, also when that
+    watch had a pause elsewhere. Reads that are missing do not turn a fault into PASS or a good PWM into FAIL.
+  - A pulse, a gap or a duty that can be on either side of its limit is CHECK too: the reads
+    do not measure it that closely.
+- At the 1 ms period the reads are slower than the period. The share of high reads is then a
+  sample of the duty: within 10 points passes, more than 20 points out fails, and between
+  them the check is CHECK. The controller's count of periods is the measurement there.
+- The PWM record (both duties, the period, running, outputs, not timed out) must be what the
+  check commanded: in the reply to every command, and before and after every watch. If it
+  is not, something else changed it or the controller did not do as told: the check fails
+  and sets no more PWM. It still sets both duties to 0 and the period back, and the replies
+  to those commands are judged whole too. The row shows the record that was wrong. A period
+  that the firmware cannot have (the record at the start says less than 100 us or more than
+  1 s) fails the check before anything is driven. The record is read twice before the first
+  PWM command. If the two reads give two periods, or the second is not a record the firmware
+  can give, the check fails, sets no PWM and does not write a period. The period is set
+  back only when this check sent a command with a period.
+- The Stop check passes its PWM row only when the reads show that the lines stayed low: 20
+  reads or more, no two more than 25 ms apart, in one of up to three watches.
 - Nothing is stored. No check of the kit writes a calibration.
 
 Without an AD3 no voltage and no time is measured against an outside reference. The checks show
@@ -533,14 +574,15 @@ stored change will ask first.
 | A check is NOT RUN: "Stop or all-off did not do what it must" | The Stop check failed. Read it first. Nothing more is shown or driven in that run. |
 | A Digital IO check fails: "both ends of a cable drive" | A port changed direction, and the script did not do it. Another program is using the controller, or it restarted. Close other programs and run again. |
 | The report says: "The PWM period of Digital IO 3 and 4 may be changed" | A reply was lost during the PWM check. Set the period together with the duty, or restart the controller. |
-| PWM on Digital IO 3 and 4 is CHECK: "too slowly" | This computer was busy, and the script could not see every edge. Close other programs and run again. The controller's own values were right. |
+| PWM on Digital IO 3 and 4 is CHECK: "Not judged: This computer read too slowly or with a pause" | This computer was busy or stopped for a moment in each of the three watches. The check names what it could not judge; nothing that it could judge was wrong. Close other programs and run again. |
+| PWM on Digital IO 3 and 4 is CHECK: "A value is at the edge of its limits" | A pulse, a gap or the duty that the script saw can be on either side of its limit. Measure it with an oscilloscope or an AD3. |
 | Range limits is CHECK: "was not judged" | The supply current could not be read, so the script did not see the light. See Supply power. |
 | **The controller may not be in Standard mode** | The script changed the refresh rate or the mode and could not confirm Standard. Select Standard in Arena Studio, or restart the controller. |
 | A kit check fails: "did not get every port to a safe state" | A port did not read back as an input, or Analog Out did not read back as 0 V. Nothing was driven. Restart the controller and run again. Report it with the `bringup.json` if it stays. |
 | **ANALOG OUT OR A DIGITAL IO PORT MAY STILL BE DRIVEN** | The script could not confirm that its outputs are off. Switch the arena's power off and on before you connect anything else to these connectors. Then check the USB cable and run again. |
 | Analog Out fails: "slope" or "do not lie on a line" | Analog In 1 does not follow Analog Out as it should. Check the cable. If Analog Out reads back right, the input stage or the output stage is at fault: report it with the `bringup.json`. |
 | Analog In calibration check is CHECK: "has no stored calibration" | The inputs read on the nominal scale of the board. Calibrate in Arena Studio when you need readings in volts. |
-| Stop fails | Stop left an output or the display on. This is a firmware fault: report it with the `bringup.json`. |
+| Stop fails | Stop left an output or the display on. This is a firmware fault: report it with the `bringup.json`. One case is not a firmware fault: the row "Stop with PWM" says that the reads were "too few or too far apart to show that the lines stayed low". Then this computer was too slow in three watches. Close other programs and run again. |
 | Mode rules fails: "could not confirm that Standard is selected again" | Select Standard in Arena Studio, or restart the controller. |
 | Controller health fails: "up-time did not grow" | The health record gives the same up-time through the whole run. Send the report to the firmware's authors. |
 | SD card fails: "did not give the SD card record" or names files with "When a second run says the same" | The controller refused a request (it names why). Close other programs and run again. Only when a second run says the same: copy what you need, then format the card in Arena Studio. |

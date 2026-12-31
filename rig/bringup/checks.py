@@ -2946,8 +2946,15 @@ PWM_FAST_US = 1000
 PWM_FAST_S = 1.0
 PWM_RATE_TOLERANCE = 0.05  # the fast period, timed by this computer
 PWM_SHARE_TOLERANCE = 0.10
-PWM_READS_PER_PERIOD = 8  # fewer reads than this in one period: the edges cannot be counted
 PWM_SHARE_READS = 150  # the share of high reads at the fast period is judged from this many reads (bench: about 400)
+PWM_RESOLVE_S = 0.010  # a watch of the slow PWM is judged only when no two reads are further apart than this
+PWM_MIN_PERIODS = 10  # ... and when it saw this many periods
+PWM_QUIET_GAP_S = 0.025  # "the lines stayed low" needs reads no further apart than this (a pulse of the 25 % step)
+PWM_QUIET_READS = 20  # ... and this many of them
+PWM_QUIET_S = 0.3
+PWM_WATCHES = 3  # a watch that a pause of this computer spoiled is made again, up to this many in all
+PWM_STATE = {"present": "present", "outputs": "outputs", "running": "running", "timed_out": "timed out", "duty3": "duty of Digital IO 3", "duty4": "duty of Digital IO 4", "period_us": "period"}
+PWM_RULE = "2026-12-30: each pulse, each gap and the period between rising edges, from the request and reply times of the reads"
 WATCH_PAUSE_S = 0.001  # between two reads of the levels of Digital IO 1 and 2: this, up to twice this
 CAL_ZERO_COUNTS = 100.0  # a stored calibration: its zero is this close to the nominal one (about 480 mV)
 CABLES = {
@@ -3662,8 +3669,10 @@ def _set_pwm(ctx: Context, frame: bytes, what: str, drives: bool = True) -> dict
     return rec
 
 
-def _watch_12(ctx: Context, seconds: float, what: str) -> list[tuple[float, int, int]]:
-    """(time, level of Digital IO 1, level of Digital IO 2), read about 400 times a second.
+def _watch_12(ctx: Context, seconds: float, what: str) -> list[tuple[float, int, int, float]]:
+    """(time of the reply, level of Digital IO 1, level of Digital IO 2, time the request left),
+    read about 400 times a second. The controller read the levels at some moment between the
+    two times: that is all this computer knows of when.
     The pause between two reads changes from read to read (1.0 to 2.0 ms), so the reads do not
     fall on one phase of a PWM period. (Read as fast as a real link gives, one run sent 54,000
     of these requests and its trace took 10 MB: bench, 2026-12-30.)"""
@@ -3674,6 +3683,7 @@ def _watch_12(ctx: Context, seconds: float, what: str) -> list[tuple[float, int,
     out = []
     t0 = time.monotonic()
     while True:
+        sent = time.monotonic() - t0
         r = ctx.ask(wire.encode_get_dio_role(), what, keep=7, judge=judge)
         roles = wire.decode_dio_role(r)
         if roles is None:
@@ -3683,16 +3693,229 @@ def _watch_12(ctx: Context, seconds: float, what: str) -> list[tuple[float, int,
             raise _Refused(f"The controller did not give the levels of Digital IO 1 and 2 ({what}).")
         _one_end_drives(ctx, roles=roles)  # ports 3 and 4 drive while this watches: ports 1 and 2 must be inputs
         t = time.monotonic() - t0
-        out.append((t, roles[0]["level"], roles[1]["level"]))
+        out.append((t, roles[0]["level"], roles[1]["level"], sent))
         if t >= seconds:
             return out
         time.sleep(WATCH_PAUSE_S + (len(out) * 0.000137) % WATCH_PAUSE_S)
 
 
-def _edges(samples: list[tuple[float, int, int]], port: int) -> tuple[int, float]:
+def _edges(samples: list[tuple], port: int) -> tuple[int, float]:
     """(rising edges, the share of the reads that were high) of Digital IO `port` (1 or 2)."""
     levels = [x[port] for x in samples]
     return sum(1 for a, b in zip(levels, levels[1:]) if not a and b), sum(levels) / len(levels)
+
+
+def _read_times(samples: list[tuple]) -> tuple[list[float], list[float], list[float]]:
+    """(reply, sent, spans) of the samples of _watch_12. The controller read the levels of a
+    sample at some moment between `sent` and `reply`, so two reads next to each other are at
+    most `span` apart: from the request of the first to the reply of the second. A sample
+    without its fourth value is taken as sent when the reply before it came, which is the
+    earliest it can be."""
+    reply = [x[0] for x in samples]
+    sent = [x[3] if len(x) > 3 else (reply[i - 1] if i else 0.0) for i, x in enumerate(samples)]
+    return reply, sent, [reply[i + 1] - sent[i] for i in range(len(samples) - 1)]
+
+
+def _edge_verdict(samples: list[tuple], port: int, duty: int, period_us: int, seconds: float) -> dict:
+    """What the reads of the other end of a cable show of a slow PWM. No clock and no link:
+    `samples` are (time of the reply, level of port 1, level of port 2, time the request
+    left), `duty` is in tenths of a percent, `seconds` the time the watch was asked to take.
+
+    {"verdict": "ok" | "wrong" | "unsure", "qualified", "rough", "why": [..], "pulses",
+     "high_ms": (least, most) | None, "low_ms", "period_ms", "periods", "share_lo",
+     "share_hi", "longest_ms", "window_s", "at_limit", "marginal"}
+
+    The reads are cut into runs of one level. A run has a least time (request of its last
+    read less reply of its first) and, when the reads before and after it have the other
+    level, a most time. A rising edge lies between the last low read and the first high one.
+
+    "wrong": no PWM in tolerance gives these reads. In tolerance means every period within
+    PWM_RATE_TOLERANCE of the one set and a duty within PWM_SHARE_TOLERANCE of the one set,
+    both at once. Such a PWM has no part shorter or longer than `band` says, so: a run that
+    is longer than the longest part, a part that is shorter than the shortest, rising edges
+    that no set of periods in tolerance fits (each edge is known to lie in a window; the
+    windows of a chain are taken together, so errors that add up show), or a high time out
+    of tolerance whatever happened in the time not known. A gap in the reads
+    that can hold a whole part of a PWM in tolerance ends a run and ends a chain of edges:
+    nothing is concluded across it.
+
+    "ok": a statement about the line, so it needs a qualified watch: the whole time asked
+    for, with no two reads further apart than PWM_RESOLVE_S (from the request of one to the
+    reply of the next). Then every part of the waveform that is longer than PWM_RESOLVE_S
+    was read at least once, whatever the waveform is. In that watch nothing is "wrong",
+    every whole pulse and gap is in tolerance by its least and its most time (one whose
+    bounds reach over a limit is not), the mean period between the first rising edge and the
+    last is in tolerance, and the high time is in tolerance whatever happened between a low
+    and a high read. A part shorter than PWM_RESOLVE_S may not be seen, and one period alone
+    is known only to about two read times: that is the resolution, and the report says so.
+
+    Else "unsure". Taking reads away makes runs shorter and bounds wider, or ends the
+    qualification: "ok" and "wrong" can become "unsure". They cannot become each other, but
+    for a fault under the resolution: a part shorter than PWM_RESOLVE_S, or single periods
+    that are out by less than the windows of their edges and cancel over a few periods
+    (the mean period and the high time are still right then)."""
+    period_s = period_us / 1e6
+    d, tol, rate = duty / 1000, PWM_SHARE_TOLERANCE, PWM_RATE_TOLERANCE
+    # The shortest and the longest part in tolerance, by level: the least duty at the shortest period, the most at the longest.
+    band = {1: ((d - tol) * period_s * (1 - rate), (d + tol) * period_s * (1 + rate)), 0: ((1 - d - tol) * period_s * (1 - rate), (1 - d + tol) * period_s * (1 + rate))}
+    short = min(band[0][0], band[1][0])
+    levels = [1 if x[port] else 0 for x in samples]
+    reply, sent, spans = _read_times(samples)
+    n = len(samples)
+    longest = max([reply[0]] + spans)
+    window = (max(0.0, sent[-1] - reply[0]), reply[-1] - sent[0])  # the least and the most time from the first read to the last
+    qualified = n >= 2 and longest < PWM_RESOLVE_S and window[0] >= seconds - 2 * PWM_RESOLVE_S
+    # runs of one level: (first read, last read, level). A PWM in tolerance keeps its level between two reads of a run.
+    runs, first = [], 0
+    for i in range(n):
+        if i == n - 1 or levels[i + 1] != levels[i] or spans[i] >= band[1 - levels[i]][0]:
+            runs.append((first, i, levels[i]))
+            first = i + 1
+
+    def joined(a: tuple, b: tuple) -> bool:
+        """Runs next to each other: the level changed once between them, in a span too short to hold more."""
+        return a[2] != b[2] and spans[a[1]] < short
+
+    name = {1: "high", 0: "low"}
+    why, known, whole, at_limit, marginal = [], [0.0, 0.0], {0: [], 1: []}, 0, 0
+    for k, (f, end, v) in enumerate(runs):
+        least = max(0.0, sent[end] - reply[f])
+        known[v] += least
+        if least > band[v][1]:
+            why.append(f"{name[v]} for {least * 1000:.0f} ms or more from {reply[f]:.2f} s (the longest {name[v]} part in tolerance is {band[v][1] * 1000:.0f} ms)")
+        if 0 < k < len(runs) - 1 and joined(runs[k - 1], runs[k]) and joined(runs[k], runs[k + 1]):
+            most = reply[runs[k + 1][0]] - sent[runs[k - 1][1]]
+            whole[v].append((least, most))
+            if most < band[v][0]:
+                why.append(f"{name[v]} for less than {most * 1000:.0f} ms at {reply[f]:.2f} s (the shortest {name[v]} part in tolerance is {band[v][0] * 1000:.0f} ms)")
+            elif least <= band[v][1] and not (band[v][0] <= least and most <= band[v][1]):
+                at_limit += 1  # its bounds reach over a limit: this part is not shown to be in tolerance, and not shown to be out
+                if spans[runs[k - 1][1]] < PWM_RESOLVE_S and spans[end] < PWM_RESOLVE_S:
+                    marginal += 1  # ... and both its ends were read closely: no pause made this, so a watch made again does not undo it
+    # chains of rising edges with nothing hidden between them: [(earliest, latest), ...]
+    chains, at = [], None
+    for k in range(1, len(runs)):
+        a, b = runs[k - 1], runs[k]
+        if not (a[2] == 0 and b[2] == 1 and joined(a, b)):
+            continue
+        edge = (sent[a[1]], reply[b[0]])
+        if at is not None and k == at + 2 and joined(runs[at], runs[at + 1]):
+            chains[-1].append(edge)
+        else:
+            chains.append([edge])
+        at = k
+    best, period_v = None, "unsure"
+    for chain in chains:
+        if len(chain) < 2:
+            continue
+        m = len(chain) - 1
+        lo, hi = (chain[-1][0] - chain[0][1]) / m, (chain[-1][1] - chain[0][0]) / m
+        if lo > period_s * (1 + rate) or hi < period_s * (1 - rate):
+            period_v = "wrong"
+            why.append(f"{m} period{'s' if m > 1 else ''} of {lo * 1000:.1f} to {hi * 1000:.1f} ms from {chain[0][0]:.2f} s ({period_us / 1000:.0f} ms set)")
+        # Is there one time for each rising edge, inside its window, with every period in
+        # tolerance? `fit` is where the edge can be, given all the edges before it; `a` and `b`
+        # are the edges that its earliest and its latest time come from. No time left: the
+        # periods between that edge and this one are too short or too long, however the
+        # edges lie in their windows. Said once for a chain.
+        p_min, p_max = period_s * (1 - rate), period_s * (1 + rate)
+        fit, a, b, said = chain[0], 0, 0, False
+        for i in range(1, len(chain)):
+            e = chain[i]
+            early, late = fit[0] + p_min, fit[1] + p_max
+            if e[0] > late or e[1] < early:
+                j = b if e[0] > late else a
+                k, lo_k, hi_k = i - j, e[0] - chain[j][1], e[1] - chain[j][0]
+                period_v = "wrong"
+                if not said:
+                    why.append(
+                        f"one period of {lo_k * 1000:.0f} to {hi_k * 1000:.0f} ms at {chain[j][0]:.2f} s ({period_us / 1000:.0f} ms set)"
+                        if k == 1
+                        else f"{k} periods that took {lo_k * 1000:.0f} to {hi_k * 1000:.0f} ms from {chain[j][0]:.2f} s ({k * p_min * 1000:.0f} to {k * p_max * 1000:.0f} ms in tolerance)"
+                    )
+                said, fit, a, b = True, e, i, i
+                continue
+            if e[0] >= early:
+                a = i
+            if e[1] <= late:
+                b = i
+            fit = (max(e[0], early), min(e[1], late))
+        if best is None or m > best[0]:
+            best = (m, lo, hi)
+    if period_v != "wrong" and best and best[0] >= PWM_MIN_PERIODS and period_s * (1 - rate) <= best[1] and best[2] <= period_s * (1 + rate):
+        period_v = "ok"
+    share_lo, share_hi = (known[1] / window[1], 1 - known[0] / window[1]) if window[1] > 0 else (0.0, 1.0)
+    # A window that is not a whole number of periods changes the share of a good PWM by this at most (d (1 - d) period / window).
+    part = 0.25 * period_s * (1 + rate) / window[0] if window[0] > 0 else 1.0
+    if share_hi < d - tol - part or share_lo > d + tol + part:
+        duty_v = "wrong"
+        why.append(f"high for {100 * share_lo:.0f} to {100 * share_hi:.0f} % of the time ({duty / 10:.0f} % set)")
+    else:
+        duty_v = "ok" if d - tol + part <= share_lo and share_hi <= d + tol - part else "unsure"
+        if duty_v == "unsure" and share_hi - share_lo <= tol:
+            marginal += 1  # the high time is known closely and is not shown to be inside: no pause made this
+    if why:
+        verdict = "wrong"
+    else:
+        verdict = "ok" if qualified and len(chains) == 1 and period_v == duty_v == "ok" and not at_limit else "unsure"
+
+    def spread(parts: list) -> tuple | None:
+        return (min(x[0] for x in parts) * 1000, max(x[1] for x in parts) * 1000) if parts else None
+
+    return {
+        "verdict": verdict, "qualified": qualified, "why": why, "pulses": len(whole[1]), "high_ms": spread(whole[1]), "low_ms": spread(whole[0]),
+        "period_ms": (best[1] * 1000, best[2] * 1000) if best else None, "periods": best[0] if best else 0, "share_lo": share_lo, "share_hi": share_hi,
+        "longest_ms": longest * 1000, "window_s": window, "at_limit": at_limit, "marginal": marginal,
+        # reads too far apart, or so slow that a part, the high time or the period is known only roughly: a repeat can help
+        "rough": not qualified or share_hi - share_lo > tol or best is None or best[2] - best[1] > rate * period_s or any(most - least > tol * period_s for v in whole for least, most in whole[v]),
+    }  # fmt: skip
+
+
+def _sample_verdict(share: float, reads: int, duty: float = 0.5) -> str:
+    """"ok" | "wrong" | "unsure" for the share of high reads at the fast period. The reads are
+    slower than the period, so the share is a sample of the duty, not a measurement: in
+    tolerance is ok, more than twice the tolerance out is wrong, between them (or with too
+    few reads) it is not judged."""
+    if reads < PWM_SHARE_READS:
+        return "unsure"
+    off_by = abs(share - duty)
+    return "ok" if off_by <= PWM_SHARE_TOLERANCE + 1e-9 else ("wrong" if off_by > 2 * PWM_SHARE_TOLERANCE + 1e-9 else "unsure")
+
+
+def _stayed_low(samples: list[tuple]) -> str:
+    """"low" | "high" | "unsure": did Digital IO 1 and 2 stay low while they were watched. One
+    high read is "high". "low" needs enough reads, close enough together that a pulse of the
+    slow PWM cannot fall between two."""
+    if any(x[1] or x[2] for x in samples):
+        return "high"
+    reply, _sent, spans = _read_times(samples)
+    return "low" if len(samples) >= PWM_QUIET_READS and max([reply[0]] + spans) < PWM_QUIET_GAP_S else "unsure"
+
+
+def _count_verdict(periods: int, lo: float, hi: float, absolute: float = 0.0, relative: float = 0.0) -> str:
+    """"ok" | "wrong" | "unsure" for the periods the controller counted between two of its
+    counts. The time between them is known only within bounds (`lo` to `hi`, in periods): the
+    controller took each count at some moment while this computer waited for the reply. "ok"
+    needs the count within the tolerance for every time in the bounds, "wrong" needs it out
+    of tolerance for every such time. A pause of this computer widens the bounds, so it can
+    give "unsure", never "ok"."""
+
+    def least(x: float) -> float:
+        return x * (1 - relative) - absolute
+
+    def most(x: float) -> float:
+        return x * (1 + relative) + absolute
+
+    if least(hi) <= periods <= most(lo):
+        return "ok"
+    if periods < least(lo) or periods > most(hi):
+        return "wrong"
+    return "unsure"
+
+
+def _pwm_differs(rec: dict, expect: dict) -> list[str]:
+    """What in a PWM record is not as `expect` says. A value of None is not known and not judged."""
+    return [f"{PWM_STATE[k]} {int(rec[k])}, not {int(v)}" for k, v in expect.items() if v is not None and rec[k] != v]
 
 
 def check_dio_34_pwm(ctx: Context) -> Result:
@@ -3701,9 +3924,15 @@ def check_dio_34_pwm(ctx: Context) -> Result:
     if no:
         return no
 
+    # What the PWM record must be, built from the commands of this check (never from a reply). None: not known.
+    expect = {"present": True, "outputs": True, "running": False, "timed_out": False, "duty3": None, "duty4": None, "period_us": None}
+
     def body() -> Result:
         found = _pwm(ctx, "as found")
-        ctx.state["pwm_period_found"] = found["period_us"]  # until it is read back: the report says when it is not
+        try:
+            wire.encode_set_dio34_pwm(3, 0, found["period_us"])
+        except ValueError:  # the script could not set this period back, so it changes nothing
+            return Result(cid, FAIL, f"The PWM record gives a period of {found['period_us']} us, which the firmware cannot have (100 us to 1 s). Nothing was driven.")
         try:
             res = counted(found)
         finally:
@@ -3722,10 +3951,19 @@ def check_dio_34_pwm(ctx: Context) -> Result:
                 return ""
             if ctx.halted:
                 return ""  # nothing more is sent: the period may stay changed, and the report says so (pwm_period_found)
-            _set_pwm(ctx, wire.encode_set_dio34_pwm(3, 0, found["period_us"]), f"PWM, Digital IO 3: duty 0, period {found['period_us']} us (as found)", drives=False)
+            if "pwm_period_found" not in ctx.state:
+                # No command with a period was tried, so the period is as it was. The period this
+                # check only read is not written: a wrong read would change the controller.
+                return ""
+            want = {"present": True, "outputs": True, "timed_out": False, "duty3": 0, "period_us": found["period_us"]}
+            first = _set_pwm(ctx, wire.encode_set_dio34_pwm(3, 0, found["period_us"]), f"PWM, Digital IO 3: duty 0, period {found['period_us']} us (as found)", drives=False)
+            # Both replies are judged whole. In the first, port 4 has the duty this check last commanded (0 when the check ran to its end).
+            duty4 = first["duty4"] if expect["duty4"] is None else expect["duty4"]
+            off = _pwm_differs(first, {**want, "duty4": expect["duty4"], "running": 0 < duty4 < 1000})
             rec = _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(4, 0), "PWM, Digital IO 4: duty 0", drives=False)
-            if rec["period_us"] != found["period_us"] or rec["duty3"] or rec["duty4"]:
-                return f"it reads back period {rec['period_us']} us, duty {rec['duty3'] / 10:.0f} % and {rec['duty4'] / 10:.0f} %"
+            off += _pwm_differs(rec, {**want, "duty4": 0, "running": False})
+            if off:
+                return f"the replies to the two commands are not what was commanded ({', '.join(off)}); the last reads back period {rec['period_us']} us, duty {rec['duty3'] / 10:.0f} % and {rec['duty4'] / 10:.0f} %"
         except _Refused as e:
             return str(e)
         except LinkError as e:
@@ -3736,75 +3974,209 @@ def check_dio_34_pwm(ctx: Context) -> Result:
 
     def counted(found: dict) -> Result:
         _drive_34(ctx)
-        rows, wrong, unsure = [], [], []
-        expect = PWM_WATCH_S * 1e6 / PWM_SLOW_US
-        for port, duty, frame, label in (
-            (3, 500, wire.encode_set_dio34_pwm(3, 500, PWM_SLOW_US), f"Digital IO 3: duty 50 %, period {PWM_SLOW_US // 1000} ms"),
-            (4, 250, wire.encode_set_dio34_pwm_duty(4, 250), "Digital IO 4: duty 25 %"),
-        ):
-            rec = _set_pwm(ctx, frame, "PWM, " + label)
-            back = rec[f"duty{port}"] == duty and rec["period_us"] == PWM_SLOW_US and rec["running"] and rec["outputs"]
-            before = _pwm(ctx, "before the count")
-            seen = _watch_12(ctx, PWM_WATCH_S, f"Digital IO 1 and 2 while PWM runs on Digital IO {port}")
-            after = _pwm(ctx, "after the count")
-            elapsed = seen[-1][0]
-            rising, share = _edges(seen, port - 2)
-            periods = _delta32(after["periods"], before["periods"])
-            want = elapsed * 1e6 / PWM_SLOW_US
-            # What the controller says (the read-back, its count of periods) is judged whatever
-            # this computer did. What the other end of the cable saw is judged only when the
-            # reads were fast enough to see every edge.
-            told = back and abs(periods - want) <= 2
-            fast_enough = len(seen) >= PWM_READS_PER_PERIOD * want
-            seen_ok = abs(rising - want) <= 2 and abs(share - duty / 1000) <= PWM_SHARE_TOLERANCE
-            verdict = "WRONG" if not told or (fast_enough and not seen_ok) else ("ok" if fast_enough else "the edges were not judged (too few reads)")
-            rows.append([label, f"duty {rec[f'duty{port}'] / 10:.0f} %, period {rec['period_us'] / 1000:.0f} ms" + ("" if rec["running"] else ", NOT RUNNING"), f"{rising} rising edges and high in {100 * share:.0f} % of {len(seen)} reads on Digital IO {port - 2}, in {elapsed:.1f} s", f"{periods} periods", verdict])
-            if verdict == "WRONG":
-                wrong.append(f"{label}: read back duty {rec[f'duty{port}'] / 10:.0f} % and period {rec['period_us'] / 1000:.0f} ms; Digital IO {port - 2} saw {rising} rising edges (expected about {want:.0f}) and was high in {100 * share:.0f} % of the reads; the controller counted {periods} periods (expected about {want:.0f})")
-            elif verdict != "ok":
-                unsure.append(f"{len(seen)} reads in {elapsed:.1f} s on Digital IO {port - 2}")
-        # the fast period: counted by the controller, timed by this computer
-        rec = _set_pwm(ctx, wire.encode_set_dio34_pwm(3, 500, PWM_FAST_US), f"PWM, Digital IO 3: duty 50 %, period {PWM_FAST_US} us")
-        before, t0 = _pwm(ctx, "before the count"), time.monotonic()
-        seen = _watch_12(ctx, PWM_FAST_S, "Digital IO 1 and 2 while fast PWM runs on Digital IO 3")
-        after, elapsed = _pwm(ctx, "after the count"), time.monotonic() - t0
-        periods = _delta32(after["periods"], before["periods"])
-        want = elapsed * 1e6 / PWM_FAST_US
-        _rising, share = _edges(seen, 1)
-        told = rec["period_us"] == PWM_FAST_US and rec["duty3"] == 500 and rec["running"] and rec["outputs"] and abs(periods - want) <= PWM_RATE_TOLERANCE * want
-        enough = len(seen) >= PWM_SHARE_READS  # the share of the reads that were high is a sample
-        seen_ok = abs(share - 0.5) <= PWM_SHARE_TOLERANCE
-        verdict = "WRONG" if not told or (enough and not seen_ok) else ("ok" if enough else "the duty was not judged (too few reads)")
-        rows.append([f"Digital IO 3: duty 50 %, period {PWM_FAST_US} us", f"duty {rec['duty3'] / 10:.0f} %, period {rec['period_us']} us" + ("" if rec["running"] else ", NOT RUNNING"), f"high in {100 * share:.0f} % of {len(seen)} reads on Digital IO 1", f"{periods} periods in {elapsed:.2f} s", verdict])
-        if verdict == "WRONG":
-            wrong.append(f"period {PWM_FAST_US} us: read back duty {rec['duty3'] / 10:.0f} %, period {rec['period_us']} us{'' if rec['running'] else ', not running'}; the controller counted {periods} periods in {elapsed:.2f} s (expected {want:.0f}), and Digital IO 1 was high in {100 * share:.0f} % of the reads")
-        elif verdict != "ok":
-            unsure.append(f"{len(seen)} reads in {elapsed:.2f} s on Digital IO 1")
+        rows, wrong, paused, at_edge, repeats, judged = [], [], [], [], [], []
+
+        def differs(rec: dict) -> list[str]:
+            return _pwm_differs(rec, expect)
+
+        def set_to(frame: bytes, what: str, **now: int) -> tuple[dict, list[str]]:
+            """One PWM command. (the record it answers with, what in it is not as commanded)."""
+            if "period_us" in now:
+                ctx.state["pwm_period_found"] = found["period_us"]  # from the first command with a period until the period is read back: the report says when it is not
+            expect.update(now)
+            expect["running"] = None if None in (expect["duty3"], expect["duty4"]) else bool(expect["duty3"] or expect["duty4"])
+            rec = _set_pwm(ctx, frame, what)
+            return rec, differs(rec)
+
+        def watch(period_us: int, seconds: float, what: str) -> tuple[list, int, float, float, tuple | None]:
+            """(reads, periods counted, the least and the most periods the time between the two
+            counts holds, None or (the PWM record that is not as commanded, "before" or "after"
+            the watch)). The controller took each count at some moment while this computer
+            waited for the reply. A record that is not as commanded before the watch: nothing
+            is watched."""
+            b0, before, b1 = time.monotonic(), _pwm(ctx, "before the count"), time.monotonic()
+            if differs(before):
+                return [], 0, 0.0, 0.0, (before, "before")
+            seen = _watch_12(ctx, seconds, what)
+            a0, after, a1 = time.monotonic(), _pwm(ctx, "after the count"), time.monotonic()
+            return seen, _delta32(after["periods"], before["periods"]), (a0 - b1) * 1e6 / period_us, (a1 - b0) * 1e6 / period_us, (after, "after") if differs(after) else None
+
+        def stop_here(label: str, rec: dict, when: str) -> None:
+            """The PWM record `rec` is not what this check commanded: something else changed it, or the controller did not do as told. No more PWM is set."""
+            rows.append([label, f"duty {rec['duty3'] / 10:.0f} % and {rec['duty4'] / 10:.0f} %, period {rec['period_us']} us" + ("" if rec["running"] else ", not running"), {"set": "not watched", "before": "not watched", "after": ""}[when], "", "WRONG"])
+            said = {
+                "set": "the reply to the command is not what was commanded",
+                "before": "the PWM did not stay as it was set: the record before the watch is not what was commanded",
+                "after": "the PWM did not stay as it was set until the end of the watch",
+            }[when]
+            wrong.append(f"{label}: {said} ({', '.join(differs(rec))}). The check set no more PWM")
+
+        def cable(ev: dict, io: int) -> str:
+            pulses = f"{ev['pulses']} pulses of {ev['high_ms'][0]:.0f} to {ev['high_ms'][1]:.0f} ms" if ev["high_ms"] else "no whole pulse"
+            period = f", period {ev['period_ms'][0]:.1f} to {ev['period_ms'][1]:.1f} ms" if ev["period_ms"] else ""
+            return f"Digital IO {io}: {pulses}{period}, high for {100 * ev['share_lo']:.0f} to {100 * ev['share_hi']:.0f} % of the time"
+
+        def slow(label: str, frame: bytes, **now: int) -> bool:
+            """One step at the slow period: both cables are judged. False: no more PWM is set."""
+            rec, drift = set_to(frame, "PWM, " + label, **now)
+            if drift:
+                stop_here(label, rec, "set")
+                return False
+            duties = {1: expect["duty3"], 2: expect["duty4"]}  # Digital IO 1 sees port 3, Digital IO 2 sees port 4
+            for attempt in range(1, PWM_WATCHES + 1):
+                seen, periods, lo, hi, not_as_set = watch(PWM_SLOW_US, PWM_WATCH_S, f"Digital IO 1 and 2 while PWM runs ({label})")
+                if not_as_set:
+                    stop_here(label, *not_as_set)
+                    return False
+                count_v = _count_verdict(periods, lo, hi, absolute=1, relative=PWM_RATE_TOLERANCE)  # the same as 2 periods in 2 s; a longer watch has the tolerance of its length
+                evs = {io: _edge_verdict(seen, io, duty, PWM_SLOW_US, PWM_WATCH_S) for io, duty in duties.items() if duty}
+                still = [io for io, duty in duties.items() if not duty and any(x[io] for x in seen)]  # a port with duty 0 must stay low
+                bad = bool(still) or count_v == "wrong" or any(ev["verdict"] == "wrong" for ev in evs.values())
+                pause = count_v == "unsure" or any(ev["verdict"] == "unsure" and ev["rough"] for ev in evs.values())
+                if bad or not pause or attempt == PWM_WATCHES:
+                    break
+                # What a watch that is made again did show stays in the result: a value at the edge of its limits is not forgotten.
+                for io, ev in evs.items():
+                    if ev["verdict"] == "unsure" and (ev["marginal"] or not ev["rough"]):
+                        at_edge.append(f"{cable(ev, io)} ({duties[io] / 10:.0f} % set, within {100 * PWM_SHARE_TOLERANCE:.0f} points; watch {attempt})")
+                repeats.append(f"{label}: watch {attempt} was not judged (the longest time between two reads {max(ev['longest_ms'] for ev in evs.values()):.0f} ms, the count read within {(hi - lo) * PWM_SLOW_US / 1000:.0f} ms) and was made again")
+            gaps = f"{len(seen)} reads in {seen[-1][0]:.1f} s, the longest time between two reads {max(ev['longest_ms'] for ev in evs.values()):.0f} ms"
+            unsure = {io: ev for io, ev in evs.items() if ev["verdict"] == "unsure"}
+            if bad:
+                verdict = "WRONG"
+            elif unsure:
+                verdict = "not judged (too few reads, or a pause)" if any(ev["rough"] for ev in unsure.values()) else "not judged (a value at the edge of its limits)"
+            elif count_v != "ok":
+                verdict = "the count was not judged (a pause)"
+            else:
+                verdict = "ok"
+            rows.append([
+                label,
+                f"duty {rec['duty3'] / 10:.0f} % and {rec['duty4'] / 10:.0f} %, period {rec['period_us'] / 1000:.0f} ms",
+                "; ".join([cable(ev, io) for io, ev in evs.items()] + [f"Digital IO {io} READ HIGH with duty 0" for io in still] + [f"Digital IO {io} low" for io, duty in duties.items() if not duty and io not in still]) + f" ({gaps})",
+                f"{periods} periods in {lo * PWM_SLOW_US / 1e6:.2f} to {hi * PWM_SLOW_US / 1e6:.2f} s",
+                verdict,
+            ])  # fmt: skip
+            for io, ev in evs.items():
+                judged.append((
+                    f"Judged, {label}, Digital IO {io}",
+                    f"{cable(ev, io)}; gaps of {ev['low_ms'][0]:.0f} to {ev['low_ms'][1]:.0f} ms; {ev['periods']} periods between the first rising edge and the last; "
+                    f"window {ev['window_s'][0]:.3f} to {ev['window_s'][1]:.3f} s; {gaps} (limit {PWM_RESOLVE_S * 1000:.0f} ms); {periods} periods counted in a time of {lo:.2f} to {hi:.2f} periods"
+                    if ev["low_ms"] else f"{cable(ev, io)}; {gaps}; {periods} periods counted in a time of {lo:.2f} to {hi:.2f} periods",
+                ))  # fmt: skip
+            if bad:
+                reasons = [f"Digital IO {io}: {'; '.join(ev['why'][:3])}" for io, ev in evs.items() if ev["why"]] + [f"Digital IO {io} read high though its port has duty 0" for io in still]
+                if count_v == "wrong":
+                    reasons.append(f"the controller counted {periods} periods (expected about {(lo + hi) / 2:.0f})")
+                wrong.append(f"{label}: {'; '.join(reasons)}. Seen: {'; '.join(cable(ev, io) for io, ev in evs.items())} ({gaps})")
+            else:
+                for io, ev in unsure.items():
+                    if ev["rough"]:
+                        paused.append(f"{cable(ev, io)} ({gaps}; the limit is {PWM_RESOLVE_S * 1000:.0f} ms)")
+                    if ev["marginal"] or not ev["rough"]:
+                        at_edge.append(f"{cable(ev, io)} ({duties[io] / 10:.0f} % set, within {100 * PWM_SHARE_TOLERANCE:.0f} points)")
+                if count_v != "ok":
+                    paused.append(f"a pause of {(hi - lo) * PWM_SLOW_US / 1000:.0f} ms while it read the controller's count of periods ({label})")
+            return True
+
+        def fast() -> None:
+            """The fast period: counted by the controller, timed by this computer."""
+            label = f"Digital IO 3: duty 50 %, period {PWM_FAST_US} us"
+            rec, drift = set_to(wire.encode_set_dio34_pwm(3, 500, PWM_FAST_US), "PWM, " + label, duty3=500, period_us=PWM_FAST_US)
+            if drift:
+                return stop_here(label, rec, "set")
+            duties = {1: expect["duty3"] / 1000, 2: expect["duty4"] / 1000}
+            for attempt in range(1, PWM_WATCHES + 1):
+                seen, periods, lo, hi, not_as_set = watch(PWM_FAST_US, PWM_FAST_S, "Digital IO 1 and 2 while fast PWM runs on Digital IO 3")
+                if not_as_set:
+                    return stop_here(label, *not_as_set)
+                count_v = _count_verdict(periods, lo, hi, relative=PWM_RATE_TOLERANCE)
+                shares = {io: _edges(seen, io)[1] for io in duties}
+                seen_v = {io: _sample_verdict(shares[io], len(seen), duty) for io, duty in duties.items()}
+                bad = count_v == "wrong" or "wrong" in seen_v.values()
+                # A share that is not judged with enough reads is a result, not a pause: the watch is not made again for it.
+                if bad or not (count_v == "unsure" or len(seen) < PWM_SHARE_READS) or attempt == PWM_WATCHES:
+                    break
+                if len(seen) >= PWM_SHARE_READS and any(v != "ok" for v in seen_v.values()):  # ... and it stays in the result when the watch is made again for the count
+                    at_edge.append(f"at the {PWM_FAST_US} us period, in {len(seen)} reads (watch {attempt}): " + "; ".join(f"Digital IO {io} high in {100 * shares[io]:.0f} % of the reads ({100 * duty:.0f} % set)" for io, duty in duties.items()))
+                repeats.append(f"{label}: watch {attempt} was not judged ({len(seen)} reads, the count read within {(hi - lo) * PWM_FAST_US / 1000:.0f} ms) and was made again")
+            took = f"{lo * PWM_FAST_US / 1e6:.2f} to {hi * PWM_FAST_US / 1e6:.2f} s"
+            sampled = "; ".join(f"Digital IO {io} high in {100 * shares[io]:.0f} % of the reads ({100 * duty:.0f} % set)" for io, duty in duties.items())
+            if bad:
+                verdict = "WRONG"
+            elif any(v != "ok" for v in seen_v.values()):
+                verdict = "the duty was not judged (too few reads, or a share near the limit)"
+            elif count_v != "ok":
+                verdict = "the count was not judged (a pause)"
+            else:
+                verdict = "ok"
+            rows.append([label, f"duty {rec['duty3'] / 10:.0f} % and {rec['duty4'] / 10:.0f} %, period {rec['period_us']} us", f"{sampled} ({len(seen)} reads)", f"{periods} periods in {took}", verdict])
+            judged.append((f"Judged, period {PWM_FAST_US} us", f"{periods} periods counted in a time of {lo:.1f} to {hi:.1f} periods; {sampled}; {len(seen)} reads"))
+            if bad:
+                wrong.append(f"period {PWM_FAST_US} us: the controller counted {periods} periods in {took} (expected {lo:.0f} to {hi:.0f}); {sampled}, in {len(seen)} reads")
+            else:
+                if any(v != "ok" for v in seen_v.values()):
+                    (paused if len(seen) < PWM_SHARE_READS else at_edge).append(f"at the {PWM_FAST_US} us period, in {len(seen)} reads: {sampled}")
+                if count_v != "ok":
+                    paused.append(f"a pause of {(hi - lo) * PWM_FAST_US / 1000:.0f} ms while it read the controller's count of periods at the {PWM_FAST_US} us period")
+
+        # The record now that the pair is outputs gives the duty of port 3 and the period. Then
+        # port 4 to duty 0: from here on the whole record is what this check commanded.
+        base = _pwm(ctx, "after the pair was made outputs")
+        odd = _pwm_differs(base, {"present": True, "outputs": True}) + [f"duty of Digital IO {port} {base[k]}" for port, k in ((3, "duty3"), (4, "duty4")) if base[k] > 1000]
+        if odd:
+            return Result(cid, FAIL, f"The PWM record after Digital IO 3 and 4 were made outputs is not one the firmware can give ({', '.join(odd)}). This check set no PWM and did not change the period.")
+        if base["period_us"] != found["period_us"]:
+            return Result(
+                cid, FAIL,
+                f"Two reads of the PWM record before the first PWM command give two periods: {found['period_us']} us, then {base['period_us']} us. "
+                "Another program changes the PWM, or a reply is wrong. This check set no PWM and did not change the period.",
+            )  # fmt: skip
+        expect.update(duty3=base["duty3"], period_us=base["period_us"])
+        rec, drift = set_to(wire.encode_set_dio34_pwm_duty(4, 0), "PWM, Digital IO 4: duty 0 (before the first step)", duty4=0)
+        if drift:
+            stop_here("Digital IO 4: duty 0 (before the first step)", rec, "set")
+        elif slow(f"Digital IO 3: duty 50 %, period {PWM_SLOW_US // 1000} ms", wire.encode_set_dio34_pwm(3, 500, PWM_SLOW_US), duty3=500, period_us=PWM_SLOW_US) and slow("Digital IO 4: duty 25 %", wire.encode_set_dio34_pwm_duty(4, 250), duty4=250):
+            fast()
         # off again
-        _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(3, 0), "PWM, Digital IO 3: duty 0")
-        rec = _set_pwm(ctx, wire.encode_set_dio34_pwm_duty(4, 0), "PWM, Digital IO 4: duty 0")
-        quiet = _watch_12(ctx, 0.3, "Digital IO 1 and 2 after PWM was set to 0")
-        off = not rec["running"] and rec["duty3"] == 0 and rec["duty4"] == 0 and not any(a or b for _t, a, b in quiet)
-        rows.append(["both: duty 0", "running" if rec["running"] else "not running", "Digital IO 1 and 2 low" if not any(a or b for _t, a, b in quiet) else "a port still read high", "", "ok" if off else "WRONG"])
-        if not off:
-            wrong.append("after duty 0 on both ports the PWM still runs, or a port still reads high")
+        # `expect` still holds the last duty commanded for port 4, so the reply to the first of the two is judged whole too.
+        _rec3, drift3 = set_to(wire.encode_set_dio34_pwm_duty(3, 0), "PWM, Digital IO 3: duty 0", duty3=0)
+        rec, drift4 = set_to(wire.encode_set_dio34_pwm_duty(4, 0), "PWM, Digital IO 4: duty 0", duty4=0)
+        for attempt in range(1, PWM_WATCHES + 1):
+            quiet = _watch_12(ctx, PWM_QUIET_S, "Digital IO 1 and 2 after PWM was set to 0")
+            lines = _stayed_low(quiet)
+            if lines != "unsure":
+                break
+        off = not rec["running"] and rec["duty3"] == 0 and rec["duty4"] == 0 and not drift3 and not drift4
+        seen_off = {"low": "Digital IO 1 and 2 low", "high": "a port still read high", "unsure": f"no high level in {len(quiet)} reads, which are too few or too far apart to say that the lines stayed low"}[lines]
+        rows.append(["both: duty 0", "running" if rec["running"] else "not running", seen_off, "", "WRONG" if not off or lines == "high" else ("ok" if lines == "low" else "the lines were not judged (too few reads, or a pause)")])
+        if not off or lines == "high":
+            wrong.append("after duty 0 on both ports the PWM still runs, or a port still reads high" + (f" (the replies: {', '.join(drift3 + drift4)})" if drift3 or drift4 else ""))
+        elif lines == "unsure":
+            paused.append(f"Digital IO 1 and 2 after duty 0: {len(quiet)} reads in {quiet[-1][0]:.1f} s")
         table = {"head": ["Set", "Reads back", "On the other end of the cable", "Counted by the controller", "Result"], "rows": rows}
         details = [
             ("Host timeout of the PWM", f"{rec['timeout_s']} s without a command" if rec["timeout_s"] else "none"),
             ("Period as found", f"{found['period_us']} us; the script sets it back at the end, with both duties 0"),
+            ("Rule of the judgment", PWM_RULE),
+            *judged,
+        ]
+        notes = [
+            "Without an AD3 the pulses are timed by reading the other end of the cable, and the period is timed by this computer. Duty and period are not measured to 1 %: that needs an AD3.",
+            f"At the {PWM_SLOW_US // 1000} ms period each time is given as the least and the most it can be: the level is not known between a low read and a high read. "
+            f"A pulse or a gap shorter than {PWM_RESOLVE_S * 1000:.0f} ms may not be seen. At the {PWM_FAST_US} us period the reads are slower than the period, so the share of high reads is a sample of the duty.",
+            *repeats,
         ]
         if wrong:
-            return Result(cid, FAIL, f"PWM on Digital IO 3 and 4: {len(wrong)} steps are wrong. First: {wrong[0]}.", details, table=table)
-        if unsure:
-            return Result(
-                cid,
-                CHECK,
-                f"The controller reads back the PWM it was set to, counts its periods right, and turns it off. This computer read Digital IO 1 and 2 too slowly to judge what the other end of the cable saw ({'; '.join(unsure)}). Run again with fewer programs open.",
-                details,
-                table=table,
-            )
-        notes = ["Without an AD3 the edges are counted by reading the other end of the cable, and the period is timed by this computer. Duty and period are not measured to 1 %: that needs an AD3."]
-        return Result(cid, PASS, f"PWM on Digital IO 3 and 4 reads back, and the other end of each cable sees it: about {expect:.0f} edges in {PWM_WATCH_S:.0f} s at a {PWM_SLOW_US // 1000} ms period, and the duty set.", details, notes, table)
+            return Result(cid, FAIL, f"PWM on Digital IO 3 and 4: {len(wrong)} steps are wrong. First: {wrong[0]}.", details, notes, table)
+        if paused or at_edge:
+            why = []
+            if paused:
+                why.append(f"This computer read too slowly or with a pause, in each of up to {PWM_WATCHES} watches: {'; '.join(paused)}. Run again with fewer programs open.")
+            if at_edge:
+                why.append(f"A value is at the edge of its limits, and these reads do not measure it closely enough: {'; '.join(at_edge)}. Measure it with an oscilloscope or an AD3.")
+            return Result(cid, CHECK, f"The controller reads back the PWM it was set to and turns it off, and nothing that could be judged is wrong. Not judged: {' '.join(why)}", details, notes, table)
+        return Result(cid, PASS, f"PWM on Digital IO 3 and 4 reads back, and the other end of each cable sees it: {rows[0][2].split(' (')[0]}. At the {PWM_FAST_US} us period the controller counted {rows[2][3]}.", details, notes, table)
 
     return _driven(ctx, cid, body)
 
@@ -4096,10 +4468,19 @@ def check_stop(ctx: Context) -> Result:
             row("Stop with PWM", "PWM and display on before", "PWM runs on both ports, all-on runs" if pwm_on else f"PWM or all-on does not run (duty {rec['duty3']} and {rec['duty4']})", pwm_on)
             stopped = _stop_display(ctx)
             rec = _pwm(ctx, "after Stop")
-            quiet = _watch_12(ctx, 0.3, "Digital IO 1 and 2 after Stop")
-            low = not any(a or b for _t, a, b in quiet)
+            lines, quiet = "unsure", []
+            try:
+                for _again in range(PWM_WATCHES):  # a watch with a pause of this computer is repeated
+                    quiet = _watch_12(ctx, PWM_QUIET_S, "Digital IO 1 and 2 after Stop")
+                    lines = _stayed_low(quiet)
+                    if lines != "unsure":
+                        break
+            except _Refused:
+                lines = "unsure"  # the lines could not be read: not shown low. The rows below still judge Stop, and a failed Stop ends all driving.
+            low = lines == "low"  # not shown low is not low: Stop is the command that must work
+            lines_said = {"low": "low", "high": "still saw a high level", "unsure": f"had no high level in {len(quiet)} reads, which are too few or too far apart to show that the lines stayed low ({PWM_WATCHES} watches): this computer was too slow to judge Stop"}[lines]
             row("Stop with PWM", "display", "stopped" if stopped else "NOT STOPPED, or Stop answered with an error", stopped)
-            row("Stop with PWM", "PWM", f"{'running' if rec['running'] else 'not running'}, duty {rec['duty3']} and {rec['duty4']}; Digital IO 1 and 2 {'low' if low else 'still saw a high level'}", not rec["running"] and rec["duty3"] == 0 and rec["duty4"] == 0 and low)
+            row("Stop with PWM", "PWM", f"{'running' if rec['running'] else 'not running'}, duty {rec['duty3']} and {rec['duty4']}; Digital IO 1 and 2 {lines_said}", not rec["running"] and rec["duty3"] == 0 and rec["duty4"] == 0 and low)
             row("Stop with PWM", "direction", "Digital IO 3 and 4 still outputs" if rec["outputs"] else "Digital IO 3 and 4 are inputs", rec["outputs"])
             if wrong:
                 return stop_failed("The last step was not run.")
