@@ -1069,12 +1069,17 @@ limits, the report of a passed check does not give the measured rise. The check 
 a short rise, and the pass does not record edges on the trigger line, so "no trigger" means that none
 was given on purpose. Nobody measured the light. What this
 shows: the output rule lets the ordinary sequence through on hardware, ten requests under it in two
-passes, and reads the other end of the cable before each request that makes a digital port an output or
-drives it (not before a request that makes a port an input, switches PWM off or changes the period
-alone). PWM off does not release the pins: with a duty of 0 Digital IO 3 / 4 stay outputs and drive
-LOW until their direction is changed. In run 9 that was about 0.3 s (PWM off at 75.63 s, direction to
-inputs at 75.94 s in its wire log). The script's own put-back at the end of the pass had nothing to do
-in either run (`put_back` is empty in both `observations.json`: the page had put everything back), so
+passes, and reads the other end of the cable before each request of these classes (`Guard.output_side`): for
+Digital IO 1 / 2 an output role (`0xAC` with a role code of 2 or more) and a level (`0xAA` on port 1
+or 2); for Digital IO 3 / 4 the direction "outputs" (`0xAE` with 1), a level (`0xAA` on port 3 or 4)
+and a PWM duty that is not 0 (`0x92`). It makes no read before a role that is no output, the direction
+"inputs", PWM off or the period alone. **PWM off is in that second list and is not "released":** with
+a duty of 0 Digital IO 3 / 4 stay outputs and drive LOW until their direction is changed, so the rule
+as built treats a driven LOW as no output there. In run 9 the two requests were 0.3 s apart (PWM off
+written at 75.63 s, direction to inputs at 75.94 s: the host's times in the wire log, not a
+measurement at the pins). The script's own put-back at the end of the pass had nothing to do in either
+run: `put_back` and `not_put_back` are empty in both `observations.json`, and the end checks passed
+(roles, direction, PWM off and its period as found), because the page had put everything back. So
 putting outputs back after a pass that was interrupted has no evidence on hardware. What it does not show: that the rule keeps two outputs off one cable. None of the fault cases
 of the reviews was in these passes (a reply out of step, a restart, a port changed behind the pass), and
 the five open points of round 8 stay open. The firmware's own README at `eea938a9` ("Replies, and what
