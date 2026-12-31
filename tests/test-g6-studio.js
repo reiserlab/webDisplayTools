@@ -2124,7 +2124,9 @@ console.log('\n=== firmware of 2026-12-30 ===');
         'g6_studio.html',
         'js/g6-studio-core.js',
         'js/g6-studio-wire.js',
-        'js/g6-studio-sim.js'
+        'js/g6-studio-sim.js',
+        'js/g6-studio-frame.js',
+        'js/g6-studio-link.js'
     ];
     const lead = files.filter((f) =>
         /1\.2 ?ms|1200 ?(us|µs)|0\.45 ?ms|0\.5 ?ms|[45]\d0 ?(us|µs)|playback_lead|\blead\b/i.test(
@@ -2153,20 +2155,23 @@ console.log('\n=== firmware of 2026-12-30 ===');
         (html.match(/supplyNow\(\)/g) || []).length === 3 && !/supMean\.value\(\)/.test(html)
     );
     check(
-        'the page and its three modules are loaded as one set (one cache token)',
+        'the page and its five modules are loaded as one set (one cache token)',
         Array.from(
             new Set(
-                (html.match(/js\/g6-studio-(?:wire|core|sim)\.js\?v=\d+/g) || []).map(
-                    (m) => m.split('?v=')[1]
-                )
+                (
+                    html.match(
+                        /js\/g6-studio-(?:frame|link|wire|core|sim)\.js\?v=[0-9A-Za-z._-]+/g
+                    ) || []
+                ).map((m) => m.split('?v=')[1])
             )
         ).length,
         1
     );
     check(
-        'all three have a token',
-        (html.match(/js\/g6-studio-(?:wire|core|sim)\.js\?v=\d+/g) || []).length,
-        3
+        'all five have a token',
+        (html.match(/js\/g6-studio-(?:frame|link|wire|core|sim)\.js\?v=[0-9A-Za-z._-]+/g) || [])
+            .length,
+        5
     );
     checkBool(
         'Run asks again whether the display was stopped right before the run starts',
@@ -2752,15 +2757,16 @@ console.log('\n=== page ===');
         const html = fs.readFileSync(htmlPath, 'utf8');
         const order = [
             'arena-wire-g6.js',
-            'arena-link.js',
+            'g6-studio-frame.js',
+            'g6-studio-link.js',
             'arena-runner-g6.js',
             'arena-session.js',
             'g6-studio-wire.js',
             'g6-studio-core.js'
         ];
-        const at = order.map((f) => html.indexOf('js/' + f));
+        const at = order.map((f) => html.indexOf('src="js/' + f));
         checkBool(
-            "the shared modules load as classic scripts in the session's order",
+            "the modules load as classic scripts in the session's order (wire, the page's own frame and link, runner, session)",
             at.every((p, i) => p > 0 && (i === 0 || p > at[i - 1]))
         );
         checkBool(
@@ -2768,7 +2774,10 @@ console.log('\n=== page ===');
             html.indexOf('id="g6-classic"') > 0 &&
                 html.indexOf('id="g6-classic"') < html.indexOf('<script type="module"')
         );
-        checkBool('the page uses the one shared session', /ArenaSession\.shared\(\)/.test(html));
+        checkBool(
+            "the page uses the one shared session, with the page's own link",
+            /ArenaSession\.shared\(\{ LinkClass: window\.G6StudioLink \}\)/.test(html)
+        );
         checkBool('and its boot gate', /enableBootGate\(\)/.test(html));
         checkBool(
             'SD reads go through session.readPatternFile',

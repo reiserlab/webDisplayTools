@@ -15,6 +15,7 @@ import time
 
 import websockets
 
+import g6_studio_hw_frame as wire
 from g6_studio_hw_guard import STOP, Frames, HeldBack
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
@@ -31,21 +32,10 @@ const Sim = require(path.join(root, 'js/g6-studio-sim.js'));
 const absent = [];
 for (let n = 21; n <= 40; n++) absent.push(n);
 const ctl = Sim.createController({ rows: 4, cols: 10, patterns: Sim.defaultPatterns(PatEncoder, 4, 10), absent, tee: true, dioLoop: true });
-let rx = Buffer.alloc(0);
+// The wire form is the simulated controller's business (js/g6-studio-frame.js), not this script's.
+const stream = Sim.byteStream(ctl);
 process.stdin.on('data', (chunk) => {
-    rx = Buffer.concat([rx, chunk]);
-    for (;;) {
-        if (rx.length < 2) return;
-        let total;
-        if (rx[0] === 0x32) {
-            if (rx.length < 3) return;
-            total = 3 + (rx[1] | (rx[2] << 8));
-        } else total = 1 + rx[0];
-        if (rx.length < total) return;
-        const frame = Uint8Array.from(rx.subarray(0, total));
-        rx = rx.subarray(total);
-        process.stdout.write(Buffer.from(ctl.handle(frame)));
-    }
+    for (const out of stream.feed(chunk)) process.stdout.write(Buffer.from(out.bytes));
 });
 process.stdin.on('end', () => process.exit(0));
 """
@@ -601,7 +591,7 @@ class Bridge:
         rest is not sent, and nothing is written for `WRITE_REST`.
 
         → the request's ticket (`Asked`): the reply that answers it is put there."""
-        op = 0x32 if frame[0] == 0x32 else frame[1]
+        op = wire.opcode_of(frame)
         ticket = Asked(op)
         rest = self.rest_until - time.monotonic()
         if rest > 0:
@@ -645,10 +635,10 @@ class Bridge:
                 # (With a part out, a request under the output rule asks everything again:
                 # its pass, and what the caller asks, the grant, the page's time limit, the
                 # page's connection, the script taking the port. Any of them ends it.)
-                await self.dev.write(frame, recheck=ask, sent=out, **({'abandon': ask} if rule is not None else {}))
+                await self.dev.write(wire.command_to_wire(frame), recheck=ask, sent=out, **({'abandon': ask} if rule is not None else {}))
             else:
                 out()  # a device of this kind takes a request whole, at once
-                await self.dev.write(frame)
+                await self.dev.write(wire.command_to_wire(frame))
         except HeldBack:
             self.writing = None  # the device took no byte of it: it was not asked
             raise

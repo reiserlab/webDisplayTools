@@ -8,6 +8,7 @@ import os
 import threading
 import time
 
+import g6_studio_hw_frame as wire
 from g6_studio_hw_guard import (GET_D34, GET_MODE, GET_PWM, GET_ROLES, STOP, Guard, panel_table_frame, read_mode_record,
                                 read_panel_table, read_pwm_record)
 
@@ -31,6 +32,9 @@ class Watchdog(threading.Thread):
         self.fired = False
         self.why = ''
         self.sent = 0
+        # The bytes of Stop as they go on the line, made now: when the watchdog fires,
+        # nothing may be left that can fail before the write.
+        self.stop_bytes = bytes(wire.command_to_wire(STOP))
 
     def beat(self):
         """The event loop is alive."""
@@ -67,7 +71,7 @@ class Watchdog(threading.Thread):
             if fd is not None and self.armed():
                 for _ in range(3):
                     try:
-                        self.sent += 1 if os.write(fd, STOP) == len(STOP) else 0
+                        self.sent += 1 if os.write(fd, self.stop_bytes) == len(self.stop_bytes) else 0
                     except OSError:
                         pass
                     time.sleep(0.3)

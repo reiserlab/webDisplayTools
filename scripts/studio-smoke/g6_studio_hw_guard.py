@@ -1,12 +1,18 @@
 """G6 Studio hardware pass: what goes on the wire, and what may.
 
-The requests the script sends itself, the readers of the controller's records, the
-reply-frame reader (`Frames`) and the allow list between the page and the controller
-(`Guard`). No device, no browser and no file is touched here. The pass is
-`g6_studio_hw.py`; its header says what the guard is for.
+The requests the script sends itself (in the command form), the readers of the
+controller's records and the allow list between the page and the controller (`Guard`).
+How a command and a reply are written on the wire is in `g6_studio_hw_frame.py`, and
+nowhere else: `Frames` here is its reply reader under the name the pass has always used.
+No device, no browser and no file is touched here. The pass is `g6_studio_hw.py`; its
+header says what the guard is for.
 """
 import collections
 import time
+
+import g6_studio_hw_frame as wire
+
+Frames = wire.Replies  # the controller's byte stream as replies (status, opcode, payload)
 
 STOP = bytes([0x01, 0x30])
 GET_MODE = bytes([0x01, 0x1E])  # the mode record: byte 7 bit 0 = a display is running
@@ -45,44 +51,6 @@ RANGE_MAX = 6
 class HeldBack(Exception):
     """A request that was let through, and whose grant ended before the device took its
     first byte: it is not written."""
-
-
-class Frames:
-    """The controller's byte stream as reply frames [len, status, echo, payload…].
-
-    One instance reads EVERY byte from the moment the page opens the port, so a reply that
-    is half sent when the script takes the port is still finished as that reply: its last
-    bytes are never read as the start of another one. `suspect` says that the bytes did
-    not read as frames at some point (or a raw stream was asked for): then a frame start
-    is known again only after a pause in the stream (`reset`)."""
-
-    def __init__(self):
-        self.buf = bytearray()
-        self.suspect = False
-
-    def feed(self, data):
-        """→ the frames that `data` completes, as (status, echo, payload)."""
-        self.buf += data
-        out = []
-        while self.buf:
-            n = self.buf[0]
-            if n < 2:  # a reply has a status and an echo at least
-                self.suspect = True
-                del self.buf[0]
-                continue
-            if len(self.buf) < 1 + n:
-                break
-            out.append((self.buf[1], self.buf[2], bytes(self.buf[3:1 + n])))
-            del self.buf[:1 + n]
-        return out
-
-    @property
-    def partial(self):
-        return len(self.buf)
-
-    def reset(self):
-        self.buf.clear()
-        self.suspect = False
 
 
 class Guard:
@@ -784,22 +752,22 @@ class Guard:
         self.buf += data
         out = []
         while self.buf:
-            if self.buf[0] == 0x32:
-                if len(self.buf) < 3:
-                    break
-                n = self.buf[1] | (self.buf[2] << 8)
-                total = 3 + n
+            span = wire.command_span(self.buf)  # the wire form is that file's business
+            if span is None:
+                break
+            total, n = span.total, span.n
+            if span.stream:
                 why = None if self._stream_block(n) else 'a streamed frame of %d bytes: its panel blocks cannot be told' % n
             else:
-                if len(self.buf) < 2:
-                    break
-                total = 1 + self.buf[0]
-                why = 'a request without a command' if self.buf[0] < 1 else self._shape(self.buf[0], self.buf[1])
+                why = 'a request without a command' if span.opcode is None else self._shape(n, span.opcode)
+            tag = None
             if why is None:
                 if len(self.buf) < total:
                     break
-                why, tag = self.judge(bytes(self.buf[:total]))
-            frame = bytes(self.buf[:total])
+                frame = wire.command_from_wire(self.buf[:total])  # the command form, from here on
+                why, tag = self.judge(frame)
+            else:  # refused by its first bytes: what there is of it, as it was written
+                frame = bytes(self.buf[:total])
             if why:
                 self._refuse(why, frame)
                 out.append((frame, why, None))

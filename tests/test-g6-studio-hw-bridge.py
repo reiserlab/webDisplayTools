@@ -1888,6 +1888,20 @@ async def main():
     check(f.feed(bytes([0x02, 0x00, 0x30])) == [(0, 0x95, bytes([0x02, 0x00, 0x30]))] and f.partial == 0, 'its last bytes finish that reply, whatever they are')
     check(f.feed(bytes([0x00])) == [] and f.suspect, 'a byte that cannot start a reply marks the stream as not read')
 
+    # ── the wire form is in one file (g6_studio_hw_frame.py), in today's form ──
+    import g6_studio_hw_frame as wire  # on sys.path once the pass is loaded
+    check(wire.FORM == 'length-prefix' and wire.HAS_REQUEST_NUMBER is False, "the wire form is today's: a length prefix, no request number")
+    check(hw.Frames is wire.Replies, 'the reply reader of the pass is the one of the frame file')
+    check(wire.command_to_wire(bytes([0x01, 0x30]), 7) == bytes([0x01, 0x30]), 'a command is written as it is')
+    check(wire.opcode_of(bytes([0x01, 0x30])) == 0x30 and wire.opcode_of(bytes([0x32, 0x02, 0x00, 1, 2])) == 0x32, 'the opcode of a command, and of a streamed frame')
+    check(wire.command_span(b'') is None and wire.command_span(bytes([0x03])) is None, 'one byte of a command: its opcode cannot be told yet')
+    check(tuple(wire.command_span(bytes([0x03, 0xAC]))) == (4, 3, 0xAC, False), 'the length and the opcode of a command are told from its first two bytes')
+    check(tuple(wire.command_span(bytes([0x00, 0x30]))) == (1, 0, None, False), 'a command of length 0 has no opcode')
+    check(wire.command_span(bytes([0x32, 0x04])) is None and tuple(wire.command_span(bytes([0x32, 0x04, 0x01]))) == (3 + 260, 260, 0x32, True), 'a streamed frame is told from its three first bytes')
+    check(wire.command_from_wire(bytearray([0x01, 0x30])) == bytes([0x01, 0x30]), 'a complete command comes off the wire in the command form')
+    js = (root / 'js' / 'g6-studio-frame.js').read_text()
+    check("const FORM = '%s';" % wire.FORM in js and 'const HAS_REQUEST_NUMBER = false;' in js, 'the JavaScript twin (js/g6-studio-frame.js) writes the same form')
+
     # ── the script takes the port: no page write after it ──
     dev = FakeDevice(controller, slow=0.05)
     bridge = hw.Bridge(dev, FakeTrace(), armed())

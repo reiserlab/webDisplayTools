@@ -7,11 +7,17 @@
  * page's logic and layouts, not timing, light or electrical behavior.
  *
  * Two parts:
- *   createController(opts)  the model. handle(requestFrame) → replyFrame. Pure apart
- *                           from the clock it is given (opts.now, milliseconds).
+ *   createController(opts)  the model. handle(command) → reply, in the command form and
+ *                           the reply form of js/g6-studio-frame.js. Pure apart from the
+ *                           clock it is given (opts.now, milliseconds).
  *   installFakeSerial(ctl)  browser only: puts a `navigator.serial` in place whose one
- *                           port talks to the model, so js/arena-link.js runs unchanged.
+ *                           port talks to the model, so the page's link runs unchanged.
  *                           The page calls it only for ?sim=1.
+ *   byteStream(ctl)         the model as a byte stream, for a process that carries the
+ *                           bytes itself.
+ *
+ * The model never reads or writes the wire form: the bytes of the serial line are split
+ * into commands, and replies are put on the line, by js/g6-studio-frame.js (load it first).
  *
  * tests/test-g6-studio-sim.js decodes every reply with the real decoders
  * (js/arena-wire-g6.js, js/g6-studio-wire.js), so a layout that drifts fails there.
@@ -20,6 +26,13 @@
  */
 (function (root) {
     'use strict';
+
+    // The wire form of a command and of a reply: js/g6-studio-frame.js.
+    const Frame =
+        typeof module !== 'undefined' && module.exports
+            ? require('./g6-studio-frame.js')
+            : root && root.G6StudioFrame;
+    if (!Frame) throw new Error('g6-studio-sim.js: js/g6-studio-frame.js is not loaded');
 
     const RANGE_MAX = 6;
     const STORE = 4096;
@@ -978,34 +991,24 @@
     function installFakeSerial(ctl, opts) {
         const delayMs = (opts && opts.delayMs) || 2;
         let reader = null;
-        let rx = new Uint8Array(0);
         let open = false;
         const listeners = {};
 
+        // The bytes the page writes are split into commands, and each reply is put into
+        // its wire form, by js/g6-studio-frame.js (the one place that knows the wire form).
+        const stream = Frame.byteStream((command) => ctl.handle(command));
+
         function feed(chunk) {
-            const merged = new Uint8Array(rx.length + chunk.length);
-            merged.set(rx, 0);
-            merged.set(chunk, rx.length);
-            rx = merged;
-            for (;;) {
-                if (rx.length < 2) return;
-                let total;
-                if (rx[0] === 0x32) {
-                    if (rx.length < 3) return;
-                    total = 3 + (rx[1] | (rx[2] << 8));
-                } else total = 1 + rx[0];
-                if (rx.length < total) return;
-                const frame = rx.slice(0, total);
-                rx = rx.slice(total);
-                const out = ctl.handle(frame);
+            for (const out of stream.feed(chunk)) {
                 // A reply goes to the connection that asked: one that comes after the port
                 // was closed, or opened again, is dropped.
                 const to = reader;
                 setTimeout(
                     () => {
-                        if (open && reader && reader === to && out.length) reader.enqueue(out);
+                        if (open && reader && reader === to && out.bytes.length)
+                            reader.enqueue(out.bytes);
                     },
-                    delayMs + (out.lateMs || 0)
+                    delayMs + (out.reply.lateMs || 0)
                 );
             }
         }
@@ -1015,7 +1018,7 @@
             async open() {
                 if (open) throw new Error('port already open');
                 open = true;
-                rx = new Uint8Array(0);
+                stream.reset();
                 port.readable = new ReadableStream({
                     start(c) {
                         reader = c;
@@ -1054,7 +1057,22 @@
         return serial;
     }
 
-    const api = { createController, defaultPatterns, installFakeSerial, DEFAULT_FEATURES };
+    /**
+     * A controller as a byte stream, for a process that carries its bytes itself (the
+     * hardware pass tried without hardware): feed(bytes) → the replies to write back, as
+     * { reply, bytes }. The wire form is the one of js/g6-studio-frame.js.
+     */
+    function byteStream(ctl) {
+        return Frame.byteStream((command) => ctl.handle(command));
+    }
+
+    const api = {
+        createController,
+        defaultPatterns,
+        installFakeSerial,
+        byteStream,
+        DEFAULT_FEATURES
+    };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     if (root) root.G6StudioSim = api;
 })(typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);
