@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/reiserlab/LED-Display_G6_Firmware_Arena",
+  "commit": "aa9d3ee8ea8654af3efe672b6d4c3cfc29db5217",
+  "built": "by the checks of the firmware repository (arena-sim-web)",
+  "sha256": {
+    "arena-sim-wasm.js": "f629fdc09ae07ec994f78f256eead76fdb341e2ae976ebc48f7c6709d96d9a55",
+    "arena-sim-page.js": "e262a846aeac817301dcf874f87f8afa1d19c71801d31125422aad2d794ba56e",
+    "world.txt": "2dfbb065f452dbd70c016e417588a54c7cba5f00f4f4a96baa180d3c8e606851"
+  }
+}
