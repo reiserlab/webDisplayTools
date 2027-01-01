@@ -7,8 +7,9 @@ counts. The frame around them (marker, length, request number, check sum; host l
 version 2) is made and taken off here, with the frame code of the lab's Python interface,
 `arena_interface.frame`: one place knows the frame.
 
-  SimLink     the simulated controller of G6 Studio (js/g6-studio-sim.js), run by Node behind
-              sim_server.js. No hardware. This is what the tests and `--sim` use.
+  SimLink     the simulated controller: the arena firmware itself, built to run on this
+              computer (the firmware repository's simulator, in `sim/`), started by Node
+              behind sim_server.js. No hardware. This is what the tests and `--sim` use.
   SerialLink  a real controller on a serial port. It opens ONLY the port it is given: nothing
               in this module looks for a port or opens one by itself.
 
@@ -525,7 +526,7 @@ class _PipePort:
 
 
 class SimLink(_Link):
-    """The simulated controller, as a Node child process. `options` go to createController()."""
+    """The simulated controller, as a Node child process. `options` go to sim_server.js (its head lists them)."""
 
     simulated = True
 

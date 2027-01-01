@@ -9,7 +9,9 @@ catalog (`needs_bits` in rig/bringup/checks.toml) and the code of a check (`ctx.
 controller did not report, and a check that is held back in the middle fails.
 
 This scan runs every built check against the simulated controller once with everything
-reported, and then 27 times, each time with one thing taken away: each of the feature bits 0
+reported, and then 27 times, each time with one thing taken away ON THE LINE (the simulated
+controller is the arena firmware itself, which reports everything; the scan changes the
+reply in which the firmware reports the thing): each of the feature bits 0
 to 19, three capabilities, three flags of the firmware version record, and an older version
 of that record. Feature bit 20 (the command frame) is not taken away: the bring-up speaks the
 frame only, and a controller that does not list it fails Connect (the test file has that case). It fails when a check was
@@ -66,14 +68,18 @@ class Patched:
 def run(cat: dict, label: str, fn, taken, features: int | None = None) -> bool:
     """One whole run. `taken(ctx)`: True when the controller, as the run read it, lacks the
     thing this case takes away."""
-    # the simulated controller reports everything a real one can: a crash record too
-    options = {"uniform": True, "kit": "plain", "tee": True, "upMs": 2000, "crash": True}
-    if features is not None:
-        options["features"] = features
-    link = SimLink(options)
+    # the simulated controller is the firmware: it reports everything a real one can
+    link = SimLink({"uniform": True, "kit": "plain", "tee": True, "upMs": 2000})
+
+    def change(frame: bytes, reply: bytearray) -> None:
+        if features is not None and frame[0] == 0xC2 and len(reply) >= 15 and reply[1] == 0:
+            # controller info. The reply: [echo, status, version, capabilities, id (6), feature bytes, feature bits (4)]
+            reply[11:15] = (int.from_bytes(reply[11:15], "little") & features).to_bytes(4, "little")
+        fn(frame, reply)
+
     t0 = time.monotonic()
     try:
-        ctx = checks.Context(Patched(link, fn), dict(ANSWERS))
+        ctx = checks.Context(Patched(link, change), dict(ANSWERS))
         res = checks.run_checks(ctx, cat)
     finally:
         link.close()

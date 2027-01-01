@@ -3,7 +3,10 @@
 
 Run by `pixi run test` at the repository root (scripts/run-tests.py finds tests/test-*.py).
 Standalone, no pytest. Needs Node.js (the root environment has it): the simulated controller
-is the JavaScript one of G6 Studio (js/g6-studio-sim.js). NO SERIAL PORT IS OPENED.
+is the arena firmware itself, built as a WebAssembly program by the firmware repository
+(sim/), behind rig/bringup/sim_server.js. A test that needs a reply the firmware does not
+give changes it on the line (SimLink's line options, PatchLink); a test that needs what the
+simulator cannot do yet is skipped with the reason (skip()). NO SERIAL PORT IS OPENED.
 
 The checks wait on the real clock (a watch of a PWM output takes its seconds), and the whole
 file takes about 15 minutes. So it is in sections, and each section runs in a process of its own:
@@ -71,7 +74,51 @@ import patfile  # noqa: E402
 import records  # noqa: E402
 from arena_interface import frame as lib_frame  # noqa: E402  (the frame of the host link: the fake ports of the serial-link tests build replies with it)
 from arena_interface import messages as m  # noqa: E402  (the lab's Python interface: the checks build their commands with it)
-from link import LinkError, NotSent, SerialLink, SimLink  # noqa: E402
+from link import LinkError, NotSent, SerialLink  # noqa: E402
+from link import SimLink as FirmwareSim  # noqa: E402
+
+# The simulated controller is the arena firmware itself (rig/bringup/sim_server.js starts the
+# firmware's own simulator build). It cannot be other firmware or another board, and the
+# server refuses an option that asks for that. A test that needs a controller that reports
+# less changes the reply ON THE LINE, after the firmware gave it. These options of a test's
+# SimLink do that and never reach the simulator:
+#   features    a mask: of the feature bits the firmware lists, only these are reported
+#               (the command frame, bit 20, stays listed: see framedLink)
+#   framedLink  False: the command frame (feature bit 20) is not listed
+#   boardId     the board id in the operating mode record
+#   buildRows   how many rows the build can drive, in the record of the row setting
+LINE_OPTIONS = ("features", "framedLink", "boardId", "buildRows")
+FRAME_BIT = 1 << 20
+
+
+class SimLink(FirmwareSim):
+    """The firmware simulator, with the replies a test asked to change on the line."""
+
+    def __init__(self, options: dict | None = None, node: str | None = None) -> None:
+        options = dict(options or {})
+        self.line = {k: options.pop(k) for k in LINE_OPTIONS if k in options}
+        super().__init__(options, node)
+
+    def _exchange(self, command: bytes, timeout: float, always: bool) -> bytes:
+        reply = super()._exchange(command, timeout, always)
+        if not self.line or len(reply) < 2 or reply[1] != 0:
+            return reply
+        r, op = bytearray(reply), reply[0]
+        if op == 0xC2 and len(r) >= 15 and ("features" in self.line or "framedLink" in self.line):
+            bits = int.from_bytes(r[11:15], "little")
+            if "features" in self.line:
+                bits &= self.line["features"] | FRAME_BIT
+            if self.line.get("framedLink") is False:
+                bits &= ~FRAME_BIT
+            r[11:15] = bits.to_bytes(4, "little")
+        elif op == 0x1E and "boardId" in self.line and len(r) >= 18:
+            r[17] = self.line["boardId"]
+        elif op == 0xD2 and "buildRows" in self.line and len(r) >= 6:
+            r[3] = self.line["buildRows"]
+        return bytes(r)
+
+
+
 
 
 class _Commands:
@@ -127,6 +174,23 @@ def check(name: str, ok: bool, info: str = "") -> None:
     print(f"  {'PASS' if ok else 'FAIL'}  {name}{'' if ok else ' -- ' + str(info)}")
 
 
+# What the firmware simulator cannot do yet. A test that needs it does not run on a model
+# written by hand: it is skipped, with the reason, and the run lists it (LAB-399). The two
+# other reasons are about where the tests run.
+NO_10_14 = "the firmware simulator is built for the 10-10 v2 only; a 10-14 build is not there yet"
+NO_CRASH = "the firmware simulator cannot restart after a fault, so it never holds a crash record"
+NO_STORED_CAL = "the firmware simulator cannot start with a stored calibration of a given state"
+NO_SIGSTOP = "this computer cannot hold a process up and let it go on (no SIGSTOP: Windows)"
+NO_COPY = "the repository's copy of the firmware simulator (sim/) is not on this branch yet"
+skipped: list[tuple[str, str]] = []
+
+
+def skip(name: str, why: str) -> None:
+    """A test that cannot run here, with the reason. It is no check: it neither passes nor fails."""
+    skipped.append((name, why))
+    print(f"  SKIP  {name} -- {why}")
+
+
 # Requests that only read. 0xD0 with action 2 asks the panels for their identity.
 # d2: the row setting. 80, 82, 8c: the list of the card and the bytes of a file. b0: the Qwiic bus scan.
 # 88: the info of a pattern. a7: the calibration record of Analog In. cd: the SD card record. cc: the crash record.
@@ -175,9 +239,25 @@ def power_input_as_on_the_page(reply):
 
 
 def run_helper(node: str, sim_options: dict, steps: list[dict]) -> dict:
+    """The JavaScript wire modules on the same bytes (tests/rig-bringup-wire-helper.js). The
+    helper holds no controller. A step with "command" is asked of the firmware simulator
+    here ("waitMs": a wait before it), and the helper decodes that reply; a step with "raw"
+    is a reply as it is. Both in the page's form."""
+    job, sim = [], None
+    try:
+        for step in steps:
+            if "raw" in step:
+                job.append(step)
+                continue
+            sim = sim or SimLink(sim_options)
+            time.sleep(step.get("waitMs", 0) / 1000)
+            job.append({"raw": to_page(sim.request(step["command"])).hex(" "), "decoder": step.get("decoder")})
+    finally:
+        if sim:
+            sim.close()
     proc = subprocess.run(
         [node, str(ROOT / "tests" / "rig-bringup-wire-helper.js")],
-        input=json.dumps({"simOptions": sim_options, "steps": steps}),
+        input=json.dumps({"steps": job}),
         capture_output=True,
         text=True,
         timeout=60,
@@ -197,6 +277,24 @@ def run_bringup(args: list[str], rigs_dir: Path) -> tuple[int, str, Path | None]
     )
     m = re.search(r"^Report: (.+)$", proc.stdout, re.M)
     return proc.returncode, proc.stdout + proc.stderr, Path(m.group(1)).parent if m else None
+
+
+# The card of the simulated controller: the demo patterns of the repository and the nine test patterns.
+DEMO_FILES = len(list((ROOT / "patterns" / "g6_2x10" / "patterns").glob("*.pat")))
+CARD_FILES = 9 + DEMO_FILES
+
+
+def run_bringup_here(args: list[str], rigs_dir: Path) -> tuple[int, str, Path | None]:
+    """As run_bringup(), in this process. The simulated controller is then this file's SimLink,
+    so `--sim-options` may hold an option that changes a reply on the line (LINE_OPTIONS)."""
+    real = bringup.SimLink
+    bringup.SimLink = SimLink
+    try:
+        rc, out = run_main(["--rigs-dir", str(rigs_dir), *args])
+    finally:
+        bringup.SimLink = real
+    found = re.search(r"^Report: (.+)$", out, re.M)
+    return rc, out, Path(found.group(1)).parent if found else None
 
 
 def statuses(run_dir: Path) -> dict[str, str]:
@@ -276,8 +374,19 @@ class PatchLink:
 ANSWERS = {"board": "10-10-v2", "rows": None, "panel_query": True}
 
 
+def counters_at_0(sim_options: dict | None, patches: dict | None) -> dict:
+    """The options of a simulated controller for a test with these patches. A test that
+    changes the panel reply counters (0xD4) writes whole numbers. So its controller starts
+    with the counters cleared (the firmware's own clear, before the run): what the firmware
+    counted while it started is then not mixed into the numbers of the test."""
+    options = dict(sim_options or {"uniform": True})
+    if 0xD4 in (patches or {}):
+        options.setdefault("repliesCleared", True)
+    return options
+
+
 def run_patched(cat: dict, patches: dict | None = None, dead: set | None = None, sim_options: dict | None = None, answers: dict | None = None, late: set | None = None):
-    link = PatchLink(SimLink(sim_options or {"uniform": True}), patches, dead, late)
+    link = PatchLink(SimLink(counters_at_0(sim_options, patches)), patches, dead, late)
     try:
         ctx = checks.Context(link, answers or dict(ANSWERS))
         res = checks.run_checks(ctx, cat)
@@ -535,15 +644,11 @@ bench = {"uniform": True, "rows": 4, "absent": list(range(21, 41))}
 two_rows = {**ANSWERS, "rows": 2}
 
 
-def pairs_of_40(p: bytearray) -> None:  # the firmware counts the pairs of the positions it drives; the simulator those of the panels that answer
-    p[12] = 20
-
-
 
 def run_bench(d4=None, more=None, answers=None, sim=None, old=False):
     """d4: a patch of the reply counters. It comes during the run; with old=True it is there
     from the first reading on, as a count from before the run."""
-    patches = {0x1E: pairs_of_40, **(more or {})}
+    patches = dict(more or {})
     if d4:
         patches[0xD4] = d4 if old else during_run(d4)
     return run_patched(cat, sim_options=sim or bench, patches=patches, answers=answers or two_rows)
@@ -573,10 +678,8 @@ def display_run(only, patches=None, dead=None, raw=None, sim_options=None, answe
     for c in sub["checks"]:
         c["built"] = c["built"] and c["id"] in SHOWN | set(only)
     # A controller that has been up for a second: its 1 ms samples reach back past the window of the supply current.
-    link = PatchLink(SimLink({"upMs": 1000, **(sim_options or {"uniform": True})}), patches, dead, late, simulated=simulated, raw=raw)
+    link = PatchLink(SimLink({"upMs": 1000, **counters_at_0(sim_options, patches)}), patches, dead, late, simulated=simulated, raw=raw)
     answers = answers or dict(DISPLAY_ANSWERS)
-    if (sim_options or {}).get("boardId") == records.SUPPORTED_BOARDS["10-14"] and answers.get("board") == "10-10-v2":
-        answers = dict(answers, board="10-14")  # the tester names the board the simulated controller is
     try:
         ctx = checks.Context(link, answers)
         ctx.person = person
@@ -620,9 +723,6 @@ def refuse(text: str):
     return lambda reply: bytes([reply[0], 1]) + text.encode()
 
 
-# A board without a supply current reading and without a power input record: the 10-14. (A
-# 10-10 v2 has the power input; when its firmware does not list the record, nothing is shown.)
-no_current = {"uniform": True, "boardId": 3, "features": 0x3FFFF & ~(1 << 5) & ~(1 << 16)}
 
 
 def display_at(n: int):  # the n-th health record says that a display runs
@@ -911,7 +1011,7 @@ def wire_and_records() -> None:
         (cmd.get_analog_samples(5100, 26), "G6StudioWire.decodeAnalogSamples", records.decode_analog_samples),
         (cmd.get_frame_position(), "ArenaWireG6.decodeFramePosition", records.decode_frame_position),
     ]
-    job = [{"hex": page_form(f).hex(" "), "decoder": d, "advanceMs": 400} for f, d, _ in steps]
+    job = [{"command": f, "decoder": d, "waitMs": 100} for f, d, _ in steps]
     helper = run_helper(node, {"absent": [8]}, job)
     for (frame, decoder, py_decode), reply in zip(steps, helper["replies"]):
         py = py_decode(from_page(bytes.fromhex(reply["hex"])))
@@ -929,7 +1029,7 @@ def wire_and_records() -> None:
                 all(k in whole and k not in on_page for k in POWER_INPUT_NOT_ON_THE_PAGE) and set(whole) - set(POWER_INPUT_NOT_ON_THE_PAGE) <= on_page,
                 f"python {sorted(whole)} page {sorted(on_page)}",
             )
-    # The row setting, the card and the Qwiic jack. The card is the page's simulated card.
+    # The row setting, the card and the Qwiic jack.
     more = [
         (cmd.get_active_rows(), "ArenaWireG6.decodeActiveRows"),
         (cmd.get_file_count(), "ArenaWireG6.decodeFileCount"),
@@ -941,15 +1041,12 @@ def wire_and_records() -> None:
         (cmd.get_pattern_filename(99), "ArenaWireG6.decodePatternFilename"),
         (cmd.get_pattern_info(99), "ArenaWireG6.decodePatternInfo"),
     ]
-    proc = subprocess.run(
-        [node, str(ROOT / "tests" / "rig-bringup-wire-helper.js")],
-        input=json.dumps({"simOptions": {"rows": 2, "buildRows": 4}, "defaultPatterns": True, "steps": [{"hex": page_form(f).hex(" "), "decoder": d} for f, d in more]}),
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    check("the wire helper answers the card commands", proc.returncode == 0, proc.stderr[-300:])
-    rep_ = [(from_page(bytes.fromhex(r["hex"])), r["decoded"]) for r in json.loads(proc.stdout)["replies"]] if proc.returncode == 0 else []
+    try:
+        card_js, why = run_helper(node, {"rows": 2}, [{"command": f, "decoder": d} for f, d in more])["replies"], ""
+    except RuntimeError as e:
+        card_js, why = [], str(e)
+    check("the wire helper decodes the replies to the card commands", bool(card_js), why[-300:])
+    rep_ = [(from_page(bytes.fromhex(r["hex"])), r["decoded"]) for r in card_js]
     if rep_:
         diffs = []
         rows_py = records.decode_active_rows(rep_[0][0])
@@ -1067,13 +1164,14 @@ def wire_and_records() -> None:
     check("every request the library builds (arena_interface.messages) is the same bytes as the JavaScript encoder (a block request: but for its length field of 2 bytes)", not wrong and set(lib) == set(enc), str(wrong) + str(set(lib) ^ set(enc)))
     echo = {k: (v.command[0], int(v.opcode)) for k, v in lib.items()}
     check("the library's opcode of each request is the first byte of its command (0x32 for a streamed frame)", all(a == b for a, b in echo.values()) and int(lib["stream_frame"].opcode) == 0x32, str({k: v for k, v in echo.items() if v[0] != v[1]}))
-    # The records of the outputs and inputs. The replies come from the bring-up's own simulated
-    # controller (rig/bringup/sim_server.js), which adds the three records the page's one does
-    # not answer; the page's decoders read the same bytes.
-    kit_link = SimLink({"uniform": True, "kit": "plain", "tee": True, "cal": "ch2-repeat", "crash": "fault", "upMs": 1000})
+    # The records of the outputs and inputs, from a controller whose inputs were calibrated.
+    # The page's decoders read the same bytes. 1250 mV is a level the converter of Analog Out
+    # gives exactly (1024 of its 4096 steps).
+    kit_link = SimLink({"uniform": True, "kit": "plain", "tee": True, "cal": "both", "upMs": 1000})
     try:
-        for f in (cmd.set_dio34(records.DIO34_INPUTS), cmd.set_dio_role(2, records.ROLE_IN), cmd.set_dio_role(1, records.ROLE_OUT), cmd.set_digital_out(1, 1), cmd.set_ao_voltage(1234)):
+        for f in (cmd.set_dio34(records.DIO34_INPUTS), cmd.set_dio_role(2, records.ROLE_IN), cmd.set_dio_role(1, records.ROLE_OUT), cmd.set_digital_out(1, 1), cmd.set_ao_voltage(1250)):
             kit_link.request(f)
+        time.sleep(0.1)  # the inputs are averages of 1 ms samples
         kit_steps = [
             (cmd.get_ao_voltage(), "ArenaWireG6.decodeAoVoltage", records.decode_ao_voltage),
             (cmd.get_analog_in(), "ArenaWireG6.decodeAnalogIn", records.decode_analog_in),
@@ -1105,18 +1203,20 @@ def wire_and_records() -> None:
                 diffs.append(f"capacity {py['capacity_gb']} != {js['capacityGB']}")
         check(f"0x{frame[0]:02X} {decoder.split('.')[1]} decodes the same in Python", not diffs, "; ".join(diffs[:4]))
     check(
-        "those records hold what was set: Analog Out 1234 mV, Digital IO 1 an output and high, and Digital IO 3 reads it over the kit's cable",
-        kit_py[0xA1] and kit_py[0xA1]["mv"] == 1234 and kit_py[0xAD][0] == {"port": 1, "role": "out_programmable", "role_code": 2, "level": 1} and kit_py[0xAF]["level3"] == 1 and kit_py[0xAF]["level4"] == 0 and kit_py[0xA4]["ain1_mv"] == 1234,
+        "those records hold what was set: Analog Out 1250 mV (within 2 mV: the level its converter holds), Digital IO 1 an output and high, Digital IO 3 reads it over the kit's cable, and the calibrated Analog In 1 reads Analog Out within 10 mV",
+        kit_py[0xA1] and abs(kit_py[0xA1]["mv"] - 1250) <= 2 and kit_py[0xAD][0] == {"port": 1, "role": "out_programmable", "role_code": 2, "level": 1} and kit_py[0xAF]["level3"] == 1 and kit_py[0xAF]["level4"] == 0 and abs(kit_py[0xA4]["ain1_mv"] - 1250) <= 10 and kit_py[0xA4]["cal1"],
         f"{kit_py[0xA1]} {kit_py[0xAD]} {kit_py[0xAF]} {kit_py[0xA4]}",
     )
     cal_py, crash_py, sd_py = kit_py[0xA7], kit_py[0xCC], kit_py[0xCD]
     check(
-        "the calibration record: two points per input, the method, and the flag that Analog In 2 must be repeated",
-        cal_py and cal_py["ch2_repeat"] and cal_py["sd_copy_written"] and [c["valid"] for c in cal_py["channels"]] == [True, True] and cal_py["channels"][0]["mv_b"] == 5000 and cal_py["channels"][0]["method"] == 3 and abs(cal_py["channels"][0]["raw_a"] - records.AI_NOMINAL_ZERO_COUNTS) < 0.1,
+        "the calibration record of inputs that the firmware calibrated against Analog Out: two points per input (0 V at the nominal count within 1, and 5 V), the method, a copy on the card, and nothing to repeat",
+        cal_py and not cal_py["ch2_repeat"] and cal_py["sd_copy_written"] and [c["valid"] for c in cal_py["channels"]] == [True, True] and cal_py["channels"][0]["mv_b"] == 5000 and cal_py["channels"][0]["method"] == 3 and abs(cal_py["channels"][0]["raw_a"] - records.AI_NOMINAL_ZERO_COUNTS) < 1,
         str(cal_py),
     )
-    check("the crash record: the fault and its address", crash_py and crash_py["present"] and crash_py["fault_name"] == "HardFault" and crash_py["ret_addr"] == 0x6000ABCD, str(crash_py))
-    check("the SD card record: mounted, type, size, file system, product name", sd_py and sd_py["mounted"] and sd_py["card_type_name"] == "SDHC/SDXC" and sd_py["capacity_gb"] == 31.91 and sd_py["fat_type_name"] == "FAT32" and sd_py["pnm"] == "SIM32", str(sd_py))
+    skip("the calibration record of a controller that says Analog In 2 must be repeated: the flag is read", NO_STORED_CAL)
+    check("the crash record of a controller that did not stop on a fault: none present, and no fault named", crash_py and not crash_py["present"] and crash_py["fault_name"] is None and crash_py["len"] == 0, str(crash_py))
+    skip("the crash record of a controller that stopped on a fault: the fault and its address", NO_CRASH)
+    check("the SD card record: mounted, type, size, file system, product name", sd_py and sd_py["mounted"] and sd_py["card_type_name"] == "SDHC/SDXC" and sd_py["capacity_gb"] == 17.18 and sd_py["fat_type_name"] == "FAT32" and sd_py["pnm"] == "MCARD", str(sd_py))
     check("a record of the wrong length decodes to nothing", records.decode_analog_cal(kit_replies[2][:-1]) is None and records.decode_dio_role(bytes([0xAD, 0, 1, 0])) is None and records.decode_dio34(bytes([0xAF, 0, 1, 0, 0])) is None)
     check("the reset cause is named by its bits", records.reset_cause_text(0x01) == "power-on" and records.reset_cause_text(0x11) == "power-on, watchdog" and "not named" in records.reset_cause_text(0))
     for what, call in (
@@ -1254,7 +1354,7 @@ def wire_and_records() -> None:
 
     # where the library and the JavaScript read a reply differently (see the head of records.py)
 
-    own = SimLink({"uniform": True, "crash": "fault", "kit": "plain"})
+    own = SimLink({"uniform": True, "kit": "plain"})
     try:
         crash_good = own.request(cmd.get_crash_report())
         info_good = own.request(cmd.get_controller_info())
@@ -1277,19 +1377,19 @@ def wire_and_records() -> None:
         len(crash_good) - 2 == m.CRASH_REPORT_SIZE == 128 and records.decode_crash_report(crash_good) is not None and all(rec is None and unread(why) for rec, why in cuts.values()),
         f"{len(crash_good) - 2} bytes; {cuts}",
     )
-    # The simulated controller's bit 20 (the frame) follows `framedLink` alone, whatever the
-    # page's model lists by itself, and no other bit moves with it.
+    # The line options of a test's link (LINE_OPTIONS): `features` is a mask over the list the
+    # firmware gives, bit 20 (the frame) follows `framedLink` alone, and no other bit moves.
     all_21, no_20 = (1 << 21) - 1, ((1 << 21) - 1) & ~(1 << 20)
     listed = {}
-    for key, options in (("listed, taken away", {"features": all_21, "framedLink": False}), ("not listed, added", {"features": no_20}), ("the model's own list, taken away", {"framedLink": False}), ("the model's own list", {})):
+    for key, options in (("listed, taken away", {"features": all_21, "framedLink": False}), ("not listed, added", {"features": no_20}), ("the model's own list, taken away", {"framedLink": False}), ("the model's own list", {}), ("a mask of 14 bits", {"features": 0x3FFF})):
         one = SimLink({"uniform": True, **options})
         try:
             listed[key] = records.decode_controller_info(one.request(cmd.get_controller_info()))["feature_bits"]
         finally:
             one.close()
     check(
-        "the simulated controller: {'framedLink': false} takes bit 20 away also from a feature list that names it, every other bit stays; without it bit 20 is named also when `features` leaves it out",
-        listed["listed, taken away"] == no_20 and listed["not listed, added"] == all_21 and listed["the model's own list, taken away"] == listed["the model's own list"] & ~(1 << 20) and listed["the model's own list"] & (1 << 20),
+        "a test's link changes the feature list on the line: {'framedLink': false} takes bit 20 away, every other bit stays; without it bit 20 stays also when the mask `features` leaves it out; a mask takes away every bit it does not name, and adds none",
+        listed["listed, taken away"] == no_20 and listed["not listed, added"] == all_21 and listed["the model's own list, taken away"] == listed["the model's own list"] & ~(1 << 20) and listed["the model's own list"] & (1 << 20) and listed["a mask of 14 bits"] == (listed["the model's own list"] & 0x3FFF) | (1 << 20),
         str({k: hex(v) for k, v in listed.items()}),
     )
     lists = [cut_to(info_good, 8) + tail for tail in (b"", bytes([0]), bytes([2, 0, 0]), bytes([2, 0x01, 0x40]))]
@@ -1324,8 +1424,9 @@ def wire_and_records() -> None:
         js_differs[0]["decoded"]["sha"] == "abcd" and js_differs[1]["decoded"] is not None and js_differs[2]["decoded"] is not None,
         str([r["decoded"] for r in js_differs])[:300],
     )
-    odd_fault = crash_good[:6] + (7).to_bytes(4, "little") + crash_good[10:]  # a fault number without a name
-    no_length = crash_good[:2] + bytes(4) + crash_good[6:]  # a fault number in a record that is not a crash record
+    # Two records for the decoders, made here from the empty one: a length and a fault number without a name; a named fault number with no length.
+    odd_fault = crash_good[:2] + (11).to_bytes(4, "little") + (7).to_bytes(4, "little") + crash_good[10:]
+    no_length = crash_good[:6] + (3).to_bytes(4, "little") + crash_good[10:]  # a fault number in a record that is not a crash record
     altered = [(r, "ArenaWireG6.decodeControllerInfo", records.decode_controller_info) for r in lists]
     altered += [(r, "ArenaWireG6.decodeCrashReport", records.decode_crash_report) for r in (odd_fault, no_length)]
     js_altered = run_helper(node, {}, [{"raw": to_page(r).hex(" "), "decoder": d} for r, d, _ in altered])["replies"]
@@ -1461,19 +1562,23 @@ def sim_runs() -> None:
         rc, out, run_dir = run_bringup(["--sim", "--by", "tester"], tmp / "a")
         check("a default simulated run exits 0", rc == 0, out[-400:])
         st = statuses(run_dir) if run_dir else {}
+        # The firmware checked the panels' replies while it started (the 20 positions of the rows
+        # it does not drive gave none: explained). The simulator has no processor load.
         want = {
-            "connect": "pass", "firmware": "pass", "features": "pass", "board": "pass", "mode-after-boot": "pass",
-            "panels-present": "pass", "panel-identity": "pass", "panels-same": "check", "panel-replies": "not_run", "panel-replies-end": "not_run", "dio-roles-end": "not_run",
+            "connect": "pass", "features": "pass", "board": "pass", "mode-after-boot": "pass",
+            "panels-present": "pass", "panel-identity": "pass", "panels-same": "check", "panel-replies": "pass", "panel-replies-end": "not_run", "dio-roles-end": "not_run",
             "panel-temperature": "pass", "metronome-rest": "pass", "power-input": "pass", "controller-load": "pass",
             "hardware-record": "pass", "active-rows": "pass", "sd-demo-patterns": "pass", "qwiic": "pass",
             "panel-map": "not_run", "all-on-off": "not_run", "colors-gray": "not_run", "range": "not_run", "play-pattern": "not_run",
             # the display checks of the second batch, and the checks of the test kit: not allowed in a default run
             "range-refused": "not_run", "mode-standard": "not_run", "mode-locks": "not_run", "stop": "not_run",
             "cabling": "not_run", "analog-out": "not_run", "analog-in": "not_run", "dio-12-out": "not_run", "dio-12-in": "not_run", "dio-34": "not_run", "dio-34-pwm": "not_run",
-            # the card of the simulated arena holds one old file; no calibration is stored
+            # the demo patterns on the card of the simulated arena are old files; no calibration is stored
             "sd-card": "pass", "old-patterns": "check", "sd-readback": "pass", "analog-cal-check": "check", "health": "pass",
         }  # fmt: skip
+        firmware_result = st.pop("firmware", None)
         check("every built check has the expected result (the simulated arena has two panel versions, and its card holds the test patterns)", st == want, str({k: v for k, v in st.items() if want.get(k) != v}))
+        check("Controller firmware passes, or is to check when the simulator was built from changed code (no release build)", firmware_result in ("pass", "check"), str(firmware_result))
         if run_dir:
             html_text = (run_dir / "report.html").read_text(encoding="utf-8")
             check("the report starts with the checklist", 0 < html_text.find('id="checklist"') < html_text.find('id="detail"'))
@@ -1500,7 +1605,7 @@ def sim_runs() -> None:
                 f"format {data['meta'].get('trace_format')}, {numbers[:6]}",
             )
             check("the report says whether the panel identity query was allowed, and what it does to the outputs", "Panel identity query" in html_text and "the controller turns its outputs off, as Stop does" in html_text)
-            rc2, out2, run_dir2 = run_bringup(["--sim", "--by", "tester", "--display", "--kit", "plain", "--sim-options", '{"framedLink": false}'], tmp / "noframe")
+            rc2, out2, run_dir2 = run_bringup_here(["--sim", "--by", "tester", "--display", "--kit", "plain", "--sim-options", '{"framedLink": false}'], tmp / "noframe")
             st2 = statuses(run_dir2) if run_dir2 else {}
             trace2 = json.loads((run_dir2 / "bringup.json").read_text(encoding="utf-8"))["trace"] if run_dir2 else []
             check(
@@ -1533,14 +1638,14 @@ def sim_runs() -> None:
             check("the hardware record lists 20 panels with a chip id", yaml_text.count("chip_id:") == 20 and "panels_missing: []" in yaml_text)
             check("a simulated run does not write a rig's own record", not (tmp / "a" / "simulated-rig" / "hardware.yaml").exists())
             keys = report.read_record_keys(yaml_text)
-            check("the record carries its kind, its schema, its run and the controller id", {k: v for k, v in keys.items() if k != "run_utc"} == {"kind": report.RECORD_KIND, "schema": report.RECORD_SCHEMA, "controller_id": "04:E9:E5:51:10:10", "run": run_dir.name} and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z", keys["run_utc"] or "") is not None and f'run: "{run_dir.name}"' in yaml_text and "complete: true" in yaml_text, str(keys))
+            check("the record carries its kind, its schema, its run and the controller id", {k: v for k, v in keys.items() if k != "run_utc"} == {"kind": report.RECORD_KIND, "schema": report.RECORD_SCHEMA, "controller_id": "02:02:02:02:02:02", "run": run_dir.name} and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z", keys["run_utc"] or "") is not None and f'run: "{run_dir.name}"' in yaml_text and "complete: true" in yaml_text, str(keys))
 
         rc, out, run_dir = run_bringup(["--sim", "--sim-options", '{"uniform": true, "absent": [7]}'], tmp / "b")
         st = statuses(run_dir) if run_dir else {}
         check("a missing panel fails the run and is named", rc == 1 and st.get("panels-present") == "fail" and "position: 7" in out, out[-300:])
         check("a uniform arena passes 'same on every panel'", st.get("panels-same") == "pass")
 
-        rc, out, run_dir = run_bringup(["--sim", "--sim-options", '{"features": 16383}'], tmp / "c")
+        rc, out, run_dir = run_bringup_here(["--sim", "--sim-options", '{"features": 16383}'], tmp / "c")
         st = statuses(run_dir) if run_dir else {}
         check(
             "firmware without the range byte and the modes: the feature check fails, the new checks are not run",
@@ -1553,9 +1658,8 @@ def sim_runs() -> None:
 
         rc, out, run_dir = run_bringup(["--sim", "--board", "10-14"], tmp / "d")
         check("a build for another board than the one named fails", rc == 1 and statuses(run_dir).get("board") == "fail", out[-300:])
-        rc, out, run_dir = run_bringup(["--sim", "--board", "10-14", "--sim-options", '{"boardId": 3}'], tmp / "e")
-        check("a 10-14 build on a rig named 10-14 passes", statuses(run_dir).get("board") == "pass", out[-300:])
-        rc, out, run_dir = run_bringup(["--sim", "--sim-options", '{"boardId": 1}'], tmp / "f")
+        skip("a 10-14 build on a rig named 10-14 passes", NO_10_14)
+        rc, out, run_dir = run_bringup_here(["--sim", "--sim-options", '{"boardId": 1}'], tmp / "f")
         check("a board this bring-up does not support fails", statuses(run_dir).get("board") == "fail", out[-300:])
 
         rc, out, _ = run_bringup([], tmp / "g")
@@ -1572,6 +1676,93 @@ def sim_runs() -> None:
         check("--rows 0 is refused before anything runs", rc == 2 and not (tmp / "g").exists(), out)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+@section(20)
+def the_server() -> None:
+    """sim_server.js itself: what it refuses, where it finds the simulator, its settings, its clock."""
+    server = str(ROOT / "rig" / "bringup" / "sim_server.js")
+
+    def start(options: str, env: dict | None = None, cwd: Path | None = None):
+        """The server with no input: it starts the firmware, then ends. Returns (exit code, its error text)."""
+        done = subprocess.run(["node", server, options], input=b"", capture_output=True, timeout=60, env={**os.environ, **(env or {})}, cwd=cwd)
+        return done.returncode, done.stderr.decode("utf-8", "replace")
+
+    tmp = Path(tempfile.mkdtemp(prefix="bringup-test-"))
+    try:
+        rc, out, run_dir = run_bringup(["--sim", "--sim-options", '{"features": 16383}'], tmp / "a")
+        check(
+            "the command line with an option that asks for other firmware: the run fails at the connection, with the server's reason",
+            rc == 1 and statuses(run_dir).get("connect") == "fail" and "asks for other firmware or another board" in out,
+            out[-400:],
+        )
+        rc, err = start('{"speed": 2}')
+        check("an option the server does not have ends it, with the name", rc == 2 and '"speed" is no option' in err, err)
+
+        sim_dir = Path(os.environ.get("G6_ARENA_SIM_DIR") or ROOT / "sim").resolve()
+        rc, err = start("{}", env={"G6_ARENA_SIM_DIR": sim_dir.name}, cwd=sim_dir.parent)
+        check("a simulator folder named relative to the working directory is found", rc == 0, err)
+        own = "the repository's own copy: the server starts with no other folder named"
+        if (ROOT / "sim" / "arena-sim-wasm.js").exists():
+            no_other = {k: v for k, v in os.environ.items() if k != "G6_ARENA_SIM_DIR"}
+            done = subprocess.run(["node", server, "{}"], input=b"", capture_output=True, timeout=60, env=no_other)
+            check(own, done.returncode == 0, done.stderr.decode("utf-8", "replace"))
+        else:
+            skip(own, NO_COPY)
+        (tmp / "none").mkdir()
+        rc, err = start("{}", env={"G6_ARENA_SIM_DIR": str(tmp / "none")})
+        check("a folder without the simulator ends the server, and it says where it looked", rc == 2 and "is not there" in err and str(tmp / "none") in err, err)
+
+        rc, err = start('{"world": ["host-pause 10", "power no-chip"]}')
+        check("a setting for before the start and one for the run are both taken", rc == 0, err)
+        rc, err = start('{"world": ["wind 3"]}')
+        check("a setting the simulator does not know ends the server, with the simulator's words", rc == 2 and "refuses the setting" in err and "wind 3" in err, err)
+        one = BRINGUP / "patterns" / "10-10" / "card" / "bringup_01_bank0.pat"
+        rc, err = start(json.dumps({"card": [str(one)]}))
+        check("a second file of a name for the card is refused", rc == 2 and "two files for the card" in err and one.name in err, err)
+        said = [start(o)[1] for o in ('{"uniform": "false"}', '{"aoMode": 2}', '{"upMs": 3600000}')]
+        check("an option of the wrong kind is refused, not read as something else", all(w in t for w, t in zip(("uniform must be", "aoMode must be", "upMs must be"), said)), str(said))
+        (tmp / "folder.pat").mkdir()
+        rc, err = start(json.dumps({"card": [str(tmp / "folder.pat")]}))
+        check("a card file that is no file is refused before it is read", rc == 2 and "is not a file" in err, err)
+        done = subprocess.run(["node", server, "{}"], input=b"\xf5\x03", capture_output=True, timeout=60)
+        check("input that ends inside a frame: the server says so and does not end as if all were done", done.returncode == 1 and b"inside a frame" in done.stderr, f"{done.returncode} {done.stderr!r}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    res, link, ctx = display_run(["sd-card"], sim_options={"uniform": True, "world": ["card none"]})
+    check("the setting `card none` is given before the start: the firmware has no card, and the card check fails", res["sd-card"].status == "fail" and "no SD card" in res["sd-card"].summary, res["sd-card"].summary)
+
+    # an analog input that a setting unplugs stays unplugged through the calibration of the start-up
+    for cal in ("none", "both"):
+        res, link, ctx = kit_run(["cabling"], sim={"uniform": True, "kit": "plain", "tee": True, "cal": cal, "world": ["unplug ai1"]})
+        check(f"Analog In 1 unplugged by a setting, calibration {cal}: the cabling check does not pass", res["cabling"].status != "pass" and "Analog In 1" in res["cabling"].summary, res["cabling"].summary)
+
+    # the clock: a process that the computer held up makes the time up, so the up-time stays with the clock
+    sim = SimLink({"uniform": True})
+    try:
+        ctx = known(checks.Context(sim, dict(ANSWERS)))
+        up_time = lambda: (time.monotonic(), ctx.read(records.decode_health, m.get_health(), "controller health")["uptime_ms"])  # noqa: E731
+        held = "the simulator's process was held for 2.6 s: its up-time grew with the clock, and the run sees no restart"
+        if hasattr(signal, "SIGSTOP"):
+            first = up_time()
+            os.kill(sim._proc.pid, signal.SIGSTOP)
+            time.sleep(2.6)
+            os.kill(sim._proc.pid, signal.SIGCONT)
+            second = up_time()
+            check(held, second[1] - first[1] >= 2500 and not checks._went_back(first, second), f"{first} {second}")
+        else:
+            skip(held, NO_SIGSTOP)
+        # a restart is not simulated: the server ends with its reason, and the next request says it
+        said = ""
+        try:
+            sim.request(bytes([0x01]), timeout=1.0)
+            up_time()
+        except (LinkError, OSError) as exc:
+            said = str(exc)
+        check("the restart command ends the simulated controller, and the link says that a restart is not simulated", "A restart is not simulated" in said, said)
+    finally:
+        sim.close()
 
 
 @section(30)
@@ -2141,10 +2332,12 @@ def verdicts() -> None:
         p[8] = 100
 
     check("checked replies with none bad pass", verdict("panel-replies", patches={0xD4: good_replies}) == "pass")
-    check("a load of 95 % fails", verdict("controller-load", patches={0xCA: lambda p: p.__setitem__(slice(114, 116), (950).to_bytes(2, "little"))}) == "fail")
-    check("a load of exactly 90 % fails (the limit is below 90 %)", verdict("controller-load", patches={0xCA: lambda p: p.__setitem__(slice(114, 116), (900).to_bytes(2, "little"))}) == "fail")
+    # The load is a setting of the simulator: the firmware reports it in its health record.
+    check("a load of 95 % fails", verdict("controller-load", sim_options={"uniform": True, "world": ["load 95 1"]}) == "fail")
+    check("a load of exactly 90 % fails (the limit is below 90 %)", verdict("controller-load", sim_options={"uniform": True, "world": ["load 90 1"]}) == "fail")
+    check("a load of 89 % passes", verdict("controller-load", sim_options={"uniform": True, "world": ["load 89 1"]}) == "pass")
     res, link, ctx = run_patched(cat, dead={0xD8})
-    check("a command with no answer fails that check, and the run goes on", res["panel-temperature"].status == "fail" and res["controller-load"].status == "pass", res["panel-temperature"].summary)
+    check("a command with no answer fails that check, and the run goes on", res["panel-temperature"].status == "fail" and res["power-input"].status == "pass", res["panel-temperature"].summary)
     lost = [t for t in ctx.trace if t["tx"] == "d8"]
     check("a request with no reply stays in the trace, with the reason", len(lost) == 1 and lost[0]["rx"] == "" and "no answer" in lost[0].get("error", ""), str(lost))
     check("the report shows a request with no reply", "(no reply)" in report.build_html({"rig": "r", "by": "b", "when": "w", "link": "l", "simulated": True, "board": None, "rows": None, "have": [], "script": "s"}, cat, res, ctx.trace))
@@ -2166,7 +2359,7 @@ def verdicts() -> None:
             str(after_lines),
         )
     res, link, _ = run_patched(cat, late={0xD8})
-    after = {k: res[k].status for k in ("metronome-rest", "power-input", "controller-load")}
+    after = {k: res[k].status for k in ("metronome-rest", "power-input", "health")}
     check(
         "a reply that comes too late fails its own check only: the link finds the frame boundary again",
         res["panel-temperature"].status == "fail" and set(after.values()) == {"pass"} and link.resyncs == 1,
@@ -3247,7 +3440,7 @@ def review_cases() -> None:
     )
     res, _, _ = display_run(["panel-replies"], patches={0xD4: reading(3, bad_on([7]))})
     check("with the test frame: a bad reply in the test frame is FAIL as before", res["panel-replies"].status == "fail" and "in a test frame" in res["panel-replies"].summary and "panel: 7." in res["panel-replies"].summary, res["panel-replies"].summary)
-    res, _, _ = display_run(["panel-replies"], sim_options=bench, patches={0x1E: pairs_of_40, 0xD4: first_readings(2, bad_on(range(21, 41)))}, answers={**DISPLAY_ANSWERS, "rows": 2})
+    res, _, _ = display_run(["panel-replies"], sim_options=bench, patches={0xD4: first_readings(2, bad_on(range(21, 41)))}, answers={**DISPLAY_ANSWERS, "rows": 2})
     check(
         "with the test frame: an old count that is explained (missing replies from positions beyond the rows) stays a PASS",
         res["panel-replies"].status == "pass" and ("Before the script cleared the counters: bad replies", "40") in res["panel-replies"].details,
@@ -3263,7 +3456,7 @@ def review_cases() -> None:
         res["panel-replies"].status == "fail" and "where the scan found no panel (21)" in s_ and "answered at some time after the scan and then stopped" in s_,
         s_,
     )
-    res, _, _ = display_run(["panel-replies"], sim_options=bench, patches={0x1E: pairs_of_40, 0xD4: reading(3, bad_on([21]))}, answers={**DISPLAY_ANSWERS, "rows": 2})
+    res, _, _ = display_run(["panel-replies"], sim_options=bench, patches={0xD4: reading(3, bad_on([21]))}, answers={**DISPLAY_ANSWERS, "rows": 2})
     s_ = res["panel-replies"].summary
     check(
         "the same in the test frame, after the script's own clear: FAIL",
@@ -3800,10 +3993,10 @@ def review_cases() -> None:
     check("the same with a panel missing in a named row fails", res["panels-present"].status == "fail" and "You named 2 rows" in s_, s_)
 
     # ── Arena shape: the rows with panels are found by the scan, not asked for ──
-    res, _, ctx = run_patched(cat)
+    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "rows": 4})
     check(
-        "a full arena: Arena shape passes, and the run judges against every row",
-        res["active-rows"].status == "pass" and "panels answer in every row" in res["active-rows"].summary and ctx.state["shape"]["fitted"] == 2 and ctx.state["shape"]["named"] is None and ctx.state["active_rows"]["source_name"] == "default",
+        "a full arena (4 rows of a build of 4): Arena shape passes, and the run judges against every row",
+        res["active-rows"].status == "pass" and "panels answer in every row" in res["active-rows"].summary and ctx.state["shape"]["fitted"] == 4 and ctx.state["shape"]["named"] is None,
         res["active-rows"].summary,
     )
     res, _, ctx = run_patched(cat, patches={0xD2: set_byte(3, 2)})
@@ -3814,27 +4007,27 @@ def review_cases() -> None:
     )
     res, _, _ = run_patched(cat, patches={0xD2: set_byte(0, 1)})
     check("a row setting that does not agree with the build record fails", res["active-rows"].status == "fail" and "The two must agree" in res["active-rows"].summary, res["active-rows"].summary)
-    res, _, _ = run_patched(cat, answers={**ANSWERS, "rows": 4})
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "buildRows": 2}, answers={**ANSWERS, "rows": 4})  # on the line: the row record says that the build drives 2 rows at most
     check(
         "the tester names more rows than the firmware build has: fail, and no setting is advised that the controller would refuse",
         res["active-rows"].status == "fail" and "You named 4 rows, and this firmware build drives at most 2" in res["active-rows"].summary and "Set the controller" not in res["active-rows"].summary,
         res["active-rows"].summary,
     )
-    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 2, "buildRows": 4}, answers={**ANSWERS, "rows": 4})
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 2}, answers={**ANSWERS, "rows": 4})
     check(
         "the tester names 4 rows, the controller is set to 2 of a build of 4: fail, with the setting to change",
         res["active-rows"].status == "fail" and "You named 4 rows, and the controller drives 2 (the firmware build can drive 4)" in res["active-rows"].summary and "Set the controller to drive 4 rows" in res["active-rows"].summary,
         res["active-rows"].summary,
     )
-    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "rows": 2, "buildRows": 4})
+    res, _, ctx = run_patched(cat, sim_options={"uniform": True, "rows": 2})
     check(
         "a controller set to 2 rows of a build of 4, all 20 answer: PASS, with a note that rows beyond the setting are not scanned",
         res["active-rows"].status == "pass" and ctx.state["active_rows"]["stored"] and any("A row beyond those is not scanned" in n and "can drive 4 rows" in n for n in res["active-rows"].notes),
         f"{res['active-rows'].summary} {res['active-rows'].notes}",
     )
-    res, _, _ = run_patched(cat)
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 4})
     check("a controller that drives every row of its build gets no such note", res["active-rows"].status == "pass" and not res["active-rows"].notes, str(res["active-rows"].notes))
-    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 3, "buildRows": 4, "absent": list(range(21, 31))})
+    res, _, _ = run_patched(cat, sim_options={"uniform": True, "rows": 3, "absent": list(range(21, 31))})
     check(
         "a build of 4 rows set to 3, with panels in 2: CHECK, and the note about the row that is not scanned is there too",
         res["active-rows"].status == "check" and "Panels answer in rows 1 and 2" in res["active-rows"].summary and any("can drive 4 rows" in n and "set to drive 3" in n for n in res["active-rows"].notes),
@@ -3867,7 +4060,7 @@ def review_cases() -> None:
         f"{res['active-rows'].status}: {res['active-rows'].summary} / {res['panels-present'].status}: {res['panels-present'].summary}",
     )
 
-    res, _, ctx = run_patched(cat, sim_options=bench, patches={0x1E: pairs_of_40})
+    res, _, ctx = run_patched(cat, sim_options=bench)
     meta_ = {"rig": "r", "by": "b", "when": "w", "simulated": True, "link": "sim", "run": "x"}
     html_ = report.build_html(meta_, cat, res, ctx.trace, ctx.state)
     rec_ = report.hardware_record(meta_, ctx.state)
@@ -3881,7 +4074,7 @@ def review_cases() -> None:
         rec_["panels_missing"] == [] and rec_["positions"] == 40 and rec_["positions_fitted"] == 20 and rec_["positions_beyond_fitted_rows"] == list(range(21, 41)) and rec_["rows_fitted"] == 2 and rec_["rows_fitted_from"] == "scan",
         str({k: rec_.get(k) for k in ("panels_missing", "positions", "positions_fitted", "rows_fitted")}),
     )
-    res, _, ctx = run_patched(cat, sim_options={**bench, "absent": [5] + list(range(21, 41))}, patches={0x1E: pairs_of_40})
+    res, _, ctx = run_patched(cat, sim_options={**bench, "absent": [5] + list(range(21, 41))})
     rec_ = report.hardware_record(meta_, ctx.state)
     html_ = report.build_html(meta_, cat, res, ctx.trace, ctx.state)
     check("the same with panel 5 missing: the record lists 5 as missing and the tile counts 19 of 20", rec_["panels_missing"] == [5] and '<div class="v">19 of 20</div>' in html_, str(rec_["panels_missing"]))
@@ -3899,7 +4092,7 @@ def review_cases() -> None:
         (rec_["rows_fitted"], rec_["rows_fitted_from"], rec_["positions_fitted"], rec_["rows_named"], rec_["rows_with_panels"]) == (None, None, None, 4, 2) and rec_["panels_missing"] == [],
         str({k: rec_.get(k) for k in ("rows_fitted", "rows_fitted_from", "positions_fitted", "rows_named", "rows_with_panels")}),
     )
-    res, _, ctx = run_patched(cat, sim_options=bench, patches={0xD1: set_byte(2, 0), 0x1E: pairs_of_40})
+    res, _, ctx = run_patched(cat, sim_options=bench, patches={0xD1: set_byte(2, 0)})
     rec_ = report.hardware_record(meta_, ctx.state)
     check(
         "a scan that is not valid: no fitted rows or positions in the record, and every empty position is listed as missing",
@@ -4074,7 +4267,7 @@ def review_cases() -> None:
     )
 
     # The empty positions of the bench (rows 3 and 4): a missing reply from one of them after the controller's scan is not excused.
-    res, _, ctx = run_patched(cat, sim_options=bench, patches={0x1E: pairs_of_40, 0xD4: from_reading_(3, bad_on([25]))}, answers=two_rows)
+    res, _, ctx = run_patched(cat, sim_options=bench, patches={0xD4: from_reading_(3, bad_on([25]))}, answers=two_rows)
     s_ = res[END].summary
     check(
         "missing replies from an empty position that come after Panel reply errors: FAIL, the exemption for empty positions does not hold at the end of the run",
@@ -4295,10 +4488,10 @@ def review_cases_card() -> None:
     tp = ctx.state.get("test_patterns") or {}
     check(
         "the simulated card holds the test patterns: PASS, every file equal, and the run remembers where each one is",
-        card(res).status == "pass" and "All 9 test patterns are on the card, byte for byte" in card(res).summary and set(rows_of(res).values()) == {"equal, byte for byte"} and tp.get("complete") is True and tp.get("range") == 3 and sorted(tp["on_card"].values()) == list(range(5, 14)),
+        card(res).status == "pass" and "All 9 test patterns are on the card, byte for byte" in card(res).summary and set(rows_of(res).values()) == {"equal, byte for byte"} and tp.get("complete") is True and tp.get("range") == 3 and sorted(tp["on_card"].values()) == list(range(DEMO_FILES + 1, CARD_FILES + 1)),
         f"{card(res).summary} {tp}",
     )
-    check("the other files on the card are listed and not judged", any(k == "Other files on the card" and v.startswith("4: ") for k, v in card(res).details), str(card(res).details))
+    check("the other files on the card are listed and not judged", any(k == "Other files on the card" and v.startswith(f"{DEMO_FILES}: ") for k, v in card(res).details), str(card(res).details))
     blocks = [f for f in link.sent if f[0] == 0x8C]
     want_bytes = sum(len(b) for b in checks._pattern_set(ctx)[2].values())
     spans: dict[int, list] = {}
@@ -4311,7 +4504,7 @@ def review_cases_card() -> None:
     )
     check(f"every byte of every test pattern was asked for exactly once, in order, in blocks of at most {BLOCK}", tiled and sum(blen(f) for f in blocks) == want_bytes and max(blen(f) for f in blocks) == BLOCK, f"{sum(blen(f) for f in blocks)} of {want_bytes}")
     heads = [int.from_bytes(f[1:3], "little") for f in blocks if blen(f) == 0]
-    check("the list is one header per file, and the first file's header once more after the second count", heads == list(range(1, 14)) + [1] and [f[0] for f in link.sent if f[0] in (0x80,)] == [0x80, 0x80], str(heads))
+    check("the list is one header per file, and the first file's header once more after the second count", heads == list(range(1, CARD_FILES + 1)) + [1] and [f[0] for f in link.sent if f[0] in (0x80,)] == [0x80, 0x80], str(heads))
     res, link, ctx = run_patched(tp_cat, sim_options={"uniform": True, "testPatterns": False})
     check(
         "a card without the test patterns: CHECK, each file is named, the tester is told how to load them, and no file is read",
@@ -4322,8 +4515,8 @@ def review_cases_card() -> None:
         and "Load them with Arena Studio" in card(res).summary
         and "Delete" not in card(res).summary
         and ctx.state["test_patterns"]["complete"] is False
-        and not [f for f in link.sent if f[0] == 0x8C and blen(f) > 0]  # the headers of the 4 other files, and no bytes
-        and len([f for f in link.sent if f[0] == 0x8C]) == 5,  # one per file, and the first one again to close the list
+        and not [f for f in link.sent if f[0] == 0x8C and blen(f) > 0]  # the headers of the other files (the demo patterns), and no bytes
+        and len([f for f in link.sent if f[0] == 0x8C]) == DEMO_FILES + 1,  # one per file, and the first one again to close the list
         card(res).summary,
     )
     res, _, ctx = run_patched(tp_cat, sim_options={"uniform": True, "patterns": False, "testPatterns": False})
@@ -4338,7 +4531,7 @@ def review_cases_card() -> None:
 
         return fn
 
-    res, _, ctx = run_patched(tp_cat, patches={0x8C: other_byte(5, BLOCK)})
+    res, _, ctx = run_patched(tp_cat, patches={0x8C: other_byte(DEMO_FILES + 1, BLOCK)})
     check(
         "one changed bit in one file on the card: CHECK, that file is named with the byte, the others are equal",
         card(res).status == "check"
@@ -4383,32 +4576,33 @@ def review_cases_card() -> None:
         f"{card(res).summary} / {ctx.state.get('link_failed')}",
     )
 
-    def generation_of_file(index_from: int, value: int):
+    def generation_of_file(index_from: int):  # from this file on the card is of another generation (the one after the firmware's)
         def fn(p: bytearray) -> None:
             if int.from_bytes(p[10:12], "little") >= index_from:
-                p[8:10] = value.to_bytes(2, "little")
+                p[8:10] = ((int.from_bytes(p[8:10], "little") + 1) & 0xFFFF).to_bytes(2, "little")
 
         return fn
 
-    res, link, ctx = run_patched(tp_cat, patches={0x8C: generation_of_file(7, 2)})
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: generation_of_file(7)})
     check(
         "the generation differs between two files (not inside one): FAIL already while the card is listed, and no file is compared",
         card(res).status == "fail" and "The files on the card changed while they were read" in card(res).summary and not data_blocks(link) and ctx.state["test_patterns"]["complete"] is False and "files on the card changed" in ctx.state.get("link_failed", ""),
         card(res).summary,
     )
 
-    def data_generation_of_file(index_from: int, value: int):
+    def data_generation_of_file(index_from: int):
         def fn(p: bytearray) -> None:
             if len(p) > 12 and int.from_bytes(p[10:12], "little") >= index_from:
-                p[8:10] = value.to_bytes(2, "little")
+                p[8:10] = ((int.from_bytes(p[8:10], "little") + 1) & 0xFFFF).to_bytes(2, "little")
 
         return fn
 
-    res, link, ctx = run_patched(tp_cat, patches={0x8C: data_generation_of_file(7, 2)})
+    third = DEMO_FILES + 3  # the test patterns come after the demo patterns on the card
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: data_generation_of_file(third)})
     done_files = {int.from_bytes(f[1:3], "little") for f in data_blocks(link)}
     check(
-        "the generation changes between two files that are read (after files 5 and 6 were read whole): FAIL at the first block of file 7, never PASS",
-        card(res).status == "fail" and "The files on the card changed" in card(res).summary and done_files == {5, 6, 7} and len([f for f in data_blocks(link) if int.from_bytes(f[1:3], "little") == 7]) == 1 and ctx.state["test_patterns"]["complete"] is False,
+        "the generation changes between two files that are read (after the first two test patterns were read whole): FAIL at the first block of the third, never PASS",
+        card(res).status == "fail" and "The files on the card changed" in card(res).summary and done_files == {third - 2, third - 1, third} and len([f for f in data_blocks(link) if int.from_bytes(f[1:3], "little") == third]) == 1 and ctx.state["test_patterns"]["complete"] is False,
         f"{card(res).summary} {sorted(done_files)}",
     )
 
@@ -4430,7 +4624,7 @@ def review_cases_card() -> None:
 
         return fn
 
-    res, link, ctx = run_patched(tp_cat, patches={0x8C: size_at(5, BLOCK)})
+    res, link, ctx = run_patched(tp_cat, patches={0x8C: size_at(DEMO_FILES + 1, BLOCK)})
     odd = [t for t in ctx.trace if t["what"] == "pattern block" and t.get("error")]
     html_ = report.build_html({"rig": "r", "by": "b", "when": "w", "simulated": True, "link": "sim", "run": "x"}, cat, res, ctx.trace, ctx.state)
     check(
@@ -4471,7 +4665,7 @@ def review_cases_card() -> None:
     res, link, ctx = run_patched(tp_cat, patches={0x82: name_with_tail})
     check(
         "a name reply whose length does not fit its bytes: FAIL, no file is called missing, and the run is no longer whole",
-        card(res).status == "fail" and "no usable name for pattern 1 of 13" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
+        card(res).status == "fail" and f"no usable name for pattern 1 of {CARD_FILES}" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
         card(res).summary,
     )
 
@@ -4481,7 +4675,7 @@ def review_cases_card() -> None:
     res, link, ctx = run_patched(tp_cat, patches={0x82: no_name})
     check(
         "an accepted name reply with no name: FAIL, the list cannot be used, and no file is called missing",
-        card(res).status == "fail" and "no usable name for pattern 1 of 13" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
+        card(res).status == "fail" and f"no usable name for pattern 1 of {CARD_FILES}" in card(res).summary and "not on the card" not in card(res).summary and "pattern name" in ctx.state.get("link_failed", ""),
         card(res).summary,
     )
 
@@ -4552,7 +4746,7 @@ def review_cases_card() -> None:
     res, link, ctx = real_run(raw={0x82: refused_name})
     check(
         "a real port: the controller refuses the name of a file it has just listed: FAIL, and no command is sent after it (no Qwiic scan)",
-        card(res).status == "fail" and "no usable name for pattern 3 of 13 (status 1: Index out of range)" in card(res).summary and link.sent[-1][0] == 0x82 and res["qwiic"].status == "not_run",
+        card(res).status == "fail" and f"no usable name for pattern 3 of {CARD_FILES} (status 1: Index out of range)" in card(res).summary and link.sent[-1][0] == 0x82 and res["qwiic"].status == "not_run",
         f"{card(res).summary} / last sent 0x{link.sent[-1][0]:02X} / {res['qwiic'].status}",
     )
     res, link, ctx = real_run(raw={0x8C: refused_block(5, b"File error")})
@@ -4584,7 +4778,7 @@ def review_cases_card() -> None:
         res, link, _ = run_patched(tp_cat, patches={0x82: slow_name})
         check(
             "the limit is watched during the listing too: a slow reply in the list ends the check at the next request",
-            card(res).status == "fail" and "took longer than" in card(res).summary and "pattern 3 of 13" in card(res).summary and len([f for f in link.sent if f[0] == 0x82]) == 2,
+            card(res).status == "fail" and "took longer than" in card(res).summary and f"pattern 3 of {CARD_FILES}" in card(res).summary and len([f for f in link.sent if f[0] == 0x82]) == 2,
             card(res).summary,
         )
     finally:
@@ -4612,8 +4806,7 @@ def review_cases_card() -> None:
     finally:
         checks.PATTERN_SET_OF_BOARD.clear()
         checks.PATTERN_SET_OF_BOARD.update(real_board_sets)
-    res, _, _ = run_patched(tp_cat, sim_options={"uniform": True, "boardId": 3}, answers={**ANSWERS, "board": "10-14"})
-    check("a board with no test pattern set yet: NOT RUN, and it says so", card(res).status == "not_run" and "no test patterns for this board yet" in card(res).summary, card(res).summary)
+    skip("a board with no test pattern set yet (the 10-14): NOT RUN, and it says so", NO_10_14)
     real_sets = checks.PATTERN_SETS
     broken = Path(tempfile.mkdtemp(prefix="bringup-set-"))
     try:
@@ -5248,9 +5441,11 @@ def display_checks() -> None:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # The verdicts, on the simulated controller with short waits (its current follows the display at once).
-    slow = {k: getattr(checks, k) for k in ("SETTLE_S", "TEST_FRAME_S", "LOOK_S", "BANK_LOOK_S", "PLAY_S", "PLAY_WATCH_S", "STOPPED_TRIAL_S")}
-    checks.SETTLE_S, checks.TEST_FRAME_S, checks.LOOK_S, checks.BANK_LOOK_S, checks.PLAY_S, checks.PLAY_WATCH_S, checks.STOPPED_TRIAL_S = 0.0, 0.3, 0.0, 0.0, 2.0, 1.5, 0.4
+    # The verdicts, on the simulated controller with short waits for a person's look and for a
+    # trial. The wait before the supply current is read stays: the firmware's reading is the
+    # mean of its 1 ms samples, as on the board.
+    slow = {k: getattr(checks, k) for k in ("TEST_FRAME_S", "LOOK_S", "BANK_LOOK_S", "PLAY_S", "PLAY_WATCH_S", "STOPPED_TRIAL_S")}
+    checks.TEST_FRAME_S, checks.LOOK_S, checks.BANK_LOOK_S, checks.PLAY_S, checks.PLAY_WATCH_S, checks.STOPPED_TRIAL_S = 0.3, 0.0, 0.0, 2.0, 1.5, 0.4
 
     def set_supply(payload, ma) -> None:
         for i in range(payload[10]):
@@ -5338,14 +5533,8 @@ def display_checks() -> None:
     check("a person who says yes is asked once, while all-on is shown, and the note about nobody looking is gone", res["all-on-off"].status == "pass" and len(asked) == 1 and "every panel lit" in asked[0] and not res["all-on-off"].notes, str(res["all-on-off"].notes))
     res, link, ctx = display_run(["all-on-off"], person=says(False))
     check("a person who saw a dark panel fails the check, whatever the current says", res["all-on-off"].status == "fail" and "stayed dark" in res["all-on-off"].summary, res["all-on-off"].summary)
-    res, link, ctx = display_run(["all-on-off", "range"], sim_options=no_current)
-    check(
-        "a board without a supply current reading, and nobody to look: all-on, all-off is for a person to check, and the range check shows nothing",
-        res["all-on-off"].status == "check" and "not confirmed" in res["all-on-off"].summary and res["range"].status == "not_run" and 0x97 not in ops(link) and ops(link).count(0xFF) == 1,
-        f"{res['all-on-off'].summary} / {res['range'].summary}",
-    )
-    res, link, ctx = display_run(["all-on-off"], sim_options=no_current, person=says(True))
-    check("on that board a person's yes is the proof", res["all-on-off"].status == "pass" and "You confirmed" in res["all-on-off"].summary, res["all-on-off"].summary)
+    skip("a board without a supply current reading (the 10-14), and nobody to look: all-on, all-off is for a person to check, and the range check shows nothing", NO_10_14)
+    skip("on that board a person's yes is the proof", NO_10_14)
 
     # the brightness ranges
     res, link, ctx = display_run(["range"])
@@ -5410,8 +5599,7 @@ def display_checks() -> None:
     check("two neighbor levels that draw the same current pass, with a note that names them", res["colors-gray"].status == "pass" and any("5/6" in n for n in res["colors-gray"].notes), str(res["colors-gray"].notes))
     res, link, ctx = display_run(["colors-gray"], raw={0x32: refuse("frame size")})
     check("a refused frame fails with the controller's reason, and Stop is sent", res["colors-gray"].status == "fail" and "frame size" in res["colors-gray"].summary and 0x30 in ops(link) and ops(link).count(0x32) == 1, res["colors-gray"].summary)
-    res, link, ctx = display_run(["colors-gray"], sim_options={"uniform": True, "boardId": 3}, answers={"board": "10-14", "rows": None, "panel_query": False, "display": True})
-    check("a board with no test frames yet: the check is not run and shows nothing", res["colors-gray"].status == "not_run" and "no test frames" in res["colors-gray"].summary and 0x32 not in ops(link), res["colors-gray"].summary)
+    skip("a board with no test frames yet (the 10-14): the check is not run and shows nothing", NO_10_14)
     res, link, ctx = display_run(["colors-gray", "panel-map"], sim_options={"uniform": True, "rows": 4})
     check("a controller that drives 4 rows gets frames of 40 positions", res["colors-gray"].status == "pass" and all(len(f) == 1 + 4 + 40 * 203 for f in link.sent if f[0] == 0x32), res["colors-gray"].summary)
 
@@ -5501,11 +5689,11 @@ def display_checks() -> None:
 
     # A display command that is refused before the port must not end in Stop: the display that
     # was seen is somebody else's.
-    res, link, ctx = display_run(["all-on-off"], sim_options=no_current, simulated=False)
+    res, link, ctx = display_run(["all-on-off"], simulated=False)
     health_reads = ops(link)[: ops(link).index(0xFF)].count(0xCA)
 
     for real in (True, False):
-        res, link, ctx = display_run(["all-on-off", "range"], sim_options=no_current, patches={0xCA: display_at(health_reads)}, simulated=not real)
+        res, link, ctx = display_run(["all-on-off", "range"], patches={0xCA: display_at(health_reads)}, simulated=not real)
         check(
             f"somebody's display seen just before the script's first display command ({'a real port' if real else 'the simulated controller'}): nothing is shown and no Stop is sent",
             "a display is running" in ctx.state.get("link_failed", "") and not DISPLAY_OPS & set(ops(link)) and not ctx.state.get("own_display") and not ctx.state.get("display_left_on") and res["all-on-off"].status == "fail" and res["range"].status == "not_run",
@@ -6480,16 +6668,19 @@ def test_kit() -> None:
 
     res, link, ctx = kit_run(["cabling", "analog-out"], patches={0xA1: powered_down})
     check("a converter of Analog Out that reports its output switched off fails", res["analog-out"].status == "fail" and "switched off" in res["analog-out"].summary, res["analog-out"].summary)
-    res, link, ctx = kit_run(["cabling", "analog-out"], sim={"aiScale": [151, 1.046]})
+    # `aiScale` is the cable: the level at the input's pin, as offset and slope of Analog Out. The
+    # firmware reads an input that is not calibrated on its nominal scale (about 100 mV + 1.01 x the pin).
+    res, link, ctx = kit_run(["cabling", "analog-out"], sim={"aiScale": [50, 1.035]})
+    line = re.search(r"Analog In 1 reads (\d+) mV \+ (\d\.\d+) x Analog Out", res["analog-out"].summary)
     check(
-        "an input that is not calibrated and reads as on the bench (151 mV + 1.046 x the output) passes, and the line is reported",
-        res["analog-out"].status == "pass" and "reads 151 mV + 1.046 x Analog Out" in res["analog-out"].summary and "(not calibrated)" in res["analog-out"].summary,
+        "an input that is not calibrated and reads as on the bench (about 151 mV + 1.046 x the output) passes, and the line is reported",
+        res["analog-out"].status == "pass" and line is not None and abs(int(line.group(1)) - 151) <= 5 and abs(float(line.group(2)) - 1.046) <= 0.005 and "(not calibrated)" in res["analog-out"].summary,
         res["analog-out"].summary,
     )
     res, link, ctx = kit_run(["cabling", "analog-out"], sim={"aiScale": [0, 1.3]})
-    check("an input with a slope of 1.3 fails", res["analog-out"].status == "fail" and "slope of 1.300" in res["analog-out"].summary, res["analog-out"].summary)
+    check("an input with a slope of 1.3 and more fails", res["analog-out"].status == "fail" and re.search(r"slope of 1\.3\d\d \(expected 0\.90 to 1\.20\)", res["analog-out"].summary) is not None, res["analog-out"].summary)
     res, link, ctx = kit_run(["cabling", "analog-out"], sim={"aiScale": [700, 1.0]})
-    check("an input that reads 700 mV at 0 V fails", res["analog-out"].status == "fail" and "reads 700 mV with Analog Out at 0 V" in res["analog-out"].summary, res["analog-out"].summary)
+    check("an input that reads 700 mV and more at 0 V fails", res["analog-out"].status == "fail" and re.search(r"reads [78]\d\d mV with Analog Out at 0 V \(limit 500 mV\)", res["analog-out"].summary) is not None, res["analog-out"].summary)
     res, link, ctx = kit_run(["cabling", "analog-out"], sim={"cal": "both"})
     check("a calibrated input that reads Analog Out passes, and is called calibrated", res["analog-out"].status == "pass" and "(calibrated)" in res["analog-out"].summary, res["analog-out"].summary)
     res, link, ctx = kit_run(["cabling", "analog-out"], sim={"cal": "both", "aiScale": [150, 1.0]})
@@ -6540,8 +6731,7 @@ def test_kit() -> None:
     check("no calibration stored: CHECK, and it says what to do", res["analog-cal-check"].status == "check" and "Analog In 1 has no stored calibration" in res["analog-cal-check"].summary and "Calibrate in Arena Studio" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
     res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both"})
     check("a calibration on the nominal scale passes", res["analog-cal-check"].status == "pass" and res["analog-cal-check"].table["rows"][0][-1] == "within the limits", f"{res['analog-cal-check'].summary} {res['analog-cal-check'].table}")
-    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "ch2-repeat"})
-    check("a calibration of Analog In 2 that must be repeated: CHECK", res["analog-cal-check"].status == "check" and "repeat its calibration" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+    skip("a calibration of Analog In 2 that must be repeated: CHECK", NO_STORED_CAL)
 
     def gain_off(p: bytearray) -> None:
         p[11:13] = (5600).to_bytes(2, "little")  # Analog In 1, point B: 5.6 V where 5 V was read
@@ -7951,7 +8141,7 @@ def first_review_modes_card() -> None:
         res, link, ctx = display_run(["sd-card"])
     finally:
         checks.CARD_INFO_MAX = real_max
-    check("a card with more files than the check reads: CHECK, with how many were read", res["sd-card"].status == "check" and "The first 3 of its 13 pattern files" in res["sd-card"].summary, res["sd-card"].summary)
+    check("a card with more files than the check reads: CHECK, with how many were read", res["sd-card"].status == "check" and f"The first 3 of its {CARD_FILES} pattern files" in res["sd-card"].summary, res["sd-card"].summary)
 
     list_changed = {"on": False}
 
@@ -8212,17 +8402,14 @@ def health_and_card() -> None:
     print("== health and the SD card")
     res, link, ctx = display_run(["health"])
     check(
-        "health passes when the up-time grows with the clock; firmware that does not give the crash record is not asked for it",
-        res["health"].status == "pass" and ("Crash record", "this firmware does not give it") in res["health"].details and 0xCC not in ops(link),
+        "health passes when the up-time grows with the clock and the crash record is empty; the record is asked for",
+        res["health"].status == "pass" and ("Crash record", "none") in res["health"].details and 0xCC in ops(link),
         f"{res['health'].summary} {res['health'].details}",
     )
-    res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": True})
-    check("an empty crash record passes", res["health"].status == "pass" and ("Crash record", "none") in res["health"].details and 0xCC in ops(link), str(res["health"].details))
-    res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": "fault"})
-    check("a crash record fails, with the fault and its address", res["health"].status == "fail" and "HardFault at 0x6000ABCD" in res["health"].summary, res["health"].summary)
-    res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": "fault"}, raw={0xCC: lambda reply: cut_to(reply, 40)})
+    skip("a crash record fails, with the fault and its address", NO_CRASH)
+    res, link, ctx = display_run(["health"], raw={0xCC: lambda reply: cut_to(reply, 40)})
     check(
-        "a crash record that was cut fails the health check and stops the run: the fault it held is not read as none",
+        "a crash record that was cut fails the health check and stops the run: what it held is not read as none",
         res["health"].status == "fail" and "could not be read" in res["health"].summary and "crash report: payload too short (40 bytes" in (ctx.state.get("link_failed") or ""),
         f"{res['health'].status}: {res['health'].summary} / {ctx.state.get('link_failed')}",
     )
@@ -8238,14 +8425,18 @@ def health_and_card() -> None:
         checks.UPTIME_SLACK_MS = real_slack
     check("an up-time that does not grow with the clock is taken as a restart", res["health"].status == "fail" and "restarted during this run" in res["health"].summary, res["health"].summary)
 
-    res, link, ctx = display_run(["sd-card", "old-patterns", "sd-readback"])
+    # A card with the nine test patterns and one old file: a demo pattern of the repository,
+    # which stores a duty (made before 2026-12-21).
+    old = ROOT / "patterns" / "g6_2x10" / "patterns" / "001_all_on.pat"
+    check("the demo pattern 001_all_on.pat is an old file (it stores a duty); a file made again needs another old file here", bool(patfile.read(old.read_bytes(), pixels=False)["duty"]))
+    res, link, ctx = display_run(["sd-card", "old-patterns", "sd-readback"], sim_options={"uniform": True, "patterns": False, "card": [str(old)]})
     check(
         "the card check lists every pattern with its info, and names the card",
-        res["sd-card"].status == "pass" and "all 13 pattern files" in res["sd-card"].summary and ("Card", "SDHC/SDXC, 31.9 GB, FAT32, SIM32") in res["sd-card"].details and len(res["sd-card"].table["rows"]) == 13,
+        res["sd-card"].status == "pass" and "all 10 pattern files" in res["sd-card"].summary and ("Card", "SDHC/SDXC, 17.2 GB, FAT32, MCARD") in res["sd-card"].details and len(res["sd-card"].table["rows"]) == 10,
         f"{res['sd-card'].summary} {res['sd-card'].details}",
     )
-    check("the old file on the simulated card is found: CHECK, with its name", res["old-patterns"].status == "check" and "003_old_duty_file.pat" in res["old-patterns"].summary and len(res["old-patterns"].table["rows"]) == 1, res["old-patterns"].summary)
-    check("the list of the card is read once for the two checks that use it", len([f for f in link.sent if f[0] == 0x88]) == 13, str(len([f for f in link.sent if f[0] == 0x88])))
+    check("the old file on the simulated card is found: CHECK, with its name", res["old-patterns"].status == "check" and "001_all_on.pat" in res["old-patterns"].summary and len(res["old-patterns"].table["rows"]) == 1, res["old-patterns"].summary)
+    check("the list of the card is read once for the two checks that use it", len([f for f in link.sent if f[0] == 0x88]) == 10, str(len([f for f in link.sent if f[0] == 0x88])))
     check("a test pattern is read back a second time, byte for byte", res["sd-readback"].status == "pass" and "byte for byte" in res["sd-readback"].summary and "bringup_08_ramp_move_20f.pat" in res["sd-readback"].summary, res["sd-readback"].summary)
     def third_levels(p: bytearray, link_) -> None:
         if len([f for f in link_.sent if f[0] == 0x88]) == 3:
@@ -8258,8 +8449,6 @@ def health_and_card() -> None:
         f"{res['old-patterns'].status}: {res['old-patterns'].summary} / {ctx.state.get('link_failed')}",
     )
 
-    res, link, ctx = display_run(["sd-card"], sim_options={"uniform": True, "sdCard": False})
-    check("firmware that does not give the card record: the list is still checked, and the record is not asked for", res["sd-card"].status == "pass" and 0xCD not in ops(link) and not any(k == "Card" for k, _v in res["sd-card"].details), res["sd-card"].summary)
     res, link, ctx = display_run(["sd-card", "old-patterns"], sim_options={"uniform": True, "patterns": False, "testPatterns": False})
     check("an empty card: CHECK for the card, and no old file", res["sd-card"].status == "check" and "holds no pattern file" in res["sd-card"].summary and res["old-patterns"].status == "pass", f"{res['sd-card'].summary} / {res['old-patterns'].summary}")
     res, link, ctx = display_run(["old-patterns"], sim_options={"uniform": True, "patterns": False})
@@ -8286,7 +8475,7 @@ def health_and_card() -> None:
     res, link, ctx = display_run(["sd-card"], patches={0x88: twelve_columns})
     check(
         "a pattern made for another arena: CHECK, with the file and why",
-        res["sd-card"].status == "check" and "1 of its 13 pattern files is made for another arena" in res["sd-card"].summary and "12 columns, and this arena has 10" in res["sd-card"].table["rows"][1][-1],
+        res["sd-card"].status == "check" and f"1 of its {CARD_FILES} pattern files is made for another arena" in res["sd-card"].summary and "12 columns, and this arena has 10" in res["sd-card"].table["rows"][1][-1],
         f"{res['sd-card'].summary}",
     )
 
@@ -8294,7 +8483,7 @@ def health_and_card() -> None:
         n[0] += 1
         return reply if n[0] != 3 else bytes([0x88, 1]) + b"File error"
 
-    res, link, ctx = display_run(["sd-card", "old-patterns"], raw={0x88: third_refused})
+    res, link, ctx = display_run(["sd-card", "old-patterns"], raw={0x88: third_refused}, sim_options={"uniform": True, "patterns": False})  # the test patterns only: no file stores a duty
     check(
         "a pattern whose info the controller cannot read: the card check fails and names it; the old-file check says that one was not read",
         res["sd-card"].status == "fail" and "could not read 1 of the pattern files" in res["sd-card"].summary and res["old-patterns"].status == "check" and "1 more were not read" in res["old-patterns"].summary,
@@ -8376,10 +8565,10 @@ def third_review() -> None:
     # check is sent, and no last resort changes what the script never set.
     writes = {0xAE, 0xAC, 0xA0, 0xA3, 0xAA, 0x92, 0x1D, 0x16, 0x30, 0xFF}
     for ids in (["cabling", "stop"], ["mode-standard"]):
-        res, link, ctx = kit_run(ids, sim={"features": no_current["features"], "boardId": no_current["boardId"]})
+        res, link, ctx = kit_run(ids)
         n_health = ops(link)[: ops(link).index(0xFF)].count(0xCA)
         for real in (True, False):
-            res, link, ctx = kit_run(ids, sim={"features": no_current["features"], "boardId": no_current["boardId"]}, patches={0xCA: display_at(n_health)}, simulated=not real)
+            res, link, ctx = kit_run(ids, patches={0xCA: display_at(n_health)}, simulated=not real)
             o = ops(link)
             after = o[[i for i, x in enumerate(o) if x == 0xCA][n_health - 1] + 1 :]
             check(
@@ -8436,7 +8625,7 @@ def third_review() -> None:
         checks.UPTIME_MIN_SPAN_S = real_span
     check("an up-time that stands still through the run fails, with the tolerance of a real run", res["health"].status == "fail" and "did not grow" in res["health"].summary, res["health"].summary)
     res, link, ctx = display_run(["health"])
-    check("firmware that gives no crash record: the health check does not say that there is none", res["health"].status == "pass" and ("No crash record" in res["health"].summary) == bool((ctx.state.get("fw") or {}).get("crash_report")), res["health"].summary)
+    check("the firmware gives its crash record, and it is empty: the health check passes and says that there is none", res["health"].status == "pass" and bool((ctx.state.get("fw") or {}).get("crash_report")) and "No crash record" in res["health"].summary, res["health"].summary)
 
     # the card record: a refusal is not a record
     def busy_card(reply: bytes) -> bytes:
@@ -9945,8 +10134,8 @@ def serial_link() -> None:
     )
     check("it refuses a block read in the form before the frame (a 1-byte length), as the firmware", old_form is not None and old_form["status"] == 1, str(old_form))
     check(
-        "it turns its outputs off before a scan of the panels, as the firmware (Analog Out at 2.5 V is at 0 V after the panel identity query)",
-        ao_before is not None and ao_before["mv"] == 2500 and scan is not None and scan["ok"] and ao_after is not None and ao_after["mv"] == 0,
+        "it turns its outputs off before a scan of the panels (Analog Out at 2.5 V, within 2 mV as its converter holds it, is at 0 V after the panel identity query)",
+        ao_before is not None and abs(ao_before["mv"] - 2500) <= 2 and scan is not None and scan["ok"] and ao_after is not None and ao_after["mv"] == 0,
         f"{ao_before and ao_before['mv']} mV, then {ao_after and ao_after['mv']} mV",
     )
     with SimLink({"uniform": True, "kit": "plain", "aoStartMv": 2500, "upMs": 1000}) as sim:
@@ -9969,7 +10158,7 @@ def serial_link() -> None:
         ai_off = checks._ai_mv(sctx, "after the scan", 50)["ai1"]
     check(
         "it refuses a scan with an action it does not know before it changes an output, as the firmware (Analog Out and PWM stay on)",
-        wrong_action is not None and wrong_action["status"] == 1 and ao_kept is not None and ao_kept["mv"] == 2500 and pwm_kept is not None and pwm_kept["running"],
+        wrong_action is not None and wrong_action["status"] == 1 and ao_kept is not None and abs(ao_kept["mv"] - 2500) <= 2 and pwm_kept is not None and pwm_kept["running"],
         f"{wrong_action}, {ao_kept and ao_kept['mv']} mV, PWM running {pwm_kept and pwm_kept['running']}",
     )
     check(
@@ -10813,6 +11002,8 @@ def run_here(names: list[str], result_file: str | None = None) -> int:
     bad = [r for r in results if not r[1]]
     if result_file:
         Path(result_file).write_text(json.dumps({"checks": len(results), "failed": [[r[0], str(r[2])] for r in bad]}), encoding="utf-8")
+    if skipped:
+        print(f"\n{len(skipped)} skipped (each with its reason)")
     print(f"\n{len(results) - len(bad)} of {len(results)} checks pass")
     return 1 if bad or not results else 0
 
@@ -11014,6 +11205,10 @@ def run_side_by_side(names: list[str], jobs: int, run=run_section, gap: float = 
             for name in names:
                 if got[name][1] or got[name][2]:
                     print(f"  pixi run python tests/{Path(__file__).name} --section {name}")
+    skips = [line for name in names for line in got[name][3].splitlines() if line.startswith("  SKIP  ")]
+    if skips:
+        print(f"\nSkipped, {len(skips)} (each with its reason; they are no checks):")
+        print("\n".join(skips))
     print(f"\n{len(names)} sections, {jobs} at a time, {time.monotonic() - t0:.0f} s")
     print(f"\n{total - len(failures)} of {total} checks pass")
     return 1 if failures else 0
@@ -11068,6 +11263,13 @@ def the_runner() -> None:
 
     rc, out, times = runs({"a": [GOOD], "b": [GOOD], "c": [GOOD]})
     check("the runner: three sections that pass give exit 0, the sum of their counts, and each ran once", rc == 0 and out.rstrip().endswith("6 of 6 checks pass") and [times[k] for k in "abc"] == [1, 1, 1], f"{rc} {times} {out[-200:]}")
+    with_skip = ("== made up\n  PASS  one\n  SKIP  three -- cannot run here\n  PASS  two", "", 0, 0.05, {"checks": 2, "failed": []})
+    rc, out, times = runs({"a": [with_skip], "b": [GOOD]})
+    check(
+        "the runner: a test that a section skipped is listed at the end with its reason; it is no check and no failure",
+        rc == 0 and "\nSkipped, 1 (" in out and out.count("  SKIP  three -- cannot run here") == 2 and out.rstrip().endswith("4 of 4 checks pass"),
+        f"{rc} {out[-300:]}",
+    )
     rc, out, times = runs({k: [GOOD] for k in "abcd"}, jobs=4, slow=("a", "b"), alone={"c", "d"})
     check(
         "the runner: sections that time this computer run after the others, one at a time (nothing runs beside them), each once, and the first line says so",

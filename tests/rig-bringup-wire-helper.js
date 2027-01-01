@@ -3,14 +3,14 @@
  *
  * WHY: the bring-up script builds its commands and reads its records with the lab's Python
  * interface (arena_interface, through rig/bringup/records.py). The web pages use the
- * JavaScript wire modules. This helper runs the REAL JavaScript modules and the simulated
- * controller on the requests the Python test sends, and returns what they encode and decode,
- * so the test can compare the two field by field. A Python record that drifts from the
- * JavaScript fails there.
+ * JavaScript wire modules. This helper runs the REAL JavaScript modules on the replies the
+ * Python test sends, and returns what they encode and decode, so the test can compare the
+ * two field by field. A Python record that drifts from the JavaScript fails there.
  *
- * stdin:  {"simOptions": {...}, "defaultPatterns": false, "steps": [{"hex": "01 c2", "decoder": "ArenaWireG6.decodeControllerInfo", "advanceMs": 0}]}
- *         A step with "raw" in place of "hex" gives a reply to decode as it is (for the records
- *         the page's simulated controller does not answer).
+ * It holds no controller. The replies are the ones the firmware simulator gave to the test
+ * (rig/bringup/sim_server.js), in the page's form [count, status, echo, payload].
+ *
+ * stdin:  {"steps": [{"raw": "0f 00 c2 01 e3 ...", "decoder": "ArenaWireG6.decodeControllerInfo"}]}
  * stdout: {"replies": [{"hex": "...", "decoded": {...}}], "encoders": {...}, "constants": {...}}
  *
  * Not a test by itself (the runner picks up tests/test-*.js only).
@@ -21,7 +21,6 @@ const path = require('path');
 const root = path.join(__dirname, '..');
 const ArenaWireG6 = require(path.join(root, 'js', 'arena-wire-g6.js'));
 const G6StudioWire = require(path.join(root, 'js', 'g6-studio-wire.js'));
-const Sim = require(path.join(root, 'js', 'g6-studio-sim.js'));
 const modules = { ArenaWireG6, G6StudioWire };
 
 const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join(' ');
@@ -37,17 +36,12 @@ let input = '';
 process.stdin.on('data', (c) => (input += c));
 process.stdin.on('end', () => {
     const job = JSON.parse(input);
-    let clock = 1000000;
-    // "defaultPatterns": the card of the page's simulated arena, for the card commands.
-    const patterns = job.defaultPatterns
-        ? Sim.defaultPatterns(require(path.join(root, 'js', 'pat-encoder.js')), 2, 10)
-        : [];
-    const ctl = Sim.createController(Object.assign({ now: () => clock, patterns }, job.simOptions));
-    clock += 5000; // the controller has been up for 5 s
     const replies = [];
     for (const step of job.steps) {
-        clock += step.advanceMs || 0;
-        const reply = step.raw ? fromHex(step.raw) : ctl.handle(fromHex(step.hex));
+        if (typeof step.raw !== 'string') {
+            throw new Error('a step needs "raw": the reply to decode');
+        }
+        const reply = fromHex(step.raw);
         let decoded = null;
         if (step.decoder) {
             const [mod, fn] = step.decoder.split('.');

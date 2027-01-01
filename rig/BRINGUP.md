@@ -715,7 +715,7 @@ For unusual setups and for faults the report does not explain, use a coding agen
 | `bringup/checks.py` | The code of the built checks, and the runner. The limits are at the top. |
 | `bringup/records.py` | The controller's records as the checks and the report read them. Every record is decoded by `arena_interface`; this file turns the result into the fields the checks use and holds the bring-up's own words and limits (the texts of the feature bits, the mode table, the boards). It holds no record layout and looks at no byte of a payload. The head of the file lists the two things that are the bring-up's own (the SD record against the reply's status, and "no feature list" against "a list that names nothing") and the replies the library reads more strictly than the JavaScript (the bring-up keeps the library's rule). A decoder never raises: a reply that the library cannot read, or fails on, is "does not decode" with the reason. |
 | `bringup/link.py` | The link to a simulated controller (`SimLink`) or a real one (`SerialLink`). Each request goes out as one frame of host link version 2, and what comes back is split into frames by the frame parser of `arena_interface` (`arena_interface.frame`). The exchange itself is the link's own, and stricter than the library's `Transport`: see the rules below. |
-| `bringup/sim_server.js` | Puts the page's simulated controller (`js/g6-studio-sim.js`) behind stdin and stdout, and adds what the bring-up needs (see its header). It also puts the frame around the page's model, which still speaks the form before the frame: request numbers, the check sum, block reads of up to 4096 bytes, feature bit 20. |
+| `bringup/sim_server.js` | Starts the simulated controller and puts it behind stdin and stdout. The simulated controller is the arena firmware itself, built as a WebAssembly program by the firmware repository (`sim/arena-sim-wasm.js`; `sim/firmware.json` names the firmware commit). The server holds no model of the controller: it turns its options into the simulator's settings (panels, cables, inputs, the card) and passes bytes in and out. Its header lists the options. |
 | `bringup/report.py` | The HTML report, the hardware record, the review table. |
 | `tests/test-rig-bringup.py` (repository root) | The tests. No hardware. Part of `pixi run test`, which runs the file with no option: the sections one after another, each in a process of its own (about 15 minutes). To run it by itself, at the repository root: `pixi run python tests/test-rig-bringup.py`, with `--list` to name the sections and `--section NAME` to run one. `--jobs 8` runs 8 sections at a time (about 10 minutes). Every failure counts, however the sections run. Some checks time this computer; the seven sections that hold them run after the others, one at a time. When other programs keep the computer busy, such a check can still fail with no fault; the run then names, for each failed section, the command that runs it alone. |
 | `bringup/patfile.py` | Reads a pattern file and checks every byte of it. |
@@ -859,12 +859,14 @@ Rules:
     quiet line. So what a last resort confirmed stops counting in each of the three cases.
     The port's buffer is not emptied: what comes after the last read is seen by the look
     before the next request.
-- There is one simulated controller: `js/g6-studio-sim.js`. A check that needs a reply the
-  simulated controller does not give gets that reply added there. For now three things the
-  display checks need are added in `sim_server.js` instead (a trial that plays and ends with
-  time, a supply current that follows the gray levels, the clear of the reply counters), and
-  so is what the kit checks need (the cables of the kit, PWM that counts its periods, the
-  calibration, crash and SD card records): they move into the page's file with the Studio work.
+- There is one simulated controller: the arena firmware, built to run on the computer (the
+  firmware repository's simulator; the repository's copy is in `sim/`). Nothing here changes
+  it, and `sim_server.js` refuses an option that asks for other firmware or another board. A
+  test that needs a reply the firmware does not give changes that reply on the line, in its
+  own link (`SimLink` and `PatchLink` in the test file). A test that needs what the
+  simulator cannot do yet (a 10-14 build, a crash record, a stored calibration of a given
+  state) is skipped with the reason, and the run lists it. The processor load is a setting of
+  the simulator (`load`), not a measurement.
 - A check that shows light runs its body through `_shown` (`checks.py`, section C). `_show` marks
   the display as the script's own before the command is sent, and the mark is cleared only when
   the controller says that no display runs. `Context.last_stop` sends Stop and the mode record that
@@ -903,7 +905,7 @@ Rules:
   against a line fitted to its own readings.
 - The dark supply current is read `SETTLE_S` after the display before it ended. The mean reaches
   back `SUPPLY_WINDOW_MS`; without the wait the dark value held the light of the check before
-  (bench, 2026-12-30). The simulated controller cannot show this fault.
+  (bench, 2026-12-30). The simulated controller has that mean too, so the tests keep the wait.
 - A new check is one entry in `checks.toml` and one function in `checks.py`.
 - `SerialLink` first ran on a controller on 2026-12-30 (10-10 v2). The tests run it against a
   stand-in for pyserial.
@@ -912,11 +914,8 @@ Rules:
   or the controller's setting alone.
 - A check that reads a file sends many block requests. It asks with `keep`, so the trace
   holds the header of each good reply and the report shows the run as one line.
-- The simulated card holds the page's demo patterns and the bring-up's test patterns
-  (`sim_server.js`, option `testPatterns`).
-- The simulated controller counts panel pairs from the panels that answer; the firmware counts
-  them from the positions it drives. A simulated run with two or more panels missing therefore
-  fails "Operating mode record". The fix belongs in `js/g6-studio-sim.js`.
+- The simulated card holds the repository's demo patterns (`patterns/g6_2x10/patterns`) and the
+  bring-up's test patterns (`sim_server.js`, options `patterns`, `testPatterns` and `card`).
 - The command is a task of the repository's root `pixi.toml`, whose environment has Python,
   Node.js and pyserial. `pixi run bringup` in the `rig` folder passes on to it.
 - The run plan is the `[plan]` table of `checks.toml`. The catalog is refused when a run takes
