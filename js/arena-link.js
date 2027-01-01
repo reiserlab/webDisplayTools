@@ -922,6 +922,13 @@ const ArenaLink = (function () {
             this._writer = null;
             this._readLoopPromise = null;
             this._rxBuf = new Uint8Array(0);
+            // `_lateUntil` and `_orphanBulkUntil` are NOT cleared here, on purpose: a
+            // controller that did not reset still sends what it owed the old connection
+            // (the reply to a request that timed out, the header and body of a bulk read
+            // nobody waits for), and after a quick reconnect that arrives on the new one.
+            // Both marks run out by themselves (LATE_REPLY_MS, ORPHAN_BULK_MS). Kept, the
+            // worst case is a download that times out; cleared, a bulk read on the new
+            // connection would be answered with the OLD file (the header names no file).
             const io = (async () => {
                 if (reader) {
                     try {
@@ -997,13 +1004,13 @@ const ArenaLink = (function () {
             // Fast path: bulk-read mode — drain raw bytes without frame parsing.
             if (this._bulkRead) {
                 const taken = this._drainToBulk(chunk);
-                if (taken < chunk.length) {
-                    // More bytes than expected (shouldn't happen in practice).
-                    const leftover = chunk.slice(taken);
-                    const merged = new Uint8Array(this._rxBuf.length + leftover.length);
-                    merged.set(this._rxBuf, 0);
-                    merged.set(leftover, this._rxBuf.length);
-                    this._rxBuf = merged;
+                // Bytes after the end of the body are frames again: the reply to the
+                // next request can arrive in the same chunk as the last bytes of a body
+                // that is being skipped (the request behind it was already sent). Parse
+                // them now; left in the buffer they would wait for another chunk, and
+                // that reply would time out. (The body ended, so `_bulkRead` is null.)
+                if (taken < chunk.length && !this._bulkRead) {
+                    this._consumeIncoming(chunk.slice(taken));
                 }
                 return;
             }

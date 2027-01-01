@@ -1566,11 +1566,13 @@
         </div>
 
         <!-- Milestone-A substrate + pat-encoder (window-global dual-export path; no build, no ES import). -->
-        <script src="js/arena-wire-g6.js"></script>
-        <script src="js/arena-link.js"></script>
-        <script src="js/arena-runner-g6.js"></script>
-        <script src="js/fictrac-bridge-client.js"></script>
-        <script src="js/arena-session.js"></script>
+        <!-- ?v= keys: the same as in arena_studio.html. This page calls the session's
+             readPatternFile and readSdArchive; a cached older module does not have them. -->
+        <script src="js/arena-wire-g6.js?v=20261221-recovery-veto"></script>
+        <script src="js/arena-link.js?v=20261221-recovery-veto"></script>
+        <script src="js/arena-runner-g6.js?v=20261018-worker-timer"></script>
+        <script src="js/fictrac-bridge-client.js?v=20261109-remote"></script>
+        <script src="js/arena-session.js?v=20261221-recovery-veto"></script>
         <script src="js/pat-encoder.js"></script>
         <script src="js/bin-classifier.js"></script>
         <!-- LAB-95 pattern picker. pattern-set.js + pat-preview.js are classic-safe

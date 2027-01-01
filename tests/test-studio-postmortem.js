@@ -88,6 +88,7 @@ const u32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 
 function healthFrame(fields) {
     const f = Object.assign(
         {
+            flags: 0x03, // SD mounted, pattern open; 0x04 = a display is running
             prevBreadcrumb: 0,
             prevSlowOp: 1,
             prevSlowUs: 1300000,
@@ -96,7 +97,7 @@ function healthFrame(fields) {
         },
         fields || {}
     );
-    const p = [1, 0x03].concat(
+    const p = [1, f.flags].concat(
         u32(1000),
         u32(500),
         u32(4000),
@@ -555,6 +556,78 @@ function hostSlowModel(opts) {
                 /a display is still running: the controller did not reset — halting/.test(x)
             ) && !said.some((x) => /came back/.test(x))
         );
+    }
+    {
+        // The gate did not ask: with the boot scan and the fingerprint sweep done it
+        // answers 'ready' without a health request (and 'not_needed' on firmware without
+        // the boot feature). The post-mortem's OWN health replies of this reconnect say
+        // that a display runs. A controller that has reset runs none: no recovery.
+        // Each reading vetoes on its own: [first, second] = which one reports a display.
+        const cases = [
+            [true, true],
+            [true, false],
+            [false, true]
+        ];
+        for (const gate of ['ready', 'not_needed']) {
+            for (const dropped of [false, true]) {
+                for (const [first, second] of cases) {
+                    // Reset sent: a wedged controller that answers again after the reset.
+                    // Link dropped: a healthy one. Its health replies after that are
+                    // counted: the first is 'post-reset-first', the second 'post-reset'.
+                    const m = dropped ? healthyModel() : wedgedModel({ slowMs: 200 });
+                    const reply = m.reply;
+                    let nth = 0;
+                    m.reply = (cmd) => {
+                        if (cmd !== 0xca || !(dropped || !m.wedged)) return reply(cmd);
+                        nth++;
+                        const active = nth === 1 ? first : second;
+                        return { frame: healthFrame({ flags: active ? 0x07 : 0x03 }), dt: 2 };
+                    };
+                    const t = makeSession(m);
+                    if (dropped) t.session.connected = false; // a serial read error
+                    withGate(t, 40, { outcome: gate, elapsedMs: 40, waited: false });
+                    const said = [];
+                    const pm = PM.createPostmortem(
+                        Object.assign({}, t.deps, {
+                            log: (msg) => said.push(msg),
+                            opts: { probeWindowMs: 1000, probeEveryMs: 500 }
+                        })
+                    );
+                    const res = await pm.run({ policy: 'reset-continue' });
+                    const named = [];
+                    if (first) named.push('post-reset-first');
+                    if (second) named.push('post-reset');
+                    const tag =
+                        'gate ' +
+                        gate +
+                        (dropped ? ', link dropped' : ', reset sent') +
+                        ', display in ' +
+                        named.join(' + ') +
+                        ': ';
+                    check(
+                        tag + 'not a recovery',
+                        [res.outcome, !!res.recovered],
+                        [dropped ? 'self-reset-failed' : 'reset-failed', false]
+                    );
+                    check(tag + 'recorded', res.reset.displayActive, true);
+                    check(tag + 'the reading is named', res.reset.displayActiveHealth, named);
+                    const row = t.rows.find((r) => r.name === 'reconnect');
+                    check(
+                        tag + 'in the durable record',
+                        [row.displayActive, row.displayActiveHealth],
+                        [true, named]
+                    );
+                    checkBool(
+                        tag + 'the log says so once, never "recovered" or "came back"',
+                        said.filter(
+                            (x) =>
+                                x === '⚠ a display is still running: the controller did not reset'
+                        ).length === 1 &&
+                            !said.some((x) => /controller recovered|came back/.test(x))
+                    );
+                }
+            }
+        }
     }
     {
         // Only the gate of THIS reconnect counts: a result left from the connection before

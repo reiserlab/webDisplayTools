@@ -522,6 +522,71 @@ async function main() {
         await link.close();
     }
     {
+        // The same skipped body, but its last bytes and the reply to the request in
+        // flight arrive in ONE serial chunk. The reply must be parsed at once: left in
+        // the buffer it would wait for another chunk and the request would time out.
+        const { link, reader } = setup();
+        link._onLog = () => {};
+        await link.connect();
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        p.catch(() => {});
+        await flush();
+        reader.push([4, 0, 0xc6, 1, 0]);
+        await checkRejects('desync rejects the bulk read (one-chunk case)', p, /desync/);
+        const q = link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 300 });
+        await flush();
+        const N = 40000;
+        const body = new Uint8Array(N);
+        reader.push(fileHeader(N));
+        reader.push(body.subarray(0, 30000));
+        const last = new Uint8Array(10000 + RESP_INFO.length);
+        last.set(body.subarray(30000), 0);
+        last.set(RESP_INFO, 10000); // the end of the body and the next reply, together
+        reader.push(last);
+        checkBytes(
+            'a reply in the same chunk as the end of a skipped body is delivered',
+            await q,
+            '04 00 c2 02 11'
+        );
+        checkBool('nothing is left in the receive buffer', link._rxBuf.length === 0);
+        reader.cancel();
+        await link.close();
+    }
+    {
+        // A bulk read that was rejected (desync), then a quick close and reopen of the
+        // same port, then a download of ANOTHER file. The controller did not reset: the
+        // old file's header and body still arrive, now on the new connection. They are
+        // skipped (the skip window outlives the connection) and the new download gets
+        // its own bytes. The bulk header names no file, so nothing else could tell.
+        const { link, reader } = setup();
+        link._onLog = () => {};
+        await link.connect();
+        const p = link.sendBulkRead(Wire.encodeGetPatternFile(1), { timeoutMs: 2000 });
+        p.catch(() => {});
+        await flush();
+        reader.push([4, 0, 0xc6, 1, 0]);
+        await checkRejects('desync rejects the bulk read (reconnect case)', p, /desync/);
+        reader.cancel();
+        await link.close();
+        await link.connect();
+        const q = link.sendBulkRead(Wire.encodeGetPatternFile(2), { timeoutMs: 2000 });
+        await flush();
+        const oldFile = new Uint8Array(3000).fill(1);
+        const newFile = new Uint8Array(2000).fill(2);
+        reader.push(fileHeader(oldFile.length)); // what the old connection was owed
+        reader.push(oldFile);
+        reader.push(fileHeader(newFile.length));
+        reader.push(newFile);
+        const data = await q;
+        checkBool(
+            'after a reconnect the old file is skipped and the new download gets its own bytes',
+            data.length === 2000 && data[0] === 2 && data[1999] === 2,
+            data.length + ' bytes, first ' + data[0]
+        );
+        reader.cancel();
+        await link.close();
+    }
+    {
         // Stray bytes with nothing in flight: counted, one line.
         const { link, reader } = setup();
         const lines = [];

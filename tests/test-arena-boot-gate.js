@@ -4726,6 +4726,20 @@ async function main() {
             key('arena-wire-g6\\.js'),
             sessionKey
         );
+        // The old Console page loads the same modules and calls the session's block
+        // readers: the same keys there, or a cached older module meets the new page.
+        const consoleHtml = fs.readFileSync(path.join(root, 'arena_console.html'), 'utf8');
+        const consoleKey = (file) => {
+            const m = consoleHtml.match(
+                new RegExp('<script src="js/' + file + '\\?v=([\\w-]+)"></script>')
+            );
+            return m ? m[1] : null;
+        };
+        check(
+            'arena_console.html loads wire, link and session with the same key',
+            ['arena-wire-g6\\.js', 'arena-link\\.js', 'arena-session\\.js'].map(consoleKey),
+            [sessionKey, sessionKey, sessionKey]
+        );
         // The "reading SD card…" lock (issue 311) is taken at every listing, whatever the
         // gate said: "panels ready" says nothing about the SD card.
         const b = studio.indexOf('const scan = ++patScanGen;');
