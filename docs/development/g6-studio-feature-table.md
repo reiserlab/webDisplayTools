@@ -1838,6 +1838,24 @@ The merge of pull request 312's branch (`c0552a6`) into this one (`aa3a831`) cha
 `js/arena-link.js`, so `js/g6-studio-link.js` was generated again (`24651ec`): the two changes of
 the shared link, nothing else. The same is needed after every change of the shared link on the base.
 
+### Two checks of the bridge test that depended on a random number (2026-12-31, 21:10)
+
+The bridge starts its two ranges of request numbers at random places. Two checks of
+`tests/test-g6-studio-hw-bridge.py` failed for a few of those starts; one of them failed pull
+request 317's check once (third attempt at `24651ec`). Both were faults of the test, not of the
+bridge:
+
+- `other_no()` (the number an old reply carries) gave 255 for 128, which is the number of the
+  request before it when the start is one of the last two of the range. The bridge then sees a
+  second answer to an answered request and gives up the order, as it should. Now the number is half
+  a round away in the same range. (2 starts of 128.)
+- The damaged refusal of a frame position was made by flipping a bit of the last byte on the wire.
+  For request numbers 201, 217, 238 and 254 that byte becomes a marker or an escape byte, or is
+  part of an escape, and the bytes are no frame at all instead of a frame with a wrong check sum.
+  Now `wrong_sum()` builds a whole frame with a wrong sum for every number (checked for all 255).
+
+Checked with the starts pinned to 0, 64, 126 and 127 and as the suite runs it: 763 / 763 each.
+
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
 Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;
