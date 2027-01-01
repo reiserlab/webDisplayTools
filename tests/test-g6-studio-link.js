@@ -1127,6 +1127,170 @@ async function main() {
         await t.link.close();
     }
 
+    // ───────── review of 2027-01-01: number reuse, and a write report across connections ─────────
+    console.log('\n=== a refused command takes no request number ===');
+    {
+        // A Stop that gets no reply, 254 commands the link refuses, a second Stop. With a
+        // number taken at every call the second Stop had the number of the first, and
+        // the late reply to the first read as its answer.
+        const t = setup();
+        await t.link.connect();
+        const first = t.link.send(Wire.encodeStop(), { timeoutMs: 30 });
+        await rejects('a Stop without a reply times out', first, /./);
+        const n1 = t.last().reqNo;
+        let refused = 0;
+        for (let i = 0; i < 254; i++) {
+            await t.link.send(Wire.encodeGetPatternFile(1)).catch((e) => {
+                if (e.code === 'ARENA_NOT_SENT') refused++;
+            });
+        }
+        const second = t.link.send(Wire.encodeStop(), { timeoutMs: 200 });
+        await flush();
+        const n2 = t.last().reqNo;
+        check(
+            '254 refused commands later, the second Stop has the next number, not the first one again',
+            [refused, n2, t.link._unanswered],
+            [254, (n1 % 255) + 1, 2]
+        );
+        let done = false;
+        second.then(
+            () => (done = true),
+            () => (done = true)
+        );
+        t.state.reader.push(Frame.replyToWire(STOP_OK, n1));
+        await flush(10);
+        checkBool('the late reply to the first Stop is not the answer to the second', !done);
+        t.answer(STOP_OK);
+        check('its own reply is', arr(await second), STOP_OK);
+        await t.link.close();
+    }
+
+    console.log('\n=== a write report that comes after its connection ===');
+    {
+        // The port holds each write until the test lets it go or fails it.
+        const holdWrites = (t) => {
+            const real = t.writer.write.bind(t.writer);
+            const held = [];
+            t.writer.write = (bytes) =>
+                new Promise((resolve, reject) =>
+                    held.push({
+                        reqNo: Frame.reader(Frame.MAX_N_TO_CONTROLLER).feed(bytes)[0].frame.reqNo,
+                        go: () => resolve(real(bytes)),
+                        fail: reject
+                    })
+                );
+            return { held, undo: () => delete t.writer.write };
+        };
+
+        // A reply is read, the port has not reported the write, the link is closed.
+        let t = setup();
+        await t.link.connect();
+        let h = holdWrites(t);
+        const s1 = t.link.send(Wire.encodeStop(), { timeoutMs: 400 });
+        await flush();
+        t.state.reader.push(Frame.replyToWire(STOP_OK, h.held[0].reqNo));
+        await flush();
+        const t0 = Date.now();
+        const closing = t.link.close();
+        await rejects(
+            'a request whose write was never reported does not end well at close, reply or not',
+            s1,
+            /connection ended before the port reported the command as written/,
+            'ARENA_WRITE_STALLED'
+        );
+        checkBool('and it ends with the close, not at its time limit', Date.now() - t0 < 200);
+        await closing;
+        h.undo();
+        await t.link.connect();
+        const lost0 = t.lost.length;
+        h.held[0].fail(new Error('device gone')); // the OLD connection's write fails now
+        await flush(10);
+        checkBool(
+            'a write of the old connection that fails later does not end the new connection',
+            t.link.connected && t.lost.length === lost0
+        );
+        let r = t.link.send(Wire.encodeStop());
+        await flush();
+        t.answer(STOP_OK);
+        check('which still works', arr(await r), STOP_OK);
+        await t.link.close();
+
+        // The same with a connection that is lost (not closed) during the wait.
+        t = setup();
+        await t.link.connect();
+        h = holdWrites(t);
+        const s2 = t.link.send(Wire.encodeStop(), { timeoutMs: 400 });
+        await flush();
+        t.state.reader.push(Frame.replyToWire(STOP_OK, h.held[0].reqNo));
+        await flush();
+        t.state.reader.fail(new Error('Break received'));
+        await rejects(
+            'a lost connection ends the wait too',
+            s2,
+            /connection ended before the port reported/,
+            'ARENA_WRITE_STALLED'
+        );
+        h.undo();
+        await flush(20);
+        await t.link.close();
+
+        // A reply that is too long for the reply form, read before the write is reported:
+        // the request is rejected for its length, and the next one still waits for the
+        // port's word on the first.
+        t = setup();
+        await t.link.connect();
+        h = holdWrites(t);
+        const s3 = t.link.send(Wire.encodeStop(), { timeoutMs: 300 });
+        const s4 = t.link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 300 });
+        s3.catch(() => {});
+        s4.catch(() => {});
+        await flush();
+        t.state.reader.push(
+            Frame.buildFrame(h.held[0].reqNo, 0x30, [0, ...new Array(300).fill(1)])
+        );
+        await flush(15);
+        check(
+            'a too-long reply before the write report: the next request is not written yet',
+            h.held.length,
+            1
+        );
+        const lost1 = t.lost.length;
+        h.held[0].fail(new Error('device gone'));
+        await rejects(
+            'and a write that then fails ends the connection',
+            s3,
+            /the write failed/,
+            'ARENA_WRITE_FAILED'
+        );
+        await rejects('the request behind it is not sent', s4, null, 'ARENA_NOT_SENT');
+        check(
+            'nothing was written behind it, and the loss is reported',
+            [h.held.length, t.lost.length - lost1, t.link.connected],
+            [1, 1, false]
+        );
+        h.undo();
+        await flush(20);
+
+        // The usual order (the write is reported, then the reply comes) with a too-long
+        // reply: its own error, and the connection stays.
+        t = setup();
+        await t.link.connect();
+        const s5 = t.link.send(Wire.encodeStop(), { timeoutMs: 300 });
+        await flush();
+        t.state.reader.push(Frame.buildFrame(t.last().reqNo, 0x30, [0, ...new Array(300).fill(1)]));
+        await rejects(
+            'a too-long reply after the write report',
+            s5,
+            /too long/,
+            'ARENA_REPLY_TOO_LONG'
+        );
+        r = t.link.send(Wire.encodeStop());
+        await flush();
+        t.answer(STOP_OK);
+        check('the connection stays', [arr(await r), t.link.connected], [STOP_OK, true]);
+        await t.link.close();
+    }
+
     console.log('\n' + passed + ' / ' + (passed + failed) + ' checks passed');
     process.exit(failed ? 1 : 0);
 }

@@ -1814,10 +1814,14 @@ command has come; a timeout alone does not free it.** Checked against that sente
   the pass). A reply is matched to the oldest open request with its number and opcode. With replies that
   come once and in order this is right however many requests wait: of two open requests with one
   number, the older one's reply comes first. So the bridge needs no change for the sentence above.
+  **Wrong, corrected 2027-01-01:** replies need not come twice or out of order for this to fail; it
+  is enough that earlier replies are missing. See "Third review" below.
 - **The numbers 128 to 255, once per opcode in a pass** (the bridge's own reads, the script's requests,
   Stop, a trial, a frame position, the arming read): by the promise they are no longer needed. **Kept**:
-  they cost nothing, and with them the pass's output gate does not rest on a promise of the firmware
-  that the pass is there to check. If the planning session wants the bridge simpler, they can go.
+  with them the pass's output gate does not rest on a promise of the firmware that the pass is there to
+  check. If the planning session wants the bridge simpler, they can go. ("They cost nothing" stood here
+  and was wrong: they are a ceiling. A pass has 128 such numbers, so 128 trials or frame positions at
+  most, and 96 Stops of the page. See "Third review" below.)
 
 Checks with the link's new rule (19:25, no hardware): link test 144 / 144 (12 new; they fail without
 the rule), unit 574 / 574, browser smoke 216 / 216, simulated passes 116 / 0 / 0 and 106 / 0 / 4,
@@ -1885,6 +1889,78 @@ versions still reads as a warning: those wait for Michael's points on the page's
 Simulated controller: `noImage` (`?sim=1&image=0`), and `?sim=1&uniform=1` for panels that agree in
 everything. Checks: 15 in `tests/test-g6-studio.js`, 12 in the browser smoke test. Not read on the
 board: its card has an image now.
+
+### Third review: what it found, and what was changed (2027-01-01, 01:20)
+
+One Codex run, both passes, over the 17 files of this branch since `c3c3e00` (without pull request
+312's files). Both passes asked for changes. What was wrong, and what is different now:
+
+**The page's link (`js/g6-studio-link.js`, through its generator).**
+
+- A command that the link refused before it was written (`ARENA_NOT_SENT`: one that has no frame form,
+  such as the pattern file download) still took a request number. After 254 such refusals the numbers had gone round without one
+  byte on the wire, and a late reply to an old Stop could be taken as the answer to a new one. Now a
+  number counts as used only when its command is written.
+- A reply can come before the port reports the command as written. The link then waited for that
+  report. If the connection ended during the wait, two things went wrong: the old writer's later
+  failure ended the NEXT connection, or the command was reported as answered although the port never
+  reported it as written. Now the wait ends with the connection, and the command fails with
+  `ARENA_WRITE_STALLED` ("the connection ended before the port reported the command as written"); the
+  reply that came is not taken as its answer, and the new connection is left alone.
+- A reply that was too long went round that wait. It now takes the same way.
+
+**The test bridge and the pass scripts.**
+
+- The end of a pass put the roles of Digital IO 1 / 2 back before the direction of 3 / 4. A pass that
+  was ended while 3 / 4 were outputs and Digital IO 1 was off for it (`--d34-free`) left Digital IO 1
+  off: its output role was held back by the output rule (3 / 4 were still outputs), then 3 / 4 became
+  inputs, and nothing asked again. Now the requests that take an output away go first, whichever ports
+  they are, and the ones that make an output go last. Two behavior checks (both directions).
+- The page's 97th Stop of a pass was written (a Stop always is) and noted as a fault, but the page was
+  not closed off: an all-on in the same message still went to the controller. Now the bridge is closed
+  for the page from that Stop on.
+- The guard refused the page's own check of which panels answer (`02 D0 00`). It is allowed now; a scan
+  with check sums (action 1) is still refused.
+- The ordinary numbers 1 to 127 went round while earlier requests were open. With 127 reads that got no
+  reply and one more of the same opcode, its reply was passed to the page under the number of the
+  first. Now a number whose request is still open is not given again: the order is declared lost, the
+  request is held back, and only Stop still goes out.
+
+**Read panels.**
+
+- A comparison that was not complete was reported as "Not the same on every panel". The verdict now has
+  three outcomes: the same; a difference that was found (warning); and "No difference found in what was
+  read. Not read on every panel: …", which is neither. A line is marked as a difference only when it
+  has more than one value.
+- The case on a real controller: after a change of the panel rows the list is not scanned. The page's
+  check of which panels answer, and the identity read, take no check sums of the panel firmware (the
+  controller takes them when it starts, and on scan action 1, which the page does not send). The
+  firmware line then says "not read" and why. The simulated controller gave such panels check sums at
+  once, which hid this; it now keeps presence and check sums apart.
+- The hover text of the panels chip kept "has not checked which panels answer" after a scan that found
+  every panel. It starts from its first line every time now.
+- The page has no second encoder for `02 D0 00`: it uses the shared `Wire.encodePanelInventoryScan(0)`.
+
+**The link chip.**
+
+- After a restart of the controller (its counts go back) the page took each count from 0 only while
+  that count was below its old base, so a fault count went back to "clean" when it reached the old
+  base (base 2, then 0, 1, 2, 3 read 0, 1, 0, 1). Now the base moves for good, for every count, the log
+  says that the controller restarted, and the hover text says "since the controller restarted".
+- A read of the counts that fails shows "not read" in place of the last good read.
+- After a click the hover text and the log say "since the counts were started here", not "since
+  Connect".
+
+**Not changed, for Michael** (design, in `frame-findings-2026-12-31.md`): the link as a generated copy
+of the shared one; a request-number allocator that knows its open requests in place of two fixed
+ranges; the ceilings above (96 Stops of the page, 128 trials or frame positions in a pass: 6.4 s of
+stepping at 20 Hz); commands known by their bytes, not by a type. Not shown anywhere: what Chrome does
+with a write that stalls on a real USB port. Not done: a Read panels that asks for check sums itself
+when the list has none (scan action 1 takes the controller up to about 100 s).
+
+Checks (01:20, no hardware): link test 159 / 159 (15 new; 10 fail on the link before), unit 610 / 610,
+frame 349 / 349, browser smoke 239 / 239, bridge test 769 / 769, simulated passes 116 / 0 / 0 and
+106 / 0 / 4. These fixes have had no review: one run was given.
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 

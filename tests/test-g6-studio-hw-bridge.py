@@ -114,7 +114,8 @@ out.changes = {
     'Stop': hex(Wire.encodeStop()), 'All off': hex(Wire.encodeAllOff()), 'all on at range 3': out.allOn[3],
     'a pattern at range 3': out.trial[3], 'a held pattern at range 3': out.trialHold, 'a streamed frame at range 3': out.frame16[3],
     'mode 2P imaging': hex(GW.encodeSetOperatingMode(1)), 'mode Standard': hex(GW.encodeSetOperatingMode(0)),
-    'the panel identity read': hex(GW.encodeStartIdentitySweep())
+    'the panel identity read': hex(GW.encodeStartIdentitySweep()),
+    'a check of which panels answer': hex(Wire.encodePanelInventoryScan(0))
 };
 // Allowed only at a moment the pass has made for it.
 out.framePos = hex(Wire.encodeSetFramePosition(3));
@@ -157,7 +158,6 @@ out.never = {
     'a calibration discard': build(Wire.encodeAnalogCalDiscard, [1], [0]),
     'a calibration clear': build(Wire.encodeAnalogCalClear, [1], [0]),
     'the analog sampler': build(Wire.encodeSetAnalogInConfig, [3, 100], [[1, 2], 100], [1, 100]),
-    'a panel scan (action 0)': build(Wire.encodePanelInventoryScan, [0]),
     'a panel scan (action 1)': build(Wire.encodePanelInventoryScan, [1]),
     'clear the frame-timing counts': build(GW.encodeClearMetronome),
     'a pattern in mode 4': out.trialMode4,
@@ -1744,7 +1744,7 @@ async def end_tests():
     rep = quiet_report()
     fl = dict(fl0, roles={2: 1, 1: 0}, d34=(0, 0x05))
     await hw.own_stop(bridge, g, fl, rep)
-    check(dev.writes == [hw.STOP, hw.GET_MODE, bytes([0x03, 0xAC, 1, 0]), bytes([0x03, 0xAC, 2, 1]), hw.GET_ROLES, bytes([0x03, 0xAE, 0, 0x05]), hw.GET_D34, hw.GET_MODE],
+    check(dev.writes == [hw.STOP, hw.GET_MODE, bytes([0x03, 0xAC, 1, 0]), bytes([0x03, 0xAC, 2, 1]), bytes([0x03, 0xAE, 0, 0x05]), hw.GET_ROLES, hw.GET_D34, hw.GET_MODE],
           'after Stop the script sets the roles of Digital IO 1 / 2 and the direction and edges of 3 / 4 it found, and reads the roles and the direction again', dev.writes)
     check(rep.count('fail') == 0 and any(k == 'ok' and 'Digital IO 3 / 4 have the direction and the edge recording the pass found' in m for k, m in report_rows(rep))
           and any(k == 'ok' and 'Digital IO 1 / 2 have the roles the pass found' in m for k, m in report_rows(rep)),
@@ -2426,6 +2426,31 @@ async def end_tests():
     check(g.arm() is not None and g.found_running, 'a controller whose record says "a display runs": the guard does not arm')
     await ws.close()
     await page
+
+    # ── a pass that was ended while 3 / 4 were outputs and Digital IO 1 was off for it (--d34-free) ──
+    # Found: Digital IO 1 an output, 3 / 4 inputs. Now: 1 off, 3 / 4 outputs. With the role
+    # put back first, the output rule held it back (3 / 4 were still outputs), then 3 / 4
+    # became inputs, and the role was not asked again: Digital IO 1 stayed off (review of
+    # 2027-01-01).
+    arena = Arena()
+    arena.roles, arena.outputs = {1: 0, 2: 0}, True
+    dev, res, rep = await ended(arena, dict(fl0, roles={1: 2}, d34=(0, 0)), FW_D34)
+    ae, ac = bytes([0x03, 0xAE, 0, 0]), bytes([0x03, 0xAC, 1, 2])
+    check(arena.outputs is False and arena.roles.get(1) == 2 and not res['not_put_back'] and rep.count('fail') == 0
+          and ae in dev.writes and ac in dev.writes and dev.writes.index(ae) < dev.writes.index(ac),
+          'the end of a pass that found Digital IO 1 as an output and left it off with 3 / 4 as outputs: 3 / 4 become inputs FIRST, then Digital IO 1 is an output again',
+          (arena.outputs, arena.roles, res['not_put_back'], [w.hex(' ') for w in dev.writes]))
+    check(res['roles']['now'] == {1: 2, 2: 0} and res['d34']['now'] == (0, 0), 'and both are read back as found', (res.get('roles'), res.get('d34')))
+    # The other way round: found 3 / 4 as outputs and Digital IO 1 off; now 1 is an output
+    # and 3 / 4 are inputs. The role goes first, then the direction.
+    arena = Arena()
+    arena.roles, arena.outputs = {1: 2, 2: 0}, False
+    dev, res, rep = await ended(arena, dict(fl0, roles={1: 0}, d34=(1, 0)), FW_D34)
+    ae, ac = bytes([0x03, 0xAE, 1, 0]), bytes([0x03, 0xAC, 1, 0])
+    check(arena.outputs is True and arena.roles.get(1) == 0 and not res['not_put_back'] and rep.count('fail') == 0
+          and ae in dev.writes and ac in dev.writes and dev.writes.index(ac) < dev.writes.index(ae),
+          'the other way round (found: 3 / 4 outputs, Digital IO 1 off): the role that takes the output away goes first, then 3 / 4 are outputs again',
+          (arena.outputs, arena.roles, res['not_put_back'], [w.hex(' ') for w in dev.writes]))
 
     # ── the late rest of a reply whose framing was lost ──
     # Half a reply stays unfinished when the script takes the port; the reader starts
@@ -4035,6 +4060,45 @@ async def main():
           '96 Stops of the page have 96 different numbers above 127; the 97th is still written, with a number of the page\'s sequence: the guard does not count its '
           'acknowledgment, the pass ends, and replies stay in step',
           (len(set(stop_nos)), before, dev.numbers[-1], g.stop_ok, bridge.stops_spent, bridge.order_lost))
+    # The same Stop with an All-on behind it in ONE message, and another request after
+    # it: the Stop is written, nothing else of the page is (review of 2027-01-01: the
+    # All-on went out too, before the end of the pass took the port).
+    dev2, g2, bridge2, ws2, page2 = await paged(lambda r: frame(0, r[1]))
+    for _ in range(page_stops):
+        await asks(ws2, dev2, hw.STOP, lambda: g2.stop_ok)
+    n_w, all_on = len(dev2.writes), bytes([0x02, 0xFF, 0x03])
+    await ws2.q.put(hw.STOP + all_on)
+    await until(bridge2.violation.is_set)
+    await ws2.q.put(all_on)
+    await asyncio.sleep(0.1)
+    check(dev2.writes[n_w:] == [hw.STOP] and bridge2.blocked and bridge2.dropped >= 2 and bridge2.order_lost is None,
+          'the Stop that uses up the page\'s numbers, with an All-on behind it in the same message and one after it: the Stop is written, neither All-on is',
+          ([w.hex(' ') for w in dev2.writes[n_w:]], bridge2.blocked, bridge2.dropped))
+    await ws2.close()
+    await page2
+    # ── an ordinary number is not given again while its request is open ──
+    # A controller that answers nothing: 127 status reads of the page, each with the next
+    # number of 1 to 127. The 128th would get the number of the first, which is still
+    # open, and a reply with it would be passed on as the answer to the first (no reply
+    # sent twice or out of order is needed for that: review of 2027-01-01). It is not
+    # written, replies count as out of step, and the pass ends. Stop still goes out.
+    GET_POWER = bytes([0x01, 0x95])
+    dev3, g3, bridge3, ws3, page3 = await paged(lambda r: b'')
+    for _ in range(hw.Bridge.ORDINARY_MAX):
+        await asks(ws3, dev3, GET_POWER)
+    n_w, before3 = len(dev3.writes), (bridge3.order_lost, bridge3.violation.is_set(), len(set(dev3.numbers)))
+    await ws3.q.put(GET_POWER)
+    told = await until(bridge3.violation.is_set)
+    await asyncio.sleep(0.05)
+    check(before3 == (None, False, hw.Bridge.ORDINARY_MAX) and told and len(dev3.writes) == n_w and bridge3.blocked
+          and 'still open' in (bridge3.order_lost or ''),
+          '127 ordinary requests without a reply: the 128th, whose number would be the one of the first, is not written; replies count as out of step and the pass ends',
+          (before3, told, len(dev3.writes) - n_w, bridge3.order_lost))
+    await bridge3.take()
+    await bridge3.direct_stop()
+    check(dev3.writes[-1] == hw.STOP and dev3.numbers[-1] > hw.Bridge.ORDINARY_MAX, 'the script\'s Stop is written after that, with a number of its own', dev3.numbers[-1])
+    await ws3.close()
+    await page3
     await bridge.take()
     n_w = len(dev.writes)
     ok, _, seen = await bridge.direct_stop()

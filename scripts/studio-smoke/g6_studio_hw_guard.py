@@ -718,8 +718,12 @@ class Guard:
                    'stored in the pattern file, not at a range this pass named')
         elif op == 0x1D and frame[2] not in (0, 1):
             why = 'mode %d: this pass sets Standard and 2P imaging only' % frame[2]
-        elif op == 0xD0 and frame[2] != 2:
-            why = 'a panel scan with the action %d: this pass starts the identity read only' % frame[2]
+        elif op == 0xD0 and frame[2] not in (0, 2):
+            # 0: the controller checks which panels answer (what the page asks of firmware
+            # without the identity read when its panel list is not scanned). 2: that check,
+            # then the identity read. Not 1: it starts the firmware check sums of every panel.
+            why = ('a panel scan with the action %d: this pass asks only which panels answer (0) and for the identity read (2)'
+                   % frame[2])
         elif op == 0xB1 and (frame[2] > 0x7F or n != 4 + frame[3]):
             why = 'a Qwiic transfer that does not read as one'
         elif op == 0xA0 and (frame[2] | frame[3] << 8) > 5000:

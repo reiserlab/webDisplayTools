@@ -145,7 +145,7 @@ footer a { color: var(--dim); }
         <span class="chip" id="stPower" title="Supply current and power at the controller's power input" hidden></span>
         <span class="chip" id="stLoad" title="Controller load: share of time the main loop is busy" hidden></span>
         <span class="chip" id="stTiming" title="Frame timing since the display started: frames sent late or skipped, and the time to send one frame. Click to clear the counts." hidden></span>
-        <span class="chip" id="stLink" title="USB link, as the controller counts it since Connect: commands it ran, and frames, bytes or replies that were damaged or dropped. Click to start the counts from now." hidden></span>
+        <span class="chip" id="stLink" title="USB link, as the controller counts it since Connect, or since the counts were last started here: commands it ran, and frames, bytes or replies that were damaged or dropped. Click to start the counts from now." hidden></span>
     </div>
     <button id="btnStop" class="stop" title="Stop: the display goes dark and every output goes off (Analog Out 0 V, digital outputs low, PWM off)" disabled>STOP</button>
 </header>
@@ -349,8 +349,8 @@ footer a { color: var(--dim); }
      else (wire format version 2: marker, request number, check sum; js/g6-studio-frame.js).
      The page does not load js/arena-link.js (decision of 2026-12-31). -->
 <script src="js/arena-wire-g6.js"></script>
-<script src="js/g6-studio-frame.js?v=20261231i"></script>
-<script src="js/g6-studio-link.js?v=20261231i"></script>
+<script src="js/g6-studio-frame.js?v=20261231j"></script>
+<script src="js/g6-studio-link.js?v=20261231j"></script>
 <script src="js/arena-runner-g6.js"></script>
 <script src="js/arena-session.js"></script>
 <script src="js/pat-encoder.js"></script>
@@ -363,12 +363,12 @@ footer a { color: var(--dim); }
 <!-- The page and its five own modules (frame and link above, these two, the simulated controller)
      are one set: change the ?v= token of all five whenever the page uses something new of them
      (a cached older module would stop the page). -->
-<script src="js/g6-studio-wire.js?v=20261231i"></script>
-<script src="js/g6-studio-core.js?v=20261231i"></script>
+<script src="js/g6-studio-wire.js?v=20261231j"></script>
+<script src="js/g6-studio-core.js?v=20261231j"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js?v=20261231i"><\/script>');
+    document.write('<script src="js/g6-studio-sim.js?v=20261231j"><\/script>');
 }
 </script>
 
@@ -402,7 +402,8 @@ const sim = !!window.G6StudioSim;
 if (sim) {
     const ctl = window.G6StudioSim.createController({
         patterns: window.G6StudioSim.defaultPatterns(PatEncoder, 2, 10),
-        absent: [8],
+        // ?sim=1&absent=none: every panel answers (default: panel 8 does not)
+        absent: new URLSearchParams(location.search).get('absent') === 'none' ? [] : [8],
         // ?sim=1&build=4: a build with 4 rows that is set to drive 2
         buildRows: Number(new URLSearchParams(location.search).get('build')) || undefined,
         // ?sim=1&bit17=0: firmware that refuses a pattern with more rows than it drives
@@ -667,9 +668,12 @@ function renderStatus() {
     const pc = Core.panelCount(st.inv);
     chip('stPanels', '', st.g ? Core.panelCountText(st.inv) : null, pc && pc.present < pc.total ? 'warn' : '');
     const emptyRows = st.g ? Core.emptyRowsText(st.inv, Core.displayGeom(st.fw, st.rows)) : '';
-    // "Not scanned" is not "no answer": the controller has not asked the panels.
-    if (pc && !Core.panelsScanned(st.inv)) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\n' + Core.NOT_SCANNED_TEXT;
-    else if (pc && pc.missing.length) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\nNo answer from panel ' + Core.rangesText(pc.missing) + (emptyRows ? '\n' + emptyRows : '');
+    // "Not scanned" is not "no answer": the controller has not asked the panels. The hover
+    // text starts from its first line every time, so a warning does not outlive its cause.
+    const panelsTitle = $('stPanels').title.split('\n')[0];
+    if (pc && !Core.panelsScanned(st.inv)) $('stPanels').title = panelsTitle + '\n' + Core.NOT_SCANNED_TEXT;
+    else if (pc && pc.missing.length) $('stPanels').title = panelsTitle + '\nNo answer from panel ' + Core.rangesText(pc.missing) + (emptyRows ? '\n' + emptyRows : '');
+    else $('stPanels').title = panelsTitle;
     if (st.g && st.g.modes) {
         const ms = Core.modeStatus(st.mode);
         chip('stMode', 'mode', ms ? ms.text : 'not read', ms && ms.level === 'warn' ? 'warn' : 'ok');
@@ -687,7 +691,8 @@ function renderStatus() {
     if (st.g && st.g.linkCounters) {
         const ld = Core.linkSince(st.linkBase, st.link);
         chip('stLink', 'link', Core.linkText(ld), ld && ld.faults ? 'warn' : '');
-        if (ld) $('stLink').title = $('stLink').title.split('\n')[0] + '\n' + Core.linkDetail(ld, st.link);
+        // A read that failed shows "not read", not the counts of the read before it.
+        $('stLink').title = $('stLink').title.split('\n')[0] + (ld ? '\n' + Core.linkDetail(ld, st.link, st.linkFrom) : '\nThe last read of the counts failed.');
     } else chip('stLink', '', null);
 }
 // A count of the controller's link that must stay 0 went up: said once for each rise.
@@ -695,7 +700,7 @@ function linkWatch() {
     const d = Core.linkSince(st.linkBase, st.link);
     if (!d) return;
     if (d.faults > (st.linkSaid || 0)) {
-        say('warn', 'USB link: the controller counted ' + Core.linkFaultsText(d) + ' since Connect.' + (d.repliesDropped ? ' It drops a reply when the browser takes nothing from the port for 1 s.' : ''));
+        say('warn', 'USB link: the controller counted ' + Core.linkFaultsText(d) + ' ' + Core.linkFromText(st.linkFrom) + '.' + (d.repliesDropped ? ' It drops a reply when the browser takes nothing from the port for 1 s.' : ''));
     }
     st.linkSaid = d.faults;
 }
@@ -784,7 +789,8 @@ function teardown() {
     stopPollers();
     stopStream();
     st.info = st.fw = st.g = st.inv = st.rows = st.mode = st.met = st.metBase = st.power = st.health = st.cal = null;
-    st.link = st.linkBase = null;
+    st.link = st.linkBase = st.linkLast = null;
+    st.linkFrom = 'connect';
     st.linkSaid = 0;
     supMean.clear();
     st.dio = st.d34 = st.pwm = st.ao = null;
@@ -861,7 +867,7 @@ async function initController(gen) {
         if (st.g.pwm) st.pwm = Wire.decodeDio34Pwm(await ask(Wire.encodeGetDio34Pwm()));
         await refreshOutputs(gen);
         // The controller counts since its restart: the first read is where this connection starts.
-        if (st.g.linkCounters) st.link = st.linkBase = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));
+        if (st.g.linkCounters) st.link = st.linkBase = st.linkLast = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));
     } catch (e) {
         say('error', 'Reading the controller: ' + errText(e));
     }
@@ -961,11 +967,19 @@ function startPollers(gen) {
             if (st.g.ioExt) st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
             if (st.g.dio34 && st.d34 && st.d34.present) st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
             if (st.g.linkCounters) {
+                // A read that is refused or not understood is "not read": the sample
+                // before it is not shown as the state now. Counts that went back (the
+                // controller's counts started again) move the base for good.
                 const lc = GW.decodeLinkCounters(await poll(GW.encodeGetLinkCounters()));
-                if (lc) {
-                    st.link = lc;
-                    if (!st.linkBase) st.linkBase = lc;
+                const rb = Core.linkRebase(st.linkBase, st.link || st.linkLast, lc);
+                st.linkBase = rb.base;
+                if (rb.restarted) {
+                    st.linkFrom = 'restart';
+                    st.linkSaid = 0;
+                    say('warn', 'USB link: the controller\'s counts went back, so it has restarted. They are shown from that restart.');
                 }
+                if (lc) st.linkLast = lc;
+                st.link = lc;
             }
             return st.health;
         },
@@ -1959,7 +1973,7 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
         st.inv = await readInventory();
         if (st.inv && !Core.panelsScanned(st.inv)) {
             note.textContent = 'The controller checks which panels answer …';
-            await command('Check which panels answer', GW.encodeRescanPresence(), { timeoutMs: 8000 });
+            await command('Check which panels answer', Wire.encodePanelInventoryScan(0), { timeoutMs: 8000 });
         }
     }
     if (!live(gen)) return;
@@ -2017,9 +2031,12 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
     const cmp = Core.comparePanels(recs);
     const vd = Core.compareVerdict(cmp);
     say(vd.level === 'warn' ? 'warn' : 'info', 'Panels: ' + present.length + ' of ' + total + ' present. ' + (cmp.allSame ? 'Everything that must agree is the same on every panel.' : vd.level === 'warn' ? 'Not the same on every panel:' : vd.text));
-    // A line that differs is a warning. A firmware line from sums over the start of the
-    // firmware (no image on the card) is always shown: it says what was compared.
-    if (!cmp.allSame) cmp.lines.filter((l) => !(l.same && l.complete) || l.startOnly).forEach((l) => say(l.same && l.complete ? 'info' : 'warn', '  ' + Core.compareText(l)));
+    // A line that differs is a warning; one that was not read on every panel is not (no
+    // difference was found). A firmware line from sums over the start of the firmware (no
+    // image on the card) is always shown: it says what was compared.
+    if (!cmp.allSame) cmp.lines.filter((l) => !(l.same && l.complete) || l.startOnly).forEach((l) => say(l.read > 0 && !l.same ? 'warn' : 'info', '  ' + Core.compareText(l)));
+    const noSums = Core.sumsMissingText(st.inv);
+    if (noSums && present.length) say('info', '  ' + noSums);
     const rl = Core.replyLine(recs, st.replySum);
     if (rl.text) say(rl.level === 'warn' ? 'warn' : 'info', rl.text);
 }));
@@ -2066,8 +2083,9 @@ function renderPanels() {
     v.className = 'verdict' + (vd.level ? ' ' + vd.level : '');
     cmp.lines.forEach((l) => {
         const li = document.createElement('li');
-        li.textContent = Core.compareText(l);
-        li.className = l.read === 0 || (l.same && l.startOnly) ? '' : l.same && l.complete ? 'same' : 'diff';
+        li.textContent = Core.compareText(l) + (l.key === 'firmware' && l.read === 0 && present && Core.sumsMissingText(st.inv) ? ' ' + Core.sumsMissingText(st.inv) : '');
+        // "diff" only for a difference that was found; "same" only for a line read on every panel, in full.
+        li.className = l.read > 0 && !l.same ? 'diff' : l.same && l.complete && !l.startOnly ? 'same' : '';
         $('panelLines').appendChild(li);
     });
     const rl = Core.replyLine(recs, st.replySum);
@@ -2507,8 +2525,14 @@ on('stTiming', 'click', async () => {
     renderStatus();
 });
 on('stLink', 'click', () => {
-    if (!st.link) return;
+    // The counts start from the last read (one status poll old at most); with no read to
+    // start from, nothing is changed and the page says so.
+    if (!st.link) {
+        if (st.g && st.g.linkCounters) say('warn', 'USB link: the counts were not read, so they cannot be started from now.');
+        return;
+    }
     st.linkBase = st.link;
+    st.linkFrom = 'click';
     st.linkSaid = 0;
     renderStatus();
     say('info', 'USB link: the counts start from now.');

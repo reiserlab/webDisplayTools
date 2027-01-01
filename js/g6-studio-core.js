@@ -324,7 +324,12 @@
     }
 
     // The controller's link counters (GW.decodeLinkCounters) since `base`, the first read
-    // of this connection. A count below its base (the controller restarted) starts at 0.
+    // of this connection. A count below its base means that the controller's counts started
+    // again (it restarted): then EVERY count is taken from 0, not only the one that fell.
+    // (Count by count, a fault count that came back up to its old base read as 0 again:
+    // base 2 dropped replies, then 0, 1, 2, 3 gave 0, 1, 0, 1. Review of 2027-01-01.)
+    // The page keeps the new base with linkRebase(), so a later sample is not held against
+    // the old one.
     const LINK_FAULTS = [
         ['badFrames', 'bad frame', 'bad frames'],
         ['unfinished', 'unfinished frame', 'unfinished frames'],
@@ -333,12 +338,41 @@
         ['repliesDropped', 'reply dropped', 'replies dropped']
     ];
     const LINK_KEYS = ['run', 'replies'].concat(LINK_FAULTS.map((f) => f[0]));
+    function linkFell(ref, now) {
+        return !!(ref && now && LINK_KEYS.some((k) => now[k] < ref[k]));
+    }
     function linkSince(base, now) {
         if (!now) return null;
+        const from = base && !linkFell(base, now) ? base : null;
         const d = {};
-        for (const k of LINK_KEYS) d[k] = now[k] - (base && now[k] >= base[k] ? base[k] : 0);
+        for (const k of LINK_KEYS) d[k] = now[k] - (from ? from[k] : 0);
         d.faults = LINK_FAULTS.reduce((n, f) => n + d[f[0]], 0);
         return d;
+    }
+    /**
+     * The base for the samples after `now`. `prev` = the sample before it (null: none).
+     * A count that is below the base or below the sample before it: the controller's counts
+     * started again, and the base is 0 for every count from here on.
+     * -> { base, restarted }. No sample (`now` null): the base stays.
+     */
+    function linkRebase(base, prev, now) {
+        if (!now) return { base: base || null, restarted: false };
+        if (!linkFell(base, now) && !linkFell(prev, now)) {
+            return { base: base || now, restarted: false };
+        }
+        const zero = {};
+        for (const k of LINK_KEYS) zero[k] = 0;
+        return { base: zero, restarted: true };
+    }
+    // What the counts are counted from, as words: `from` = 'connect' (the first read of the
+    // connection), 'click' (the user started them on the page), 'restart' (linkRebase).
+    const LINK_FROM = {
+        connect: 'since Connect',
+        click: 'since the counts were started here',
+        restart: 'since the controller restarted'
+    };
+    function linkFromText(from) {
+        return LINK_FROM[from] || LINK_FROM.connect;
     }
     // The counts that must stay 0, as words: '' when all are 0.
     function linkFaultsText(d) {
@@ -352,11 +386,12 @@
         const faults = linkFaultsText(d);
         return faults || 'clean · ' + d.run + ' commands';
     }
-    // Every count, since Connect and since the controller's restart, one per line.
-    function linkDetail(d, now) {
+    // Every count, since Connect (or what `from` says, linkFromText) and since the
+    // controller's restart, one per line.
+    function linkDetail(d, now, from) {
         if (!d || !now) return '';
         const line = (k, what) =>
-            what + ': ' + d[k] + ' since Connect, ' + now[k] + ' since the restart';
+            what + ': ' + d[k] + ' ' + linkFromText(from) + ', ' + now[k] + ' since the restart';
         return [
             line('run', 'commands run'),
             line('replies', 'replies sent whole'),
@@ -1034,27 +1069,31 @@
     }
 
     /**
-     * The one sentence over the lines of comparePanels().
-     * -> { text, level: 'ok' | 'warn' | '' }. '' = nothing differs, and not everything
-     * could be compared in full: neither "the same" nor a warning.
+     * The one sentence over the lines of comparePanels(). Three outcomes:
+     *   'ok'   every line was read on every present panel, in full, and is the same;
+     *   'warn' a line that was read has more than one value: a difference was found;
+     *   ''     nothing differs, and the comparison is not complete: a line was not read on
+     *          every panel (for example a panel list with no check sums: the controller
+     *          takes them after a start and on its own scan command only), or the firmware
+     *          was compared on its start only. Neither "the same" nor a warning.
+     * -> { text, level: 'ok' | 'warn' | '' }
      */
     function compareVerdict(cmp) {
         if (cmp.allSame) return { text: 'The same on every panel.', level: 'ok' };
-        if (cmp.noDifference) {
-            const part = cmp.lines.filter((l) => l.startOnly);
-            return {
-                text:
-                    'No difference found. ' +
-                    part
-                        .map(
-                            (l) =>
-                                l.label + ' was compared on ' + startText(l.startBytes) + ' only.'
-                        )
-                        .join(' '),
-                level: ''
-            };
+        const notRead = cmp.lines.filter((l) => !l.complete).map((l) => l.label);
+        if (cmp.lines.some((l) => l.read > 0 && !l.same)) {
+            return { text: 'Not the same on every panel.', level: 'warn' };
         }
-        return { text: 'Not the same on every panel.', level: 'warn' };
+        if (!cmp.checked) return { text: 'No panel to compare.', level: '' };
+        const part = cmp.lines
+            .filter((l) => l.startOnly && l.read > 0)
+            .map((l) => l.label + ' was compared on ' + startText(l.startBytes) + ' only.');
+        const text = notRead.length
+            ? 'No difference found in what was read. Not read on every panel: ' +
+              notRead.map((t, i) => (i ? t.charAt(0).toLowerCase() + t.slice(1) : t)).join(', ') +
+              '.'
+            : 'No difference found.';
+        return { text: [text].concat(part).join(' '), level: '' };
     }
 
     /**
@@ -1107,6 +1146,29 @@
         return { text, level: bad.length ? 'warn' : '' };
     }
 
+    // "the 3 panels read", "the 1 panel read".
+    function readText(n) {
+        return 'the ' + n + (n === 1 ? ' panel read' : ' panels read');
+    }
+
+    /**
+     * Why the firmware line of comparePanels() has nothing to compare: the panel list
+     * (Wire.decodePanelInventory) knows which panels answer and has no check sums. The
+     * controller takes the sums in its scan after a start and on a scan with check sums
+     * (0xD0 action 1); the check of which panels answer and the identity read (actions 0
+     * and 2) take none, so a list that was not scanned before them has none.
+     * -> '' when the list has sums, or was not read.
+     */
+    function sumsMissingText(inv) {
+        if (!inv || typeof inv.flags !== 'number') return '';
+        if (!(inv.flags & 0x01) || inv.flags & 0x06) return '';
+        return (
+            'The controller has no check sums of the panel firmware: it takes them when it ' +
+            'starts, not when it checks which panels answer. Restart the controller to compare ' +
+            'the panel firmware.'
+        );
+    }
+
     // One sentence per line of comparePanels().
     function compareText(line) {
         if (line.read === 0) return line.label + ': not read.';
@@ -1122,7 +1184,7 @@
                 line.label +
                 ': no difference found in ' +
                 startText(line.startBytes) +
-                (line.complete ? '' : ' of the ' + line.read + ' panels read') +
+                (line.complete ? '' : ' of ' + readText(line.read)) +
                 ' (' +
                 line.groups[0].value +
                 ').' +
@@ -1133,7 +1195,7 @@
             return (
                 line.label +
                 ': the same on ' +
-                (line.complete ? 'every panel' : 'the ' + line.read + ' panels read') +
+                (line.complete ? 'every panel' : readText(line.read)) +
                 ' (' +
                 line.groups[0].value +
                 ').'
@@ -1144,7 +1206,15 @@
             ': ' +
             line.groups.length +
             ' different. ' +
-            line.groups.map((g) => 'Panels ' + rangesText(g.panels) + ': ' + g.value).join('; ') +
+            line.groups
+                .map(
+                    (g) =>
+                        (g.panels.length === 1 ? 'Panel ' : 'Panels ') +
+                        rangesText(g.panels) +
+                        ': ' +
+                        g.value
+                )
+                .join('; ') +
             '.' +
             startNote
         );
@@ -1479,6 +1549,8 @@
         firmwareStartBytes,
         startText,
         linkSince,
+        linkRebase,
+        linkFromText,
         linkFaultsText,
         linkText,
         linkDetail,
@@ -1508,6 +1580,7 @@
         rangesText,
         comparePanels,
         compareVerdict,
+        sumsMissingText,
         compareText,
         replyLine,
         revertPlan,

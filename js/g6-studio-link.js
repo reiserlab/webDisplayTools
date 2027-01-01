@@ -53,7 +53,9 @@
  *     the time limit; without it the result is the same ARENA_WRITE_STALLED. A write the
  *     port reports as FAILED ends the connection too (ARENA_WRITE_FAILED, not "not
  *     sent": part of the command may have gone out). The next request is never written
- *     before the port has said what became of the one before. The shared link goes on in
+ *     before the port has said what became of the one before. When the connection ends
+ *     during that wait, the request ends with it (the reply is not taken), and nothing
+ *     the old port says later touches a connection that came after. The shared link goes on in
  *     all three cases: there the command can be written later, after its caller was told
  *     "no reply" and other commands went out.
  *   - The class is exported as `window.G6StudioLink` (CommonJS: module.exports).
@@ -72,7 +74,8 @@
  * reply to any later command. So a number is free again when the reply to it or to a later
  * command has come, and a timeout alone does not free it. This link writes one command at
  * a time and counts the commands written since a reply was last taken as an answer
- * (`_unanswered`). At 254 (MAX_UNANSWERED) it writes no more: the next number could be one
+ * (`_unanswered`). A number counts as used only when its command is written: a command
+ * that is refused before that takes none. At 254 (MAX_UNANSWERED) it writes no more: the next number could be one
  * whose reply is still owed. The request fails with ARENA_NO_FREE_NUMBER and the
  * connection ends; a new connection reads until the port is quiet and starts at a random
  * number.
@@ -241,6 +244,9 @@ const G6StudioLink = (function () {
             // Commands written since a reply was last taken as an answer (see the header:
             // a timeout alone does not free a request number).
             this._unanswered = 0;
+            // The request whose reply was read before the port reported its write as
+            // done (see _sendOne). The teardown ends its wait.
+            this._reportOwed = null;
             // The reader of the bytes received (js/g6-studio-frame.js). It keeps a frame
             // that is under way; every open starts a new one.
             this._frames = Frame.replyReader();
@@ -421,6 +427,7 @@ const G6StudioLink = (function () {
             this._frames = Frame.replyReader();
             this._reqNo = 1 + Math.floor(Math.random() * 255);
             this._unanswered = 0;
+            this._reportOwed = null;
             this._closing = false;
             this._connected = true;
 
@@ -816,10 +823,13 @@ const G6StudioLink = (function () {
             );
         }
 
-        // The next request number: 1 to 255, 255 goes to 1.
+        // The request number after the last one used: 1 to 255, 255 goes to 1. It counts
+        // as used (`_reqNo`) only when its command is written: a command that is refused
+        // before that takes no number. (Taken at once, 254 refused commands between two
+        // written ones gave the second the number of the first, and a late reply to the
+        // first read as the answer to the second.)
         _nextReqNo() {
-            this._reqNo = this._reqNo >= 255 || this._reqNo < 1 ? 1 : this._reqNo + 1;
-            return this._reqNo;
+            return this._reqNo >= 255 || this._reqNo < 1 ? 1 : this._reqNo + 1;
         }
 
         async _sendOne(bytes, opts, gen) {
@@ -864,17 +874,15 @@ const G6StudioLink = (function () {
                 entry = {
                     expectedCmd,
                     reqNo,
-                    resolve: (v) => {
-                        entry.answered = true;
-                        resolve(v);
-                    },
+                    resolve,
                     reject,
                     timer: null,
                     deadline: Date.now() + timeoutMs,
                     taken: false, // the port has reported the whole command as written
-                    answered: false, // a reply was taken as the answer
+                    replied: false, // a reply was read for it (taken, or too long)
                     writeErr: null, // the port's write failed: its error
-                    stalled: null, // the time limit came first: the error of that
+                    ended: null, // the connection ended while the port owed its word: why
+                    wake: null, // ends the wait for that word
                     quiet: !!(opts && opts.quiet),
                     structured: !!(opts && opts.structured)
                 };
@@ -899,7 +907,6 @@ const G6StudioLink = (function () {
                                 '): whether it reaches the controller is not known'
                         );
                         stalled.code = 'ARENA_WRITE_STALLED';
-                        entry.stalled = stalled;
                         reject(stalled);
                         this._dropQueuedWrite(stalled);
                         this._failConnection(stalled, true);
@@ -933,7 +940,9 @@ const G6StudioLink = (function () {
                 () => undefined,
                 () => undefined
             );
-            // The port's own word on the write: written, or failed.
+            // The port's own word on the write: written, or failed. The request number
+            // counts as used from here.
+            this._reqNo = reqNo;
             this._unanswered++;
             const written = this._writer.write(wire).then(
                 () => {
@@ -946,39 +955,63 @@ const G6StudioLink = (function () {
             await Promise.race([written, settled]);
             // The request has failed already (its time limit came before the write, or
             // the connection ended): that error stands.
-            if (!entry.answered && this._inflight !== entry) return respPromise;
-            if (entry.answered && !entry.taken && !entry.writeErr) {
+            if (!entry.replied && this._inflight !== entry) return respPromise;
+            if (entry.replied && !entry.taken && !entry.writeErr && !entry.ended) {
                 // A reply was read before the port reported the write as done. On a
                 // fast port that is the usual order, and the report follows at once. The
                 // port gets the rest of the time limit for it. Without the report the
                 // reply is not this command's answer (the command may still be in the
                 // port's queue), and the next request must not be written behind it.
+                // The wait ends with the connection too (_rejectInflight).
                 let wait = null;
                 await Promise.race([
                     written,
                     new Promise((resolve) => {
+                        entry.wake = resolve;
                         wait = setTimeout(resolve, Math.max(0, entry.deadline - Date.now()));
                     })
                 ]);
                 clearTimeout(wait);
-                if (!entry.taken && !entry.writeErr && this._usable() && gen === this._gen) {
-                    const early = new Error(
-                        'a reply came for the command (cmd 0x' +
-                            (expectedCmd === undefined ? '??' : expectedCmd.toString(16)) +
-                            '), but the port did not report the command as written within ' +
-                            timeoutMs +
-                            ' ms: the reply is not taken as its answer, and whether the ' +
-                            'command reaches the controller is not known'
-                    );
-                    early.code = 'ARENA_WRITE_STALLED';
-                    this._dropQueuedWrite(early);
-                    this._failConnection(early, true);
-                    throw early;
-                }
+                entry.wake = null;
+            }
+            if (this._reportOwed === entry) this._reportOwed = null;
+            if (entry.replied && (entry.ended || gen !== this._gen)) {
+                // The connection this request was written on has ended. What the port
+                // says now about that write is not a matter of the connection that may
+                // have come after it, and a reply whose write was never reported is not
+                // taken: the request ends as the connection did.
+                if (entry.taken && !entry.ended) return respPromise; // written and answered before the end
+                const gone = new Error(
+                    'the connection ended before the port reported the command as written ' +
+                        '(cmd 0x' +
+                        (expectedCmd === undefined ? '??' : expectedCmd.toString(16)) +
+                        '): the reply that came is not taken as its answer' +
+                        (entry.ended && entry.ended.message ? ' (' + entry.ended.message + ')' : '')
+                );
+                gone.code = 'ARENA_WRITE_STALLED';
+                gone.cause = entry.ended || null;
+                throw gone;
+            }
+            if (entry.replied && !entry.taken && !entry.writeErr) {
+                const early = new Error(
+                    'a reply came for the command (cmd 0x' +
+                        (expectedCmd === undefined ? '??' : expectedCmd.toString(16)) +
+                        '), but the port did not report the command as written within ' +
+                        timeoutMs +
+                        ' ms: the reply is not taken as its answer, and whether the ' +
+                        'command reaches the controller is not known'
+                );
+                early.code = 'ARENA_WRITE_STALLED';
+                this._dropQueuedWrite(early);
+                this._failConnection(early, true);
+                throw early;
             }
             if (entry.writeErr) {
                 // The write failed. Part of the command may have gone out, so this is
-                // not "not sent", and nothing more is written on this connection.
+                // not "not sent", and nothing more is written on this connection. (It is
+                // this request's own connection: a request that is not answered and not
+                // in flight has returned above, and an answered one of a connection that
+                // has ended, too.)
                 if (this._inflight === entry) {
                     clearTimeout(entry.timer);
                     this._inflight = null;
@@ -987,7 +1020,9 @@ const G6StudioLink = (function () {
                 const failed = new Error(
                     'the write failed (' +
                         ((cause && cause.message) || String(cause)) +
-                        '): whether part of the command reached the controller is not known'
+                        (entry.replied
+                            ? '), though a reply came for the command: the port is not trusted further'
+                            : '): whether part of the command reached the controller is not known')
                 );
                 failed.code = 'ARENA_WRITE_FAILED';
                 failed.cause = cause;
@@ -1253,6 +1288,11 @@ const G6StudioLink = (function () {
                 clearTimeout(entry.timer);
                 this._inflight = null;
                 this._unanswered = 0; // this reply, and so every one before it, has come
+                // A reply was read for the request, whatever becomes of it below (taken,
+                // or too long). When the port has not yet said what became of the write,
+                // the request stays known to the teardown (_sendOne waits for that word).
+                entry.replied = true;
+                if (!entry.taken && !entry.writeErr) this._reportOwed = entry;
                 if (entry.structured) {
                     // The caller reads the fields: no reply form, so no limit of 253 bytes.
                     if (!entry.quiet) {
@@ -1320,6 +1360,14 @@ const G6StudioLink = (function () {
         }
 
         _rejectInflight(err) {
+            // A request whose reply was read before the port reported its write: it is
+            // not in flight any more, and its wait ends with the connection (_sendOne).
+            if (this._reportOwed) {
+                const owed = this._reportOwed;
+                this._reportOwed = null;
+                owed.ended = err || new Error('port closed');
+                if (owed.wake) owed.wake();
+            }
             if (this._inflight) {
                 clearTimeout(this._inflight.timer);
                 const entry = this._inflight;

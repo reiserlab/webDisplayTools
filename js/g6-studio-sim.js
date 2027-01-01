@@ -182,6 +182,13 @@
             // of the number of panel rows). The list then has flags 0 and every entry
             // "unknown". A rescan (0xD0, any action) sets it.
             presenceValid: o.scanned !== false,
+            // The check sums of the panel firmware are a second thing (firmware
+            // PanelInventory: scanPresence() against startFingerprints()). The controller
+            // takes them in its scan after a start, and after that only on action 1 of
+            // 0xD0. A list that was not scanned and is then asked with action 0 or 2 knows
+            // which panels answer and has no check sum: every panel that answers is
+            // "present" with sum 0, and the flag "sums valid" is clear.
+            sumsValid: o.scanned !== false,
             calFlags: o.calFlags || 0,
             unknown: 0, // requests with an opcode this controller does not know
             log: []
@@ -328,6 +335,13 @@
                 const blank = [1, nPanels, 0x00, from, n, ...le32(0), ...le32(0), ...le32(0), 0];
                 for (let k = 0; k < n; k++) blank.push(0, ...le32(0));
                 return blank;
+            }
+            if (!st.sumsValid) {
+                const bare = [1, nPanels, 0x01, from, n, ...le32(0), ...le32(0)];
+                bare.push(...le32(Math.floor(now() - t0)), 1);
+                for (const p of panels.slice(from, from + n))
+                    bare.push(p.present ? 2 : 1, ...le32(0));
+                return bare;
             }
             // No image on the card: flags "presence valid", "sums valid" and "prefix" (no
             // "reference present"), reference sum 0, 64 KB covered, every panel "no
@@ -766,6 +780,9 @@
                             'action must be 0 presence, 1 presence+fingerprint, 2 presence+identity'
                         );
                     st.presenceValid = true;
+                    // Only action 1 takes the check sums (here at once; the controller
+                    // takes them over the next seconds, flag "in progress").
+                    if (b[2] === 1) st.sumsValid = true;
                     if (b[2] === 2) {
                         st.sweepId = (st.sweepId + 1) & 0xff;
                         st.sweepDone = false;
