@@ -12,7 +12,12 @@ two interview rounds (28 answers, section 1.2). Tracked in Linear as LAB-220 (se
   ([320](https://github.com/reiserlab/webDisplayTools/pull/320)):
   `docs/development/g6-protocol-yaml-review.md`. **Where it differs from section 4 of this plan, the
   review wins.**
-- Stage 1 (the stack) is in progress and not pushed yet. Stages 2 to 9 are not started.
+- Stage 1 (the stack) is a draft
+  ([322](https://github.com/reiserlab/webDisplayTools/pull/322)): all checks pass with the controller
+  simulated; the pass on the bench 10-10 v2 has not run.
+- Stage 3 (the Console mock-up) is done: reviewed by Michael and merged ([323](https://github.com/reiserlab/webDisplayTools/pull/323)). His
+  answers are in section 2.
+- Stages 2 and 4 to 9 are not started.
 - This file is the copy for the repository. Paths on the planning computer were taken out; what is not
   in a repository yet is marked so.
 
@@ -172,7 +177,7 @@ The implementation follows the default unless Michael says otherwise.
 | O13 | YAML `version:` | Stays 3; the G6 profile refuses retired keys. The YAML review (section 4) confirms or changes this, and Michael approves the review before it is built |
 | O14 | Telemetry module | Shared if the new firmware's telemetry records are unchanged; stage 1 checks. Otherwise a G6 copy |
 | O15 | "Fully featured" (when G6 joins the tiers) | Every row of the feature table proven on the 10-10 v2 and the 10-14, and the "done when" of the 2026-12-20 plan run by someone other than Michael |
-| O16 | The mock-up | A static HTML page in the branch's `docs/`; Michael reviews it before stage 4 |
+| O16 | The mock-up | **Done 2027-01-01:** `docs/g6-console-mockup.html`, reviewed by Michael in two rounds and merged ([pull request 323](https://github.com/reiserlab/webDisplayTools/pull/323)). His answers are in section 2 |
 | O17 | Linear | **Decided and applied 2027-01-01:** LAB-220 is the G6 Studio issue (section 9) |
 | O18 | Soak (M23) | **Decided: option A.** Off the page; run from Python (section 2.15) |
 | O19 | Where the web tests get the firmware-built simulator | A pinned copy on the branch, in `sim/`: the WebAssembly build, its page file, `world.txt`, and a file naming the firmware commit it was built from. A pixi task refreshes it |
@@ -180,6 +185,7 @@ The implementation follows the default unless Michael says otherwise.
 | O21 | Light theme | Dropped: one look. Asked at stage 2, by the rule of M25 |
 | O22 | Power read during a run | Every 10 s on the background lane, if session A measures no effect on frame timing; otherwise only at run start and end |
 | O23 | The Pattern Designer's look | Unchanged until G6 joins the tiers (it is a shared page) |
+| O24 | Panel readings for the Panels card (section 2.2) | Read only while no run is active, once a minute; during a run the card shows the last reading with its time. Stage 4 measures the cost before it is switched on |
 
 Not verified anywhere, to be tested on the bench in stage 1: that `writer.abort()` in Chrome drops the
 queued bytes of a real stalled USB port.
@@ -208,6 +214,37 @@ number in section 1.2.
 3. Settings that the operating mode owns are not on the page (d9, d51, M1).
 4. Calibration is done outside the web pages (d12, d13, M3).
 5. We want this simple (M5).
+6. Explanations go into tooltips. Warnings and refusals stay visible on the page (R8).
+
+**Reviewed on the mock-up.** Michael reviewed the Console mock-up in two rounds on 2027-01-01
+(`docs/g6-console-mockup.html`, [pull request 323](https://github.com/reiserlab/webDisplayTools/pull/323), merged into `g6-studio` as `e3ee4ea`). His
+nine answers, R1 to R9, are written into the sections named here. Where the mock-up and this section
+differ in layout, the mock-up is what stage 4 builds.
+
+| # | Answer | Section |
+|---|---|---|
+| R1 | Play is compact: three short rows. A click on a test figure shows it at once | 2.6 |
+| R2 | Two columns of tools; each tool always in the same column | 2.4 |
+| R3 | One Range for the Console, in the top strip | 2.4, 2.6 |
+| R4 | Advanced as drawn | 2.1 |
+| R5 | What the status row drops when the window is narrow | 2.2 |
+| R6 | A card on each item of the status row, with a short history (new) | 2.2, 2.14 |
+| R7 | One status row, at the bottom | 2.2 |
+| R8 | Explanations in tooltips | rule 6 |
+| R9 | Open at the first start: Patterns, Play, I/O, Analog In | 2.4 |
+
+**Behavior that a static page cannot show, for stage 4** (from the Codex reviews of the mock-up):
+
+- STOP during the loopback sweep also cancels putting Analog Out back. During a sweep, Analog Out cannot
+  be set by hand.
+- STOP while a pattern is still loading prevents the start.
+- Ports 3 and 4 show the direction that the controller reports, not the one asked for. A change to
+  outputs asks first.
+- Revert of the window-table test stays reachable after Advanced is locked again.
+- Program… names the panels and the image before it starts, and shows partial success and failed checks.
+- A power reading that is missing or old does not look like a good one.
+- At phone width a link with faults stays in the status row.
+- With several warnings at once, none is cut off without a way to read it in full.
 
 ### 2.1 The three places (M1)
 
@@ -216,6 +253,10 @@ number in section 1.2.
 | Console | Exercise outputs, see inputs, load patterns, play, read panels | every user |
 | Advanced area | One unlock (today's Safe mode / Advanced mode) in place of three locks: format the card, delete a pattern, port roles, panel firmware update, window-table test, Save diagnostics, Reset controller | a user who unlocks it |
 | Not on the page | Panel display mode, refresh rate, SPI clock, raw bytes, panel rows, calibration, telemetry switch, card diagnostics, LED scan, raw panel message, PD control. They stay in the firmware and are reached from the Python library `arena_interface` and the bring-up script | developers, bring-up |
+
+**As drawn in the mock-up (R4).** The one unlock is in the top bar. An Advanced entry under the tools
+holds Port roles, Format the card, Save diagnostics and Reset controller. Delete a pattern (×) shows
+inside Patterns, and Program… and the window-table test show inside Panels, once unlocked.
 
 ### 2.2 Top bar and status row (M22)
 
@@ -243,6 +284,24 @@ and Console.
 | Settings | Theme | R (O21) | one look |
 | Settings | "Controller events" poll interval | R | one fixed interval |
 
+**From the mock-up review.**
+
+- **One status row, at the bottom only (R7).** Its items, in order: mode, board, panels, power, load,
+  link.
+- **When the window is narrow (R5),** the row drops in this order: firmware build and command count,
+  board, load, link. Mode, panels and power always stay. An "all" entry at the end of the row lists
+  every item in full.
+- **A card on each item (R6, new).** Michael: "a mouse over each items in bottom row could pop up a
+  small card with full info and a bit of time history". Mode and power list their changes. Power,
+  load, panels and link show the last 10 minutes as a small graph: supply current, load, warmest
+  panel, commands per second. The history is kept in the page's memory since Connect and is not
+  stored.
+- **No separate details panel.** What this section and section 2.3 put into a "details panel" is on
+  the card of the item it belongs to. The Board card has the size and the driven panel rows, the
+  firmware build and date, the MAC address and the running time. The Link card has the counts.
+- **Open (O24):** the graph of the warmest panel needs a panel read at intervals, which the page does
+  not make today.
+
 ### 2.3 Controller menu and Debug menu (26 controls): both menus go
 
 | Control | Mark | Where it lives afterwards |
@@ -266,13 +325,22 @@ and Console.
 | Control | Mark | Reason |
 |---|---|---|
 | Mode picker: Standard, 2P imaging | N | d5, d51. Only while the display is stopped |
-| Range 0 to 6 | N | d26, d37. One value for the Console: All on, test figures, and Play unless "the pattern's own" is chosen. Ranges 5 and 6 carry a mark in 2P imaging |
+| Range 0 to 6 | N | d26, d37. One value for the Console, in the top strip (R3): All on, test figures, and Play unless "the pattern's own" is chosen. Ranges 5 and 6 carry a mark in 2P imaging |
 | All on | K | at the Console's range (d38) |
 | All off | K | |
 | STOP | K | always available; every output off (d40); the page shows the Stop reply's status |
 | Console hint, rig caption | K | |
 | Busy chip | R | dead: nothing writes to it |
 | Tool rail | K, 7 tools | Patterns, Play, I/O, Analog In, Qwiic, Panels, Closed loop |
+
+**Layout, from the mock-up review.**
+
+- **One strip above the tools:** Mode, Range, notices, All on, All off, STOP.
+- **Two columns of compact tools (R2).** Left: Patterns, Play, Qwiic, Closed loop. Right: I/O, Analog
+  In, Panels. A tool is always in the same column. Its buttons are in its title line, and a row shows
+  only when it applies. Six tools fit at 1440 × 820.
+- **Open at the first start (R9):** Patterns, Play, I/O, Analog In. Afterwards the page remembers what
+  was open.
 
 ### 2.5 Patterns (14 controls plus 3 per row)
 
@@ -289,13 +357,16 @@ and Console.
 
 ### 2.6 Play: one tool in place of Arena Trial (8), Step frames (5) and Test display (16 + 5) (M6)
 
-Michael reviews a mock-up before this is coded (d23, M16). The content to mock up:
+Michael reviewed the mock-up (d23, M16). His words on the first one: "I like the design, but the two
+rows seem a bit bulky, can we try to make it more compact, ideally 3-4 tools can fit on screen at
+once". Accepted in the second (R1): **three short rows**, which are the source, "play as", and the
+range with Start and Stop. A click on a test figure shows it at once, without Start. The content:
 
 | Part | Content | From |
 |---|---|---|
 | Source | the pattern selected in Patterns · a test figure (Full-field with level, Panel map, Orientation, Checker, color bank A to D) · "From the Designer" (section 2.13) | Arena Trial, Test display |
 | Play as | open loop (rate, start frame, duration) · show frame (previous, frame number, Go, next) · closed loop (gain) | Arena Trial modes 2, 3, 4; Step frames |
-| Range | "the pattern's own" or 0 to 6 | replaces three duty fields (d26) |
+| Range | "the pattern's own" (preselected) or the Console's Range in the top strip (R3). Play has no 0 to 6 field of its own | replaces three duty fields (d26) |
 | Grayscale for figures | GS16 / GS2 | Test display (O7) |
 | Start, Stop, state line | | |
 
@@ -397,6 +468,9 @@ unplugging and plugging in again. Checked against the firmware (`src/commands.h:
 - **PD off:** `USB-C 5 V, PD off`. **Chip not answering:** `USB-C: no answer`, warning color.
 - **A board without the PD input (feature bit 16 clear):** the section is not shown.
 - **Where:** in the status row at the bottom, so it shows in the Run view too (M22).
+- **Card (R6):** the supply current of the last 10 minutes as a small graph, the value now, and the
+  list of contract changes since Connect with their times. It takes the place of the hover texts
+  above. A reading that is missing or old is marked as such.
 - **How often:** at Connect, then every 5 s on the background lane while no run is active. During a run
   every 10 s on the same lane, which gives way to run commands (O22; the load read-out already asks once
   a second there). The record is the firmware's own copy (`PowerInput::status`), so a read starts no
@@ -704,7 +778,7 @@ retire to redirect stubs in a later release.
 | **1. Stack** (session A) | `js/g6/` wire, frame, link, session, runner, checks. The firmware-built simulator comes into the branch (O19), the suites run against it, and the JavaScript simulator is deleted (M28). The prototype page becomes `g6_bench.html` on this stack. Generator and `js/g6-studio-*.js` deleted | Section 8.3 rows marked "1" green against the firmware-built simulator inside `pixi run test`, and every test it cannot serve is named in a list; `git grep g6-studio-sim` finds nothing on the branch (the bring-up of pull request 318 included, section 8.7); hardware pass on the bench 10-10 v2 through `g6_bench.html`: 0 failed; a refused level gives a run "finished with 1 error"; a port that is not an output refuses the run; `writer.abort()` on a stalled port tested on the bench or recorded as not testable; `git diff` shows no change in `arena-*.js` |
 | **B. YAML review** (session B, parallel to 1) | The proposal of section 4, as a document | Michael has approved it |
 | **2. Run and Edit** | Copy the page at v0.103 to `g6_studio.html`; leave out the Alt skin; Marisa's design and the bottom status row (mode, board, panels, power, load, link) on every tab; Console reduced to Connect, Mode, Range, All on, All off, Stop, log; section 3 items 1 to 8 and 12; run-log fields; own storage prefix; the soak loop is not copied, and a small Python loop over remote control takes its place (O18) | The page is in the new look and the Run view shows power and load; the Python soak loop starts 20 runs in a row on the simulated controller; a demo protocol runs in Standard on the bench 10-10 v2 from `/g6/`, and the run log holds mode, range, refusal count and the power record; replay opens that log; remote control starts a run on the simulated controller; page-text tests and browser smoke green |
-| **3. Mock-up** (parallel to 2) | Static page in the same design: Play tool, I/O rows, Analog In with the two Check methods, Port roles and the rest of the Advanced area, status row with the power section | Michael has reviewed it; changes are written into section 2 |
+| **3. Mock-up** (parallel to 2) | Static page in the same design: Play tool, I/O rows, Analog In with the two Check methods, Port roles and the rest of the Advanced area, status row with the power section | **Done 2027-01-01** ([pull request 323](https://github.com/reiserlab/webDisplayTools/pull/323)): Michael has reviewed it; his answers are in section 2 |
 | **4. Console** | One pull request per tool, in this order: Patterns (upload), Play, I/O and Port roles, Analog In, Panels (identity, window-table test, Program… with image upload), Qwiic, Closed loop, Advanced (diagnostics, reset). Each tool a module with a unit test, a smoke step and a hardware-pass step | Every row of section 2 is on the page as marked or absent; the hardware pass exercises every output and reads every input through the loop cables with 0 failed; `g6_bench.html` and its page-bound tests are deleted |
 | **5. Designer push** | Section 2.13: button in `pattern_editor.html`, receiver in Play | From a Designer tab, the current frame is on the bench arena within about 1 s; Start plays the pattern; "Add to card" stores it; nothing reaches a Production tab |
 | **6. YAML** | Build the approved review; section 3 items 9 to 11; sample protocols and fixtures rewritten; documents | A protocol with `controller.mode: 2p_imaging` and per-trial `range` runs; each retired key is refused with its line; Arena Studio's YAML tests unchanged and green |
