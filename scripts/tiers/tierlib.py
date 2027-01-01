@@ -308,6 +308,14 @@ def write_text_exact(path, text: str) -> None:
     Path(path).write_bytes(text.encode('utf-8'))
 
 
+# ── the G6 side tier ─────────────────────────────────────────────────────────
+# One branch name for the publisher (candidate.py g6-publish) and the deploy (stamp.py --g6).
+# Always used as a FULL ref: a tag named "g6-studio" must never stand in for the branch.
+G6_BRANCH = 'g6-studio'
+G6_REMOTE_REF = f'refs/remotes/origin/{G6_BRANCH}'
+G6_LOCAL_REF = f'refs/heads/{G6_BRANCH}'
+
+
 # ── subprocess helpers ───────────────────────────────────────────────────────
 class ToolError(RuntimeError):
     pass

@@ -38,6 +38,11 @@ release = "python scripts/tiers/candidate.py release"
 next-preview = "python scripts/tiers/stamp.py preview"
 # ROS Studio (LAB-303 Plan B spike): assemble /ros/ from the current branch beside the two tiers
 ros-preview = "python scripts/tiers/stamp.py preview --ros HEAD"
+# G6 side tier (docs/development/release-process.md, "G6 side tier"): the g6-studio branch at /g6/
+# pixi run g6-preview    assemble /g6/ from the commit you have checked out, into _site/ locally
+# pixi run g6-publish    serve the tip of origin/g6-studio at /g6/ (starts the deploy from main)
+g6-preview = "python scripts/tiers/stamp.py preview --g6 HEAD"
+g6-publish = "python scripts/tiers/candidate.py g6-publish"
 # pixi run bench-check -- LOG [--hold COND=FRAME …] [--channel next] [--build SHA]   check a bench-validation run
 bench-check = "python scripts/bench-check.py"
 test-tiers = "python tests/test-tiers-candidate.py"

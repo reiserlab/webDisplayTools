@@ -2,10 +2,13 @@
 #   /        Production — the tree of main (or of `root_ref`, emergency rollback only)
 #   /next/   Next       — the frozen release candidate the `next` branch points at,
 #                         or a placeholder page when no candidate is live
+#   /g6/     G6 side tier — the tip of the `g6-studio` branch, on EVERY deploy (a push to
+#                         main included). Not a release tier; a problem there is skipped
 #
 # Triggers: every push to main (Production changed), and workflow_dispatch — which is how
 # `pixi run candidate` publishes a new candidate (`--ref main -f next=<sha>`) and how
-# `pixi run tiers -- rollback` serves an older release. Never use pull_request_target here:
+# `pixi run tiers -- rollback` serves an older release, and how `pixi run g6-publish` serves a
+# new tip of `g6-studio`. Never use pull_request_target here:
 # it is blocked by default on public repos from 2026-11-02, and dispatching from main keeps
 # the trusted workflow + the main-only `github-pages` environment rule.
 name: Deploy to GitHub Pages
@@ -27,6 +30,10 @@ on:
                 description: 'ROS Studio side tier at /ros/ (LAB-303 Plan B spike): "none" or the spike branch commit SHA'
                 required: false
                 default: 'none'
+            g6:
+                description: 'G6 side tier at /g6/: "auto" (the tip of the g6-studio branch), "none", or a commit on that branch'
+                required: false
+                default: 'auto'
 
 # Sets permissions for GITHUB_TOKEN to allow deployment to GitHub Pages
 permissions:
@@ -64,18 +71,22 @@ jobs:
             # Inputs go through env, never interpolated into the script.
             # The optional /ros/ side tier (ROS Studio, LAB-303) comes from a dispatched SHA; a
             # problem there is skipped, never a failed deploy. Off ("none") on every push.
-            - name: Assemble Production + Next (+ ROS Studio when dispatched)
+            # The /g6/ side tier (the g6-studio branch) is "auto" on every push and every
+            # dispatch, so a push to main keeps it up; a problem there is skipped too.
+            - name: Assemble Production + Next + G6 (+ ROS Studio when dispatched)
               env:
                   NEXT_INPUT: ${{ inputs.next || 'auto' }}
                   ROOT_REF: ${{ inputs.root_ref }}
                   ROS_INPUT: ${{ inputs.ros || 'none' }}
+                  G6_INPUT: ${{ inputs.g6 || 'auto' }}
               run: |
                   if [ -n "$ROOT_REF" ]; then
                       git merge-base --is-ancestor "$ROOT_REF" origin/main \
                           || { echo "root_ref $ROOT_REF is not on main's history"; exit 1; }
                   fi
                   python3 scripts/tiers/stamp.py build --out _site \
-                      --root-ref "${ROOT_REF:-$GITHUB_SHA}" --next "$NEXT_INPUT" --ros "$ROS_INPUT"
+                      --root-ref "${ROOT_REF:-$GITHUB_SHA}" --next "$NEXT_INPUT" --ros "$ROS_INPUT" \
+                      --g6="$G6_INPUT"
 
             - name: Upload artifact
               uses: actions/upload-pages-artifact@v5

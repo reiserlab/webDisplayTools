@@ -9,6 +9,7 @@
     pixi run tiers -- validate --rig rig5 --by Isabel --notes-file notes.md   (multi-line / `code`)
     pixi run release [-- --yes]
     pixi run tiers -- rollback --to release-2026-10-02 [--revert release-2026-10-09]
+    pixi run g6-publish                                 (serve the tip of g6-studio at /g6/)
 
 Model (docs/development/release-process.md): Next = exactly one frozen candidate =
 main@sha + an explicit list of PR heads (pinned SHAs, merged --no-ff) + one release
@@ -29,6 +30,7 @@ import re
 import shutil
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -685,6 +687,61 @@ def cmd_rollback(a, root: Path) -> int:
     return 0
 
 
+PAGES_URL = 'https://reiserlab.github.io/webDisplayTools'
+
+
+def fetch_json(url: str):
+    """GET a small public JSON file (no cache). Returns None when it cannot be read."""
+    try:
+        req = urllib.request.Request(f'{url}?t={int(time.time())}', headers={'Cache-Control': 'no-cache'})
+        with urllib.request.urlopen(req, timeout=20) as r:  # noqa: S310 - a fixed https URL
+            return json.loads(r.read().decode('utf-8'))
+    except (OSError, ValueError):
+        return None
+
+
+def g6_publish_blockers(main_sha: str, live_root, runs) -> list:
+    """Why a G6 publish must wait. It starts an ORDINARY deploy (Production = main), so it would
+    end an emergency rollback; and GitHub keeps only one waiting deploy, so it could also
+    replace a rollback or a candidate that is still waiting its turn."""
+    out = []
+    busy = [r for r in (runs or []) if r.get('status') != 'completed']
+    if busy:
+        out.append('a deploy is running or waiting: ' + (busy[0].get('url') or '(no link)'))
+    live = live_root.get('sha') if isinstance(live_root, dict) else None
+    if not isinstance(live, str) or not live:
+        out.append('the live build.json could not be read, so a rollback cannot be ruled out')
+    elif live != main_sha:
+        out.append(f'Production serves {live[:10]}, not the tip of main ({main_sha[:10]}): '
+                   'an emergency rollback may be active, and this deploy would end it')
+    return out
+
+
+def cmd_g6_publish(a, root: Path) -> int:
+    """Serve the current tip of g6-studio at /g6/: start the deploy workflow from main.
+
+    The branch cannot deploy itself (the github-pages environment allows main only). The deploy
+    is an ordinary one: Production = main, Next = the next branch, /g6/ = the commit named here."""
+    T.git('fetch', '--quiet', 'origin', '+refs/heads/main:refs/remotes/origin/main',
+          f'+refs/heads/{T.G6_BRANCH}:{T.G6_REMOTE_REF}', cwd=root)
+    tip = T.git('rev-parse', '--verify', f'{T.G6_REMOTE_REF}^{{commit}}', cwd=root)
+    main_sha = T.git('rev-parse', '--verify', 'refs/remotes/origin/main^{commit}', cwd=root)
+    runs = gh_json('run', 'list', '--workflow', 'deploy-pages.yml', '--limit', '10',
+                   '--json', 'status,url', cwd=root)
+    blockers = g6_publish_blockers(main_sha, fetch_json(f'{PAGES_URL}/build.json'), runs)
+    if blockers:
+        for b in blockers:
+            print(('WARNING: ' if a.force else 'NOT published: ') + b, file=sys.stderr)
+        if not a.force:
+            print('Wait and run it again, or add --force if you are sure.', file=sys.stderr)
+            return 3
+    T.run(['gh', 'workflow', 'run', 'deploy-pages.yml', '--ref', 'main', '-f', f'g6={tip}'], cwd=root)
+    subject = T.git('log', '-1', '--format=%s', tip, cwd=root)
+    print(f'G6 deploy dispatched (≈2 min): /g6/ ← {T.G6_BRANCH} {tip[:10]} "{subject}"')
+    print(f'Check: {PAGES_URL}/g6/build.json shows that commit.')
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -714,11 +771,14 @@ def main(argv=None) -> int:
     rb = sub.add_parser('rollback', help='emergency: serve an older release at the site root')
     rb.add_argument('--to', required=True, help='release tag to serve, e.g. release-2026-10-02')
     rb.add_argument('--revert', help='also open a PR reverting this release tag')
+    g6 = sub.add_parser('g6-publish', help=f'serve the tip of {T.G6_BRANCH} at /g6/ (the G6 side tier)')
+    g6.add_argument('--force', action='store_true',
+                    help='publish although a deploy is running or Production is not at the tip of main')
     a = ap.parse_args(argv)
     try:
         root = T.repo_root()
         return {'build': cmd_build, 'status': cmd_status, 'validate': cmd_validate,
-                'release': cmd_release, 'rollback': cmd_rollback}[a.cmd](a, root)
+                'release': cmd_release, 'rollback': cmd_rollback, 'g6-publish': cmd_g6_publish}[a.cmd](a, root)
     except T.ToolError as e:
         print(f'ERROR: {e}', file=sys.stderr)
         return 2
