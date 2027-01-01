@@ -1300,8 +1300,10 @@ async function main() {
     {
         const ALL_ON = [2, 0xff, 3];
         // The port holds each write until the test lets it go. An abort of the writer
-        // drops what is held (as a serial port does): what is let go after it does not
-        // reach the device. The reader's cancel is held too (a port slow to let go).
+        // drops what is held: what is let go after it does not reach the device. That is
+        // THIS fake's rule. It shows that the link asks for the abort at the right
+        // moment, not that an abort stops a write on a real port (a native stream can
+        // still deliver a write that has begun; review of 2027-01-01). The reader's cancel is held too (a port slow to let go).
         const holdPort = (t) => {
             const real = t.writer.write.bind(t.writer);
             const h = { held: [], aborts: 0, delivered: 0, letCancel: null, cancelAsked: 0 };

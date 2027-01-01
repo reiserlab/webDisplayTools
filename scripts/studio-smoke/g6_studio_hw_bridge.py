@@ -1027,6 +1027,9 @@ class Bridge:
             try:
                 ticket = await self._write(read, recheck=self._matched, own=True)
             except Exception as e:  # noqa: BLE001
+                # It was not written: it is not one of the bridge's reads. (Before, a read
+                # that had no request number left was counted. Review of 2027-01-01.)
+                self.own_reads -= 1
                 return 'the read of the other side could not be written: %s' % (e if isinstance(e, HeldBack) else repr(e))
             # The answer is the frame that came for THIS request (its ticket), after the
             # device had taken it whole: nothing that was read before counts.

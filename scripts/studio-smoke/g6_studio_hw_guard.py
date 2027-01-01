@@ -190,6 +190,9 @@ class Guard:
         self.reads = 0
         self.writes = 0     # forwarded requests that are not reads
         self.raw = False    # a raw stream was asked for
+        self._raw_was = []  # `raw` before each read that `sent` counted (for `unsent`)
+        self._ranges = []   # the range of each display that `sent` counted (for `unsent`)
+        self._last_refused = None  # (reason, frame) of the last request in `refused`
         self.shown = {'all on': 0, 'pattern': 0, 'streamed frame': 0}
         self.brightest = None
         self.refused = []   # (reason, first bytes), the first 20
@@ -603,7 +606,11 @@ class Guard:
 
     def held_back(self, why, frame):
         """The bridge did not write a request that `judge` had let through: the guard is
-        closed, as after any request that is held back."""
+        closed, as after any request that is held back. A request the guard itself has
+        just refused with this reason (`at_write`) is in the list already: it is counted
+        once. (Before, a grant that ended at the write was counted twice.)"""
+        if self._last_refused == (why, bytes(frame)):
+            return
         self._refuse(why, frame)
 
     def at_write(self, frame, waiting=0):
@@ -798,7 +805,7 @@ class Guard:
             self.reads += 1
             if tag[1] in self.open:
                 self.open[tag[1]] += 1
-            self._raw_before = self.raw  # for `unsent`
+            self._raw_was.append(self.raw)  # for `unsent`
             if tag[1] in self.RAW:
                 self.raw = True
             return
@@ -807,7 +814,8 @@ class Guard:
             self.table_sent += 1
         if tag[0] in self.shown:
             self.shown[tag[0]] += 1
-            self.brightest = tag[1] if self.brightest is None else min(self.brightest, tag[1])
+            self._ranges.append(tag[1])  # for `unsent`: the brightest is the least of these
+            self.brightest = min(self._ranges)
 
     def unsent(self, tag):
         """The device took no byte of a request that `sent` had counted (it was held back
@@ -817,16 +825,28 @@ class Guard:
             self.reads -= 1
             if tag[1] in self.open:
                 self.open[tag[1]] = max(0, self.open[tag[1]] - 1)
-            self.raw = getattr(self, '_raw_before', self.raw)
+            if self._raw_was:
+                self.raw = self._raw_was.pop()
             return
         if tag[0] == 'pattern' and self.trials:
             self.trials.pop()
         self.writes -= 1
         if tag == ('change', 0xDD):
             self.table_sent -= 1
+        # A display the device took no byte of was not shown: it is not in the report's
+        # counts of what was shown, and its range is not "the brightest shown". (Before,
+        # a trial that was held back at the write stayed in both. Review of 2027-01-01.)
+        if tag[0] in self.shown and self.shown[tag[0]] > 0:
+            self.shown[tag[0]] -= 1
+            if tag[1] in self._ranges:
+                self._ranges.reverse()
+                self._ranges.remove(tag[1])
+                self._ranges.reverse()
+            self.brightest = min(self._ranges) if self._ranges else None
 
     def _refuse(self, why, frame):
         self.closed = self.closed or why
+        self._last_refused = (why, bytes(frame))
         self.held += 1
         if len(self.refused) < 20:
             self.refused.append((why, bytes(frame[:16]).hex(' ')))

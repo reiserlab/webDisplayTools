@@ -337,15 +337,21 @@
      * the panels (same scan number, same count, same state): half a list would be shown as
      * "N panels" and compared as "every panel". A list that changed under the read is read
      * again (`tries`, 3); a page that is missing is not.
-     * -> { inv, why }: `inv` null with `why` '' = the first page was not read (no list);
-     *    `inv` null with `why` = the list was not read in full, and why.
+     * -> { inv, why }: `inv` null = the list was not read, and `why` says why (the first
+     *    page counts too: a caller that asks has a controller with a panel list, so a
+     *    first page that is refused is a list that was not read, not "no list").
      */
     async function readPanelList(readPage, tries) {
         const max = tries || 3;
         let why = '';
         for (let attempt = 0; attempt < max; attempt++) {
             const first = await readPage(0);
-            if (!first) return { inv: null, why };
+            if (!first) {
+                return {
+                    inv: null,
+                    why: why || 'the controller refused the list, or its answer was not understood'
+                };
+            }
             const entries = [];
             let bad = panelPageProblem(first, 0, first);
             if (!bad) entries.push(...first.entries);
@@ -1398,47 +1404,31 @@
         return undefined;
     }
 
-    // Digital IO 1 and 2: the ports on which the trials set a level (`setDigitalOut`, 0xAA),
-    // in the conditions that the trial order uses.
-    function digitalOutPorts(exp, steps) {
-        const used = new Set((steps || []).map((s) => s && s.conditionName).filter(Boolean));
-        const ports = new Set();
-        for (const cond of (exp && exp.conditions) || []) {
-            if (!used.has(cond.name)) continue;
-            for (const cmd of cond.commands || []) {
-                if (!cmd || cmd.type !== 'controller' || cmd.command_name !== 'setDigitalOut')
-                    continue;
-                const port = Number(cmd.channel);
-                if (port === 1 || port === 2) ports.add(port);
-            }
-        }
-        return Array.from(ports).sort();
-    }
-
     // A level for Digital IO 1 or 2 needs the port to be an output. The controller refuses
     // a level for a port that is a trigger input or the frame-start output (a port that is
-    // off becomes an output with its first level). The runner sets no role and does not
-    // look at the reply, so such a run goes on without the level and reports no error.
-    // The page says so before the run; it does not change the role by itself (the port
-    // may be cabled to a signal source).
-    // `dio`: the role record of the controller (Wire.decodeDioRole), null = not read.
+    // off becomes an output with its first level), and the runner does not start a run
+    // that sets a level on such a port. Which ports those are is the RUNNER's rule
+    // (ArenaRunnerG6.sequenceDigitalOutPorts + digitalOutBlocked: one place for it); this
+    // is the page's text for them. The page says so when the protocol is opened and
+    // refuses the run itself; it does not change the role (the port may be cabled to a
+    // signal source).
+    // `blocked`: ArenaRunnerG6.digitalOutBlocked() = [{ port, role }].
     const DIO_ROLE_NOW = { in_trigger: 'an input', out_debug_framescan: 'the frame-start output' };
-    function digitalOutWarnings(ports, dio) {
+    function digitalOutBlockers(blocked) {
         const out = [];
-        for (const port of ports || []) {
-            const d = dio && dio[port - 1];
-            const now = d && DIO_ROLE_NOW[d.role];
+        for (const b of blocked || []) {
+            const now = b && DIO_ROLE_NOW[b.role];
             if (!now) continue;
             out.push(
                 'The protocol sets a level on Digital IO ' +
-                    port +
+                    b.port +
                     ', and Digital IO ' +
-                    port +
+                    b.port +
                     ' is ' +
                     now +
-                    ' now: the controller refuses the level, and the run goes on without it. Set Digital IO ' +
-                    port +
-                    ' to Output before the run.'
+                    ' now: the controller refuses such a level, so the run is not started. Set Digital IO ' +
+                    b.port +
+                    ' to Output first.'
             );
         }
         return out;
@@ -1715,8 +1705,7 @@
         isTrialParams,
         commandRange,
         protocolPlan,
-        digitalOutPorts,
-        digitalOutWarnings,
+        digitalOutBlockers,
         formatSeconds,
         createLog,
         hexBytes

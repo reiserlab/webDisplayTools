@@ -1141,41 +1141,58 @@ console.log('\n=== core: protocol plan (rows 22 and 23) ===');
         sequence: [{ kind: 'ref', condition_name: 'a' }]
     };
     const dSteps = Runner.flattenStructure(dExp, {}).steps;
+    // Which ports, and which of them refuse a level, is the runner's rule (one place);
+    // the page gives it the copies of the conditions that the run gets.
+    const dPlan = Core.protocolPlan(dExp, { steps: dSteps, lookup: Core.patternLookup([]) });
+    const dPorts = Runner.sequenceDigitalOutPorts(dSteps, dPlan.conditionsByName);
     check(
         'the ports a protocol sets a level on: the conditions in the trial order only',
-        Core.digitalOutPorts(dExp, dSteps),
+        dPorts,
         [1]
     );
-    check('a protocol without a level: no port', Core.digitalOutPorts(exp, steps), []);
+    check(
+        'a protocol without a level: no port',
+        Runner.sequenceDigitalOutPorts(
+            steps,
+            Core.protocolPlan(exp, { steps, lookup: Core.patternLookup([]) }).conditionsByName
+        ),
+        []
+    );
     const roles = (r1, r2) => [
         { port: 1, role: r1 },
         { port: 2, role: r2 }
     ];
+    const says = (ports, r) => Core.digitalOutBlockers(Runner.digitalOutBlocked(ports, r));
     check(
         'a port that is an output: nothing is said',
-        Core.digitalOutWarnings([1], roles('out_programmable', 'in_trigger')),
+        says([1], roles('out_programmable', 'in_trigger')),
         []
     );
     check(
         'a port that is off: nothing is said (its first level makes it an output)',
-        Core.digitalOutWarnings([1, 2], roles('off', 'off')),
+        says([1, 2], roles('off', 'off')),
         []
     );
-    const asInput = Core.digitalOutWarnings([1, 2], roles('in_trigger', 'out_programmable'));
+    const asInput = says([1, 2], roles('in_trigger', 'out_programmable'));
     checkBool(
         'a port that is a trigger input is named, with what the controller does and what to do',
         asInput.length === 1 &&
-            /Digital IO 1 is an input now: the controller refuses the level, and the run goes on without it\. Set Digital IO 1 to Output before the run\./.test(
+            /Digital IO 1 is an input now: the controller refuses such a level, so the run is not started\. Set Digital IO 1 to Output first\./.test(
                 asInput[0]
             )
     );
     checkBool(
         'a port that is the frame-start output is named too',
         /Digital IO 2 is the frame-start output now/.test(
-            Core.digitalOutWarnings([2], roles('out_programmable', 'out_debug_framescan'))[0]
+            says([2], roles('out_programmable', 'out_debug_framescan'))[0]
         )
     );
-    check('roles that were not read: nothing is said', Core.digitalOutWarnings([1], null), []);
+    check('roles that were not read: nothing is said', says([1], null), []);
+    check(
+        'every role the runner refuses has a text on the page',
+        Runner.digitalOutBlocked([1, 2], roles('in_trigger', 'out_debug_framescan')).length,
+        says([1, 2], roles('in_trigger', 'out_debug_framescan')).length
+    );
 }
 
 console.log('\n=== core: log (row 24) ===');
@@ -4047,9 +4064,27 @@ async function blockReaderTests() {
             [null, 'the controller checked its panels again during the read', 6]
         );
 
-        // The first page is not read at all: no list, and no reason to report.
+        // A geometry that is no small whole number is not taken (an address with
+        // rows=Infinity built panels without end).
+        check(
+            'the simulated controller takes whole rows and columns in a small range only',
+            [
+                Sim.createController({ rows: Infinity }).rows,
+                Sim.createController({ rows: 4 }).rows,
+                Sim.createController({ rows: 2.5, cols: -3 }).cols,
+                Sim.createController({ rows: 2, buildRows: 1e9 }).buildRows
+            ],
+            [2, 4, 10, 2]
+        );
+
+        // The first page is refused: the list was not read, and the reason says so
+        // (before, no reason was given, and "Read panels" took every position as a panel).
         r = await Core.readPanelList(async () => null);
-        check('no first page: no list, nothing to say', [r.inv, r.why], [null, '']);
+        check(
+            'no first page: no list, and the reason says so',
+            [r.inv, r.why],
+            [null, 'the controller refused the list, or its answer was not understood']
+        );
 
         // One page as the pure check sees it.
         const first = { first: 0, n: 32, panelCount: 40, scanId: 7, flags: 0x0b };

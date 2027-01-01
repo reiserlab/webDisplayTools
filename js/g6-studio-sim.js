@@ -105,9 +105,12 @@
     function createController(opts) {
         const o = opts || {};
         const now = o.now || (() => Date.now());
-        const rows = o.rows || 2;
-        const cols = o.cols || 10;
-        const buildRows = Math.max(rows, o.buildRows || rows);
+        // A whole number in a small range, or the default: a value from an address
+        // (?rows=Infinity) must not make the model build panels without end.
+        const whole = (v, lo, hi, dflt) => (Number.isInteger(v) && v >= lo && v <= hi ? v : dflt);
+        const rows = whole(o.rows, 1, 8, 2);
+        const cols = whole(o.cols, 1, 24, 10);
+        const buildRows = Math.max(rows, whole(o.buildRows, 1, 8, rows));
         const nPanels = rows * cols;
         const absent = new Set(o.absent || []);
         const boardId = o.boardId !== undefined ? o.boardId & 0xff : 2;
