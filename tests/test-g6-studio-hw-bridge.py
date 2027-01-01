@@ -2962,20 +2962,40 @@ async def main():
         await asks(ws, dev, GET_FW, lambda: g.reads)
         await asks(ws, dev, GET_D34, lambda: g.d34_n)
         ok = g.grant_dio(1) is None
-        for k in range(hw.Bridge.OWN_NUMBERS):
+        # The page's share: all numbers of the opcode but the last END_RESERVE, which are
+        # kept for the end of the pass (review of 2027-01-01: with all 128 used by the
+        # page, the end had none for its own read of the other side, and a digital port
+        # that was found as an output was not put back).
+        share = hw.Bridge.OWN_NUMBERS - hw.Bridge.END_RESERVE
+        for k in range(share):
             n = len(dev.writes)
             await ws.q.put(HIGH1)
             ok = await until(lambda: len(dev.writes) >= n + 2 and not bridge.asked) and ok
         nos = own_nos(dev, GET_D34)
-        check(ok and len(nos) == hw.Bridge.OWN_NUMBERS == 128 and len(set(nos)) == len(nos) and min(nos) == 128 and max(nos) == 255
+        check(ok and hw.Bridge.OWN_NUMBERS == 128 and len(nos) == share == 112 and len(set(nos)) == len(nos) and min(nos) >= 128 and max(nos) <= 255
               and bridge.upcoming_no(0xAF) is None and bridge.upcoming_no(0xAD) is not None and not bridge.violation.is_set(),
-              '128 reads of the other side with one opcode get the 128 numbers from 128 to 255, each one once', (len(nos), len(set(nos)), bridge.order_lost))
-        n_w = len(dev.writes)
+              '112 reads of the other side with one opcode get 112 of the numbers from 128 to 255, each one once', (len(nos), len(set(nos)), bridge.order_lost))
+        n_w, reads_before, held_before = len(dev.writes), g.reads, g.held
         await ws.q.put(HIGH1)
         told = await until(bridge.violation.is_set)
-        check(told and dev.writes[n_w:] == [] and 'none is left' in (g.closed or ''),
-              'the 129th is not made (no number is left that this pass has not used with that opcode), and the request is held back', (dev.writes[n_w:], g.closed))
+        check(told and dev.writes[n_w:] == [] and 'none is left' in (g.closed or '') and 'kept for the end of the pass' in (g.closed or ''),
+              'the 113th is not made (the numbers that are left are kept for the end of the pass), and the request is held back', (dev.writes[n_w:], g.closed))
+        check(g.held == held_before + 1 and g.refused and g.reads == reads_before,
+              'and it is in the list of what was held back, not in the count of what was written', (g.held - held_before, g.reads - reads_before, g.refused[-1:]))
         await ws.close()
+        await page
+        # The end of the pass: the script takes the port, and its own read of the other
+        # side has a number no read with that opcode has had.
+        await bridge.take()
+        kept = bridge.upcoming_no(0xAF)
+        n_w = len(dev.writes)
+        async with bridge.lock:
+            t_end = await bridge._write(GET_D34, own=True)
+        await until(lambda: not bridge.asked)
+        check(kept is not None and kept > hw.Bridge.ORDINARY_MAX and kept not in nos and t_end.req_no == kept and dev.writes[n_w:] == [GET_D34]
+              and hw.Bridge.OWN_NUMBERS - bridge.own_used[0xAF] == hw.Bridge.END_RESERVE - 1,
+              'after the page used up its share, the end\'s read of the other side still has a number of its own (16 were kept)',
+              (kept, t_end.req_no, dev.writes[n_w:], bridge.own_used.get(0xAF)))
         await page
     finally:
         hw.Bridge.GATE_SETTLE = real_settle
@@ -4090,6 +4110,9 @@ async def main():
     await ws3.q.put(GET_POWER)
     told = await until(bridge3.violation.is_set)
     await asyncio.sleep(0.05)
+    check(g3.reads == hw.Bridge.ORDINARY_MAX and g3.held == 1 and len(g3.refused) == 1 and 'no request number is free' in g3.refused[0][0],
+          'the report counts it right: 127 reads on the wire, and the 128th in the list of what was held back, with the reason',
+          (g3.reads, g3.held, g3.refused))
     check(before3 == (None, False, hw.Bridge.ORDINARY_MAX) and told and len(dev3.writes) == n_w and bridge3.blocked
           and 'still open' in (bridge3.order_lost or ''),
           '127 ordinary requests without a reply: the 128th, whose number would be the one of the first, is not written; replies count as out of step and the pass ends',

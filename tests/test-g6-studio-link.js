@@ -1291,6 +1291,198 @@ async function main() {
         await t.link.close();
     }
 
+    // Fourth review (2027-01-01): a connection that ends (close(), a read error) while
+    // the port still holds a command told the caller "failed" and left the command in
+    // the port's queue, where it could go out afterwards. Only the time limit aborted
+    // the writer. And a Stop that was written and answered lost its answer when the
+    // connection ended between the port's report and the link's next step.
+    console.log('\n=== a connection that ends with a write the port has not reported ===');
+    {
+        const ALL_ON = [2, 0xff, 3];
+        // The port holds each write until the test lets it go. An abort of the writer
+        // drops what is held (as a serial port does): what is let go after it does not
+        // reach the device. The reader's cancel is held too (a port slow to let go).
+        const holdPort = (t) => {
+            const real = t.writer.write.bind(t.writer);
+            const h = { held: [], aborts: 0, delivered: 0, letCancel: null, cancelAsked: 0 };
+            t.writer.write = (bytes) => {
+                const w = {
+                    reqNo: Frame.reader(Frame.MAX_N_TO_CONTROLLER).feed(bytes)[0].frame.reqNo
+                };
+                w.promise = new Promise((resolve, reject) => {
+                    w.go = () => {
+                        if (h.aborts) return reject(new Error('aborted'));
+                        h.delivered++;
+                        real(bytes);
+                        resolve();
+                    };
+                    w.fail = reject;
+                });
+                h.held.push(w);
+                return w.promise;
+            };
+            t.writer.abort = async () => {
+                h.aborts++;
+                h.held.forEach((w) => w.fail(new Error('aborted')));
+            };
+            const reader = t.reader;
+            const cancel0 = reader.cancel.bind(reader);
+            reader.cancel = () => {
+                h.cancelAsked++;
+                return new Promise((resolve) => (h.letCancel = () => resolve(cancel0())));
+            };
+            h.undo = () => {
+                delete t.writer.write;
+                delete t.writer.abort;
+            };
+            return h;
+        };
+
+        // close() with the command in flight and not taken by the port
+        let t = setup();
+        await t.link.connect();
+        let h = holdPort(t);
+        const a1 = t.link.send(ALL_ON, { timeoutMs: 2000 });
+        a1.catch(() => {});
+        await flush();
+        let closing = t.link.close();
+        check(
+            'close with a command the port still holds: the writer is aborted at once',
+            h.aborts,
+            1
+        );
+        await rejects('its caller is told it failed', a1);
+        h.held[0].go(); // the port takes bytes again
+        await flush(5);
+        check('and the command does not go out afterwards', h.delivered, 0);
+        h.letCancel();
+        await closing;
+        h.undo();
+
+        // a read error with the command in flight and not taken by the port
+        t = setup();
+        await t.link.connect();
+        h = holdPort(t);
+        const a2 = t.link.send(ALL_ON, { timeoutMs: 2000 });
+        a2.catch(() => {});
+        await flush();
+        t.state.reader.fail(new Error('Break received'));
+        await rejects('a read error rejects the command the port still holds', a2);
+        check(
+            'and the writer is aborted before the reader has let go',
+            [h.aborts, h.letCancel !== null],
+            [1, true]
+        );
+        h.held[0].go();
+        await flush(5);
+        check('so that command does not go out afterwards either', h.delivered, 0);
+        h.letCancel();
+        await flush(20);
+        h.undo();
+        await t.link.close();
+
+        // a reply was read first (the write report is owed), then the link is closed
+        t = setup();
+        await t.link.connect();
+        h = holdPort(t);
+        const a3 = t.link.send(ALL_ON, { timeoutMs: 2000 });
+        a3.catch(() => {});
+        await flush();
+        t.state.reader.push(Frame.replyToWire([2, 0, 0xff], h.held[0].reqNo));
+        await flush();
+        closing = t.link.close();
+        check('close with a write report owed: the writer is aborted at once', h.aborts, 1);
+        await rejects(
+            'the reply is not taken as its answer',
+            a3,
+            /connection ended before the port reported the command as written/,
+            'ARENA_WRITE_STALLED'
+        );
+        h.held[0].go();
+        await flush(5);
+        check('and the command does not go out after that', h.delivered, 0);
+        h.letCancel();
+        await closing;
+        h.undo();
+
+        // A command that the port HAS reported is not dropped: no abort at close.
+        t = setup();
+        await t.link.connect();
+        h = holdPort(t);
+        const a4 = t.link.send(Wire.encodeStop(), { timeoutMs: 2000 });
+        a4.catch(() => {});
+        await flush();
+        h.held[0].go();
+        await flush();
+        closing = t.link.close();
+        check('close after the port reported the write: nothing to abort', h.aborts, 0);
+        await rejects('the request in flight ends with the close', a4);
+        h.letCancel();
+        await closing;
+        h.undo();
+
+        // The reply is read, the port reports the write, and the link is closed before
+        // the request has gone on (the close runs right behind the port's report): the
+        // Stop was written and answered, and that is what its caller gets.
+        t = setup();
+        await t.link.connect();
+        h = holdPort(t);
+        const s1 = t.link.send(Wire.encodeStop(), { timeoutMs: 2000 });
+        s1.catch(() => {});
+        await flush();
+        t.state.reader.push(Frame.replyToWire(STOP_OK, h.held[0].reqNo));
+        await flush();
+        closing = null;
+        h.held[0].promise.then(() => {
+            closing = t.link.close();
+        });
+        h.held[0].go();
+        let got = null;
+        try {
+            got = arr(await s1);
+        } catch (e) {
+            got = (e && e.code) || String(e);
+        }
+        check('a Stop that was written and answered keeps its answer at close', got, STOP_OK);
+        check('and nothing is aborted for it', [h.aborts, h.delivered], [0, 1]);
+        h.letCancel();
+        await closing;
+        h.undo();
+
+        // The same moment with a write the port reports as FAILED: the caller is told
+        // that, not that no report came.
+        t = setup();
+        await t.link.connect();
+        h = holdPort(t);
+        const s2 = t.link.send(Wire.encodeStop(), { timeoutMs: 2000 });
+        s2.catch(() => {});
+        await flush();
+        t.state.reader.push(Frame.replyToWire(STOP_OK, h.held[0].reqNo));
+        await flush();
+        closing = null;
+        h.held[0].promise.then(null, () => {
+            closing = t.link.close();
+        });
+        h.held[0].fail(new Error('device gone'));
+        await rejects(
+            'a write reported as failed right before the close is told as a failed write',
+            s2,
+            /the write failed \(device gone\).*connection has ended/,
+            'ARENA_WRITE_FAILED'
+        );
+        h.letCancel();
+        await closing;
+        h.undo();
+
+        // and the link still connects and works after all of that
+        await t.link.connect();
+        const r = t.link.send(Wire.encodeStop());
+        await flush();
+        t.answer(STOP_OK);
+        check('Connect on the same port works afterwards', arr(await r), STOP_OK);
+        await t.link.close();
+    }
+
     console.log('\n' + passed + ' / ' + (passed + failed) + ' checks passed');
     process.exit(failed ? 1 : 0);
 }

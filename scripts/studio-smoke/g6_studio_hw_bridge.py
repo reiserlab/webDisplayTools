@@ -533,6 +533,13 @@ class Bridge:
     # with an ordinary number and ENDS THE PASS (`stops_spent`, `violation`); replies stay
     # in step, so the end can do its work. Only when the script itself has no number
     # left do replies count as out of step.
+    # The same holds for every other opcode, with END_RESERVE: while the page has the port
+    # (until `take`), the last END_RESERVE numbers of an opcode are not given out, whoever
+    # asks (the page's trials and frame positions, a protected read, the bridge's own reads
+    # of the other side before a request of the page). They are for the end of the pass:
+    # to put a digital port back as an output the script reads the other side first, and
+    # that read needs a number of its own. (Before, a page that used all 128 numbers of
+    # 0xAF left none for it, and the port was not put back. Review of 2027-01-01.)
     # `protect(op)`: the next request of the page with that opcode gets a number of its
     # own too (the read of the mode record the pass is armed on).
     # What stays as it is: every other request of the page (the status reads above all)
@@ -542,6 +549,7 @@ class Bridge:
     ORDINARY_MAX = 127
     OWN_NUMBERS = 255 - ORDINARY_MAX
     STOP_RESERVE = 32
+    END_RESERVE = 16
     # Stop; a trial (a frame position may follow its acknowledgment); a frame position (a
     # refused one ends the trial, so an old acknowledgment in its place would keep it live)
     ONCE_OPS = frozenset((0x30, 0x08, 0x70))
@@ -712,12 +720,21 @@ class Bridge:
         `own` = an opcode: the number the next request with that opcode gets that has a
         number of its own (a read of the bridge's own, a request of the script, an
         opcode in ONCE_OPS), or None when none is left for it in this pass. `page`: the
-        request is the page's; of Stop's numbers the last STOP_RESERVE are not for it."""
+        request is the page's; of Stop's numbers the last STOP_RESERVE are not for it.
+        Of every other opcode's numbers the last END_RESERVE are given out only after
+        the script has taken the port (`kept_back`)."""
         if own is None:
             return self.next_no
         used = self.own_used.get(own, 0)
-        most = self.OWN_NUMBERS - (self.STOP_RESERVE if page and own == 0x30 else 0)
+        most = self.OWN_NUMBERS - self.kept_back(own, page)
         return None if used >= most else self.ORDINARY_MAX + 1 + (self.own_from + used) % self.OWN_NUMBERS
+
+    def kept_back(self, op, page=False):
+        """How many of this opcode's own numbers are not given out now: they are kept
+        for the end of the pass."""
+        if op == 0x30:
+            return self.STOP_RESERVE if page else 0
+        return 0 if self.taken else self.END_RESERVE
 
     def protect(self, op):
         """The next request of the page with this opcode gets a request number of its own
@@ -844,8 +861,10 @@ class Bridge:
             if op != 0x30:
                 raise HeldBack('no request number is free: the controller answered none of the last %d requests' % self.ORDINARY_MAX)
         if req_no is None:
+            kept = self.kept_back(op, page)
             raise HeldBack('%d requests with the command 0x%02X had a request number of their own in this pass (the bridge\'s reads of the other side, the '
-                           'script\'s requests, Stop and trials of the page): none is left' % (self.own_used[op], op))
+                           'script\'s requests, Stop and trials of the page): none is left%s'
+                           % (self.own_used.get(op, 0), op, ' (the last %d are kept for the end of the pass)' % kept if kept else ''))
 
         def used_up(done=[]):  # noqa: B006 — once for this request, whoever calls first
             if not done:
@@ -1222,8 +1241,13 @@ class Bridge:
                                     self.gone_dropped += str(e) == self.GONE
                                     self.trace.line('--', 'a request of the page (%d bytes) is dropped: %s before the device had taken a byte of it' % (len(frame), str(e)))
                                 else:
-                                    if str(e).startswith(self.HELD):
-                                        self.guard.held_back(str(e)[len(self.HELD):], frame)
+                                    # Every request that is not written here is in the
+                                    # guard's list of what was held back, with the reason
+                                    # (before, only those of the output rule were: 127
+                                    # requests with no reply ended the pass with "0 held
+                                    # back". Review of 2027-01-01).
+                                    if self.guard:
+                                        self.guard.held_back(str(e)[len(self.HELD):] if str(e).startswith(self.HELD) else str(e), frame)
                                     self.blocked = True
                                     self.trace.line('!!', 'NOT WRITTEN, %s: %s' % (e, frame[:32].hex(' ')))
                                     self.violation.set()

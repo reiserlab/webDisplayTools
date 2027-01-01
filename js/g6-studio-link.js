@@ -55,7 +55,12 @@
  *     sent": part of the command may have gone out). The next request is never written
  *     before the port has said what became of the one before. When the connection ends
  *     during that wait, the request ends with it (the reply is not taken), and nothing
- *     the old port says later touches a connection that came after. The shared link goes on in
+ *     the old port says later touches a connection that came after. WHENEVER A CONNECTION
+ *     ENDS (close(), a read error, a lost device) with a command the port has not
+ *     reported as written, the writer is aborted at once as well, before the reader is
+ *     let go: the caller is told the command failed, so it must not go out afterwards.
+ *     A command that was written and answered before the connection ended keeps its
+ *     answer. The shared link goes on in
  *     all three cases: there the command can be written later, after its caller was told
  *     "no reply" and other commands went out.
  *   - The class is exported as `window.G6StudioLink` (CommonJS: module.exports).
@@ -947,9 +952,13 @@ const G6StudioLink = (function () {
             const written = this._writer.write(wire).then(
                 () => {
                     entry.taken = true;
+                    // The port has said its word: nothing is owed for this request, so
+                    // a connection that ends from here on does not take its answer away.
+                    if (this._reportOwed === entry) this._reportOwed = null;
                 },
                 (err) => {
                     entry.writeErr = err || new Error('write failed');
+                    if (this._reportOwed === entry) this._reportOwed = null;
                 }
             );
             await Promise.race([written, settled]);
@@ -981,6 +990,19 @@ const G6StudioLink = (function () {
                 // have come after it, and a reply whose write was never reported is not
                 // taken: the request ends as the connection did.
                 if (entry.taken && !entry.ended) return respPromise; // written and answered before the end
+                if (entry.writeErr && !entry.ended) {
+                    // The port reported the write as FAILED, and the connection ended
+                    // before this request went on: that is what the caller is told.
+                    const cause = entry.writeErr;
+                    const failedLate = new Error(
+                        'the write failed (' +
+                            ((cause && cause.message) || String(cause)) +
+                            '), though a reply came for the command, and the connection has ended'
+                    );
+                    failedLate.code = 'ARENA_WRITE_FAILED';
+                    failedLate.cause = cause;
+                    throw failedLate;
+                }
                 const gone = new Error(
                     'the connection ended before the port reported the command as written ' +
                         '(cmd 0x' +
@@ -1360,8 +1382,20 @@ const G6StudioLink = (function () {
         }
 
         _rejectInflight(err) {
+            // A command the port has not reported as written (the one in flight, or one
+            // whose reply was read first) is still in the port's queue. Its caller is
+            // told below that it failed, so it must not go out afterwards: the queue of
+            // the port is dropped NOW. (The teardown closes the port only after the
+            // reader's cancel, which can take long; _teardown calls this while the
+            // writer is still this connection's.)
+            const unreported = (e) => !!e && e.taken === false && !e.writeErr;
+            if (unreported(this._reportOwed) || unreported(this._inflight)) {
+                this._dropQueuedWrite(err || new Error('port closed'));
+            }
             // A request whose reply was read before the port reported its write: it is
             // not in flight any more, and its wait ends with the connection (_sendOne).
+            // (The report itself clears `_reportOwed`, so a request that was written
+            // and answered before the connection ended keeps its answer.)
             if (this._reportOwed) {
                 const owed = this._reportOwed;
                 this._reportOwed = null;

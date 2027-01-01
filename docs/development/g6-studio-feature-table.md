@@ -1987,6 +1987,80 @@ occur: they are shown on fake devices only. The pass itself put everything back,
 had nothing to put back. The page ran in headless Chrome through the serial bridge: the write report
 is the bridge's, not the one of Chrome's own Web Serial.
 
+### Fourth review: what it found, and what was changed (2027-01-01, 02:30)
+
+One more Codex run (standard and adversarial, `gpt-6.3-astra`) over `448ae49`, the fixes after the
+third review. Both passes: request changes. My own review, written first, found no blocking point;
+Codex found one in the generated link and reproduced every finding on the fake devices of the
+repository. The full comparison is in `.codex-review/report-20270101-0230.md` (not in git). No
+further round was run on the fixes below.
+
+**The link (`js/g6-studio-link.js`, made by `scripts/make-g6-studio-link.js`).**
+
+- **Blocking: a command the port still holds could go out after its caller was told it failed.**
+  The time limit of a request aborted the writer (the port drops what it holds). `close()` and a
+  read error did not: the teardown lets the writer go only after the reader's cancel, which can
+  take long, and until then the command stayed in the port's queue. With a port that holds its
+  writes, an all-on command was delivered after its caller had the error. Now every end of a
+  connection aborts the writer at once when the port has not reported the command in flight (or
+  the one whose reply was read first) as written. A command the port has reported is not touched.
+- **A Stop that was written and answered was reported as a stalled write** when the connection
+  ended between the port's report and the link's next step. The port's report now clears what is
+  owed for the request, so that Stop keeps its answer. A write the port reports as failed at that
+  moment is told as a failed write, not as "no report came".
+- Checks: 15 new in `tests/test-g6-studio-link.js` (a port that holds writes and drops them on
+  abort, a reader whose cancel is held); 8 of them fail on the link of `448ae49`.
+
+**The page.**
+
+- **A status read with no reply left the link chip as it was** ("clean · N commands"), and a click
+  started the counts from that old sample. The chip now shows "not read" until a read works again,
+  and a click then changes nothing.
+- **Half a panel list was taken as the list.** On a controller with more than 32 panels the list
+  has two pages. With the second page refused, the chip said "32 panels" and Read panels said "The
+  same on every panel." for 32 of 40. A change of the controller's scan number between the pages
+  was not looked at. The list is now read whole or not at all (`Core.readPanelList`): every page
+  must be there and all pages must have the same scan number, count and state. A list that changed
+  under the read is read again, three times at most. Without the whole list the chip says "panels
+  not read" as a warning with the reason, and Read panels stops with "the panel list was not read
+  in full" and compares nothing.
+- **Counts that go back are not called a restart.** A controller that restarts drops its USB
+  connection, so inside one connection counts that fall are more likely cleared or run over. The
+  log says "the controller's counts went back (its counts were cleared or ran over, or it
+  restarted)", the hover text says "since the counts went back", and the second number of each
+  line is "in the controller's count".
+- Simulator: the scan number changes with every check of the panels, as on the controller. New
+  switches for tests: `?sim=1&rows=4` (40 panels), a list page that is refused, a check of the
+  panels between two pages, a reply that is lost on the way.
+
+**The hardware pass (bridge, guard).**
+
+- **The end of the pass could be left without a request number.** The bridge gives a read of the
+  other side a number of its own, 128 for each opcode in a pass. A page that used all 128 of one
+  opcode left none for the end's own read, and a digital port that was found as an output was not
+  put back (the request was refused, which is the safe side). The last 16 numbers of every opcode
+  are now kept until the script has taken the port (`END_RESERVE`; Stop keeps its own 32). The
+  page's share is 112 trials, 112 frame positions and 112 reads of the other side for each opcode
+  in a pass.
+- **The report counted a request that was not written.** With 127 requests unanswered the 128th is
+  held back; it stayed in "reads on the wire", and the list of what was held back was empty. It is
+  now taken out of the count and is in the list, with the reason.
+- The guard's description names the check of which panels answer (allowed since the third review).
+
+**Checks after the changes (Mac, no hardware):** link test 174 / 174 (15 new; 8 fail on
+the link of `448ae49`), unit test 620 / 620, frame test 349 / 349, browser smoke 249 / 249, bridge test
+772 / 772, the pass against the simulated controller 116 / 0 / 0 (every option) and 106 / 0 / 4 (bench
+options), `pixi run test` 89 of 89 files, Prettier clean on the changed JS. The new bridge, unit and
+browser checks were not run against the code before (Codex reproduced those faults); the link checks
+were. **Not run on the board, and not reviewed by Codex.**
+
+**Not changed, for Michael** (design, in `frame-findings-2026-12-31.md`): one object for the life of
+a request in place of `_inflight`, `_reportOwed` and the flags; the link as a generated copy; a number
+allocator that knows its open requests; the ceilings of the pass (now 112 frame positions: 5.6 s of
+stepping at 20 Hz); a late reply of an old connection that has the number and opcode of a new
+request. Not shown anywhere: what Chrome does with `writer.abort()` on a real USB port that has
+stalled. The simulator still gives check sums at once.
+
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
 Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;

@@ -872,12 +872,35 @@ async def run(args):
         await wait_for(p, "document.getElementById('stLink').textContent.includes('2 replies dropped')", 5)
         await p.js('Object.keys(window.G6SimLinkCounters).forEach((k) => { window.G6SimLinkCounters[k] = 0; }); true')
         ok = await wait_for(p, "window.G6Studio.st.linkFrom === 'restart'", 5)
-        rep.check(ok and 'so it has restarted' in await p.js(LOG), 'counts that went back: the page says that the controller restarted')
+        rep.check(ok and 'counts went back (its counts were cleared or ran over, or it restarted)' in await p.js(LOG)
+                  and 'so it has restarted' not in await p.js(LOG),
+                  'counts that went back: the page says that they went back, and does not say that the controller restarted')
         await p.js('window.G6SimLinkCounters.repliesDropped += 3; true')
         ok = await wait_for(p, "document.getElementById('stLink').textContent.includes('3 replies dropped')", 5)
         tip = await p.js("document.getElementById('stLink').title")
-        rep.check(ok and 'replies dropped: 3 since the controller restarted' in tip,
-                  'and the counts are shown from that restart: 3 dropped replies, not 0', (await text('#stLink'), tip))
+        rep.check(ok and 'replies dropped: 3 since the counts went back' in tip,
+                  'and the counts are shown from there: 3 dropped replies, not 0', (await text('#stLink'), tip))
+        # A status read that gets no reply (fourth review, 2027-01-01): the chip kept the
+        # sample before it ("clean"), and a click started the counts from that old sample.
+        await click(p, '#stLink')
+        await wait_for(p, "window.G6Studio.st.linkFrom === 'click'", 3)
+        said0 = (await p.js(LOG)).count('USB link: the counts start from now.')
+        await p.js('window.G6SimPort.faults.dropReplyOps.push(0x9c); true')
+        ok = await wait_for(p, "document.getElementById('stLink').textContent.includes('not read')", 6)
+        tip = await p.js("document.getElementById('stLink').title")
+        rep.check(ok and await p.js('window.G6Studio.st.link === null') and 'The last read of the counts failed.' in tip,
+                  'a status read with no reply: the link chip says "not read", not the counts of the read before', (await text('#stLink'), tip))
+        rep.check('Status read failed' in await p.js(LOG), 'and the log says that the status read failed')
+        await click(p, '#stLink')
+        await asyncio.sleep(0.3)
+        said = await p.js(LOG)
+        rep.check('the counts were not read, so they cannot be started from now' in said
+                  and said.count('USB link: the counts start from now.') == said0,
+                  'a click then starts nothing: there is no read to start from')
+        await p.js('window.G6SimPort.faults.dropReplyOps.length = 0; true')
+        ok = await wait_for(p, "window.G6Studio.st.link !== null && !document.getElementById('stLink').textContent.includes('not read')", 6)
+        rep.check(ok and await p.js('window.G6Studio.session.connected'),
+                  'when the reads work again the counts are shown again, on the same connection', await text('#stLink'))
         rep.check(not errors(), 'no console errors', errors())
 
         print('\n== a controller that has not checked which panels answer ==')
@@ -959,6 +982,38 @@ async def run(args):
             rep.check('Panel 3' in det and 'firmware 9DF5BF79 (check sum of the first 64 KB only)' in det,
                       'the panel detail says what its sum covers', det)
             rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
+
+        # Fourth review (2027-01-01): a list whose second page was refused was shown as
+        # "32 panels" and compared as "every panel"; pages of two checks were joined.
+        print('\n== a panel list that cannot be read in full (40 panels, two pages) ==')
+        LF = 'window.G6SimController.state.listFault'
+        await p.goto(f'{base}/g6_studio.html?sim=1&rows=4&absent=none&uniform=1', settle=1.5)
+        await p.js(f'{LF}.refuseFrom = 32; true')
+        await click(p, '#btnConnect')
+        await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+        chip = await text('#stPanels')
+        tip = await p.js("document.getElementById('stPanels').title")
+        rep.check(chip == 'panels not read' and await p.js("document.getElementById('stPanels').classList.contains('warn')")
+                  and 'not read in full: the page from panel 33 on was refused or not understood' in tip,
+                  'a second page that is refused: the chip says "panels not read", as a warning, with the reason', (chip, tip))
+        rep.check('The panel list was not read in full: the page from panel 33 on was refused or not understood' in await p.js(LOG),
+                  'and the log says so')
+        await click(p, '#btnReadPanels')
+        await wait_for(p, "!window.G6Studio.st.busy && document.getElementById('panelsNote').textContent.startsWith('Not read')", 30)
+        said = await p.js(LOG)
+        rep.check(await p.js('window.G6Studio.st.panels.length') == 0 and 'The same on every panel' not in said
+                  and (await text('#panelsNote')) == 'Not read: the panel list was not read in full.',
+                  'Read panels stops there: nothing is compared, and the note says why', await text('#panelsNote'))
+        await p.js(f'{LF}.refuseFrom = null; {LF}.rescanOnRead = 1; true')
+        d1 = await p.js(f'{SIM}.log.filter((c) => c === 0xd1).length')
+        await click(p, '#btnReadPanels')
+        ok = await wait_for(p, 'window.G6Studio.st.panels.length === 40 && !window.G6Studio.st.busy', 40)
+        chip = await text('#stPanels')
+        rep.check(ok and chip == '40 panels' and not await p.js("document.getElementById('stPanels').classList.contains('warn')"),
+                  'with every page read the list is whole: 40 panels', chip)
+        rep.check(await p.js(f'{SIM}.log.filter((c) => c === 0xd1).length') == d1 + 4,
+                  'a check of the panels between the two pages: the list is read again (4 page reads), not joined from two checks')
+        rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
 
         print('\n== Stop while Run is still reading the patterns ==')
         await p.goto(f'{base}/g6_studio.html?sim=1', settle=1.5)

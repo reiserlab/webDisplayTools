@@ -182,6 +182,14 @@
             // of the number of panel rows). The list then has flags 0 and every entry
             // "unknown". A rescan (0xD0, any action) sets it.
             presenceValid: o.scanned !== false,
+            // The number of the check of the panels the list is from (byte 17 of every
+            // page): it changes with every check (0xD0), as the controller's does.
+            scanId: 1,
+            // For a test of a list that cannot be read in full. `refuseFrom` = N: a page
+            // that starts at position N or later is refused. `rescanOnRead`: the
+            // controller checks its panels again after every page it sends (a count of
+            // how many times is left), so two pages of one read are of two checks.
+            listFault: { refuseFrom: null, rescanOnRead: 0 },
             // The check sums of the panel firmware are a second thing (firmware
             // PanelInventory: scanPresence() against startFingerprints()). The controller
             // takes them in its scan after a start, and after that only on action 1 of
@@ -338,7 +346,7 @@
             }
             if (!st.sumsValid) {
                 const bare = [1, nPanels, 0x01, from, n, ...le32(0), ...le32(0)];
-                bare.push(...le32(Math.floor(now() - t0)), 1);
+                bare.push(...le32(Math.floor(now() - t0)), st.scanId);
                 for (const p of panels.slice(from, from + n))
                     bare.push(p.present ? 2 : 1, ...le32(0));
                 return bare;
@@ -349,7 +357,7 @@
             const out = o.noImage
                 ? [1, nPanels, 0x13, from, n, ...le32(0), ...le32(65536)]
                 : [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
-            out.push(...le32(Math.floor(now() - t0)), 1);
+            out.push(...le32(Math.floor(now() - t0)), st.scanId);
             for (const p of panels.slice(from, from + n)) {
                 if (o.noImage) {
                     out.push(p.present ? 5 : 1, ...le32(p.present ? 0x9df5bf79 : 0));
@@ -780,6 +788,7 @@
                             'action must be 0 presence, 1 presence+fingerprint, 2 presence+identity'
                         );
                     st.presenceValid = true;
+                    st.scanId = (st.scanId % 255) + 1;
                     // Only action 1 takes the check sums (here at once; the controller
                     // takes them over the next seconds, flag "in progress").
                     if (b[2] === 1) st.sumsValid = true;
@@ -790,8 +799,18 @@
                     }
                     return reply(cmd, 0, inventoryRecord());
                 }
-                case 0xd1:
-                    return reply(cmd, 0, inventoryRecord(len >= 2 ? b[2] : 0));
+                case 0xd1: {
+                    const from = len >= 2 ? b[2] : 0;
+                    const fault = st.listFault;
+                    if (fault.refuseFrom !== null && from >= fault.refuseFrom)
+                        return reply(cmd, 1, 'GET_PANEL_INVENTORY: page refused (test)');
+                    const page = inventoryRecord(from);
+                    if (fault.rescanOnRead > 0) {
+                        fault.rescanOnRead--;
+                        st.scanId = (st.scanId % 255) + 1;
+                    }
+                    return reply(cmd, 0, page);
+                }
                 case 0xd4: {
                     // As the firmware counts (src/PanelReply.cpp): a position the panel
                     // inventory knows as empty is not an error. Its missing replies go to
@@ -1060,8 +1079,13 @@
         // its wire form, by js/g6-studio-frame.js (the one place that knows the wire form).
         const stream = Frame.byteStream((command) => ctl.handle(command));
 
+        // For a test of a request with no reply: the replies to these opcodes are lost on
+        // the way (the command ran; the page's request then ends at its time limit).
+        const faults = { dropReplyOps: [] };
+
         function answer(outs) {
             for (const out of outs) {
+                if (faults.dropReplyOps.includes(out.opcode)) continue;
                 // A reply goes to the connection that asked: one that comes after the port
                 // was closed, or opened again, is dropped.
                 const to = reader;
@@ -1111,6 +1135,8 @@
             simulated: true,
             // What the simulated port counted (0x9C). A test may raise a count.
             linkCounters: stream.counters,
+            // Test switches of the simulated port (see `faults` above).
+            faults,
             requestPort: async () => port,
             getPorts: async () => [port],
             addEventListener(type, fn) {
