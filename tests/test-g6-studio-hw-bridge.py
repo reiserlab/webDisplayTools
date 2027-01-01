@@ -4368,6 +4368,35 @@ async def main():
     g2.not_written(hold)
     g2.reply(0, 0x08, b'')
     check(g.trial == 'none' and g2.trial == 'none', 'a trial that ends by itself after a held one, and a held one the device took no byte of: no frame position after either', (g.trial, g2.trial))
+    # What `unsent` takes back (review of 2027-01-01): a display that was not written is
+    # not in the counts of what was shown, and a refusal is in the list once.
+    g = armed()
+    why, tag = g.judge(hold)
+    g.sent(tag)
+    shown1, bright1 = dict(g.shown), g.brightest
+    why2, tag2 = g.judge(hold)
+    g.sent(tag2)
+    g.unsent(tag2)
+    check(why is None and why2 is None and g.shown == shown1 and g.brightest == bright1 and g.shown['pattern'] == 1,
+          'a trial the device took no byte of is not counted as shown', (g.shown, g.brightest))
+    g = armed()
+    why, tag = g.judge(hold)
+    g.sent(tag)
+    g.unsent(tag)
+    check(g.shown['pattern'] == 0 and g.brightest is None and g.writes == 0, 'and when it was the only display, nothing was shown and there is no brightest range', (g.shown, g.brightest))
+    g = armed()
+    g.RAW = (0x84,)
+    g.sent(('read', 0x84))
+    g.sent(('read', 0x1E))
+    g.unsent(('read', 0x1E))
+    raw_kept = g.raw
+    g.unsent(('read', 0x84))
+    check(raw_kept is True and g.raw is False and g.reads == 0, 'a read that is taken back leaves "a raw stream was asked for" as it was before that read', (raw_kept, g.raw, g.reads))
+    g = armed()
+    g.held_back('a reason', hold)
+    g.held_back('a reason', hold)
+    g.held_back('another reason', hold)
+    check(g.held == 2 and len(g.refused) == 2, 'a request that is reported as held back twice with one reason is counted once', (g.held, g.refused))
 
     # The firmware record must have fields a build can have.
     real = bytes.fromhex('02040afc') + b'4e666984' + b'2026-12-30' + b'claude/fw-modes-range-54'

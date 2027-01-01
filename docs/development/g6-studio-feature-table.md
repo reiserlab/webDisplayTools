@@ -2004,6 +2004,13 @@ further round was run on the fixes below.
   writes, an all-on command was delivered after its caller had the error. Now every end of a
   connection aborts the writer at once when the port has not reported the command in flight (or
   the one whose reply was read first) as written. A command the port has reported is not touched.
+  **What this shows, and what it does not (fifth review, 2027-01-01):** the test's fake port drops a
+  held write when its writer is aborted, so the test shows that the link asks for the abort at the
+  right moment, not that an abort stops a write. On a native stream whose write has begun, the
+  caller got its error, the write was still delivered, and the abort came after. What Chrome does
+  with a write on a real USB port is not shown anywhere. So the abort makes a late delivery less
+  likely, and the errors of these cases say "whether the command reached the controller is not
+  known": a page must not take them as "not sent".
 - **A Stop that was written and answered was reported as a stalled write** when the connection
   ended between the port's report and the link's next step. The port's report now clears what is
   owed for the request, so that Stop keeps its answer. A write the port reports as failed at that
@@ -2091,7 +2098,7 @@ they are shown on fake devices only. The page ran in headless Chrome through the
 write report is the bridge's, not the one of Chrome's own Web Serial. `f674042` is not reviewed by
 Codex.
 
-### The smoke script's click, and the Digital IO roles (2027-01-01, 07:35, 09:00 and 09:45)
+### The smoke script's click, and the Digital IO roles (2027-01-01)
 
 Three changes after run 16. None changes the link. The third one changes the shared runner (below).
 
@@ -2122,35 +2129,105 @@ errors. Michael's decision of 2027-01-01 (09:00): the runner refuses such a run,
 is an error of the run. It does not set the role by itself: the port may be cabled to a signal source.
 
 **The runner (`js/arena-runner-g6.js`, a SHARED module: Arena Studio and the standalone designer use
-it too).** Two changes, both only for a protocol that sets a Digital IO level:
+it too).** Only a protocol that sets a Digital IO level is affected (first form `4c060d4`; the form
+below is the one after the fifth review):
 
-- Before a run whose trial order sets a level on Digital IO 1 or 2, the runner asks the controller
-  for its capabilities (`0xC2`) and, when it has role commands (`io_ext`), for the roles (`0xAD`).
-  When a port is a trigger input or the frame-start output, `runSequence` throws
-  `ARENA_DIO_NOT_OUTPUT` with a text that names the port, before anything else is sent (no display
-  command, no STOP, no run event). A port that is off passes (its first level makes it an output).
-  A read that fails counts as "not read" and the run starts. A protocol without a level asks
-  nothing and starts in the same step as before.
+- At the start of a run whose trial order sets a level on Digital IO 1 or 2, the runner asks the
+  controller for its capabilities (`0xC2`) and, when it has role commands (`io_ext`), for the roles
+  (`0xAD`). When a port is a trigger input or the frame-start output, the run runs no step: it ends
+  with one error (`summary.refused` with the code `ARENA_DIO_NOT_OUTPUT`, an `error` event that names
+  the port), the final STOP and the last event of a run. So a page closes its record as for any run
+  (Arena Studio: outcome `ERRORED`, the reason in its run log). A port that is off passes (its first
+  level makes it an output). A protocol without a level asks nothing.
+- Roles that cannot be read (no reply, a reply that is not understood) do not stop the run: the run
+  says so (`warn` event) and starts.
 - A level the controller refuses during the run (`setDigitalOut`) is an error of the run
-  (`summary.errors`, an `error` event with the controller's text and reply, no `command` event). The
-  run goes on, as after a refused trial.
-- A Stop while the roles are read ends the run as a stopped run. A new run that is started in that
-  moment runs alone: the first one sends and reports nothing more.
+  (`summary.errors`, an `error` event with the reply and the controller's text in `controllerText`,
+  no `command` event). The run goes on, as after a refused trial.
+- Everything a Stop, a controller fault or a lost bridge needs is set before the roles are read. A
+  Stop, a fault or a lost bridge while they are read ends the run as that (stopped, fault, bridge
+  lost), whatever the roles say. Every start (a sequence or a single trial) marks the runner as its
+  own; a run that finds another start after its role read sends and reports nothing more.
+- The runner does not set the role by itself.
 
-Arena Studio is not edited on this branch. It shows a run that the runner refuses as one line in its
-Console log ("run error: ...") and, for a recorded run, closes the run record as aborted. A clearer
-message there is a follow-up. Its copy of the runner has a cache token (`?v=`) that is not changed,
-so a browser that holds the old file keeps the old behavior until its cache is renewed.
+Arena Studio is not edited on this branch, and was not run with this runner in a browser. Its copy of
+the runner has a cache token (`?v=`) that is not changed, so a browser that holds the old file keeps
+the old behavior until its cache is renewed.
 
-**The page.** It says so in the protocol's lines when a protocol is opened and when a role changes,
-and refuses **Run** itself: "The protocol sets a level on Digital IO 1, and Digital IO 1 is an input
-now: the controller refuses such a level, so the run is not started. Set Digital IO 1 to Output
-first." A port that is off gets no line.
+**The page.** It says so in the protocol's lines when a protocol is opened and when a role changes
+(the status read every second included), and refuses **Run** itself: "The protocol sets a level on
+Digital IO 1, and Digital IO 1 is an input now: the controller refuses such a level, so the run is
+not started. Set Digital IO 1 to Output first." A port that is off gets no line. Which ports those
+are is the runner's rule (`sequenceDigitalOutPorts`, `digitalOutBlocked`); the page has only the
+text. When the runner refuses a run that the page let through (a role the page had not read yet),
+the page shows "Run refused" with the runner's reason.
 
-Checked (2027-01-01, simulated controller only, not on the board): runner test 631 / 631 (28 new
-checks), session test 113 / 113, page unit test 631 / 631, link 174 / 174, frame 349 / 349, browser
-smoke 255 / 255, bridge test 772 / 772, the two simulated passes 116 / 0 / 0 and 106 / 0 / 4, the
-whole suite 89 of 89 files.
+### Fifth review (Codex, 2027-01-01, on `4c060d4`, range `448ae49...4c060d4`)
+
+Both passes ended **"request changes"**. The full comparison is in
+`.codex-review/report-20270101-1000-round5.md` (not in git). What was found, and what was done:
+
+**The runner, both blocking, both reproduced by Codex through the real session, link and simulated
+controller, both my faults in `4c060d4`.**
+
+- **A stopped run could go on beside the run that replaced it.** The role read is an `await` at the
+  start of a run; the mark that told a run "another run has started" was set only by a run that sets
+  a level. Stop during the read, then a run without a level (or a single trial): the first run went
+  on, sent its level after the STOP, and cleared the new run's state. My test used a replacement
+  that also sets a level. Now every start sets the mark; tested with a replacement with a level,
+  without one, and a single trial.
+- **A recorded run could go on after its bridge was lost during the role read**, and a controller
+  fault in that moment lost its reason: the role read came before the run's own state (bridge
+  needed, fault) was set. Now that state is set first. Tested: bridge lost and fault during the read.
+- Stop during the read, and roles that then say "input", ended as a refusal with no "stopped"
+  event. Now it ends as a stopped run.
+- A refused run was a thrown error before any event. Arena Studio closes a recorded run's record
+  out of band in that case (outcome `DISCONNECTED`, the bridge log not closed). Now the refusal
+  ends through the usual end of a run (above).
+- The controller's refusal text was in the event's reason and shown a second time by the page. It
+  is in its own field now.
+
+**The page.**
+
+- **A panel list that could not be read could still give a panel status.** A FIRST page that is
+  refused gave no reason, and "Read panels" then took every position as a panel; after a good read,
+  a read that failed left the old grid and the old "the same on every panel". Now a refused first
+  page is "not read" with its reason, "Read panels" clears what the read before showed before it
+  reads, and a page with no reply clears the list.
+- `?sim=1&rows=Infinity` built panels without end. The simulated controller takes whole numbers in
+  a small range only.
+- The status read updated the shown role without checking the open protocol again. It does now.
+- The page and the runner each had the rule "which ports, which roles". The rule is the runner's now.
+
+**The test scripts.**
+
+- **The smoke script's click was sent again even when it had reached another control**, and after
+  three misses it printed a note and went on. Now a click that reaches another control, a click
+  that misses though the page did not move the element, and three misses are failures of the run;
+  only a click that reached nothing (or a part of the page that does nothing) while the page moved
+  the element is sent again. The hardware pass script still has its own, old click.
+- The check "the runner read the roles" was true from Connect alone. It now looks at what the
+  controller got from the click on Run to the first level.
+- The hardware pass's counts: a read of the other side that had no request number left was counted
+  as made; a request refused at the write was counted twice as held back; a trial the device took
+  no byte of stayed in "shown" and "brightest". All three are corrected, with checks.
+
+**Not changed, open.**
+
+- **Writer abort is not proof of "not delivered".** Codex showed, on a native stream, a write
+  delivered after its caller had the error and before the abort. The text above in this file and
+  the test's comment now say what the test shows. The link's behavior is not changed.
+- The start check reads the protocol as written. A runtime control that changes `channel` at a
+  trial boundary passes the check and is then caught as a refused level (an error, the run goes on).
+- Roles that cannot be read let the run start (with a warning). Codex would refuse such a run on
+  firmware that has role commands. A decision for Michael.
+- A port that is off becomes an output with its first level (the firmware's rule). Whether a run
+  should ask for the role first is a decision for Michael.
+- The hardware pass gives out at most 112 numbers of its own for frame positions in one pass.
+- Arena Studio: the runner's cache token, and a browser run with this runner.
+- No further Codex round was run on these fixes.
+
+Checked after the fixes (simulated controller only, not on the board): see the pull request text.
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 

@@ -115,28 +115,48 @@ AT = ("(()=>{ const e = document.querySelector(%s); if (!e) return ''; const r =
       " return [Math.round(r.left + window.scrollX), Math.round(r.top + window.scrollY), Math.round(r.width), Math.round(r.height)].join(' '); })()")
 # Note what the next click reaches: the element itself (or something inside it), another
 # element, or nothing. The listener is on the document and in the capture phase, so it
-# sees the click before any handler of the page.
+# sees the click before any handler of the page. Only the FIRST click after it is armed
+# counts. Another element is noted with "act:" when a click on it can do something (a
+# control, a link, a label, or anything with an id: the page puts its handlers on ids).
 ARM = ("(()=>{ const sel = %s; window.__clickGot = null; if (window.__clickSeen) document.removeEventListener('click', window.__clickSeen, true);"
-       " window.__clickSeen = (e) => { const el = document.querySelector(sel); const t = e.target;"
-       " window.__clickGot = el && (t === el || el.contains(t)) ? 'hit' : (t && (t.id ? '#' + t.id : t.tagName.toLowerCase())) || 'nothing'; };"
+       " window.__clickSeen = (e) => { if (window.__clickGot) return; const el = document.querySelector(sel); const t = e.target;"
+       " if (el && (t === el || el.contains(t))) { window.__clickGot = 'hit'; return; }"
+       " const act = t && t.closest && t.closest('button, input, select, textarea, a, label, summary, [role=button], [id]');"
+       " const name = (x) => (x.id ? '#' + x.id : x.tagName.toLowerCase());"
+       " window.__clickGot = act && act !== document.body && act !== document.documentElement ? 'act:' + name(act) : 'other:' + (t ? name(t) : '?'); };"
        " document.addEventListener('click', window.__clickSeen, true); return true; })()")
 GOT = ("(()=>{ document.removeEventListener('click', window.__clickSeen, true); const e = document.querySelector(%s);"
        " return (window.__clickGot || 'nothing') + '|' + (e && e.disabled ? 'off' : 'on'); })()")
 CLICKS_AGAIN = []
+CLICKS_FAILED = []
 
 
 async def click(p, sel):
     """A real click; the element is scrolled into view first.
 
     The click is sent to where the element is at that moment. The page moves its rows when
-    a note or a pattern's preview arrives, and a click that is sent in that moment reaches
-    another element or nothing, without any error: one browser run in about fifty lost the
-    "Set" of Analog Out that way (2027-01-01). So the script notes what the click reached.
-    When that is not the element, and the element is not switched off (a click on a button
-    that is off reaches nothing, and that is what such a check wants), the script waits
-    until the element stands still and clicks again, and says so in its output.
+    a note ends or a pattern's preview arrives, and a click that is sent in that moment
+    reaches nothing (press and release on two elements), without any error: one browser
+    run in about fifty lost the "Set" of Analog Out that way (2027-01-01). So the script
+    notes what the click reached:
+
+      - the element: done.
+      - nothing, and the element is switched off: done (a click on a button that is off
+        reaches nothing, and that is what such a check wants).
+      - nothing, or a part of the page on which a click does nothing, AND the page moved
+        the element meanwhile: the script waits until the element stands still and clicks
+        again (three clicks at most), and says so in its output.
+      - anything else is a FAILURE of the run (`CLICKS_FAILED`; the script goes on, and
+        ends with a failure): another control took the click (it may have acted), the
+        click reached something else though the element did not move (something covers
+        it), or three clicks did not reach it.
     """
     q = json.dumps(sel)
+
+    def failed(why):
+        CLICKS_FAILED.append('%s: %s' % (sel, why))
+        print('  FAIL  the click on %s: %s' % (sel, why))
+
     for attempt in (1, 2, 3):
         await p.js("document.querySelector(%s).scrollIntoView({block:'center'}); true" % q)
         await asyncio.sleep(0.05)
@@ -144,14 +164,18 @@ async def click(p, sel):
         await p.js(ARM % q)
         await p.click(sel)
         got, state = (await p.js(GOT % q)).split('|')
-        if got == 'hit' or state == 'off' or attempt == 3:
-            if got != 'hit' and state != 'off':
-                print('  note  three clicks on %s did not reach it (the last one reached %s)' % (sel, got))
+        if got == 'hit' or (got == 'nothing' and state == 'off'):
             return
         now = await p.js(AT % q)
+        where = 'the element was at [%s] and is at [%s]' % (was, now)
+        if got.startswith('act:'):
+            return failed('it reached %s, which may have acted on it (%s)' % (got[4:], where))
+        if now == was:
+            return failed('it reached %s though the page did not move the element (%s)' % (got, where))
+        if attempt == 3:
+            return failed('three clicks did not reach it; the last one reached %s (%s)' % (got, where))
         CLICKS_AGAIN.append(sel)
-        print('  note  the click on %s reached %s: the element was at [%s] and is at [%s]; clicking again'
-              % (sel, got, was, now))
+        print('  note  the click on %s reached %s: %s; clicking again' % (sel, got, where))
         for _ in range(20):
             await asyncio.sleep(0.1)
             then = await p.js(AT % q)
@@ -693,14 +717,35 @@ async def run(args):
         await set_value(p, '#d2Role', 'out_programmable')
         gone = await wait_for(p, "!document.getElementById('protoLines').textContent.includes('refuses such a level')", 5)
         rep.check(gone, 'with the port set to Output the line is gone', await text('#protoLines'))
+        # What the controller got from the click on: the runner asks for the capabilities
+        # (0xC2) and the roles (0xAD), and only then come the levels.
+        n_log = await p.js(f'{SIM}.log.length')
         await click(p, '#btnRun')
         ran = await wait_for(p, 'window.G6Studio.session.running', 4)
         got = await wait_for(p, f'{SIM}.dioLevel[1] === 1 && {SIM}.dioLevel[0] === 1', 4)
         rep.check(ran and got and not errors(), 'and the run starts and drives both ports', [ran, got, errors()])
-        rep.check(await p.js(f'{SIM}.log.filter((c) => c === 0xad).length') > 0 and await p.js(f'{SIM}.unknown === 0'),
-                  'the runner read the roles before it (0xAD), and no unknown command was sent')
+        since = await p.js(f'{SIM}.log.slice({n_log})')
+        first_aa = since.index(0xaa) if 0xaa in since else -1
+        rep.check(first_aa > 0 and 0xc2 in since[:first_aa] and 0xad in since[since.index(0xc2):first_aa] and await p.js(f'{SIM}.unknown === 0'),
+                  'the runner read the capabilities and then the roles before the first level, and no unknown command was sent',
+                  [hex(c) for c in since[:first_aa + 1]])
         await click(p, '#btnStop')
         await wait_for(p, '!window.G6Studio.session.running', 5)
+        await asyncio.sleep(0.5)
+        # The role changes on the controller and the page has not read it yet: the page's
+        # own check passes, and the RUNNER refuses the run (it reads the roles itself).
+        n_aa = await p.js(f'{SIM}.log.filter((c) => c === 0xaa).length')
+        n_08 = await p.js(f'{SIM}.log.filter((c) => c === 0x08).length')
+        await p.js(f"{SIM}.dioRole[1] = 3; document.getElementById('btnRun').click(); true")
+        ok = await wait_for(p, "document.getElementById('runNote').textContent === 'Run refused.'", 6)
+        note = await text('#notice')
+        rep.check(ok and 'Run refused: The run is not started' in note and 'Digital IO 2 is the frame-start output' in note
+                  and await p.js('!window.G6Studio.session.running')
+                  and await p.js(f'{SIM}.log.filter((c) => c === 0xaa).length') == n_aa
+                  and await p.js(f'{SIM}.log.filter((c) => c === 0x08).length') == n_08 and await p.js(f'!{SIM}.displayActive'),
+                  'a role the page has not read yet: the runner refuses the run, the page says why, no level and no trial is sent', note)
+        rep.check('Run: The run is not started: the protocol sets a level on a port that is not an output (Digital IO 2 is the frame-start output)' in await p.js(LOG),
+                  'and the log has the runner\'s reason, once', await p.js(LOG + '.slice(-400)'))
         await asyncio.sleep(0.5)
         await set_value(p, '#d2Role', 'out_debug_framescan')
         back = await wait_for(p, "document.getElementById('protoLines').textContent.includes('refuses such a level')", 5)
@@ -769,10 +814,10 @@ async def run(args):
         c2_now = await p.js(f'{SIM}.log.filter((c) => c === 0xc2).length')
         # The runner asks it once more before a run whose protocol sets a Digital IO level
         # (it reads the roles of the ports only from a controller that has role commands):
-        # one such run so far, "ttl.yaml" above.
-        rep.check(c2_at_connect >= 1 and c2_now == c2_at_connect * connects[0] + 1,
+        # two such runs so far, both with "ttl.yaml" above (one ran, one was refused by it).
+        rep.check(c2_at_connect >= 1 and c2_now == c2_at_connect * connects[0] + 2,
                   f'in the simulator the controller info (0xC2) is asked at Connect ({c2_at_connect} times at each of {connects[0]} connects) '
-                  'and once before the one run that sets a Digital IO level, never else', (c2_at_connect, c2_now))
+                  'and once before each of the two runs that set a Digital IO level, never else', (c2_at_connect, c2_now))
 
         print('\n== disconnect ==')
         await click(p, '#btnConnect')
@@ -1099,6 +1144,25 @@ async def run(args):
                   'with every page read the list is whole: 40 panels', chip)
         rep.check(await p.js(f'{SIM}.log.filter((c) => c === 0xd1).length') == d1 + 4,
                   'a check of the panels between the two pages: the list is read again (4 page reads), not joined from two checks')
+        # After a good read, a read that fails: what the good read showed is gone (review of
+        # 2027-01-01: the old grid and the old "the same on every panel" stayed).
+        had = await p.js("document.getElementById('panelGrid').children.length")
+        await p.js(f'{LF}.refuseFrom = 32; true')
+        await click(p, '#btnReadPanels')
+        await wait_for(p, "!window.G6Studio.st.busy && document.getElementById('panelsNote').textContent.startsWith('Not read')", 30)
+        rep.check(had == 40 and await p.js("document.getElementById('panelGrid').children.length") == 0
+                  and await p.js("document.getElementById('panelVerdict').textContent") == ''
+                  and await p.js('window.G6Studio.st.panels.length') == 0 and (await text('#stPanels')) == 'panels not read',
+                  'a read that fails after a good one: the grid, the verdict and the count of the good read are gone',
+                  (had, await text('#panelsNote'), await text('#stPanels')))
+        # The FIRST page refused: the same "not read", not "every position has a panel".
+        await p.js(f'{LF}.refuseFrom = 0; true')
+        await click(p, '#btnReadPanels')
+        await wait_for(p, "!window.G6Studio.st.busy && document.getElementById('panelsNote').textContent.startsWith('Not read')", 30)
+        tip = await p.js("document.getElementById('stPanels').title")
+        rep.check(await p.js('window.G6Studio.st.panels.length') == 0 and 'the controller refused the list' in tip,
+                  'a first page that is refused: nothing is read from the panels, and the chip says why', tip)
+        await p.js(f'{LF}.refuseFrom = null; true')
         rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
 
         print('\n== Stop while Run is still reading the patterns ==')
@@ -1137,8 +1201,11 @@ async def run(args):
     if CLICKS_AGAIN:
         print('\n%d click(s) were sent again because the page had moved the element: %s'
               % (len(CLICKS_AGAIN), ', '.join(CLICKS_AGAIN)))
-    print(f'\n=== Summary ===\n{rep.n - len(rep.failures)} / {rep.n} checks passed · screenshots in {out}')
-    return 1 if rep.failures else 0
+    if CLICKS_FAILED:
+        print('\n%d click(s) FAILED (see click()):\n  %s' % (len(CLICKS_FAILED), '\n  '.join(CLICKS_FAILED)))
+    print(f'\n=== Summary ===\n{rep.n - len(rep.failures)} / {rep.n} checks passed'
+          f'{", " + str(len(CLICKS_FAILED)) + " click(s) failed" if CLICKS_FAILED else ""} · screenshots in {out}')
+    return 1 if rep.failures or CLICKS_FAILED else 0
 
 
 def main():

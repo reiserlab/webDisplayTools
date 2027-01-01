@@ -797,17 +797,29 @@ var ArenaRunnerG6 = (function () {
     };
 
     /**
-     * Why a run that sets a level on these ports cannot start, or '' when it can.
+     * The ports of `ports` on which the controller refuses a level now.
      * @param {number[]} ports  sequenceDigitalOutPorts()
      * @param {Array|null} roles  ArenaWireG6.decodeDioRole() of the controller, null = not read
+     * @returns {Array<{port:number, role:string, what:string}>} `what` = the role in words
      */
-    function digitalOutRefusal(ports, roles) {
+    function digitalOutBlocked(ports, roles) {
         const bad = [];
         for (const port of Array.isArray(ports) ? ports : []) {
             const d = Array.isArray(roles) ? roles[port - 1] : null;
             const what = d && DIO_ROLE_REFUSES_LEVEL[d.role];
-            if (what) bad.push('Digital IO ' + port + ' is ' + what);
+            if (what) bad.push({ port, role: d.role, what });
         }
+        return bad;
+    }
+
+    /**
+     * Why a run that sets a level on these ports cannot start, or '' when it can.
+     * Arguments as digitalOutBlocked().
+     */
+    function digitalOutRefusal(ports, roles) {
+        const bad = digitalOutBlocked(ports, roles).map(
+            (b) => 'Digital IO ' + b.port + ' is ' + b.what
+        );
         if (!bad.length) return '';
         return (
             'The run is not started: the protocol sets a level on a port that is not an output (' +
@@ -1427,6 +1439,7 @@ var ArenaRunnerG6 = (function () {
             this._emit = emit; // for async side-effects (LED activation on 'applied')
 
             this._active = true;
+            this._run = {}; // a sequence that is still reading its roles is not this run
             this._conditionName = a.conditionName || null;
             this._bridgeLost = null;
             this._bridgeRequired = false; // a single trial depends on the bridge only via apply
@@ -1973,44 +1986,9 @@ var ArenaRunnerG6 = (function () {
 
             this._active = true;
             this._abort = false;
-            // A level on Digital IO 1 / 2 needs the port to be an output: the controller
-            // refuses it for a trigger input or the frame-start output, and a run would go
-            // on without its TTL. Asked before anything else is sent; a run that cannot
-            // drive its ports does not start (no display command, no STOP).
-            // A protocol without such a level asks nothing and starts in the same step,
-            // as before.
-            const dioPorts = sequenceDigitalOutPorts(steps, conditionsByName);
-            if (dioPorts.length) {
-                const starting = (this._starting = {});
-                let why = '';
-                try {
-                    why = await this._digitalOutRefusal(dioPorts);
-                } catch (_) {
-                    why = '';
-                }
-                if (this._starting !== starting) {
-                    // This run was stopped while the roles were read and another run was
-                    // started: this one does nothing more and leaves the new run's state
-                    // alone (no event, no command).
-                    return {
-                        completed: false,
-                        aborted: true,
-                        steps: steps.length,
-                        errors: 0,
-                        skipped: 0
-                    };
-                }
-                this._starting = null;
-                if (why) {
-                    this._active = false;
-                    this._emit = null;
-                    const err = new Error(why);
-                    err.code = 'ARENA_DIO_NOT_OUTPUT';
-                    throw err;
-                }
-                // Stopped while the roles were read, and no other run: the loop below ends
-                // at its first check, with the usual STOP and the usual last event.
-            }
+            // This run, for "is it still the one the runner is running" after an await of
+            // its start (every start sets a new one: runSequence and start()).
+            const run = (this._run = {});
             // Per-run: the card's contents (and so any pattern index's frame count)
             // can change between runs via an SD upload, but never mid-run.
             this._frameCountCache = new Map();
@@ -2040,9 +2018,61 @@ var ArenaRunnerG6 = (function () {
                 skipped: 0
             };
 
+            // Set when another run was started while this one read the roles (below): this
+            // run then does nothing more and leaves the other run's state alone.
+            let superseded = false;
             try {
+                // A level on Digital IO 1 / 2 needs the port to be an output: the controller
+                // refuses it for a trigger input or the frame-start output, and the run would
+                // go on without its TTL. The roles are read here, after everything a Stop, a
+                // fault or a lost bridge needs is set (above), and before the first step. A
+                // run that cannot drive its ports runs no step: it ends with one error
+                // (`summary.refused`) through the usual end of a run, so a page closes its
+                // record as for any run. A protocol without such a level asks nothing.
+                let refused = false;
+                let check = null;
+                const dioPorts = sequenceDigitalOutPorts(steps, conditionsByName);
+                if (dioPorts.length) {
+                    check = await this._digitalOutRefusal(
+                        dioPorts,
+                        () => this._run === run && !this._abort
+                    );
+                    if (this._run !== run) {
+                        // Another run was started meanwhile: no event, no command.
+                        superseded = true;
+                        return {
+                            completed: false,
+                            aborted: true,
+                            steps: steps.length,
+                            errors: 0,
+                            skipped: 0
+                        };
+                    }
+                }
                 emit({ phase: 'sequence-start', total: steps.length });
-                for (let i = 0; i < steps.length; i++) {
+                // Stopped (or a fault, or the bridge lost) while the roles were read: the
+                // run ends as that, below, whatever the roles say.
+                if (check && !this._abort && check.why) {
+                    refused = true;
+                    summary.errors++;
+                    summary.refused = { code: 'ARENA_DIO_NOT_OUTPUT', reason: check.why };
+                    emit({
+                        phase: 'error',
+                        code: 'ARENA_DIO_NOT_OUTPUT',
+                        ports: check.ports,
+                        reason: check.why
+                    });
+                } else if (check && !this._abort && check.notRead) {
+                    emit({
+                        phase: 'warn',
+                        reason:
+                            'The roles of the Digital IO ports could not be read (' +
+                            check.notRead +
+                            '). The run starts; a level that the controller refuses is an ' +
+                            'error of the run.'
+                    });
+                }
+                for (let i = 0; !refused && i < steps.length; i++) {
                     if (this._abort) break;
                     const step = steps[i];
                     let cond = conditionsByName.get(step.conditionName) || null;
@@ -2252,7 +2282,7 @@ var ArenaRunnerG6 = (function () {
                     emit({ phase: 'step-done', index: i, total: steps.length, step });
                 }
                 summary.aborted = this._abort;
-                summary.completed = !this._abort;
+                summary.completed = !this._abort && !refused;
                 // fault: null for a clean run or a user STOP; a reason string when
                 // the controller stopped answering (fault() / a timed-out command).
                 summary.fault = this._faultReason || null;
@@ -2267,66 +2297,84 @@ var ArenaRunnerG6 = (function () {
                 terminal = { phase: this._abort ? 'aborted' : 'sequence-complete', summary };
                 return summary;
             } finally {
-                // Best-effort STOP at the end / on abort, then reset run-state.
-                this._active = false;
-                this._conditionName = null;
-                this._resolveSleep();
-                this._clearLedActivator(); // LED off + stop gating on completion/abort
-                // Idempotent after a stopClosedLoop; THE fix when a mid-trial STOP
-                // skipped stopClosedLoop entirely — never leak apply=true (or a bias
-                // waveform) into the next run.
-                this._disarmClosedLoop();
-                // "Fail closed" is two claims — the host stopped advancing (true
-                // here) and the display is quiescent (only if this STOP is acked;
-                // it rides the same possibly-wedged link, and panels latch their
-                // last frame). Record which, never assume.
-                summary.stopAcked = false;
-                try {
-                    if (this._link && this._link.connected) {
-                        const f = await this._link.send(this._wire.encodeStop());
-                        const d = this._wire.decodeResponse(f);
-                        summary.stopAcked = !!(d && d.ok);
+                if (!superseded) {
+                    // Best-effort STOP at the end / on abort, then reset run-state.
+                    this._active = false;
+                    this._conditionName = null;
+                    this._resolveSleep();
+                    this._clearLedActivator(); // LED off + stop gating on completion/abort
+                    // Idempotent after a stopClosedLoop; THE fix when a mid-trial STOP
+                    // skipped stopClosedLoop entirely — never leak apply=true (or a bias
+                    // waveform) into the next run.
+                    this._disarmClosedLoop();
+                    // "Fail closed" is two claims — the host stopped advancing (true
+                    // here) and the display is quiescent (only if this STOP is acked;
+                    // it rides the same possibly-wedged link, and panels latch their
+                    // last frame). Record which, never assume.
+                    summary.stopAcked = false;
+                    try {
+                        if (this._link && this._link.connected) {
+                            const f = await this._link.send(this._wire.encodeStop());
+                            const d = this._wire.decodeResponse(f);
+                            summary.stopAcked = !!(d && d.ok);
+                        }
+                    } catch (_) {
+                        /* best-effort */
                     }
-                } catch (_) {
-                    /* best-effort */
+                    if (terminal) emit(terminal);
+                    this._emit = null;
                 }
-                if (terminal) emit(terminal);
-                this._emit = null;
             }
         }
 
         /**
-         * Before a run: '' or why the run cannot drive the Digital IO ports it sets a
-         * level on (`ports` = sequenceDigitalOutPorts(); digitalOutRefusal). The roles are
-         * read only when the protocol has such a step, and only from a controller that reports the role commands (the
-         * `io_ext` capability of GET_CONTROLLER_INFO 0xC2; firmware without it has no
-         * roles and takes a level on any port). A read that fails, or that cannot be
-         * decoded, is "not read": the run starts, and a refused level is then an error
-         * of its step (see `setDigitalOut` in _runIR). So a controller that does not
-         * answer is still found by the run's first command, as before.
+         * Before a run: can it drive the Digital IO ports it sets a level on
+         * (`ports` = sequenceDigitalOutPorts())? The roles are read only from a controller
+         * that reports the role commands (the `io_ext` capability of GET_CONTROLLER_INFO
+         * 0xC2; firmware without it has no roles and takes a level on any port).
+         * `going()` is asked before each request: a run that was stopped or replaced
+         * sends nothing more.
+         * -> { why, ports, notRead }: `why` '' = the run can start, else the text of
+         *    digitalOutRefusal() and `ports` = the ports it names; `notRead` = why the
+         *    roles could not be read ('' = read, or not needed). Roles that were not read
+         *    do not stop the run: a refused level is then an error of its step (see
+         *    `setDigitalOut` in _runIR), and a controller that does not answer is found
+         *    by the run's first command, as before.
          */
-        async _digitalOutRefusal(ports) {
+        async _digitalOutRefusal(ports, going) {
+            const none = { why: '', ports: [], notRead: '' };
             const W = this._wire;
-            if (!ports || !ports.length || !this._link || !this._link.connected) return '';
+            if (!ports || !ports.length || !this._link || !this._link.connected) return none;
             if (
                 typeof W.encodeGetControllerInfo !== 'function' ||
                 typeof W.decodeControllerInfo !== 'function' ||
                 typeof W.encodeGetDioRole !== 'function' ||
                 typeof W.decodeDioRole !== 'function'
             )
-                return '';
+                return none;
+            const still = typeof going === 'function' ? going : () => true;
+            const notRead = (what) => ({ why: '', ports: [], notRead: what });
             let roles = null;
             try {
+                if (!still()) return none;
                 const info = W.decodeControllerInfo(
                     await this._link.send(W.encodeGetControllerInfo())
                 );
-                const caps = info && Array.isArray(info.capabilities) ? info.capabilities : [];
-                if (caps.indexOf('io_ext') < 0) return '';
+                if (!info || !Array.isArray(info.capabilities))
+                    return notRead('the controller info was not understood');
+                if (info.capabilities.indexOf('io_ext') < 0) return none;
+                if (!still()) return none;
                 roles = W.decodeDioRole(await this._link.send(W.encodeGetDioRole()));
-            } catch (_) {
-                return '';
+            } catch (e) {
+                return notRead((e && e.message) || String(e));
             }
-            return digitalOutRefusal(ports, roles);
+            if (!Array.isArray(roles)) return notRead('the role record was not understood');
+            const bad = digitalOutBlocked(ports, roles);
+            return {
+                why: digitalOutRefusal(ports, roles),
+                ports: bad.map((b) => b.port),
+                notRead: ''
+            };
         }
 
         /**
@@ -2432,7 +2480,6 @@ var ArenaRunnerG6 = (function () {
                         // role changed during the run). The run goes on, as after a refused
                         // trial, and the refusal is an error of the run: the level was not
                         // driven.
-                        const text = refusalText(resp);
                         summary.errors++;
                         emit({
                             phase: 'error',
@@ -2441,10 +2488,8 @@ var ArenaRunnerG6 = (function () {
                             op: ir.op,
                             value: { channel: ir.channel, state: ir.state },
                             response: resp,
-                            reason:
-                                'controller refused the level on Digital IO ' +
-                                ir.channel +
-                                (text ? ' (' + text + ')' : '')
+                            controllerText: refusalText(resp),
+                            reason: 'controller refused the level on Digital IO ' + ir.channel
                         });
                         return;
                     }
@@ -2726,6 +2771,7 @@ var ArenaRunnerG6 = (function () {
         translateCommand,
         sequenceUsesBridge, // does a run have steps that act through the bridge? (bridge-loss policy)
         sequenceDigitalOutPorts, // the Digital IO ports a run sets a level on
+        digitalOutBlocked, // which of them refuse a level now (by their role)
         digitalOutRefusal, // why a run cannot drive them ('' = it can)
         hostSideTrialEnd,
         RUNNABLE_CONTROLLER_COMMANDS,

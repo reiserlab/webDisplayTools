@@ -1566,32 +1566,45 @@ async function main() {
             ]);
             check('and no error', summary.errors, 0);
         }
-        // The port is a trigger input: the run does not start.
+        // The port is a trigger input: the run runs no step. It ends through the usual
+        // end of a run (one error, the final STOP, the last event), so a page closes its
+        // record as for any run.
         {
             const link = ctl({ roles: ['in_trigger', 'in_trigger'] });
             const runner = new Runner.ArenaRunner(link, Wire);
             const events = [];
-            let err = null;
-            try {
-                await runner.runSequence(
-                    Object.assign(seq([level(1, 1)]), { onProgress: (e) => events.push(e.phase) })
-                );
-            } catch (e) {
-                err = e;
-            }
+            const summary = await runner.runSequence(
+                Object.assign(seq([level(1, 1)]), { onProgress: (e) => events.push(e) })
+            );
+            const errs = events.filter((e) => e.phase === 'error');
             checkBool(
                 'a trigger input: the run is refused and the port is named',
-                err &&
-                    err.code === 'ARENA_DIO_NOT_OUTPUT' &&
-                    /not started.*Digital IO 1 is a trigger input/.test(err.message),
-                err && err.message
+                summary.refused &&
+                    summary.refused.code === 'ARENA_DIO_NOT_OUTPUT' &&
+                    /not started.*Digital IO 1 is a trigger input/.test(summary.refused.reason),
+                summary.refused && summary.refused.reason
+            );
+            checkBool(
+                'it is one error of the run, not a completed and not a stopped run',
+                summary.errors === 1 && summary.completed === false && summary.aborted === false
             );
             checkDeep(
-                'nothing but the two reads was sent: no level, no display command, no STOP',
+                'the two reads and the final STOP were sent: no level, no display command',
                 hex(link),
-                ['01 c2', '01 ad']
+                ['01 c2', '01 ad', '01 30']
             );
-            check('no run event was reported', events.length, 0);
+            checkBool(
+                'one error event with the code and the port',
+                errs.length === 1 &&
+                    errs[0].code === 'ARENA_DIO_NOT_OUTPUT' &&
+                    errs[0].ports.join() === '1' &&
+                    errs[0].reason === summary.refused.reason
+            );
+            checkDeep(
+                'the events of a run: start, the error, the end (no step)',
+                events.map((e) => e.phase),
+                ['sequence-start', 'error', 'sequence-complete']
+            );
             check('the runner is not active afterward', runner.active, false);
             // The same runner starts a run that it can drive.
             const again = await runner.runSequence(seq([{ type: 'wait', duration: 0 }]));
@@ -1600,21 +1613,16 @@ async function main() {
         // The frame-start output is refused too; a port that is off is not.
         {
             const link = ctl({ roles: ['out_programmable', 'out_debug_framescan'] });
-            let err = null;
-            try {
-                await new Runner.ArenaRunner(link, Wire).runSequence(seq([level(2, 1)]));
-            } catch (e) {
-                err = e;
-            }
+            const sum = await new Runner.ArenaRunner(link, Wire).runSequence(seq([level(2, 1)]));
             checkBool(
                 'the frame-start output: the run is refused',
-                err && /Digital IO 2 is the frame-start output/.test(err.message)
+                sum.refused && /Digital IO 2 is the frame-start output/.test(sum.refused.reason)
             );
             const off = ctl({ roles: ['off', 'in_trigger'] });
             const s2 = await new Runner.ArenaRunner(off, Wire).runSequence(seq([level(1, 1)]));
             checkBool(
                 'a port that is off: the run starts and the level is taken',
-                s2.errors === 0 && hex(off).indexOf('03 aa 01 01') === 2
+                s2.errors === 0 && !s2.refused && hex(off).indexOf('03 aa 01 01') === 2
             );
         }
         // Firmware without the role commands is not asked for roles; a protocol
@@ -1658,12 +1666,17 @@ async function main() {
             checkBool(
                 "the error names the port and carries the controller's text and reply",
                 errs.length === 1 &&
-                    /refused the level on Digital IO 1 \(Digital IO 1 role is in_trigger\)/.test(
-                        errs[0].reason
-                    ) &&
+                    errs[0].reason === 'controller refused the level on Digital IO 1' &&
+                    errs[0].controllerText === 'Digital IO 1 role is in_trigger' &&
                     errs[0].response &&
                     errs[0].response.status === 1 &&
                     errs[0].op === 'setDigitalOut'
+            );
+            checkBool(
+                'and the run says that the roles could not be read',
+                events.some(
+                    (e) => e.phase === 'warn' && /could not be read \(fake timeout\)/.test(e.reason)
+                )
             );
             checkBool(
                 'no "command" event for the level that was refused',
@@ -1718,13 +1731,13 @@ async function main() {
                 events.map((e) => e.phase).join(',')
             );
         }
-        {
-            // Another run was started meanwhile: the first one sends and reports nothing
-            // more, and the second one is not disturbed.
+        // Another run was started meanwhile: the first one sends and reports nothing more,
+        // and the second one is not disturbed. The second run is one with a level, one
+        // without (it asks for no roles), and a single trial (start()).
+        const replaced = async (name, startSecond) => {
             const link = held({ roles: ['out_programmable', 'out_programmable'] });
             const runner = new Runner.ArenaRunner(link, Wire);
             const first = [];
-            const second = [];
             const run1 = runner.runSequence(
                 Object.assign(seq([level(1, 1)]), { onProgress: (e) => first.push(e) })
             );
@@ -1732,24 +1745,146 @@ async function main() {
             const release1 = link.release;
             link.release = null;
             await runner.stop();
-            const run2 = runner.runSequence(
-                Object.assign(seq([level(2, 1)]), { onProgress: (e) => second.push(e) })
-            );
-            await until(() => link.release);
+            const second = startSecond(runner, link);
+            await new Promise((res) => setImmediate(res));
             release1();
             const s1 = await run1;
             checkBool(
-                'a run stopped while the roles were read, with a new run started: it reports nothing',
-                s1.aborted === true && first.length === 0 && runner.active === true
+                name + ': the run that was stopped while its roles were read reports nothing',
+                s1.aborted === true && s1.completed === false && first.length === 0,
+                first.map((e) => e.phase).join(',')
             );
-            link.release();
-            const s2 = await run2;
             checkBool(
-                'and the new run runs alone: its level is sent, the first one never',
+                name + ': it sends nothing more (no level, no STOP of its own)',
+                hex(link).indexOf('03 aa 01 01') < 0
+            );
+            checkBool(name + ': and it leaves the new run active', runner.active === true);
+            return { link, runner, second };
+        };
+        {
+            const events = [];
+            const r2 = await replaced('a new run with a level', (runner) =>
+                runner.runSequence(
+                    Object.assign(seq([level(2, 1)]), { onProgress: (e) => events.push(e) })
+                )
+            );
+            await until(() => r2.link.release);
+            r2.link.release();
+            const s2 = await r2.second;
+            checkBool(
+                'the new run runs alone: its level is sent',
                 s2.completed === true &&
-                    hex(link).indexOf('03 aa 02 01') > 0 &&
-                    hex(link).indexOf('03 aa 01 01') < 0 &&
-                    second.some((e) => e.phase === 'command' && e.op === 'setDigitalOut')
+                    hex(r2.link).indexOf('03 aa 02 01') > 0 &&
+                    events.some((e) => e.phase === 'command' && e.op === 'setDigitalOut')
+            );
+        }
+        {
+            // The replacement asks for no roles. Its wait is held so that the first run's
+            // role reply arrives while it runs.
+            let letGo = null;
+            const events = [];
+            const r2 = await replaced('a new run without a level', (runner) =>
+                runner.runSequence(
+                    Object.assign(seq([{ type: 'wait', duration: 1 }]), {
+                        sleep: () => new Promise((res) => (letGo = res)),
+                        onProgress: (e) => events.push(e)
+                    })
+                )
+            );
+            checkBool(
+                'the new run is still in its wait, and still the active one',
+                typeof letGo === 'function' && r2.runner.active === true
+            );
+            letGo();
+            const s2 = await r2.second;
+            checkBool(
+                'and it completes, with its own last event',
+                s2.completed === true &&
+                    events.length > 0 &&
+                    events[events.length - 1].phase === 'sequence-complete'
+            );
+            checkDeep(
+                'on the wire: the two reads, the STOP of the stop, the STOP at the end of the new run',
+                hex(r2.link),
+                ['01 c2', '01 ad', '01 30', '01 30']
+            );
+        }
+        {
+            const r2 = await replaced('a single trial started meanwhile', (runner) =>
+                runner.start({
+                    params: Runner.buildTrialParams(trialCmd, { patternId: 1 }),
+                    durationSec: 0
+                })
+            );
+            await r2.second;
+            checkBool(
+                'the trial was sent, the first run never sent its level',
+                hex(r2.link).some((h) => h.split(' ')[1] === '08') &&
+                    hex(r2.link).indexOf('03 aa 01 01') < 0
+            );
+            await r2.runner.stop();
+        }
+        // Stop while the roles are read, and the roles then say "input": the run ends as
+        // a stopped run, not as a refused one.
+        {
+            const link = held({ roles: ['in_trigger', 'in_trigger'] });
+            const runner = new Runner.ArenaRunner(link, Wire);
+            const events = [];
+            const run = runner.runSequence(
+                Object.assign(seq([level(1, 1)]), { onProgress: (e) => events.push(e) })
+            );
+            await until(() => link.release);
+            await runner.stop();
+            link.release();
+            const summary = await run;
+            checkBool(
+                'Stop, then roles that refuse: a stopped run (no refusal, no error)',
+                summary.aborted === true &&
+                    !summary.refused &&
+                    summary.errors === 0 &&
+                    events[events.length - 1].phase === 'aborted'
+            );
+        }
+        // The bridge is lost while the roles are read, in a run that needs it (a recorded
+        // run): the run stops for it, as it does at any other moment.
+        {
+            const link = held({ roles: ['out_programmable', 'out_programmable'] });
+            const runner = new Runner.ArenaRunner(link, Wire);
+            const events = [];
+            const run = runner.runSequence(
+                Object.assign(seq([level(1, 1)]), {
+                    bridgeRequired: true,
+                    onProgress: (e) => events.push(e)
+                })
+            );
+            await until(() => link.release);
+            const what = runner.onBridgeLost({ apply: false, reason: 'test' });
+            link.release();
+            const summary = await run;
+            checkBool(
+                'the bridge lost while the roles are read: the recorded run stops for it',
+                what === 'aborted' &&
+                    summary.aborted === true &&
+                    !!summary.bridgeLost &&
+                    !hex(link).some((h) => h.startsWith('03 aa')),
+                JSON.stringify([what, summary])
+            );
+        }
+        // A controller fault while the roles are read keeps its reason.
+        {
+            const link = held({ roles: ['out_programmable', 'out_programmable'] });
+            const runner = new Runner.ArenaRunner(link, Wire);
+            const run = runner.runSequence(seq([level(1, 1)]));
+            await until(() => link.release);
+            runner.fault('controller_unresponsive', { op: 'test' });
+            link.release();
+            const summary = await run;
+            checkBool(
+                'a fault while the roles are read: the run ends with that fault',
+                summary.aborted === true &&
+                    summary.fault === 'controller_unresponsive' &&
+                    !hex(link).some((h) => h.startsWith('03 aa')),
+                JSON.stringify(summary)
             );
         }
     }
