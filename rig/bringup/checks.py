@@ -1920,12 +1920,71 @@ def _supply_ma(ctx: Context, what: str, window_ms: int = SUPPLY_WINDOW_MS) -> fl
     if not (ctx.has(records.FEATURE["ai_sampler"]) and ctx.has(records.FEATURE["modes"]) and ctx.has(records.FEATURE["power_input"])):
         return None  # 0x97 came with the modes (bit 15), on top of the sampler (bit 2); the supply needs bit 16
     got = _sample_window(ctx, f"supply current ({what})", window_ms, lambda head: head["supply_present"])
-    if got is None:
-        return None
-    values = [x["supply_ma"] for x in got[1] if not x["supply_held"]]
-    if len(values) < window_ms // 4:
-        return None  # too few fresh values to call it a mean
-    return sum(values) / len(values)
+    values = [x["supply_ma"] for x in got[1] if not x["supply_held"]] if got is not None else []
+    value = sum(values) / len(values) if len(values) >= window_ms // 4 else None  # fewer fresh values are not called a mean
+    _note_draw(ctx, value, what)  # for Supply power: see _draw_verdict. A reading that could not be taken is noted too
+    return value
+
+
+def _draw_log(ctx: Context) -> list:
+    """The supply currents the run measured and the power input records it read, in the
+    order of the run: see _judge_draw."""
+    return ctx.state.setdefault("draw_log", [])
+
+
+def _note_draw(ctx: Context, value: float | None, what: str) -> None:
+    """A supply current a display check measured, in mA; None when the reading could not be
+    taken. It is rounded: a reading is compared as it is shown."""
+    _draw_log(ctx).append({"reading": None if value is None else round(value), "what": what, "display_check": True})
+
+
+def _note_power(ctx: Context, rec: dict, what: str) -> None:
+    """Every power input record the run reads comes here. Its own current value goes into
+    the log first: the firmware filters it over some 100 ms, so it belongs to the time
+    before the record. Then what the supply allows from this record on."""
+    log = _draw_log(ctx)
+    if rec["current_fresh"]:
+        log.append({"reading": round(rec["supply_ma"]), "what": f"the power input's own value, {what}", "display_check": False})
+    log.append({"allows": _supply_allows(rec)})
+
+
+def _allows_id(allows: dict | None) -> tuple | None:
+    return (allows["kind"], allows["ma"], allows["mv"]) if allows else None
+
+
+def _judge_draw(log: list) -> dict:
+    """The log of one run, judged. It changes nothing and reads nothing.
+
+    Each reading stands between two power input records: the last one before it and the
+    next one after it (the last reading of a run has only the one before). When both allow
+    the same, the reading is compared with that. When they differ, the contract changed
+    around the reading and nobody knows which one held: the reading is `crossing` and is not
+    compared. `over` is the compared reading that is furthest above what the supply allowed.
+    `allowed` is what the supply allowed, in order, each change once. `missed` are the
+    readings of the display checks that could not be taken."""
+    power = [i for i, e in enumerate(log) if "allows" in e]
+    out = {"peak": None, "over": None, "crossing": [], "missed": [], "allowed": [], "display_readings": 0}
+    for i, e in enumerate(log):
+        if "allows" in e:
+            if not out["allowed"] or _allows_id(out["allowed"][-1]) != _allows_id(e["allows"]):
+                out["allowed"].append(e["allows"])
+            continue
+        if e["reading"] is None:
+            out["missed"].append(e["what"])
+            continue
+        out["display_readings"] += 1 if e["display_check"] else 0
+        if out["peak"] is None or e["reading"] > out["peak"]["reading"]:
+            out["peak"] = e
+        around = [log[j]["allows"] for j in ([k for k in power if k < i][-1:] + [k for k in power if k > i][:1])]
+        if not around:
+            continue  # no power input record in this run
+        if any(_allows_id(a) != _allows_id(around[0]) for a in around):
+            out["crossing"].append(e)
+            continue
+        allows = around[0]
+        if allows and e["reading"] > allows["ma"] and (out["over"] is None or e["reading"] - allows["ma"] > out["over"]["reading"] - out["over"]["allows"]["ma"]):
+            out["over"] = dict(e, allows=allows)
+    return out
 
 
 def _dark_ma(ctx: Context) -> float | None:
@@ -2132,7 +2191,10 @@ def _restarted(up_before: int | None, up_after: int | None) -> bool:
 def _power_now(ctx: Context, what: str) -> dict | None:
     if not ctx.has(records.FEATURE["power_input"]):
         return None
-    return ctx.read(records.decode_power_input, m.get_power_input(), f"power input ({what})")
+    rec = ctx.read(records.decode_power_input, m.get_power_input(), f"power input ({what})")
+    if rec is not None:
+        _note_power(ctx, rec, what)
+    return rec
 
 
 def _power_between(ctx: Context, rec: dict | None, since: str) -> str:
@@ -3021,48 +3083,158 @@ def _no_contract_text(rec: dict) -> str:
     return f"No USB-C contract. {_advertised_text(rec)}{flip} {state}"
 
 
+DEFAULT_USB_MAX_MA = 900  # the most "the default USB current" can be: a USB 3 port. A USB 2 port gives 500 mA, and a port may give less
+CONTRACT_MAX_MA = 5000  # the most a USB-C cable carries: a contract above it is not one
+DRAW_ADVICE = " The reading is not calibrated: check the current with a USB-C meter. If it holds, the arena needs a supply and cable that allow more current (USB-C gives 5 A at most), or a dimmer display."
+
+
+def _supply_allows(rec: dict) -> dict | None:
+    """How much current the supply lets the arena draw: `ma`, `mv`, `words`, `kind`
+    ("contract", "advertised", "default"). It is the contract's current, or without a
+    contract the current the supply advertises on its CC line. "The default USB current" is
+    not one number: 500 mA from a USB 2 port, 900 mA from a USB 3 port, less from a port
+    that has not agreed to it, and the controller cannot tell. `ma` is then the 900 mA, the
+    most it can be, and _draw_verdict does not judge a draw below it.
+
+    None when the record does not show it: no advertised current, a level the script does
+    not know, an advertised current that may be old (errors on the bus to the USB-C chip;
+    the contract is not read through that value), a contract current that cannot be one
+    (0, or more than a USB-C cable carries)."""
+    if rec["contract"]:
+        ma = rec["contract_ma"]
+        return {"ma": ma, "mv": rec["contract_mv"], "words": f"the contract's {ma / 1000:.2f} A at {rec['contract_mv'] / 1000:.1f} V", "kind": "contract"} if 0 < ma <= CONTRACT_MAX_MA else None
+    if rec["i2c_errors"]:
+        return None
+    return {
+        1: {"ma": DEFAULT_USB_MAX_MA, "mv": 5000, "words": "the 900 mA that the default USB current gives at most", "kind": "default"},
+        2: {"ma": 1500, "mv": 5000, "words": "the 1.5 A the supply advertises", "kind": "advertised"},
+        3: {"ma": 3000, "mv": 5000, "words": "the 3 A the supply advertises", "kind": "advertised"},
+    }.get(rec["type_c_current"])
+
+
+def _allowed_text(allowed: list) -> str:
+    """What the supply allowed during the run, each change once; a long list is cut."""
+    words = [a["words"] if a else "not known" for a in allowed]
+    if len(words) > 4:
+        words = words[:2] + [f"{len(words) - 3} more changes"] + words[-1:]
+    return ", then ".join(words)
+
+
+def _draw_verdict(ctx: Context, rec: dict) -> tuple[str, str, list]:
+    """The supply currents the run measured, against what the supply allowed: a sentence for
+    the summary of "Supply power", a verdict ("inside", "above", "not judged", "not
+    compared"), and rows for the details. It limits nothing: the display checks show what
+    they show (all LEDs on at range 2 at the brightest), and this says afterwards whether
+    the supply was one for it. Only "inside" lets Supply power pass.
+
+    The readings are of two kinds. A display check takes the mean of the 1 ms samples of the
+    last SUPPLY_WINDOW_MS (fewer when some samples were not fresh): dark, at a frame, at each
+    range. And every power input record the run reads carries the power input's own filtered
+    value: before and after a display, before each further step, and at Supply power. Both
+    are the arena's own monitor, not calibrated, and both hide a short peak: above what the
+    supply allowed is CHECK with both numbers, not FAIL.
+
+    _judge_draw compares each reading with what the supply allowed around it. The draw is
+    "not judged" when what the supply allows changed during the run (a change between two
+    records is not seen), when a reading of a display check could not be taken (the highest
+    reading may then not be the highest draw), and on the default USB current up to 900 mA.
+
+    Not in it: a check that shows light and takes no reading (a pattern that plays, the long
+    run), and any check that the catalog runs after Supply power."""
+    _note_power(ctx, rec, "at Supply power")
+    j = _judge_draw(_draw_log(ctx))
+    peak, over, allowed, missed = j["peak"], j["over"], j["allowed"], j["missed"]
+    allows = allowed[-1]
+    none_by_display = "" if j["display_readings"] else "; no display check measured the supply current"
+    rows = [
+        ("Highest supply current measured in this run", f"{peak['reading']} mA ({peak['what']}{none_by_display}; not calibrated)" if peak else "none measured"),
+        ("What the supply allows", f"changed during this run: {_allowed_text(allowed)}" if len(allowed) > 1 else f"{allows['ma']} mA: {allows['words']}" if allows else "not known"),
+    ]
+    if over and over["what"] != (peak or {}).get("what"):
+        rows.append(("A reading above what the supply allowed", f"{over['reading']} mA ({over['what']}): more than {over['allows']['words']}"))
+    if missed:
+        rows.append(("Readings of the display checks that could not be taken", f"{len(missed)}: {', '.join(missed[:4])}{' and more' if len(missed) > 4 else ''}"))
+
+    def out(text: str, verdict: str) -> tuple[str, str, list]:
+        return text, verdict, rows + [("The draw against what the supply allows", verdict)]
+
+    lost = f" {len(missed)} reading{'s' if len(missed) != 1 else ''} of the display checks could not be taken ({', '.join(missed[:4])}{' and more' if len(missed) > 4 else ''})" if missed else ""
+    if peak is None:
+        return out(f" The draw of the arena is not compared with what the supply allows: no supply current was measured.{lost + '.' if lost else ''}", "not compared")
+    said = f"The highest supply current this run measured is {peak['reading']} mA ({peak['what']}{none_by_display})"
+    if over:
+        if (over["reading"], over["what"]) == (peak["reading"], peak["what"]):
+            text = f" {said}: MORE than {over['allows']['words']}."
+        else:
+            text = f" {said}. Another reading ({over['what']}) was {over['reading']} mA: MORE than {over['allows']['words']}, which is what the supply allowed then."
+        return out(text + DRAW_ADVICE, "above")
+    if len(allowed) > 1:
+        return out(
+            f" {said}. What the supply allows changed during this run ({_allowed_text(allowed)}), so the draw is not judged: "
+            "no reading was above what the supply allowed around it, where the records showed that, and a change between two records is not seen.",
+            "not judged",
+        )
+    if allows is None:
+        return out(f" {said}. It is not compared with what the supply allows: the record does not show that.", "not compared")
+    if allows["kind"] == "default":
+        return out(
+            f" {said}. The supply advertises only the default USB current: 500 mA from a USB 2 port, 900 mA from a USB 3 port at most, and the controller cannot tell what this port gives. "
+            "So the draw is not judged. A USB-C supply and cable that make a contract leave no doubt.",
+            "not judged",
+        )
+    if missed:
+        return out(f" {said}.{lost}, so the highest reading may not be the highest draw: the draw is not judged against {allows['words']}.", "not judged")
+    return out(f" {said}: inside {allows['words']}.", "inside")
+
+
 def check_power_input(ctx: Context) -> Result:
     rec = ctx.read(records.decode_power_input, m.get_power_input(), "power input")
     if rec is None:
         return Result("power-input", FAIL, "The power input record does not decode.")
     ctx.state["power"] = rec
+    draw, verdict, draw_rows = _draw_verdict(ctx, rec)
+    also = draw if verdict == "above" else ""  # said with a FAIL too: it may be why the supply dropped out
     details = [
         ("USB-C state", rec["pd_state_name"]),
         ("Contract", f"{rec['contract_mv'] / 1000:.1f} V, {rec['contract_ma'] / 1000:.2f} A" if rec["contract"] else "none"),
         ("Power good", "yes" if rec["power_good"] else "no"),
         ("Power-good drops since start-up", str(rec["power_good_drops"])),
         ("Supply current now", f"{rec['supply_ma']} mA (not calibrated)" if rec["current_fresh"] else "no current reading"),
+        *draw_rows,
         ("Offers of the supply", str(len(rec["sources"]))),
         ("Supply advertises without a contract", records.type_c_current_text(rec["type_c_current"]) + " (as last read)"),
         ("Power Delivery messages since start-up", str(rec["messages_received"])),
         ("Errors on the bus to the USB-C chip", str(rec["i2c_errors"])),
     ]
     if not rec["chip"]:
-        return Result("power-input", FAIL, "The USB-C chip of the power input does not answer.", details)
+        return Result("power-input", FAIL, "The USB-C chip of the power input does not answer." + also, details)
     if not rec["power_good"]:
-        return Result("power-input", FAIL, "Power is not good at the power input.", details)
+        return Result("power-input", FAIL, "Power is not good at the power input." + also, details)
     if rec["power_good_drops"]:
-        return Result("power-input", FAIL, f"Power good went low {rec['power_good_drops']} times since start-up. The supply may have shut off under load.", details)
+        return Result("power-input", FAIL, f"Power good went low {rec['power_good_drops']} times since start-up. The supply may have shut off under load.{also}", details)
     fault = _power_record_fault(rec)
     if fault:
         # In the bus error state the firmware clears "Power Delivery on" and keeps the last
         # Type-C level it read: neither says anything about the supply now.
         advice = "What the supply offers cannot be read. Switch the arena's power off and on and run again; report it with the bringup.json if it stays." if rec["pd_state"] == records.PD_STATE_BUS_ERROR else "Run again; report it with the bringup.json if it stays."
-        return Result("power-input", FAIL, f"{fault} {advice}", details)
+        return Result("power-input", FAIL, f"{fault} {advice}{also}", details)
     _power_between(ctx, rec, "since the last display")
     seen = ctx.state.get("power_fault_seen")
     if seen:
         # A display check found this, or the power input counted it between two displays or
         # after the last one. The checks after it are NOT RUN, so the fault must fail here,
         # also when the record is good now.
-        return Result("power-input", FAIL, f"Earlier in this run. {seen} Switch the arena's power off and on and run again; report it with the bringup.json if it stays.", details)
+        return Result("power-input", FAIL, f"Earlier in this run. {seen} Switch the arena's power off and on and run again; report it with the bringup.json if it stays.{also}", details)
+    now = f" The arena draws {rec['supply_ma']} mA now." if rec["current_fresh"] else ""
     if not rec["contract"]:
-        return Result("power-input", CHECK, _no_contract_text(rec), details)
+        return Result("power-input", CHECK, _no_contract_text(rec) + now + draw, details)
     watts = rec["contract_mv"] * rec["contract_ma"] / 1e6
     text = f"Contract {rec['contract_mv'] / 1000:.1f} V at {rec['contract_ma'] / 1000:.2f} A ({watts:.0f} W). Power is good."
     if not rec["current_fresh"]:
-        return Result("power-input", CHECK, text + " The supply current has no current reading.", details)
-    return Result("power-input", PASS, text + f" The arena draws {rec['supply_ma']} mA now.", details)
+        return Result("power-input", CHECK, text + " The supply current has no current reading." + draw, details)
+    # PASS only when the draw was compared and was inside: "above", "not judged" and "not
+    # compared" (a contract current that cannot be one) are for a person to look at
+    return Result("power-input", PASS if verdict == "inside" else CHECK, text + now + draw, details)
 
 
 def _health(ctx: Context) -> dict | None:

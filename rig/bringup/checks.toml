@@ -836,9 +836,9 @@ means = "A wrong edge count or duty is a fault of the PWM timer or of the cable.
 id = "power-input"
 group = "power"
 function = "Supply power"
-script = "Reads the power input: the USB-C contract (volts, amps), what the supply advertises without one, power good, supply current."
+script = "Reads the power input: the USB-C contract (volts, amps), what the supply advertises without one, power good, supply current. Compares the supply currents the run measured with what the supply allowed at the time."
 user = ""
-proof = "A contract is in place. Power is good and has not dropped since start-up."
+proof = "A contract is in place. Power is good and has not dropped since start-up. Every supply current the run measured is inside the contract."
 equipment = "none (10-10 v2)"
 who = "alone"
 commands = "0x9B"
@@ -846,7 +846,7 @@ firmware = "in the build"
 needs_bits = [16]
 built = true
 what = "The 10-10 v2 takes its power from a USB-C supply and negotiates how much it may draw. It measures the current the arena takes."
-means = "The contract sets how bright the whole arena can be. A supply that offers too little limits the brightest range for all-on. A drop of power good can mean that the supply shut off under load."
+means = "The contract sets how much current the arena may draw, and so how bright the whole arena can be. The script limits no display by it: it says afterwards whether the currents it measured were inside what the supply allowed. A drop of power good can mean that the supply shut off under load."
 
 [[check]]
 id = "load-steps"

@@ -55,6 +55,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import _thread
 from pathlib import Path
 
@@ -1793,6 +1794,274 @@ def verdicts() -> None:
 
     res, _, _ = run_patched(cat, patches={0x9B: stale_current})
     check("a supply current with no fresh reading is CHECK and is not quoted", res["power-input"].status == "check" and "mA" not in res["power-input"].summary, res["power-input"].summary)
+
+    # The draw of the arena against what the supply allows. Nothing is limited by it: the
+    # display checks show what they show, and Supply power says afterwards whether each
+    # supply current the run measured was inside what the supply allowed around it (the
+    # contract, or without one what the supply advertises).
+    def draw(rec: dict, *events, before: dict | None = None) -> tuple:
+        """Supply power's words for a run that read the power record `before` (default: the
+        same as at the end), then had `events` in this order, and reads `rec` at Supply
+        power. An event is a reading of a display check, (mA or None, label), or a power
+        record the run read in between (a dict). The records in between carry no current of
+        their own here."""
+        ctx_ = types.SimpleNamespace(state={})
+        checks._note_power(ctx_, dict(before or rec, current_fresh=False), "before the display")
+        for e in events:
+            if isinstance(e, dict):
+                checks._note_power(ctx_, dict(e, current_fresh=False), "after the display")
+            else:
+                checks._note_draw(ctx_, e[0], e[1])
+        return checks._draw_verdict(ctx_, rec)
+
+    HIGHEST, ALLOWS, JUDGED = "Highest supply current measured in this run", "What the supply allows", "The draw against what the supply allows"
+    AT_END = "the power input's own value, at Supply power"
+    ADVICE = "check the current with a USB-C meter. If it holds, the arena needs a supply and cable that allow more current (USB-C gives 5 A at most), or a dimmer display."
+    check(
+        "what the supply allows: the contract's current, else the advertised 3 A, 1.5 A, or for the default USB current the 900 mA it gives at most",
+        [(checks._supply_allows(r)["ma"], checks._supply_allows(r)["kind"]) for r in (made, none, dict(none, type_c_current=2), dict(none, type_c_current=1))]
+        == [(3000, "contract"), (3000, "advertised"), (1500, "advertised"), (900, "default")],
+    )
+    check(
+        "what the supply allows is not known with no advertised current, with a level the script does not know, after errors on the bus to the USB-C chip with no contract, and with a contract of 0 A or of more than 5 A",
+        [checks._supply_allows(r) for r in (dict(none, type_c_current=0), dict(none, type_c_current=9), dict(none, i2c_errors=3), dict(made, contract_ma=0), dict(made, contract_ma=65535))] == [None] * 5,
+    )
+    check("a contract is taken as read also after errors on the bus to the USB-C chip: only the advertised current may be old", checks._supply_allows(dict(made, i2c_errors=5))["ma"] == 3000)
+    text, judged, rows = draw(made, (1313.4, "all-on"))
+    check(
+        "a contract of 3 A and 1313 mA at all-on: the draw is inside the contract, and the details name both and the verdict",
+        judged == "inside"
+        and text == " The highest supply current this run measured is 1313 mA (all-on): inside the contract's 3.00 A at 5.0 V."
+        and rows == [(HIGHEST, "1313 mA (all-on; not calibrated)"), (ALLOWS, "3000 mA: the contract's 3.00 A at 5.0 V"), (JUDGED, "inside")],
+        f"{text} {rows}",
+    )
+    text, judged, rows = draw(made, (3200.0, "range 2"))
+    check(
+        "a contract of 3 A and 3200 mA measured: MORE than the contract; a meter is named first, and no part is called faulty",
+        judged == "above" and "3200 mA (range 2): MORE than the contract's 3.00 A at 5.0 V." in text and ADVICE in text and rows[0] == (HIGHEST, "3200 mA (range 2; not calibrated)") and rows[-1] == (JUDGED, "above"),
+        f"{text} {rows}",
+    )
+    text, judged, _ = draw(dict(made, contract_ma=5000), (5200.0, "range 2"))
+    check("above a contract of 5 A nobody is told to find a supply that offers more: USB-C gives 5 A at most", judged == "above" and "offers more" not in text and "USB-C gives 5 A at most" in text, text)
+    text, judged, _ = draw(made, (3000.4, "range 2"))
+    check("a reading is compared as it is shown: 3000.4 mA is 3000 mA, inside a contract of 3 A", judged == "inside" and "3000 mA (range 2): inside" in text, text)
+    text, judged, rows = draw(made)
+    check(
+        "a contract and no reading of a display check: the power input's own value is the one compared, and the summary and the details say that no display check measured the supply current",
+        judged == "inside"
+        and text == f" The highest supply current this run measured is 886 mA ({AT_END}; no display check measured the supply current): inside the contract's 3.00 A at 5.0 V."
+        and rows[0] == (HIGHEST, f"886 mA ({AT_END}; no display check measured the supply current; not calibrated)"),
+        f"{text} {rows}",
+    )
+    text, judged, rows = draw(dict(made, supply_ma=3300), (1300.0, "range 2"))
+    check(
+        "a value of the power input above every reading of the display checks: the summary and the details name the same highest reading, and it is MORE than the contract",
+        judged == "above" and f"3300 mA ({AT_END}): MORE than the contract's 3.00 A at 5.0 V." in text and rows[0] == (HIGHEST, f"3300 mA ({AT_END}; not calibrated)"),
+        f"{text} {rows}",
+    )
+    text, judged, _ = draw(none, (1313.0, "all-on"))
+    check("no contract and 3 A advertised: 1313 mA is inside the 3 A the supply advertises", judged == "inside" and text.endswith("(all-on): inside the 3 A the supply advertises."), text)
+    text, judged, _ = draw(dict(none, type_c_current=2), (1600.0, "range 2"))
+    check("no contract and 1.5 A advertised: 1600 mA is MORE than that", judged == "above" and "MORE than the 1.5 A the supply advertises." in text and ADVICE in text, text)
+
+    # "The default USB current" is not one number: 500 mA from a USB 2 port, 900 mA from a
+    # USB 3 port at most, and the controller cannot tell what the port gives.
+    default_only = dict(none, type_c_current=1)
+    text, judged, rows = draw(default_only, (1313.0, "all-on"))
+    check(
+        "only the default USB current and 1313 mA: MORE than the 900 mA it gives at most; the arena needs a supply and cable that allow more, and no part is called faulty",
+        judged == "above"
+        and "1313 mA (all-on): MORE than the 900 mA that the default USB current gives at most." in text
+        and ADVICE in text
+        and "not made for" not in text
+        and rows[1] == (ALLOWS, "900 mA: the 900 mA that the default USB current gives at most"),
+        f"{text} {rows}",
+    )
+    for ma in (895, 420):  # 895 mA: the bench record, with no display running
+        text, judged, _ = draw(dict(default_only, supply_ma=ma))
+        check(
+            f"only the default USB current and {ma} mA: not judged, because the controller cannot tell what the port gives; the supply is not called wrong and not called good",
+            judged == "not judged" and f"is {ma} mA" in text and "500 mA from a USB 2 port, 900 mA from a USB 3 port at most" in text and "cannot tell what this port gives" in text and "MORE" not in text and "inside" not in text,
+            text,
+        )
+
+    for name, rec in (("no advertised current", dict(none, type_c_current=0, cc_line=0)), ("errors on the bus to the USB-C chip and no contract", dict(none, i2c_errors=4)), ("a contract of 65.5 A", dict(made, contract_ma=65535))):
+        text, judged, rows = draw(rec, (1313.0, "all-on"))
+        check(
+            f"{name}: the draw is named and not compared",
+            judged == "not compared" and text == " The highest supply current this run measured is 1313 mA (all-on). It is not compared with what the supply allows: the record does not show that." and rows[1] == (ALLOWS, "not known"),
+            text,
+        )
+    text, judged, rows = draw(dict(made, current_fresh=False))
+    check("no fresh supply current and no reading of a display check: nothing is compared, and no value is quoted", judged == "not compared" and "mA" not in text and "no supply current was measured" in text and rows[0][1] == "none measured", text)
+    text, judged, _ = draw(dict(made, current_fresh=False), (1313.0, "all-on"))
+    check("no fresh supply current now, and a reading of a display check: that reading is compared", judged == "inside" and "1313 mA (all-on): inside the contract's 3.00 A at 5.0 V." in text, text)
+
+    # A reading of a display check that could not be taken: the highest reading may then
+    # not be the highest draw (the dark readings came, the one under load did not).
+    text, judged, rows = draw(made, (183.0, "dark"), (None, "all-on"), (181.0, "after all-off"))
+    check(
+        "the reading at all-on could not be taken: Supply power does not call 183 mA 'inside'; the draw is not judged, and the lost reading is named in the summary and in the details",
+        judged == "not judged"
+        and "1 reading of the display checks could not be taken (all-on), so the highest reading may not be the highest draw" in text
+        and "inside" not in text
+        and ("Readings of the display checks that could not be taken", "1: all-on") in rows,
+        f"{text} {rows}",
+    )
+    text, judged, rows = draw(made, (183.0, "dark"), *[(None, f"range {n}") for n in (6, 5, 4, 3, 2)])
+    check(
+        "five lost readings: four are named, and the rest is 'and more'",
+        judged == "not judged" and "5 readings of the display checks could not be taken (range 6, range 5, range 4, range 3 and more)" in text and rows[2][1] == "5: range 6, range 5, range 4, range 3 and more",
+        f"{text} {rows}",
+    )
+    text, judged, _ = draw(made, (3200.0, "range 3"), (None, "range 2"))
+    check("a lost reading does not hide a reading that was above the contract", judged == "above" and "3200 mA (range 3): MORE than" in text, text)
+
+    # A contract can change during a run. Each reading is compared with what the supply
+    # allowed around it: the power record before it and the next one after it.
+    one_amp, five_amp = dict(made, contract_ma=1000), dict(made, contract_ma=5000)
+    text, judged, rows = draw(five_amp, (1290.0, "range 2"), one_amp, before=one_amp)
+    check(
+        "1290 mA between two records of a 1 A contract, and a contract of 5 A at the end: MORE than the 1 A of that time, not 'inside the 5 A'",
+        judged == "above"
+        and "1290 mA (range 2): MORE than the contract's 1.00 A at 5.0 V." in text
+        and "inside" not in text
+        and rows[1] == (ALLOWS, "changed during this run: the contract's 1.00 A at 5.0 V, then the contract's 5.00 A at 5.0 V"),
+        f"{text} {rows}",
+    )
+    text, judged, _ = draw(one_amp, (1290.0, "range 2"), five_amp, before=five_amp)
+    check(
+        "1290 mA between two records of a 5 A contract, and a contract of 1 A at the end: the reading is not called above the 1 A, and the draw is not judged because the contract changed",
+        judged == "not judged"
+        and "MORE" not in text
+        and "What the supply allows changed during this run (the contract's 5.00 A at 5.0 V, then the contract's 1.00 A at 5.0 V), so the draw is not judged" in text
+        and "a change between two records is not seen" in text,
+        text,
+    )
+    for first, later in ((one_amp, five_amp), (five_amp, one_amp)):
+        text, judged, _ = draw(later, (1290.0, "range 2"), later, before=first)
+        check(
+            f"1290 mA between a record of {first['contract_ma'] / 1000:g} A and the next one of {later['contract_ma'] / 1000:g} A: nobody knows which contract held, so the reading is laid on neither, and the draw is not judged",
+            judged == "not judged" and "MORE" not in text and "inside" not in text and "changed during this run" in text,
+            text,
+        )
+    text, judged, _ = draw(dict(one_amp, supply_ma=1290), before=five_amp)
+    check("the power input's own value lags: a value read with the first record of a smaller contract is not laid on that contract", judged == "not judged" and "MORE" not in text, text)
+    text, judged, rows = draw(five_amp, (1290.0, "range 2"), five_amp, one_amp, (1100.0, "range 3"), one_amp, before=five_amp)
+    check(
+        "a reading that is not the highest of the run, and above what the supply allowed around it: it is named next to the highest one, with no word on which came first, and it has its own row in the details",
+        judged == "above"
+        and "is 1290 mA (range 2). Another reading (range 3) was 1100 mA: MORE than the contract's 1.00 A at 5.0 V, which is what the supply allowed then." in text
+        and "before it" not in text
+        and ("A reading above what the supply allowed", "1100 mA (range 3): more than the contract's 1.00 A at 5.0 V") in rows,
+        f"{text} {rows}",
+    )
+    text, judged, _ = draw(dict(made, contract_mv=5250), (1313.0, "all-on"), before=made)
+    check("a contract that changes its voltage and keeps its current is a change too", judged == "not judged" and "the contract's 3.00 A at 5.0 V, then the contract's 3.00 A at 5.2 V" in text, text)
+    text, judged, _ = draw(made, (1313.0, "all-on"), none, before=none)
+    check("no contract at the start and a contract at the end, every reading inside both: still not judged, and the change is named", judged == "not judged" and "the 3 A the supply advertises, then the contract's 3.00 A at 5.0 V" in text, text)
+    flip = [one_amp, five_amp] * 4
+    text, judged, rows = draw(five_amp, *flip, before=five_amp)
+    check("a supply that changes its contract many times: the list in the summary is cut", judged == "not judged" and "6 more changes" in text and text.count("the contract's") == 3, text)
+
+    # A reading above what the supply allowed is said with a FAIL of Supply power too: it
+    # may be why the supply dropped out.
+    def dropped_under_a_small_contract(p: bytearray) -> None:
+        p[12], p[13] = 100, 0  # a contract of 0.1 A: the simulated arena draws more with no display
+        p[22] = 1  # one power-good drop
+
+    r = run_patched(cat, patches={0x9B: dropped_under_a_small_contract})[0]["power-input"]
+    check(
+        "a power-good drop under a contract that the draw was above: Supply power fails for the drop, and the summary also names the reading above the contract",
+        r.status == "fail" and "Power good went low 1 times" in r.summary and "MORE than the contract's 0.10 A at 5.0 V." in r.summary and (JUDGED, "above") in r.details,
+        r.summary,
+    )
+
+    # The same through a run: the range check reads the supply current at each step.
+    res, _, ctx_ = display_run(["range", "power-input"])
+    r, j = res["power-input"], checks._judge_draw(ctx_.state["draw_log"])
+    check(
+        "after the range check, Supply power passes and names the highest supply current of the run as inside the contract; the readings of the range check are in it, and none was lost",
+        res["range"].status == "pass"
+        and r.status == "pass"
+        and j["display_readings"] >= 7  # dark, ranges 6 to 2, after Stop
+        and not j["missed"]
+        and j["over"] is None
+        and f"The highest supply current this run measured is {j['peak']['reading']} mA ({j['peak']['what']}): inside the contract's 5.00 A at 5.0 V." in r.summary,
+        f"{res['range'].summary} / {r.summary}",
+    )
+    check("the highest reading is the one the range check took at range 2, its brightest step", j["peak"]["what"] == "range 2" and j["peak"]["display_check"], str(j["peak"]))
+    check(
+        "the details of Supply power carry the highest reading, what the supply allows, and the verdict",
+        (ALLOWS, "5000 mA: the contract's 5.00 A at 5.0 V") in r.details and (JUDGED, "inside") in r.details and (HIGHEST, f"{j['peak']['reading']} mA (range 2; not calibrated)") in r.details,
+        str(r.details),
+    )
+
+    # The 1 ms samples do not come while the arena is lit (as a controller that is too busy
+    # under load): the readings at each range are lost, the dark ones come.
+    def no_fresh_samples_when_lit(p: bytearray, link) -> None:
+        if any(f[0] == 0xFF and len(f) == 2 for f in link.sent) and 0x30 not in ops(link):
+            for i in range(p[10]):
+                p[11 + 7 * i + 6] |= 0x04  # every sample repeats the one before: no fresh value
+
+    res, _, ctx_ = display_run(["range", "power-input"], patches={0x97: no_fresh_samples_when_lit})
+    r, j = res["power-input"], checks._judge_draw(ctx_.state["draw_log"])
+    check(
+        "the supply current cannot be read while the arena is lit: the range check ends at its first step, and Supply power does not call the dark readings 'inside': the draw is not judged, and the lost reading is named",
+        res["range"].status != "pass"
+        and r.status == "check"
+        and j["missed"] == ["range 6"]
+        and "1 reading of the display checks could not be taken (range 6), so the highest reading may not be the highest draw" in r.summary
+        and "inside" not in r.summary
+        and ("Readings of the display checks that could not be taken", "1: range 6") in r.details
+        and (JUDGED, "not judged") in r.details,
+        f"{res['range'].summary} / {r.summary}",
+    )
+
+
+    def default_current_only(p: bytearray) -> None:
+        as_on_the_bench(p)
+        p[4] = 1  # the supply advertises the default USB current
+
+    res, _, ctx_ = display_run(["range", "power-input"], patches={0x9B: default_current_only})
+    r = res["power-input"]
+    check(
+        "a supply with no contract that advertises only the default USB current: the range check still shows range 2 (nothing is limited), and Supply power is CHECK and says the draw was MORE than the default USB current",
+        res["range"].status == "pass"
+        and r.status == "check"
+        and r.summary.startswith("No USB-C contract. The supply advertises the default USB current at 5 V.")
+        and "MORE than the 900 mA that the default USB current gives at most." in r.summary
+        and "the arena needs a supply and cable that allow more current" in r.summary,
+        f"{res['range'].summary} / {r.summary}",
+    )
+
+    def small_contract(p: bytearray) -> None:
+        p[12], p[13] = 1000 & 0xFF, 1000 >> 8  # a contract of 1 A
+
+    res, _, _ = display_run(["range", "power-input"], patches={0x9B: small_contract})
+    r = res["power-input"]
+    check("a contract of 1 A and more than 1 A at range 2: Supply power is CHECK, not PASS and not FAIL", r.status == "check" and "MORE than the contract's 1.00 A at 5.0 V." in r.summary and r.summary.startswith("Contract 5.0 V at 1.00 A"), r.summary)
+
+    # The contract changes between the display and Supply power, and no counter of the power
+    # input moves: 1 A while the range check shows light, 5 A afterwards; and the other way.
+    def contract_by_time(first_ma: int, later_ma: int):
+        def fn(p: bytearray, link) -> None:
+            ma = later_ma if ops(link).count(0x9B) > reads_in_range[0] else first_ma  # the read in hand is counted
+            p[12], p[13] = ma & 0xFF, ma >> 8
+
+        return fn
+
+    reads_in_range = [10**9]
+    res, link_, _ = display_run(["range", "power-input"], patches={0x9B: contract_by_time(1000, 1000)})
+    reads_in_range[0] = ops(link_).count(0x9B) - 1  # every read of the power input but the one at Supply power
+    for first_ma, later_ma, want, word in ((1000, 5000, "MORE than the contract's 1.00 A at 5.0 V", "the false PASS of a comparison with the last contract alone"), (5000, 1000, "so the draw is not judged", "no overload is laid on a contract that was not there")):
+        res, _, _ = display_run(["range", "power-input"], patches={0x9B: contract_by_time(first_ma, later_ma)})
+        r = res["power-input"]
+        check(
+            f"a contract of {first_ma / 1000:g} A during the range check and of {later_ma / 1000:g} A at Supply power: CHECK ({word})",
+            r.status == "check" and want in r.summary and r.summary.startswith(f"Contract 5.0 V at {later_ma / 1000:.2f} A") and ("MORE than" in r.summary) == (first_ma == 1000),
+            r.summary,
+        )
 
     def hot_panel(p: bytearray) -> None:
         p[4 + 4 * 2] = 900 & 0xFF  # panel 3: 90.0 C
