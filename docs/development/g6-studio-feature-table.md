@@ -2052,7 +2052,7 @@ the link of `448ae49`), unit test 620 / 620, frame test 349 / 349, browser smoke
 772 / 772, the pass against the simulated controller 116 / 0 / 0 (every option) and 106 / 0 / 4 (bench
 options), `pixi run test` 89 of 89 files, Prettier clean on the changed JS. The new bridge, unit and
 browser checks were not run against the code before (Codex reproduced those faults); the link checks
-were. **Not run on the board, and not reviewed by Codex.**
+were. **Not reviewed by Codex.** On the board: run 16, below.
 
 **Not changed, for Michael** (design, in `frame-findings-2026-12-31.md`): one object for the life of
 a request in place of `_inflight`, `_reportOwed` and the flags; the link as a generated copy; a number
@@ -2060,6 +2060,36 @@ allocator that knows its open requests; the ceilings of the pass (now 112 frame 
 stepping at 20 Hz); a late reply of an old connection that has the number and opcode of a new
 request. Not shown anywhere: what Chrome does with `writer.abort()` on a real USB port that has
 stalled. The simulator still gives check sums at once.
+
+### Hardware run 16: the page and the link after the fourth review, on the board (2027-01-01, 02:52)
+
+Asked for by the planning session: `f674042` had not run on the board. One run from the pushed
+`f674042` on the bench controller (build `9884f90`, read at Connect; frame version 2, 20 of 40
+panels), in a gap of the firmware session's overnight soak, nobody at the arena, range 3,
+`--d34 --d34-free --strict --no-trigger`, no `--attended`: the same pass as runs 14 and 15.
+**105 passed, 0 failed, 4 skipped** (not asked for: Qwiic, Analog Out, Digital IO 1 / 2 as outputs,
+window tables). Record: `g6-studio-hw-10-10-2027-01-01-run16-f674042`.
+
+Two checks fewer than run 15, and not because of the page: the controller reported Digital IO 1 as a
+trigger input this time (an output in run 15), so the pass had no output to switch off for the
+Digital IO 3 / 4 check and none to put back. Every other check is the one of run 15.
+
+| | |
+|---|---|
+| On the wire | 4788 reads and 33 other requests of the page, 4 reads of the bridge itself. No request without a reply, no reply that answered no open request, no byte that was not part of a frame, no unasked frame; the reply order was never lost |
+| The link | No command refused or held back; no `ARENA_WRITE_STALLED`, `ARENA_NOT_SENT` or `ARENA_NO_FREE_NUMBER` in the page's log; 5 Stops, 5 acknowledged; Disconnect, then Connect again without a reload |
+| The controller's link counts (`9C`) | Between the first and the last read of the pass: 4794 commands run, 4794 replies sent whole; the other five counts unchanged |
+| Panels | No mismatch, no bad reply on any position, 218,180 replies matched from the 20 present panels. Read panels: "Panel firmware: 2 different" (panels 1 to 10 and 11 to 20), with the panel list read whole |
+| Displays | 6 x all on, 4 x pattern, 3 x streamed frame, none brighter than range 3; no late or skipped frame; the protocol run finished in 4 s |
+| Digital IO 3 / 4 | Outputs, PWM 25 % at 500 Hz read back, then inputs and no PWM again, by the pass itself |
+| End | The script's own Stop acknowledged; no display running; Analog Out 0 V; roles (both trigger inputs), direction, mode and all-on range as found; the controller did not restart (up for 32,266 s) |
+
+What this run does not show: the faults the fourth review fixed. A connection that ends with a write
+the port has not reported, a panel list that changes between its pages, a status read that fails, and
+a pass that uses up its request numbers did not occur, and a healthy board does not make them occur:
+they are shown on fake devices only. The page ran in headless Chrome through the serial bridge: the
+write report is the bridge's, not the one of Chrome's own Web Serial. `f674042` is not reviewed by
+Codex.
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
