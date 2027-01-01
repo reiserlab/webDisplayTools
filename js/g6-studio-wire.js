@@ -31,6 +31,7 @@
         GET_METRONOME: 0x95,
         GET_ANALOG_SAMPLES: 0x97,
         GET_POWER_INPUT: 0x9b,
+        GET_LINK_COUNTERS: 0x9c,
         PANEL_INVENTORY_SCAN: 0xd0,
         GET_PANEL_BANK_WINDOWS: 0xdc,
         SET_PANEL_BANK_WINDOWS: 0xdd,
@@ -52,7 +53,15 @@
         MODES: 15,
         POWER_INPUT: 16,
         // The controller plays a pattern with more panel rows than it drives (contract section 10).
-        LARGER_PATTERN: 17
+        LARGER_PATTERN: 17,
+        // Contract section 11. This page NAMES the two bits and sends neither command:
+        // LED scan 0xDB / 0xDA (any other command ends a running scan, 0xC2 included) and
+        // the raw panel message 0xD7 (it can write a panel's stored tables).
+        LED_SCAN: 18,
+        PANEL_RAW: 19,
+        // "G6 controller link: wire format, version 2" (js/g6-studio-frame.js). A controller
+        // that answers this page at all speaks it: the bit is shown, not asked for.
+        COMMAND_FRAME: 20
     };
 
     // `info` is ArenaWireG6.decodeControllerInfo(); a reply without the list has no feature.
@@ -294,6 +303,18 @@
         return BOARDS[id] || 'board ' + id;
     }
 
+    // The firmware build, from 2026-12-30 one per board (firmware commit 1fc197b). The
+    // controller does not send the name: it follows from the board id and from feature
+    // bits 18 and 19, which only these builds set. → the name, or null when the reply does
+    // not say (older firmware, and the 10-10 v1 build, which sets neither bit).
+    function buildName(boardId, info) {
+        const scan = hasFeature(info, FEATURE.LED_SCAN);
+        const raw = hasFeature(info, FEATURE.PANEL_RAW);
+        if (boardId === 2 && scan && raw) return 'arena-10-10-v2';
+        if (boardId === 3 && raw && !scan) return 'arena-10-14';
+        return null;
+    }
+
     // Reply of 0x1E, and of an accepted 0x1D.
     function decodeOperatingMode(resp) {
         const p = okPayload(resp, OPERATING_MODE_BYTES);
@@ -427,6 +448,17 @@
         };
     }
 
+    // ───────────────────────── Analog In calibration record (0xA7) ─────────────────────────
+
+    // Flags (byte 3) bit 6: the Analog In 2 points were taken on the other converter. They
+    // stay in force, and the calibration of Analog In 2 should be repeated (firmware
+    // ca55d94). Only this record has the mark: 0xA4 and 0x97 show the input as calibrated.
+    const CAL_AI2_OTHER_CONVERTER = 0x40;
+    // `cal` is ArenaWireG6.decodeAnalogCal(); null = not read.
+    function ai2CalRepeat(cal) {
+        return !!(cal && typeof cal.flags === 'number' && cal.flags & CAL_AI2_OTHER_CONVERTER);
+    }
+
     // ───────────────────────── power input (bit 16) ─────────────────────────
 
     const PD_STATE_NAMES = [
@@ -471,6 +503,52 @@
             powerGoodDrops: p[22],
             sources
         };
+    }
+
+    // ───────────────────────── link counters (bit 20) ─────────────────────────
+
+    // [01 9C]: what the controller counted on its side of the link since its restart
+    // (wire format version 2, section 8). No arguments, changes nothing.
+    function encodeGetLinkCounters() {
+        return Uint8Array.from([0x01, OPCODES.GET_LINK_COUNTERS]);
+    }
+
+    const LINK_COUNTERS_VERSION = 2;
+    const LINK_COUNTERS_BYTES = 29; // version u8, then seven u32
+
+    /**
+     * 0x9C reply -> the seven counts, or null for a reply this page cannot read.
+     *   run            commands the controller ran (a refusal by the command itself counts)
+     *   badFrames      frames with a wrong check sum, length or escape
+     *   unfinished     frames ended by the next start marker
+     *   refused        commands refused before they ran (number 0, too long, busy)
+     *   bytesDropped   bytes received that were not part of a good frame
+     *   replies        replies sent whole
+     *   repliesDropped replies dropped because USB did not take them
+     */
+    function decodeLinkCounters(resp) {
+        const p = okPayload(resp, LINK_COUNTERS_BYTES);
+        if (!p || p[0] !== LINK_COUNTERS_VERSION || p.length !== LINK_COUNTERS_BYTES) return null;
+        return {
+            version: p[0],
+            run: u32(p, 1),
+            badFrames: u32(p, 5),
+            unfinished: u32(p, 9),
+            refused: u32(p, 13),
+            bytesDropped: u32(p, 17),
+            replies: u32(p, 21),
+            repliesDropped: u32(p, 25)
+        };
+    }
+
+    // ───────────────────────── panel presence (bit 0) ─────────────────────────
+
+    // [02 D0 00]: the controller checks again which panels answer, then replies with the
+    // first page of its panel list (0xD1 form). Display stopped; the controller turns its
+    // outputs off first. For firmware without the identity read (bit 11), whose
+    // [02 D0 02] does the same check before it reads the panels.
+    function encodeRescanPresence() {
+        return Uint8Array.from([0x02, OPCODES.PANEL_INVENTORY_SCAN, 0x00]);
     }
 
     // ───────────────────────── panel identity (bit 11) ─────────────────────────
@@ -635,6 +713,17 @@
         return scan;
     }
 
+    // A table read from a panel (decodePanelWindows) → {mode, windows} when a request can
+    // set it again and it is what the panel shows with, else null: not read, a panel that
+    // reports a status other than 0 (the controller counts that as a failed read-back), a
+    // table the scan does not run yet, a mode other than 0 or 1, on-times over the limits.
+    function revertibleTable(scan) {
+        if (!scan || scan.panelStatus !== 0 || !scan.applied) return null;
+        if (scan.activeMode !== 0 && scan.activeMode !== 1) return null;
+        if (windowsProblem(scan.activeWindows)) return null;
+        return { mode: scan.activeMode, windows: scan.activeWindows.slice() };
+    }
+
     // [0D DD first last 00 mode 4 x u16]: apply a table to panels first..last for this
     // session only (action 0: nothing is stored on a panel). This page never sends
     // action 1 (store) or 2 (erase), so the encoder does not take an action.
@@ -665,7 +754,9 @@
         const first = p[0];
         const last = p[1];
         const n = last - first + 1;
-        if (n < 1 || p.length < 3 + n) return null;
+        // The reply is exactly its count and one result per panel, and the count is the
+        // number of results 0: a reply that contradicts itself is not read.
+        if (n < 1 || p.length !== 3 + n) return null;
         const panels = [];
         for (let i = 0; i < n; i++) {
             const code = p[3 + i];
@@ -676,13 +767,187 @@
                 text: SET_RESULT_TEXT[code] || 'result ' + code
             });
         }
+        if (panels.filter((x) => x.ok).length !== p[2]) return null;
         return { first, last, okCount: p[2], allOk: p[2] === n, panels };
+    }
+
+    // ───────────── a file on the card, read in blocks (0x8C, feature bit 13) ─────────────
+    // Wire format version 2 (command-frame-spec-v2-2026-12-31.md): the request is
+    // [index u16, offset u32, length u16]; the controller gives at most 4096 bytes. The
+    // reply: file size u32, the request's offset u32, pattern-list generation u16 (it
+    // changes when a file on the card is added, deleted, renamed or rewritten), the
+    // request's index u16, then the bytes.
+    //
+    // This is G6 Studio's own reader (the shared session's reads 184 bytes a request and
+    // decodes a reply with a one-byte length). It asks the link for STRUCTURED replies:
+    // send(command, { structured: true }) → { status, opcode, payload }.
+    //
+    // BLOCK_BYTES is what a page asks for. With every byte of the reply escaped, the frame
+    // of a 480-byte block is 999 bytes on the wire: under the 1 KB that the serial input
+    // queue of Chrome on macOS holds (a longer reply can lose bytes there; the check sum
+    // would catch it, and the read would fail).
+    const BLOCK_READ = 0x8c;
+    const BLOCK_HEADER = 12;
+    const BLOCK_BYTES = 480;
+    const BLOCK_BYTES_LIMIT = 4096; // the most the controller gives for one request
+    const READ_CANCELLED = 'G6_READ_CANCELLED';
+
+    // [09 8C index(2) offset(4) length(2)]: the command form with the 16-bit length of the
+    // wire (js/g6-studio-frame.js writes it as it is).
+    function encodeBlockRead(index, offset, length) {
+        const n = length == null ? BLOCK_BYTES : length;
+        for (const [v, name, max] of [
+            [index, 'index', 0xffff],
+            [offset, 'offset', 0xffffffff],
+            [n, 'length', BLOCK_BYTES_LIMIT]
+        ]) {
+            if (!Number.isInteger(v) || v < 0 || v > max)
+                throw new RangeError(name + ' must be 0..' + max + ', got ' + v);
+        }
+        if (index < 1) throw new RangeError('index must be >= 1 (1-based), got ' + index);
+        return Uint8Array.from([
+            9,
+            BLOCK_READ,
+            index & 0xff,
+            index >> 8,
+            offset & 0xff,
+            (offset >>> 8) & 0xff,
+            (offset >>> 16) & 0xff,
+            (offset >>> 24) & 0xff,
+            n & 0xff,
+            n >> 8
+        ]);
+    }
+
+    // A structured reply → { ok, status, fileSize, offset, generation, index, data, message },
+    // or null when it is not a reply to a block read, or too short to be one.
+    function decodeBlock(r) {
+        if (!r || r.opcode !== BLOCK_READ || !(r.payload instanceof Uint8Array)) return null;
+        const p = r.payload;
+        if (r.status !== 0) {
+            return {
+                ok: false,
+                status: r.status,
+                fileSize: null,
+                offset: null,
+                generation: null,
+                index: null,
+                data: new Uint8Array(0),
+                message: String.fromCharCode.apply(null, Array.from(p.subarray(0, 200)))
+            };
+        }
+        if (p.length < BLOCK_HEADER) return null;
+        const u32 = (i) => (p[i] | (p[i + 1] << 8) | (p[i + 2] << 16) | (p[i + 3] << 24)) >>> 0;
+        return {
+            ok: true,
+            status: 0,
+            fileSize: u32(0),
+            offset: u32(4),
+            generation: p[8] | (p[9] << 8),
+            index: p[10] | (p[11] << 8),
+            data: p.subarray(BLOCK_HEADER),
+            message: ''
+        };
+    }
+
+    /**
+     * One file of the card, block by block. Stops with an Error on: a refused request (the
+     * controller's own text is in the message), a reply for another index or offset, a
+     * file size or pattern-list generation that differs from the first block's, a block
+     * that is not exactly the bytes asked for, a file above `maxBytes` (asked BEFORE
+     * anything is allocated: the size comes from the controller), the time limit, and
+     * `cancelled()` (code 'G6_READ_CANCELLED'; asked before every request and after every
+     * reply, so a read that is no longer wanted ends between two blocks).
+     * @param {function} send (command, opts) → Promise of a structured reply
+     *   { status, opcode, payload }: the page passes (c, o) => session.send(c, o) and
+     *   names { structured: true } in opts.send
+     * @param {number} index 1-based pattern index
+     * @param {object} [opts] { blockBytes (BLOCK_BYTES), maxBytes (no limit), timeoutMs
+     *   (whole file, no limit), cancelled(), onProgress(bytesRead, fileSize), send: options
+     *   for every request (the lane), what (start of every error text) }
+     * @returns {Promise<{bytes: Uint8Array, generation: number, blocks: number}>}
+     */
+    async function readFileBlocks(send, index, opts) {
+        const o = opts || {};
+        const what = o.what || 'pattern read';
+        const block = o.blockBytes == null ? BLOCK_BYTES : o.blockBytes;
+        if (!Number.isInteger(block) || block < 1 || block > BLOCK_BYTES_LIMIT)
+            throw new RangeError('blockBytes must be 1..' + BLOCK_BYTES_LIMIT + ', got ' + block);
+        const t0 = Date.now();
+        const check = (got, size) => {
+            if (o.cancelled && o.cancelled()) {
+                const err = new Error(what + ' cancelled at ' + got + '/' + size + ' bytes');
+                err.code = READ_CANCELLED;
+                throw err;
+            }
+            if (o.timeoutMs && Date.now() - t0 > o.timeoutMs)
+                throw new Error(what + ' timed out after ' + got + '/' + size + ' bytes');
+        };
+        const fail = (got, text) => new Error(what + ' failed at byte ' + got + ': ' + text);
+        const changed = () =>
+            new Error(what + ' stopped: the files on the card changed while it was being read');
+        let size = null;
+        let generation = null;
+        let buf = null;
+        let got = 0;
+        let blocks = 0;
+        while (size === null || got < size) {
+            check(got, size);
+            const b = decodeBlock(await send(encodeBlockRead(index, got, block), o.send || {}));
+            check(got, size); // again after the reply: the request may have waited in the queue
+            if (!b) throw fail(got, 'no block reply');
+            if (!b.ok) throw fail(got, b.message || 'status ' + b.status);
+            if (b.index !== index || b.offset !== got)
+                throw fail(got, 'the reply is for pattern ' + b.index + ', byte ' + b.offset);
+            if (size === null) {
+                if (o.maxBytes != null && b.fileSize > o.maxBytes) {
+                    throw new Error(
+                        what +
+                            ' refused: the controller reports a file of ' +
+                            b.fileSize +
+                            ' bytes (the limit is ' +
+                            o.maxBytes +
+                            ')'
+                    );
+                }
+                size = b.fileSize;
+                generation = b.generation;
+                buf = new Uint8Array(size);
+            } else if (b.fileSize !== size || b.generation !== generation) throw changed();
+            // Exactly the bytes asked for, or what the file has left: fewer would never
+            // end, more is not this file.
+            const want = Math.min(block, size - got);
+            if (b.data.length !== want) {
+                throw new Error(
+                    what +
+                        ' stopped at ' +
+                        got +
+                        '/' +
+                        size +
+                        ' bytes: a block of ' +
+                        b.data.length +
+                        ' bytes, expected ' +
+                        want
+                );
+            }
+            buf.set(b.data, got);
+            got += want;
+            blocks++;
+            if (o.onProgress) o.onProgress(got, size);
+        }
+        return { bytes: buf, generation, blocks };
     }
 
     const api = {
         OPCODES,
         FEATURE,
         hasFeature,
+        BLOCK_BYTES,
+        BLOCK_BYTES_LIMIT,
+        READ_CANCELLED,
+        encodeBlockRead,
+        decodeBlock,
+        readFileBlocks,
         refusalText,
         RANGE_MAX,
         isRange,
@@ -701,10 +966,13 @@
         decodeOperatingMode,
         BOARDS,
         boardName,
+        buildName,
         OPERATING_MODE_BYTES,
         OPERATING_MODE_VERSION,
         RANGE_MAX_EXACT_2P,
         modeProblem,
+        CAL_AI2_OTHER_CONVERTER,
+        ai2CalRepeat,
         encodeGetMetronome,
         encodeClearMetronome,
         decodeMetronome,
@@ -719,6 +987,9 @@
         encodeGetPowerInput,
         decodePowerInput,
         POWER_INPUT_BYTES,
+        encodeGetLinkCounters,
+        decodeLinkCounters,
+        encodeRescanPresence,
         encodeStartIdentitySweep,
         encodeGetPanelIdentity,
         decodeIdentitySummary,
@@ -733,6 +1004,7 @@
         windowsProblem,
         encodeGetPanelWindows,
         decodePanelWindows,
+        revertibleTable,
         encodeApplyPanelWindows,
         decodeSetPanelWindows,
         SET_RESULT_TEXT

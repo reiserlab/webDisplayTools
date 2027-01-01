@@ -467,6 +467,16 @@ console.log('\n=== wire: replies ===');
         [false, 3, [true, true, false, true], 5]
     );
     check(
+        'a set-windows reply that contradicts itself is not read: a count that is not the number of results 0, a byte too many, a byte too few',
+        [
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [3, 6, 4, 0, 0, 1, 0])),
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [3, 6, 3, 0, 0, 1, 0, 0])),
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [3, 6, 3, 0, 0, 1])),
+            GW.decodeSetPanelWindows(frame(0xdd, 0, [7, 7, 1, 1]))
+        ],
+        [null, null, null, null]
+    );
+    check(
         'windowsProblem',
         [
             GW.windowsProblem([1, 2, 3, 4]),
@@ -794,6 +804,20 @@ console.log('\n=== core: panels (rows 19 to 21) ===');
             [6, 6, 3200]
         ]
     );
+    const kept = new Map([
+        [1, {}],
+        [3, {}]
+    ]);
+    check(
+        'the test table goes only to panels whose table was read',
+        Core.windowTargets([1, 2, 3, 4], kept),
+        { apply: [1, 3], left: [2, 4] }
+    );
+    check('no table read: no panel gets the test table', Core.windowTargets([5, 6], new Map()), {
+        apply: [],
+        left: [5, 6]
+    });
+    check('no panels asked', Core.windowTargets(null, kept), { apply: [], left: [] });
 }
 
 console.log('\n=== core: protocol plan (rows 22 and 23) ===');
@@ -959,6 +983,19 @@ console.log('\n=== core: log (row 24) ===');
     check('the log is capped', [log.lines.length, log.dropped], [3, 2]);
     checkBool('the saved text says lines were dropped', /2 earlier lines/.test(log.text()));
     checkBool('and marks warnings', /\[warn\] line 3/.test(log.text()));
+    check('a mark counts every line ever added', log.total, 5);
+    check(
+        'the lines after a mark, also when older lines were dropped',
+        [log.since(4).map((l) => l.text), log.since(0).length, log.since(5)],
+        [['line 4'], 3, []]
+    );
+    log.clear();
+    log.add('info', 'after the clear');
+    check(
+        'a mark stays valid across Clear',
+        [log.total, log.since(5).map((l) => l.text)],
+        [6, ['after the clear']]
+    );
     check('hex', Core.hexBytes(Uint8Array.from([1, 0xff, 0x1e]), 12), '01 FF 1E');
 }
 
@@ -1199,9 +1236,12 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
     const pw = GW.decodePowerInput(ask(GW.encodeGetPowerInput()));
     checkBool('power input', pw.powerGood && pw.contract && pw.supplyMa > 0);
     const dark = pw.supplyMa;
+    // The status record's current is a filtered reading: it needs about 2 s to follow.
     ask(GW.encodeAllOnRange(0));
+    clock += 3000;
     const bright = GW.decodePowerInput(ask(GW.encodeGetPowerInput())).supplyMa;
     ask(GW.encodeAllOnRange(3));
+    clock += 3000;
     const dim = GW.decodePowerInput(ask(GW.encodeGetPowerInput())).supplyMa;
     checkBool(
         'the supply current follows the light (all-on, then range 3)',
@@ -1282,6 +1322,82 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         [w2.activeWindows, w2.storedWindows],
         [[1000, 2000, 3000, 4000], null]
     );
+    ctl.state.inject.windowRead = [2];
+    check(
+        'a panel can be made to give no reply to the table read',
+        [
+            Wire.decodeResponse(ask(GW.encodeGetPanelWindows(2))).ok,
+            !!GW.decodePanelWindows(ask(GW.encodeGetPanelWindows(3)))
+        ],
+        [false, true]
+    );
+    ctl.state.inject.windowRead = [];
+    ctl.state.inject.windowSilent = [2];
+    check(
+        'a panel can be made to give no answer at all to the table read',
+        [
+            ctl.handle(GW.encodeGetPanelWindows(2)).length,
+            ctl.handle(GW.encodeGetPanelWindows(3)).length > 0
+        ],
+        [0, true]
+    );
+    ctl.state.inject.windowSilent = [];
+    {
+        const scan = GW.decodePanelWindows(ask(GW.encodeGetPanelWindows(3)));
+        check('a table that was read can be set again', GW.revertibleTable(scan), {
+            mode: scan.activeMode,
+            windows: scan.activeWindows
+        });
+        const not = (change) => GW.revertibleTable(Object.assign({}, scan, change));
+        check(
+            'not kept for Revert: no table, a panel status other than 0, a table the scan does not run yet, a mode or on-times a request cannot carry',
+            [
+                GW.revertibleTable(null),
+                not({ panelStatus: 0x40 }),
+                not({ applied: false }),
+                not({ activeMode: 2 }),
+                not({ activeWindows: [46000, 0, 0, 0] }),
+                not({ activeWindows: [20000, 20000, 5000, 4000] })
+            ],
+            [null, null, null, null, null, null]
+        );
+        ctl.state.inject.windowLate = { panel: 3, ms: 2300 };
+        check(
+            'a table reply can be marked to come late (the browser transport delays it)',
+            [
+                ctl.handle(GW.encodeGetPanelWindows(3)).lateMs,
+                ctl.handle(GW.encodeGetPanelWindows(2)).lateMs
+            ],
+            [2300, undefined]
+        );
+        ctl.state.inject.windowLate = null;
+        ctl.state.inject.windowSet = { 2: 1 };
+        const forced = GW.decodeSetPanelWindows(
+            ctl.handle(GW.encodeApplyPanelWindows(1, 3, 1, [1100, 2100, 3100, 4100]))
+        );
+        check(
+            'a table request can be made to fail for one panel: its result is reported, it keeps its table, the others take the new one',
+            [
+                forced.okCount,
+                forced.panels.map((x) => x.code),
+                GW.decodePanelWindows(ctl.handle(GW.encodeGetPanelWindows(2))).activeWindows.join(),
+                GW.decodePanelWindows(ctl.handle(GW.encodeGetPanelWindows(3))).activeWindows.join()
+            ],
+            [2, [0, 1, 0], '1000,2000,3000,4000', '1100,2100,3100,4100']
+        );
+        ctl.state.inject.windowSet = {};
+        ctl.state.inject.windowSetSilent = true;
+        check(
+            'a table request can be made to get no answer, and the panels have the table all the same',
+            [
+                ctl.handle(GW.encodeApplyPanelWindows(1, 3, 1, [1200, 2200, 3200, 4200])).length,
+                GW.decodePanelWindows(ctl.handle(GW.encodeGetPanelWindows(2))).activeWindows.join()
+            ],
+            [0, '1200,2200,3200,4200']
+        );
+        ctl.state.inject.windowSetSilent = false;
+        ctl.handle(GW.encodeApplyPanelWindows(1, 3, 1, [1000, 2000, 3000, 4000]));
+    }
     for (const r of Core.revertPlan(before))
         ask(GW.encodeApplyPanelWindows(r.first, r.last, r.mode, r.windows));
     check(
@@ -1346,6 +1462,69 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
         index: 2,
         frameCount: 4
     });
+    // The range a trial names belongs to the trial (firmware tests/test_trial_range.py).
+    checkBool('all on replaces the trial', ok(GW.encodeAllOnRange(3)));
+    const late = Wire.decodeResponse(ask(Wire.encodeSetFramePosition(1)));
+    check(
+        'after it a frame of the old file is refused: its stored byte is a duty',
+        [late.ok, /no pattern/i.test(late.text || '')],
+        [false, false]
+    );
+    checkBool(
+        'the pattern is still open and plays when a trial names a range again',
+        ok(Wire.encodeTrialParams({ mode: 3, patternId: 3, duty: GW.trialRangeParam(2) })) &&
+            ok(Wire.encodeSetFramePosition(1))
+    );
+    checkBool(
+        'a file that stores a range, at range 5 for the trial',
+        ok(Wire.encodeTrialParams({ mode: 3, patternId: 1, duty: GW.trialRangeParam(5) }))
+    );
+    check(
+        'the display runs at the range of the trial',
+        [ctl.state.displayActive, ctl.state.range],
+        [true, 5]
+    );
+    // The firmware reads no pattern file while a display runs (tests/test_pattern_block.py:
+    // test_block_refused_while_display_active). The page's preview depends on it.
+    const held = Wire.decodePatternBlock(ask(Wire.encodeGetPatternBlock(1, 0, 184)));
+    check(
+        'a block read while a display runs is refused with status 10 and the words of the firmware',
+        [held.ok, held.status, held.message, ctl.state.blockRefused],
+        [false, 10, 'Stop display first', 1]
+    );
+    checkBool('All off ends the trial', ok(Wire.encodeAllOff()));
+    check(
+        'and answered again after All off',
+        Wire.decodePatternBlock(ask(Wire.encodeGetPatternBlock(1, 0, 184))).ok,
+        true
+    );
+    checkBool('a frame position after it is accepted', ok(Wire.encodeSetFramePosition(1)));
+    check(
+        'and shows the frame at the range stored in the file, not at the range of the trial',
+        [ctl.state.displayActive, ctl.state.range],
+        [true, pats[0].storedByte || 0]
+    );
+    checkBool('Stop', ok(Wire.encodeStop()));
+    // A streamed frame replaces the trial too.
+    checkBool(
+        'a trial at range 5 again',
+        ok(Wire.encodeTrialParams({ mode: 3, patternId: 1, duty: GW.trialRangeParam(5) }))
+    );
+    {
+        const blank = new Uint8Array(Wire.streamFrameBytes(ctl.panels.length, 16));
+        for (let k = 0; k < ctl.panels.length; k++) blank[4 + (k + 1) * 203 - 1] = 4;
+        checkBool(
+            'a streamed frame at range 4',
+            ok(Wire.encodeStreamFrame(blank, { panels: ctl.panels.length }))
+        );
+    }
+    checkBool('a frame position after the streamed frame', ok(Wire.encodeSetFramePosition(1)));
+    check(
+        'shows the frame at the range stored in the file: the streamed frame ended the trial',
+        ctl.state.range,
+        pats[0].storedByte || 0
+    );
+    checkBool('Stop again', ok(Wire.encodeStop()));
     check(
         'a command the model does not know is an error, as on the firmware',
         Wire.decodeResponse(ask(Uint8Array.from([1, 0x77]))).ok,
@@ -1556,6 +1735,139 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
         [true, false]
     );
 
+    // A pattern file is read in blocks, and only when the controller says it has them.
+    check(
+        'the gate of a pattern preview is feature bit 13 (block read)',
+        [
+            Core.gates({ featureBits: 1 << 13 }, null).blockRead,
+            Core.gates({ featureBits: (0xffffffff & ~(1 << 13)) >>> 0 }, null).blockRead,
+            Core.gates(null, null).blockRead
+        ],
+        [true, false, false]
+    );
+    {
+        const page = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+        const gate = page.indexOf('if (!st.g.blockRead)');
+        const read = page.indexOf('GW.readFileBlocks(');
+        checkBool(
+            'the page asks that gate before it reads a pattern file, and reads one in one place only',
+            gate > 0 &&
+                read > gate &&
+                page.indexOf('GW.readFileBlocks(', read + 1) < 0 &&
+                !/readPatternFile|sendBulkRead|encodeGetPatternBlock/.test(page)
+        );
+        // The simulated controller reads a block with the 16-bit length of the wire: 1024
+        // bytes in one reply, more than the reply form holds, through the frame file.
+        const FrameFile = require('../js/g6-studio-frame.js');
+        const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+        const sim = Sim.createController({ patterns: pats });
+        const stream = Sim.byteStream(sim);
+        const size = pats[0].bytes.length;
+        const ask = (len, no) => {
+            const outs = stream.feed(
+                FrameFile.buildFrame(no, 0x8c, [1, 0, 0, 0, 0, 0, len & 0xff, len >>> 8])
+            );
+            const ev = FrameFile.reader(FrameFile.MAX_N_REPLY).feed(outs[0].bytes);
+            return ev.length === 1 && ev[0].frame ? ev[0].frame : null;
+        };
+        const want = Math.min(1024, size);
+        const blk = ask(1024, 40);
+        check(
+            'a block read of 1024 bytes over the wire gives that many bytes of the file',
+            [
+                size > 300,
+                blk && blk.reqNo,
+                blk && blk.opcode,
+                blk && blk.body[0],
+                blk && blk.body.length,
+                blk &&
+                    Buffer.from(blk.body.subarray(13)).equals(
+                        Buffer.from(pats[0].bytes.subarray(0, want))
+                    )
+            ],
+            [true, 40, 0x8c, 0, 13 + want, true]
+        );
+        const most = ask(0xffff, 41);
+        check(
+            'a length above 4096 gives 4096 bytes at most',
+            most && most.body.length,
+            13 + Math.min(4096, size)
+        );
+        const small = ask(GW.BLOCK_BYTES, 42);
+        check(
+            'and 480 bytes, as the page asks, give 480',
+            [GW.BLOCK_BYTES, small && small.body.length],
+            [480, 13 + 480]
+        );
+        // The longest frame such a reply can be: every byte behind the marker escaped.
+        const worst = FrameFile.buildFrame(
+            0xf5,
+            0xf5,
+            new Array(1 + 12 + GW.BLOCK_BYTES).fill(0xf5)
+        );
+        checkBool(
+            'the reply to a block of that size is under 1 KB on the wire, whatever its bytes',
+            worst.length < 1024 &&
+                FrameFile.buildFrame(1, 0x8c, new Array(1 + 12 + GW.BLOCK_BYTES + 16).fill(0xf5))
+                    .length > 1024,
+            worst.length
+        );
+        // What the firmware refuses, the simulated controller refuses too.
+        const frameOf = (outs) => {
+            const ev = FrameFile.reader(FrameFile.MAX_N_REPLY).feed(outs[0].bytes);
+            return ev.length === 1 && ev[0].frame ? ev[0].frame : null;
+        };
+        const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+        const text = (f) => f && Buffer.from(f.body.subarray(1)).toString();
+        const short = frameOf(stream.feed(FrameFile.buildFrame(43, 0x8c, [1, 0, 0, 0, 0, 0, 184])));
+        check(
+            'a block read with a 1-byte length on the wire is refused (status 1)',
+            [short && short.body[0], /length u16/.test(text(short))],
+            [1, true]
+        );
+        const at = (off, no) =>
+            frameOf(stream.feed(FrameFile.buildFrame(no, 0x8c, [1, 0, ...le32(off), 184, 0])));
+        const end = at(size, 44);
+        check(
+            'an offset that is the size gives no bytes and status 0',
+            end && [end.body[0], end.body.length],
+            [0, 13]
+        );
+        const past = at(size + 1, 45);
+        check(
+            'an offset past the end of the file is refused (status 1)',
+            [past && past.body[0], /past the end/.test(text(past))],
+            [1, true]
+        );
+
+        // G6 Studio's own block reader against the simulated controller, through the
+        // frame file both ways, with structured replies (no one-byte length anywhere).
+        check(
+            'the block read request: index, offset and a 16-bit length',
+            Array.from(GW.encodeBlockRead(3, 0x01020304, 480)),
+            [9, 0x8c, 3, 0, 4, 3, 2, 1, 0xe0, 0x01]
+        );
+        check(
+            'on the wire it is the 8 argument bytes as they are',
+            Array.from(FrameFile.commandToWire(GW.encodeBlockRead(3, 0x01020304, 480), 7)),
+            Array.from(FrameFile.buildFrame(7, 0x8c, [3, 0, 4, 3, 2, 1, 0xe0, 0x01]))
+        );
+        for (const [bad, why] of [
+            [() => GW.encodeBlockRead(0, 0, 480), /index/],
+            [() => GW.encodeBlockRead(1, -1, 480), /offset/],
+            [() => GW.encodeBlockRead(1, 0, 4097), /length/],
+            [() => GW.encodeBlockRead(1.5, 0, 480), /index/]
+        ]) {
+            let said = '';
+            try {
+                bad();
+            } catch (e) {
+                said = e.message;
+            }
+            checkBool('a block read request out of range is refused: ' + why, why.test(said), said);
+        }
+    }
+
     // The simulated controller: a build of 4 rows that drives 2, without feature bit 17.
     const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
     const old = Sim.createController({
@@ -1629,6 +1941,1169 @@ console.log('\n=== rows the controller drives, a pattern with more rows ===');
     );
 }
 
+// ─────────────── firmware of 2026-12-30: calibration mark, supply mean, uneven rates ───────────────
+console.log('\n=== firmware of 2026-12-30 ===');
+{
+    // The mark of the calibration record (0xA7 flags bit 6).
+    check('the mark is flags bit 6', GW.CAL_AI2_OTHER_CONVERTER, 0x40);
+    check('no record = no mark', GW.ai2CalRepeat(null), false);
+    check('flags 0x40 = repeat the calibration', GW.ai2CalRepeat({ flags: 0x40 }), true);
+    check('other flag bits are not the mark', GW.ai2CalRepeat({ flags: 0xbf }), false);
+    check(
+        'calibrated and marked',
+        Core.calNote({ cal1: true, cal2: true }, 'repeat'),
+        'Analog In 2: calibrated, repeat the calibration. '
+    );
+    check('calibrated, no mark: nothing to say', Core.calNote({ cal1: true, cal2: true }, ''), '');
+    checkBool(
+        'a record that could not be read is said, not passed over',
+        /could not be read/.test(Core.calNote({ cal1: true, cal2: true }, 'unread'))
+    );
+    check(
+        'not calibrated wins over the mark',
+        Core.calNote({ cal1: false, cal2: false }, 'repeat'),
+        'Analog In 1 is not calibrated. Analog In 2 is not calibrated. '
+    );
+    checkBool(
+        'the calibration record is read only with the ai_cal capability',
+        Core.gates({ capabilities: ['ai_cal'] }, null).aiCal &&
+            !Core.gates({ capabilities: ['health'] }, null).aiCal
+    );
+    for (const flags of [0, 0x40]) {
+        const ctl = Sim.createController({ calFlags: flags });
+        const info = Wire.decodeControllerInfo(ctl.handle(Wire.encodeGetControllerInfo()));
+        const cal = Wire.decodeAnalogCal(ctl.handle(Wire.encodeGetAnalogCal()));
+        checkBool(
+            'simulated record, flags ' + flags + ': version 2, both inputs calibrated',
+            Core.gates(info, null).aiCal && cal && cal.channels[0].valid && cal.channels[1].valid
+        );
+        check('… and the mark is ' + (flags ? 'set' : 'clear'), GW.ai2CalRepeat(cal), !!flags);
+        check('… with no unknown command', ctl.state.unknown, 0);
+    }
+
+    {
+        const none = Sim.createController({ cal: 'none' });
+        const info = Wire.decodeControllerInfo(none.handle(Wire.encodeGetControllerInfo()));
+        check(
+            'firmware without the calibration commands: no gate',
+            Core.gates(info, null).aiCal,
+            false
+        );
+        none.handle(Wire.encodeGetAnalogCal());
+        check('… and 0xA7 is an unknown command there', none.state.unknown, 1);
+        const refused = Sim.createController({ cal: 'refused' });
+        const resp = refused.handle(Wire.encodeGetAnalogCal());
+        check('a refused record does not decode', Wire.decodeAnalogCal(resp), null);
+        check('… and the controller says why', GW.refusalText(resp), 'no calibration record');
+        const v3 = Sim.createController({ cal: 'v3', calFlags: 0x40 });
+        check(
+            'a record of a later version is not read as version 2',
+            Wire.decodeAnalogCal(v3.handle(Wire.encodeGetAnalogCal())),
+            null
+        );
+    }
+
+    // The supply current: a mean, never one 1 ms value.
+    checkBool(
+        'the supply mean is over 7 ms or more, whole cycles of 5 ms and of 7 ms',
+        Core.SUPPLY_MEAN_MIN_MS >= 7 &&
+            Core.SUPPLY_MEAN_MS % 5 === 0 &&
+            Core.SUPPLY_MEAN_MS % 7 === 0
+    );
+    const sm = Core.createSupplyMean();
+    for (let i = 0; i < 6; i++) sm.add({ supplyMa: 1000 });
+    check('fewer than 7 values: no mean yet', sm.value(), null);
+    check('the 7th value gives one', sm.add({ supplyMa: 1000 }), 1000);
+    sm.add({ supplyMa: 9000, supplyHeld: true });
+    check('a held sample is not a new measurement', [sm.value(), sm.size], [1000, 7]);
+    sm.clear();
+    check('after clear there is no mean', sm.value(), null);
+    // The window is of time: held samples take their milliseconds, so a long hold ends
+    // the mean, and the values after it are not mixed with the ones before.
+    for (let i = 0; i < 35; i++) sm.add({ supplyMa: 4400 });
+    check('35 measured ms at 4.4 A', sm.value(), 4400);
+    for (let i = 0; i < 20; i++) sm.add({ supplyMa: 4400, supplyHeld: true });
+    check(
+        '20 held ms: the mean is of the 15 measured ms that are left',
+        [sm.value(), sm.size],
+        [4400, 15]
+    );
+    for (let i = 0; i < 1000; i++) sm.add({ supplyMa: 4400, supplyHeld: true });
+    check('a long hold: no mean, not the old value', [sm.value(), sm.size], [null, 0]);
+    for (let i = 0; i < 6; i++) sm.add({ supplyMa: 200 });
+    check('6 new values after the hold: not yet', sm.value(), null);
+    check('the 7th: the new level only', sm.add({ supplyMa: 200 }), 200);
+    for (let i = 0; i < 40; i++) sm.add({ supplyMa: 200 }, 1000 + i);
+    check('fresh at the time of the last sample', sm.value(1039), 200);
+    check('still shown just inside the limit', sm.value(1039 + Core.SUPPLY_STALE_MS), 200);
+    check(
+        'no sample for longer than the limit: no mean',
+        sm.value(1040 + Core.SUPPLY_STALE_MS),
+        null
+    );
+    check('one new sample and it is back', sm.add({ supplyMa: 200 }, 5000), 200);
+
+    // The simulated supply depends on the frame phase while a display is on.
+    let clock = 5000000;
+    const ctl = Sim.createController({ now: () => clock });
+    clock += 3000;
+    ctl.handle(GW.encodeAllOnRange(0));
+    clock += 200;
+    const level = ctl.supplyLevelMa();
+    const cur = Core.createSampleCursor();
+    const mean = Core.createSupplyMean();
+    const singles = [];
+    const means = [];
+    for (let k = 0; k < 10; k++) {
+        clock += 20;
+        const d = GW.decodeAnalogSamples(ctl.handle(GW.encodeGetAnalogSamples(cur.first())));
+        cur.accept(d);
+        for (const s of d.samples) {
+            singles.push(s.supplyMa);
+            const v = mean.add(s);
+            if (mean.size >= Core.SUPPLY_MEAN_MS) means.push(v);
+        }
+    }
+    const spread = (a) => Math.max(...a) - Math.min(...a);
+    checkBool(
+        'single 1 ms values differ by more than 1 A with all LEDs on',
+        spread(singles) > 1000
+    );
+    checkBool(
+        'the mean over ' + Core.SUPPLY_MEAN_MS + ' ms stays within 10 mA of the level',
+        means.length > 50 && means.every((v) => Math.abs(v - level) < 10)
+    );
+    const pw = GW.decodePowerInput(ctl.handle(GW.encodeGetPowerInput()));
+    checkBool(
+        'the status chip takes the mean, not the one value of the status record',
+        Core.powerText(pw, level).startsWith((level / 1000).toFixed(2) + ' A') &&
+            Core.powerText(pw).startsWith((pw.supplyMa / 1000).toFixed(2) + ' A')
+    );
+    checkBool('the note names the mean', /mean over \d+ ms/.test(Core.supplyValueNote(true)));
+    checkBool(
+        'and without samples it names the filtered reading of the status record',
+        /filtered reading \(one reading every 100 ms\)/.test(Core.supplyValueNote(false))
+    );
+    {
+        // The status record's current is a filtered reading: it moves less than one sample.
+        const statusValues = [];
+        for (let k = 0; k < 30; k++) {
+            clock += 100;
+            statusValues.push(GW.decodePowerInput(ctl.handle(GW.encodeGetPowerInput())).supplyMa);
+        }
+        checkBool(
+            'the simulated status current moves less than the single samples',
+            spread(statusValues) < spread(singles) / 2
+        );
+    }
+
+    // A rate that does not divide the refresh rate.
+    check('20 per second at 400: nothing to say', Core.rateNote(20, 400), '');
+    check('400 at 400: nothing to say', Core.rateNote(400, 400), '');
+    check(
+        '0 and no refresh rate: nothing to say',
+        [Core.rateNote(0, 400), Core.rateNote(60, 0)],
+        ['', '']
+    );
+    checkBool(
+        '133 at 400: intervals of 7.5 ms and 10 ms, by design',
+        /7\.5 ms and 10 ms, by design/.test(Core.rateNote(133, 400))
+    );
+    checkBool('a negative rate is the same', /7\.5 ms and 10 ms/.test(Core.rateNote(-133, 400)));
+    check('above the refresh rate the warning speaks, not the note', Core.rateNote(500, 400), '');
+    check('it is not a rate problem', Core.rateProblem(133, 400), null);
+    const tp = (o) =>
+        Object.assign(
+            {
+                type: 'controller',
+                command_name: 'trialParams',
+                mode: 2,
+                frame_index: 0,
+                duration: 1,
+                gain: 0
+            },
+            o
+        );
+    const exp = {
+        conditions: [
+            { name: 'even', commands: [tp({ pattern: 'all_on', frame_rate: 100 })] },
+            { name: 'uneven', commands: [tp({ pattern: 'all_on', frame_rate: 133 })] }
+        ],
+        sequence: [
+            { kind: 'ref', condition_name: 'even' },
+            { kind: 'ref', condition_name: 'uneven' }
+        ]
+    };
+    const plan = Core.protocolPlan(exp, {
+        steps: Runner.flattenStructure(exp, {}).steps,
+        lookup: Core.patternLookup(['001_all_on.pat']),
+        rangeFirmware: true,
+        refreshHz: 400
+    });
+    check(
+        'a protocol with 133 per second: no warning, no blocker',
+        [plan.warnings, plan.blockers],
+        [[], []]
+    );
+    check(
+        'and one note, for the uneven trial only',
+        plan.notes.map((n) => n.replace(/: Pattern rate.*/, '')),
+        ['Condition uneven']
+    );
+    checkBool('the note has the intervals', /7\.5 ms and 10 ms, by design/.test(plan.notes[0]));
+    {
+        const many = {
+            conditions: ['a', 'b', 'c'].map((name) => ({
+                name,
+                commands: [tp({ pattern: 'all_on', frame_rate: name === 'c' ? 300 : 133 })]
+            })),
+            sequence: ['a', 'b', 'c', 'a', 'b'].map((n) => ({ kind: 'ref', condition_name: n }))
+        };
+        const p2 = Core.protocolPlan(many, {
+            steps: Runner.flattenStructure(many, {}).steps,
+            lookup: Core.patternLookup(['001_all_on.pat']),
+            rangeFirmware: true,
+            refreshHz: 400
+        });
+        check(
+            'one note per rate, with its conditions, however many trials',
+            p2.notes.map((n) => n.replace(/: Pattern rate (\d+).*/, ' @$1')),
+            ['Conditions a, b @133', 'Condition c @300']
+        );
+    }
+    check('a pattern of one frame is not stepped: no note', Core.rateNote(133, 400, 1), '');
+    check(
+        'a protocol with a one-frame pattern at 133 per second: no note',
+        Core.protocolPlan(exp, {
+            steps: Runner.flattenStructure(exp, {}).steps,
+            lookup: Core.patternLookup(['001_all_on.pat']),
+            rangeFirmware: true,
+            refreshHz: 400,
+            frameCount: (index) => (index === 1 ? 1 : undefined)
+        }).notes,
+        []
+    );
+    checkBool(
+        'the note speaks of expected intervals',
+        /are expected at intervals of/.test(Core.rateNote(133, 400))
+    );
+    checkBool('two frames: the note', Core.rateNote(133, 400, 2) !== '');
+
+    // The all-on range after a start is the controller's (2 from firmware of 2026-12-30, 0
+    // before): the page takes its Range control from the mode record and has no value of its own.
+    for (const [boot, opts] of [
+        [2, {}],
+        [0, { allOnRange: 0 }]
+    ]) {
+        const c = Sim.createController(opts);
+        const rec = GW.decodeOperatingMode(c.handle(GW.encodeGetOperatingMode()));
+        check(
+            'simulated controller: all-on range ' + boot + ' after a start',
+            rec.allOnRange,
+            boot
+        );
+        c.handle(Wire.encodeAllOn());
+        check(
+            '… and [01 FF] shows all-on at that range',
+            [c.state.displayActive, c.state.range],
+            [true, boot]
+        );
+    }
+    checkBool(
+        'the page takes its range from the mode record at Connect',
+        /if \(st\.mode\) st\.range = st\.mode\.allOnRange <= GW\.RANGE_MAX \? st\.mode\.allOnRange : 0;/.test(
+            fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8')
+        )
+    );
+    checkBool(
+        'with the range the page always names it for all-on ([02 FF range])',
+        /if \(st\.g\.range\) await command\('All on at range ' \+ st\.range, GW\.encodeAllOnRange\(st\.range\)\);/.test(
+            fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8')
+        )
+    );
+
+    // A pattern read that the controller refuses because a display runs: the page tells it
+    // from both read paths (block read: the firmware's words; stream read: "status=10").
+    {
+        const src = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+        const m = /const dark = \/(.+?)\/i\.test\(errText\(e\)\);/.exec(src);
+        const dark = m ? new RegExp(m[1], 'i') : /$^/;
+        check(
+            'the page tells a pattern read refused for a running display, from the block read and from the stream read',
+            [
+                'pattern read failed at byte 0: Stop display first',
+                'get-pattern-file error: status=10',
+                'pattern read failed at byte 0: status 10',
+                'get-pattern-file error: status=1',
+                'pattern read failed at byte 0: No such file'
+            ].map((x) => dark.test(x)),
+            [true, true, true, false, false]
+        );
+        checkBool(
+            'and asks the controller for no pattern file while it knows that a display is on, or was on at the selection',
+            /if \(onAtStart \|\| displayOn\(\)\) \{ st\.patNoPreview = true; \$\('patInfo'\)\.textContent = head \+ NEEDS_DARK; return; \}\s+try \{/.test(
+                src
+            )
+        );
+        checkBool(
+            'a held frame that came from the browser is never stepped with a frame position',
+            /if \(st\.heldFrom !== 'card'\) \{[^}]*if \(!stream\.held\) throw new Error\(/.test(src)
+        );
+    }
+
+    // The lead of the frame-number output (a firmware constant that has changed twice) stays
+    // out of the page and its tests.
+    const files = [
+        'g6_studio.html',
+        'js/g6-studio-core.js',
+        'js/g6-studio-wire.js',
+        'js/g6-studio-sim.js',
+        'js/g6-studio-frame.js',
+        'js/g6-studio-link.js'
+    ];
+    const lead = files.filter((f) =>
+        /1\.2 ?ms|1200 ?(us|µs)|0\.45 ?ms|0\.5 ?ms|[45]\d0 ?(us|µs)|playback_lead|\blead\b/i.test(
+            fs.readFileSync(path.join(__dirname, '..', f), 'utf8')
+        )
+    );
+    check('the lead of the frame-number output is not built into the page', lead, []);
+    const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+    checkBool(
+        'the page reads the calibration record behind its gate',
+        /if \(live\(gen\) && st\.g && st\.g\.aiCal\) \{[^}]*?await ask\(Wire\.encodeGetAnalogCal\(\)\)/.test(
+            html
+        ) && (html.match(/encodeGetAnalogCal\(\)/g) || []).length === 1
+    );
+    checkBool(
+        'the page shows the mean of the supply samples',
+        /supMean\.add\(s, t\)/.test(html) && !/traces\.sup\.push\(s\.supplyMa\)/.test(html)
+    );
+    check(
+        'the page has one place that asks for the controller info (the browser check counts the sends)',
+        (html.match(/encodeGetControllerInfo\(\)/g) || []).length,
+        1
+    );
+    checkBool(
+        'the value and the status line take the supply current from one place',
+        (html.match(/supplyNow\(\)/g) || []).length === 3 && !/supMean\.value\(\)/.test(html)
+    );
+    check(
+        'the page and its five modules are loaded as one set (one cache token)',
+        Array.from(
+            new Set(
+                (
+                    html.match(
+                        /js\/g6-studio-(?:frame|link|wire|core|sim)\.js\?v=[0-9A-Za-z._-]+/g
+                    ) || []
+                ).map((m) => m.split('?v=')[1])
+            )
+        ).length,
+        1
+    );
+    check(
+        'all five have a token',
+        (html.match(/js\/g6-studio-(?:frame|link|wire|core|sim)\.js\?v=[0-9A-Za-z._-]+/g) || [])
+            .length,
+        5
+    );
+    checkBool(
+        'Run asks again whether the display was stopped right before the run starts',
+        /stillWanted\(\);\s+summary = await session\.runSequence\(/.test(html)
+    );
+    checkBool(
+        'the page sends no timed trial of its own',
+        !/encodeTrialParams\(\{[^}]*duration/.test(html)
+    );
+}
+
+// ─────────────── one build per board (2026-12-30): bits 18 and 19, the build name ───────────────
+console.log('\n=== one firmware build per board ===');
+{
+    const info = (bits) => ({ featureBits: bits >>> 0, capabilities: [] });
+    check('feature bits 18 and 19', [GW.FEATURE.LED_SCAN, GW.FEATURE.PANEL_RAW], [18, 19]);
+    check(
+        'the build is named from the board id and bits 18 and 19',
+        [
+            GW.buildName(2, info(0x000fffff)), // arena-10-10-v2
+            GW.buildName(3, info(0x000affff)), // arena-10-14: no power input, no LED scan
+            GW.buildName(1, info(0x0002fffd)), // arena-10-10-v1 sets neither bit
+            GW.buildName(2, info(0x0003ffff)), // the bench build before 1fc197b
+            GW.buildName(2, null),
+            GW.buildName(0, info(0x000fffff))
+        ],
+        ['arena-10-10-v2', 'arena-10-14', null, null, null, null]
+    );
+    const g = Core.gates(info(0x000fffff), null);
+    check(
+        'gates name the LED scan and the raw panel message',
+        [g.ledScan, g.panelRaw],
+        [true, true]
+    );
+    const g14 = Core.gates(info(0x000affff), null);
+    check(
+        'the 10-14 build: no power input, no LED scan',
+        [g14.power, g14.ledScan, g14.panelRaw],
+        [false, false, true]
+    );
+    checkBool(
+        'the build line names the build and says the page uses neither command',
+        /arena-10-10-v2/.test(Core.buildText(2, info(0x000fffff))) &&
+            /this page uses neither/.test(Core.buildText(2, info(0x000fffff)))
+    );
+    check('no build line for firmware that does not say', Core.buildText(2, info(0x0003ffff)), '');
+    check(
+        'the page has no command for the LED scan or the raw panel message',
+        Object.values(GW.OPCODES).filter((v) => v === 0xd7 || v === 0xda || v === 0xdb),
+        []
+    );
+
+    // The simulated controller is the bench build: bits 18 and 19 set, their commands unknown.
+    const c = Sim.createController({});
+    const ci = Wire.decodeControllerInfo(c.handle(Wire.encodeGetControllerInfo()));
+    check(
+        'simulated controller: bits 18 and 19 are set',
+        [GW.hasFeature(ci, 18), GW.hasFeature(ci, 19)],
+        [true, true]
+    );
+    check('… and it is named arena-10-10-v2', GW.buildName(2, ci), 'arena-10-10-v2');
+    c.handle(Uint8Array.from([0x01, 0xda]));
+    check('… an LED scan request is counted as a command it does not know', c.state.unknown, 1);
+
+    // 2P imaging lights the panels only on a trigger: all on stays dark in the model.
+    const dark = Sim.createController({});
+    dark.handle(GW.encodeAllOnRange(3));
+    const lit = dark.supplyLevelMa();
+    dark.handle(Wire.encodeAllOff());
+    dark.handle(GW.encodeSetOperatingMode(1));
+    dark.handle(GW.encodeAllOnRange(3));
+    check(
+        'simulated controller: all on in 2P imaging adds no light',
+        [lit, dark.supplyLevelMa()],
+        [180 + 60 + 4200 / 8, 180 + 60]
+    );
+
+    // A streamed frame's light is its levels, not the count of bytes that are not 0.
+    const geom = { rows: 2, cols: 10 };
+    const light = (key) => {
+        const s = Sim.createController({});
+        const grid = Core.testFrame(key, geom);
+        const layout = { rows: 2, cols: 10, gs: 16 };
+        const packed = PatEncoder.encode({
+            generation: 'G6',
+            gs_val: 16,
+            numFrames: 1,
+            rowCount: 2,
+            colCount: 10,
+            pixelRows: 40,
+            pixelCols: 200,
+            frames: [grid],
+            stretchValues: [0]
+        });
+        const info = { rows: 2, cols: 10, gs: 16, frameCount: 1 };
+        const lay = Core.patternLayout(new Uint8Array(packed), info);
+        const payload = Core.streamPayload(new Uint8Array(packed), lay, 0, 20, 3);
+        s.handle(Wire.encodeStreamFrame(payload, { panels: 20 }));
+        void layout;
+        return (s.supplyLevelMa() - 240) / (4200 / 8);
+    };
+    let share = 0;
+    for (const v of Core.testFrame('checker', geom)) share += v;
+    share /= 15 * 40 * 200;
+    checkBool(
+        'simulated controller: a streamed frame adds light by its levels',
+        Math.abs(light('checker') - share) < 0.01 && light('numbers') < light('checker') - 0.15
+    );
+
+    // Analog Out on a tee to both inputs, uncalibrated, as on the bench.
+    let t = 0;
+    const tee = Sim.createController({ tee: true, now: () => t });
+    tee.handle(Wire.encodeSetAoVoltage(2000));
+    t = 100;
+    const smp = GW.decodeAnalogSamples(tee.handle(GW.encodeGetAnalogSamples(0xffffffff, 20)));
+    const mean = (k) => smp.samples.reduce((a, x) => a + x[k], 0) / smp.samples.length;
+    checkBool(
+        'simulated controller: with the tee both inputs follow Analog Out',
+        Math.abs(mean('ai1Mv') - (150 + 1.046 * 2000)) < 5 &&
+            Math.abs(mean('ai2Mv') - mean('ai1Mv') - 5) < 5
+    );
+
+    // The bench cables: Digital IO 1 to 3 and 2 to 4.
+    const loop = Sim.createController({ rows: 2, cols: 10, dioLoop: true });
+    const d34 = () => Wire.decodeDio34(loop.handle(Wire.encodeGetDio34()));
+    loop.handle(Wire.encodeSetDioRole(1, 'out_programmable'));
+    loop.handle(Wire.encodeSetDigitalOut(1, 1));
+    const up = d34();
+    loop.handle(Wire.encodeSetDigitalOut(1, 0));
+    check(
+        'simulated controller: with the cables Digital IO 3 reads what Digital IO 1 drives',
+        [up.mode, up.level3, d34().level3],
+        ['inputs', 1, 0]
+    );
+
+    // Reply counts. The controller does not count a position its panel list knows as empty,
+    // so a count on such a position is named apart and is not a warning.
+    const recs = [
+        { panel: 1, present: true, bad: 0 },
+        { panel: 2, present: true, bad: 0 },
+        { panel: 21, present: false, bad: 80 },
+        { panel: 22, present: false, bad: 80 }
+    ];
+    check(
+        'reply line: nothing bad, a count on an empty position is named apart',
+        Core.replyLine(recs),
+        {
+            text: 'Panel replies: no bad reply from a panel that is present. Positions 21-22, where no panel answers: 160 bad replies counted.',
+            level: ''
+        }
+    );
+    recs[1].bad = 3;
+    const bad = Core.replyLine(recs);
+    checkBool(
+        'reply line: a panel that is present and has bad replies is a warning',
+        bad.level === 'warn' && /bad replies from panel 2 \(3\)/.test(bad.text)
+    );
+    recs[1].bad = 65535;
+    checkBool(
+        'reply line: a count at its limit is said so',
+        /65535 or more/.test(Core.replyLine(recs).text)
+    );
+    check(
+        'reply line: no empty position with a count, no second sentence',
+        Core.replyLine([
+            { panel: 1, present: true, bad: 0 },
+            { panel: 21, present: false, bad: 0 }
+        ]),
+        { text: 'Panel replies: no bad reply from a panel that is present.', level: '' }
+    );
+    check(
+        'reply line: the reply check is off, so the line does not say "no bad reply"',
+        Core.replyLine(recs, { checkOn: false, checked: 0 }),
+        {
+            text: 'Panel replies: the reply check of this controller is switched off, so nothing is counted.',
+            level: ''
+        }
+    );
+    check(
+        'reply line: nothing checked yet, so the line does not say "no bad reply"',
+        Core.replyLine([{ panel: 1, present: true, bad: 0 }], { checkOn: true, checked: 0 }).text,
+        'Panel replies: no reply has been counted yet (no display has run since the controller started or the counts were cleared).'
+    );
+    check(
+        'reply line: replies were checked, the line is as without a summary',
+        Core.replyLine([{ panel: 1, present: true, bad: 0 }], { checkOn: true, checked: 400 }).text,
+        'Panel replies: no bad reply from a panel that is present.'
+    );
+    check(
+        'reply line: no counts read, no line',
+        Core.replyLine([{ panel: 1, present: true, bad: null }]),
+        {
+            text: '',
+            level: ''
+        }
+    );
+    // As the firmware counts (src/PanelReply.cpp): replies of a position known as empty go
+    // to `absent`, not to `none` and not to the per-panel counts.
+    let tt = 0;
+    const half = Sim.createController({ rows: 4, cols: 10, absent: [21, 22], now: () => tt });
+    half.handle(GW.encodeAllOnRange(3));
+    tt = 1000;
+    const sum = Wire.decodePanelReplySummary(half.handle(Wire.encodeGetPanelReplyStats()));
+    checkBool(
+        'simulated controller: empty positions are counted as absent, not as bad replies',
+        sum.checked > 0 &&
+            sum.absent === sum.checked / 20 &&
+            sum.match === sum.checked - sum.absent &&
+            sum.none === 0 &&
+            sum.badPerPanel[20] === 0 &&
+            sum.badPerPanel[21] === 0 &&
+            sum.badPerPanel[0] === 0
+    );
+
+    const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+    checkBool(
+        'the page logs the build at Connect',
+        /Core\.buildText\(st\.mode\.boardId, st\.info\)/.test(html)
+    );
+    checkBool(
+        'the page shows the reply line after Read panels',
+        /Core\.replyLine\(recs, st\.replySum\)/.test(html)
+    );
+    // The parts occur in the text in this order, each after the one before it.
+    const inOrder = (text, parts) => {
+        let from = 0;
+        for (const part of parts) {
+            const i = text.indexOf(part, from);
+            if (i < 0) return false;
+            from = i + part.length;
+        }
+        return true;
+    };
+    // The hardware pass is in four files; the checks read them as one text, in this order.
+    const hwFile = (f) =>
+        fs.readFileSync(path.join(__dirname, '..', 'scripts', 'studio-smoke', f), 'utf8');
+    const hwEnd = hwFile('g6_studio_hw_end.py');
+    const hw = [
+        hwFile('g6_studio_hw_guard.py'),
+        hwFile('g6_studio_hw_bridge.py'),
+        hwEnd,
+        hwFile('g6_studio_hw.py')
+    ].join('\n');
+    checkBool(
+        'the hardware pass shows nothing brighter than range 2',
+        /RANGE_MIN = 2\b/.test(hw) && /if not RANGE_MIN <= args\.range <= 6:/.test(hw)
+    );
+    // What the pass may send is tested by execution in tests/test-g6-studio-hw-bridge.py
+    // (the bridge and its guard, with requests built by the page's own encoders). Here:
+    // the two lines of the script that the rest hangs on.
+    {
+        // In the `finally` of the pass: the script's own Stop is the first thing that is
+        // awaited, and in own_stop() the device comes before the first word of the report.
+        const fin = hw.indexOf("flags['cleanup'] = True  # from here a signal does not interrupt");
+        const stop = hw.indexOf('left = await own_stop(bridge, guard, fl, rep)');
+        const shot = hw.indexOf(
+            "await asyncio.wait_for(p.shot(os.path.join(out, 'hw-99-at-the-end.jpg')), 5)"
+        );
+        const between = hw.slice(fin, stop);
+        checkBool(
+            'the hardware pass sends its own Stop before its diagnostics, and awaits nothing before it',
+            fin > 0 && stop > fin && shot > stop && !/\bawait\b|rep\.|print\(/.test(between)
+        );
+        // own_stop and leave_dark are read from their own file.
+        const own = hwEnd.slice(hwEnd.indexOf('async def own_stop('));
+        checkBool(
+            'in own_stop the device comes before the first word of the report',
+            own.length > 500 &&
+                own.indexOf('leave_dark(bridge, fl, left)') > 0 &&
+                own.indexOf('bridge.take()') > 0 &&
+                own.indexOf('rep.') > 0 &&
+                own.indexOf('leave_dark(bridge, fl, left)') < own.indexOf('rep.') &&
+                own.indexOf('bridge.take()') < own.indexOf('rep.')
+        );
+        const dark = hwEnd.slice(
+            hwEnd.indexOf('async def leave_dark('),
+            hwEnd.indexOf('async def own_stop(')
+        );
+        checkBool(
+            'leave_dark prints nothing and writes no file',
+            dark.length > 500 && !/rep\.|print\(|open\(/.test(dark)
+        );
+    }
+    checkBool(
+        'the hardware pass has a guard on the wire: an allow list with the range of the pass as its floor, armed by the pass',
+        /guard = Guard\(args\.range, ao=bool\(args\.ao or args\.tee\), dio=\[c for c in args\.dio if c in '12'\], d34=args\.d34, windows=args\.windows,\n\s+qwiic=bool\(args\.qwiic or args\.expect_qwiic\), need_frame=alone\)/.test(
+            hw
+        ) &&
+            hw.indexOf('io_pre = await dio_fresh()') > 0 &&
+            hw.indexOf('io_pre = await dio_fresh()') <
+                hw.indexOf('guard.arm(displays=show_ok, since=seen0, proof_since=proof0)') &&
+            (hw.match(/guard\.arm\(/g) || []).length === 1 &&
+            // the read it is armed on has a request number of its own (asked of the bridge)
+            inOrder(hw, [
+                'seen0, proof0 = guard.mode_n, guard.mode_proof_n',
+                'bridge.protect(0x1E)',
+                'await mode_rec()',
+                'guard.arm(displays=show_ok, since=seen0, proof_since=proof0)'
+            ]) &&
+            (hw.match(/bridge\.protect\(/g) || []).length === 1 &&
+            hw.indexOf("raise RuntimeError('a display is running on the controller") > 0 &&
+            hw.indexOf("raise RuntimeError('a display is running on the controller") <
+                hw.indexOf('guard.arm(displays=show_ok, since=seen0, proof_since=proof0)') &&
+            // the one bridge of the pass has that guard (a bridge without one forwards everything)
+            /\n    bridge = Bridge\(dev, trace, guard, token=token\)\n/.test(hw) &&
+            (hw.match(/\bBridge\(/g) || []).length === 1 &&
+            !/allon[-_]sha/.test(hw) &&
+            !/NEVER = \{/.test(hw)
+    );
+    checkBool(
+        'the hardware pass grants a digital output on the wire only for its own check, and has a watchdog outside the event loop',
+        /why = guard\.grant_dio\(n, d34_absent=/.test(hw) &&
+            /guard\.revoke_dio\(n\)/.test(hw) &&
+            /why34 = guard\.grant_d34\(since=seen0\)/.test(hw) &&
+            // a grant that is refused: nothing is noted to be put back, nothing is changed
+            inOrder(hw, [
+                'why34 = guard.grant_d34(since=seen0)',
+                "rep.skip('Digital IO 3 and 4', why34)",
+                "fl['d34'] = (io1['d34Code'], io1['edges'])",
+                "await set_value('#d34Mode', 'outputs')"
+            ]) &&
+            (hw.match(/fl\['d34'\] = \(/g) || []).length === 1 &&
+            /guard\.revoke_d34\(\)/.test(hw) &&
+            /dog = Watchdog\(args\.max_seconds \+ 90,/.test(hw) &&
+            /stall=30\.0\)/.test(hw) &&
+            /window\.localStorage\.setItem\('arena\.blockReads', 'on'\)/.test(hw) &&
+            /dog\.start\(\)/.test(hw)
+    );
+    {
+        const apply = html.slice(
+            html.indexOf("on('btnWinApply', 'click'"),
+            html.indexOf("on('btnWinRevert', 'click'")
+        );
+        // Each text must be there (a position of -1 would pass an "is before" test), in this order.
+        checkBool(
+            'the page applies a test table only to panels whose table it has read and can set again',
+            inOrder(apply, [
+                "GW.revertibleTable(await readPanelTable(p, 'Window-table test', gen))",
+                'const t = Core.windowTargets(list.panels, {',
+                'if (!t.apply.length) throw new Error(',
+                'if (!st.winBefore.has(p)) st.winBefore.set(p, read.get(p));',
+                'if (read.has(p)) st.winBefore.delete(p);',
+                "await applyWindows(Core.toRanges(t.apply), mode, windows, 'Apply the table to', gen, {",
+                'onSend: keep,',
+                'onUnsent: unkeep',
+                '} finally {',
+                'winCheck();'
+            ]) &&
+                (apply.match(/await applyWindows\(/g) || []).length === 1 &&
+                (apply.match(/st\.winBefore\.set\(/g) || []).length === 1 &&
+                !/toRanges\(list\.panels\)/.test(apply) &&
+                !/catch/.test(apply)
+        );
+        const lock = html.slice(
+            html.indexOf('async function busy('),
+            html.indexOf('const sleep = ')
+        );
+        checkBool(
+            'the busy lock is released only by the operation that took it (a disconnect clears it, and another operation may hold it by then)',
+            inOrder(lock, [
+                'const mine = (st.busyOwner = {});',
+                '} finally {',
+                'if (st.busyOwner === mine) {',
+                "st.busy = '';"
+            ]) &&
+                (html.match(/st\.busy = ''/g) || []).length === 2 &&
+                /st\.busy = '';\s+st\.busyOwner = null;\s+st\.tableOpen = null;/.test(html)
+        );
+        const tables = html.slice(
+            html.indexOf('async function readPanelTable('),
+            html.indexOf("on('btnWinApply', 'click'")
+        );
+        checkBool(
+            'after a table request that got no answer none is sent on that connection, a request the link never wrote is not kept, and a panel that gave no valid reply is read after a Stop, right after its range',
+            inOrder(tables, [
+                'mustBeLive(gen, what);',
+                'refuseIfTablesOff(what);',
+                'const bytes = GW.encodeGetPanelWindows(p);',
+                'try {',
+                'await ask(bytes, { timeoutMs: 2000 })',
+                "if (!live(gen) || (e && e.code === 'ARENA_NOT_SENT')) throw e;",
+                "st.tableOpen = { write: false, panels: ' ' + p };",
+                'throw new Error(what + ',
+                "st.stopOwed = 'Panel ' + p + ' gave no valid reply to a table read';",
+                "await stopAll(what + ': panel ' + p + ' gave no valid reply');",
+                'async function afterNoReply(panels, what, gen) {',
+                "st.stopOwed = 'Panel' + (panels.length === 1 ? ' ' : 's ') +",
+                'await stopAll(what);',
+                'await readPanelTable(p, what, gen);',
+                'mustBeLive(gen, what);',
+                'refuseIfTablesOff(what);',
+                'if (h.onSend) h.onSend(r);',
+                'const was = st.winUnsure;',
+                "st.winUnsure = what + ' ' + name;",
+                'res = GW.decodeSetPanelWindows(',
+                'if (!res || res.first !== r.first || res.last !== r.last) throw new Error(',
+                'if (e && e.refusal) {',
+                'st.winUnsure = was;',
+                'if (h.onUnsent) h.onUnsent(r);',
+                "} else if (live(gen) && !(e && e.code === 'ARENA_NOT_SENT')) {",
+                'st.tableOpen = { write: true, panels: name.slice(5) };',
+                'if (p.code === 1) noReply.push(p.panel);',
+                'if (done.length === res.panels.length) st.winUnsure = was;',
+                'if (h.onDone) h.onDone(done);',
+                'if (noReply.length) await afterNoReply(noReply, what, gen);'
+            ]) &&
+                /onDone: \(ps\) => ps\.forEach\(\(p\) => st\.winBefore\.delete\(p\)\)/.test(html) &&
+                !/if \(ok === n\) st\.winBefore\.clear\(\);/.test(html) &&
+                // every table request of the page goes through the two guarded functions
+                (html.match(/GW\.encodeGetPanelWindows\(/g) || []).length === 1 &&
+                (html.match(/GW\.encodeApplyPanelWindows\(/g) || []).length === 1 &&
+                !/encodeGetPanelWindows/.test(hw) &&
+                /await window\.G6Studio\.readPanelTable\(/.test(hw) &&
+                /window\.G6Studio\.readPanelTable = \(panel\) =>\s+busy\('Table read', \(\) => readPanelTable\(panel, 'Table read', st\.gen\)\);/.test(
+                    html
+                ) &&
+                // which table the panels run: taken back in two places only, and dropped with the kept tables
+                (html.match(/st\.winUnsure = was;/g) || []).length === 2 &&
+                (html.match(/st\.winUnsure = '';/g) || []).length === 1 &&
+                /if \(!st\.winBefore\.size\) st\.winUnsure = '';/.test(html) &&
+                !/await sleep\(3000\)/.test(tables)
+        );
+        checkBool(
+            'the tables kept for Revert are dropped by no connection, and used only on the connection or the controller they were read from; no display starts while a table request has no answer, the tables are not known, or a Stop is owed',
+            inOrder(html, [
+                'function refuseIfModeBad(what) {',
+                "if (st.tableOpen) throw new Error(what + ': ' + tablesOff());",
+                "if (st.winUnsure && !keptForOther()) throw new Error(what + ': ' + unsureText());",
+                'if (st.stopOwed) throw new Error(',
+                "st.stopOwed = '';",
+                'function teardown() {',
+                'st.tableOpen = null;',
+                'async function initController(gen) {',
+                'const keptHere = () => !st.winBefore.size || st.winGen === st.gen || !!(st.info && st.info.mac && st.info.mac === st.winMac);',
+                'const keptForOther = () =>',
+                "refuseIfTablesOff('Window-table test');",
+                "refuseIfKeptElsewhere('Window-table test');",
+                "await stopAll('Window-table test');",
+                "mustBeLive(gen, 'Window-table test');",
+                'st.winMac = st.info ? st.info.mac : null;',
+                'st.winGen = st.gen;',
+                "refuseIfTablesOff('Revert window tables');",
+                "refuseIfKeptElsewhere('Revert window tables');",
+                "await stopAll('Revert window tables');",
+                "mustBeLive(gen, 'Revert window tables');"
+            ]) &&
+                // no connection drops the kept tables: only a page load does
+                (html.match(/st\.winBefore\.clear\(\)/g) || []).length === 0 &&
+                (html.match(/st\.stopOwed = '';/g) || []).length === 1 &&
+                /if \(d && !d\.ok\) throw new Error\('the controller refused Stop/.test(html)
+        );
+        checkBool(
+            'the hardware pass grants one panel for the window-table test, on the table it read on the wire, and keeps that table before the first change',
+            inOrder(hw, [
+                "elif not (await usable('#btnWinApply'))['ok']:",
+                'n_t = guard.table_n',
+                'before = await win_fresh(first)',
+                'why_t = guard.grant_table(first, since=n_t)',
+                'found = guard.table_found',
+                "fl['win'] = (first, found[0], found[1])",
+                'test = guard.table_test',
+                "await set_value('#winPanels', str(first), 'input')",
+                'n_set = guard.set_n',
+                "await click('#btnWinApply')",
+                'rep.check(guard.set_n == n_set + 1 and guard.set_seen == done_ok, ',
+                "await act('#btnWinRevert', 'window table: Revert')",
+                'rep.check(guard.set_n == n_set + 1 and guard.set_seen == done_ok, ',
+                'after = await table_wire(first)',
+                "raise RuntimeError('panel %s does not have its earlier window table after Revert",
+                'guard.revoke_table()'
+            ]) &&
+                (hw.match(/click\('#btnWinApply'\)/g) || []).length === 1 &&
+                (hw.match(/guard\.grant_table\(/g) || []).length === 1
+        );
+        checkBool(
+            'the hardware pass keeps the PWM period it read on the wire before it changes it, and does not make the ports inputs when the period could not be put back',
+            inOrder(hw, [
+                "raise RuntimeError('a PWM runs on Digital IO 3 / 4",
+                'why_not = guard.arm(displays=show_ok, since=seen0, proof_since=proof0)',
+                'pwm0 = await pwm_wire() if has_pwm else None',
+                "fl['pwm'] = pwm0['period']",
+                "await act('#btnPwmSet', 'PWM')",
+                'await put_back(pwm_back(), ',
+                "if not back['pwm'] and not flags.get('cleanup'):",
+                "raise RuntimeError('the PWM period of Digital IO 3 / 4 could not be put back",
+                'async def d34_back():'
+            ]) && (hw.match(/act\('#btnPwmSet'/g) || []).length === 1
+        );
+        checkBool(
+            'the hardware pass sets a Digital IO 1 / 2 output to off for the check of 3 / 4 only with a grant, notes the role first, and takes the grant back before 3 / 4 may be outputs',
+            inOrder(hw, [
+                'if args.d34_free:',
+                "why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']), since=seen0)",
+                "fl['roles'][n] = io0['codes'][n - 1]  # before the change: the end puts it back",
+                "done = await set_value(f'#d{n}Role', 'off')",
+                'guard.revoke_dio(n)  # while 3 / 4 are driven',
+                'why34 = guard.grant_d34(since=seen0)',
+                'for n, role, sel_before in freed:',
+                "why = guard.grant_dio(n, d34_absent=(at['d34'] == 'none' and not at['hasD34']), since=seen0)",
+                'await put_back(role_back(n, role, sel_before), '
+            ]) &&
+                /if args\.d34 and args\.d34_free:\n(\s+#.*\n)+\s+guard\.dio = guard\.dio \| frozenset\(\(1, 2\)\)/.test(
+                    hw
+                ) &&
+                (hw.match(/'off'\)/g) || []).length === 1
+        );
+        checkBool(
+            'the end of the hardware pass reads the PWM record and the panel table again, the PWM before the direction of the ports',
+            inOrder(
+                hw.slice(hw.indexOf('async def leave_dark('), hw.indexOf('async def own_stop(')),
+                [
+                    "pwm = fl.get('pwm')",
+                    "bytes([0x05, 0x92]) + pwm.to_bytes(4, 'little')",
+                    "await bridge.direct(GET_PWM, 'script reads the PWM record after the period (0x93)', tries=2)",
+                    'elif pwm_now is None:',
+                    "d34 = fl.get('d34')",
+                    'bytes([0x03, 0xAE, d34[0], d34[1] or 0])',
+                    'await bridge.direct(GET_D34, ',
+                    "win = fl.get('win')",
+                    'async def stop_after():',
+                    'await bridge.direct_stop()',
+                    'async def read(what):',
+                    "if not ok and res['stopped'] is not False:",
+                    'await stop_after()',
+                    "elif not fl.get('win_changed') or (",
+                    'elif not quiet:',
+                    "res['not_put_back'].append(",
+                    'panel_table_frame(panel, mode, times)',
+                    'if not took:',
+                    'await stop_after()',
+                    'if quiet:',
+                    "'script reads the table of panel %d again (0xDC)'"
+                ]
+            )
+        );
+        checkBool(
+            'the hardware pass takes the PWM gate from the feature list the script read on the wire too, and Apply and Revert must finish',
+            inOrder(hw, [
+                'pwm_wire_bit = None if guard.features is None else bool(guard.features >> 9 & 1)',
+                "has_pwm = bool(g.get('pwm')) or bool(pwm_wire_bit)",
+                'if has_pwm:',
+                "raise RuntimeError('a PWM runs on Digital IO 3 / 4",
+                "ended = [await wait_for(p, f'!{ST}.busy', 30, 0.25)]",
+                "ended[1] = await wait_for(p, f'!{ST}.busy', 30, 0.25)",
+                "rep.check(all(ended) and not refused(since) and 'failed' not in since.lower(), "
+            ])
+        );
+    }
+    checkBool(
+        'the hardware pass reads the page log by counted lines, not by characters on the screen',
+        /window\.G6Studio\.logMark\(\)/.test(hw) &&
+            /window\.G6Studio\.logSince\(%d\)/.test(hw) &&
+            !/getElementById\('log'\)\.innerText\.(length|slice)/.test(hw) &&
+            /window\.G6Studio\.logMark = \(\) => log\.total;/.test(html)
+    );
+    checkBool(
+        'Qwiic transfers write no line each to the page log',
+        /Q\.createBus\(\(b, o\) => session\.send\(b, o\), \{ sendOpts: \{ silent: true, quiet: true \} \}\)/.test(
+            html
+        )
+    );
+    checkBool(
+        'the page forgets what it read from the panels when the connection ends',
+        /st\.panels = \[\];\n    st\.replySum = null;\n    st\.panelSel = null;\n    renderPanels\(\);/.test(
+            html
+        )
+    );
+    checkBool(
+        'the hardware pass answers No to the page unless Digital IO 3 / 4 were asked for',
+        /window\.confirm = \(\) => false; true'\)  # the page's one question/.test(hw) &&
+            (hw.match(/window\.confirm = \(\) => true/g) || []).length === 1
+    );
+}
+
+// ───────────────────────── the panel list comes in parts ─────────────────────────
+console.log('\n=== simulated controller: panel list of 40 in two parts ===');
+{
+    const ctl = Sim.createController({ rows: 4, cols: 10 });
+    const a = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    const b = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory(32)));
+    check(
+        'the first part holds 32 of 40 panels',
+        [a.panelCount, a.first, a.n, a.entries.length],
+        [40, 0, 32, 32]
+    );
+    check(
+        'the second part holds the other 8',
+        [b.panelCount, b.first, b.n, b.entries.length],
+        [40, 32, 8, 8]
+    );
+    check(
+        'and they are panels 33 to 40',
+        b.entries.map((e) => e.panel),
+        [33, 34, 35, 36, 37, 38, 39, 40]
+    );
+    const small = Wire.decodePanelInventory(
+        Sim.createController({ rows: 2, cols: 10 }).handle(Wire.encodeGetPanelInventory())
+    );
+    check('a list of 20 panels is one part', [small.panelCount, small.n], [20, 20]);
+}
+
+// ───────────────────────── panels not scanned ─────────────────────────
+console.log('\n=== a controller that has not checked which panels answer ===');
+{
+    const ctl = Sim.createController({ rows: 2, cols: 10, absent: [8], scanned: false });
+    const before = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    check('the list has no "presence valid" flag', before.flags & 0x01, 0);
+    check(
+        'every entry is "unknown" (status 0), not "no answer" (status 1)',
+        before.entries.every((e) => e.status === 0 && e.statusName === 'unknown'),
+        true
+    );
+    check('the page: not scanned', Core.panelsScanned(before), false);
+    check('the chip says so', Core.panelCountText(before), 'panels not scanned');
+    check(
+        'no row is named as empty: nothing was asked',
+        Core.emptyRowsText(before, { rows: 2, cols: 10 }),
+        ''
+    );
+    checkBool(
+        'the words name the cure',
+        /has not checked which panels answer/.test(Core.NOT_SCANNED_TEXT) &&
+            /Read panels/.test(Core.NOT_SCANNED_TEXT)
+    );
+    check('the presence check is [02 D0 00]', Array.from(GW.encodeRescanPresence()), [2, 0xd0, 0]);
+    const reply = Wire.decodePanelInventory(ctl.handle(GW.encodeRescanPresence()));
+    check('its reply is the list, checked', Core.panelsScanned(reply), true);
+    check('19 of 20 answer after it', Core.panelCountText(reply), '19 of 20 panels');
+    const later = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    check('and a later read says the same', Core.panelCountText(later), '19 of 20 panels');
+
+    const two = Sim.createController({ rows: 2, cols: 10, scanned: false });
+    two.handle(GW.encodeStartIdentitySweep());
+    check(
+        'the identity read (action 2) checks presence first',
+        Core.panelsScanned(Wire.decodePanelInventory(two.handle(Wire.encodeGetPanelInventory()))),
+        true
+    );
+    const three = Sim.createController({ rows: 2, cols: 10, scanned: false });
+    const bad = { status: three.handle(Uint8Array.from([2, 0xd0, 3]))[1] };
+    check('an action above 2 is refused', bad.status, 1);
+    check(
+        '… and checks nothing',
+        Core.panelsScanned(Wire.decodePanelInventory(three.handle(Wire.encodeGetPanelInventory()))),
+        false
+    );
+    check('a list from a controller that ran its check: scanned', Core.panelsScanned(later), true);
+    check('no list: nothing to say', Core.panelsScanned(null), true);
+}
+
+// ───────────────────────── link counters ─────────────────────────
+console.log('\n=== link counters (0x9C) ===');
+{
+    const Frame = require('../js/g6-studio-frame.js');
+    check('the request is [01 9C]', Array.from(GW.encodeGetLinkCounters()), [1, 0x9c]);
+    const stream = Sim.byteStream(Sim.createController({ rows: 2, cols: 10 }));
+    const ask = (command, n) => {
+        const outs = stream.feed(Frame.commandToWire(command, n));
+        return outs.length ? outs[outs.length - 1].reply : null;
+    };
+    ask(Wire.encodeGetControllerInfo(), 1);
+    ask(Wire.encodeGetControllerInfo(), 2);
+    const base = GW.decodeLinkCounters(ask(GW.encodeGetLinkCounters(), 3));
+    check(
+        'two commands and this read ran; two replies were sent before this one',
+        [base.version, base.run, base.replies],
+        [2, 3, 2]
+    );
+    check(
+        'nothing that must stay 0 was counted',
+        [base.badFrames, base.unfinished, base.refused, base.bytesDropped, base.repliesDropped],
+        [0, 0, 0, 0, 0]
+    );
+    // A damaged frame: one byte of a good frame changed.
+    const hurt = Frame.commandToWire(Wire.encodeGetControllerInfo(), 4);
+    hurt[hurt.length - 1] ^= 0x55;
+    stream.feed(hurt);
+    stream.counters.repliesDropped += 2;
+    const now = GW.decodeLinkCounters(ask(GW.encodeGetLinkCounters(), 5));
+    const d = Core.linkSince(base, now);
+    check('since the first read: one more command ran (the read itself)', d.run, 1);
+    check('one bad frame', d.badFrames, 1);
+    check('its bytes were dropped', d.bytesDropped, hurt.length);
+    check('two replies dropped', d.repliesDropped, 2);
+    check('faults: the sum of the counts that must stay 0', d.faults, 3 + hurt.length);
+    check(
+        'the chip names them',
+        Core.linkText(d),
+        '1 bad frame, ' + hurt.length + ' bytes dropped, 2 replies dropped'
+    );
+    check('a clean link', Core.linkText(Core.linkSince(base, base)), 'clean · 0 commands');
+    check('no read: not read', Core.linkText(Core.linkSince(base, null)), 'not read');
+    checkBool(
+        'the detail has every count, since Connect and since the restart',
+        Core.linkDetail(d, now).split('\n').length === 7 &&
+            /replies dropped: 2 since Connect, 2 since the restart/.test(Core.linkDetail(d, now))
+    );
+    // A controller that restarted counts from 0 again: no negative numbers.
+    const after = Core.linkSince(now, base);
+    check('counts below the base start at 0', after.badFrames >= 0 && after.run >= 0, true);
+    check(
+        'a reply of another version is not read',
+        GW.decodeLinkCounters(Uint8Array.from([2 + 29, 0, 0x9c, 3, ...new Array(28).fill(0)])),
+        null
+    );
+    check(
+        'a short reply is not read',
+        GW.decodeLinkCounters(Uint8Array.from([2 + 5, 0, 0x9c, 2, 0, 0, 0, 0])),
+        null
+    );
+    check(
+        'a refusal is not read',
+        GW.decodeLinkCounters(Uint8Array.from([2 + 1, 3, 0x9c, 0x55])),
+        null
+    );
+    check(
+        'the gate is the feature bit of the wire format (20)',
+        [
+            Core.gates({ featureBits: 1 << 20, capabilities: [] }, null).linkCounters,
+            Core.gates({ featureBits: 0xfffff, capabilities: [] }, null).linkCounters
+        ],
+        [true, false]
+    );
+}
+
+// ───────────────────────── page: link chip, panel scan order ─────────────────────────
+console.log('\n=== page: the link chip and the order of Read panels ===');
+{
+    const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+    const inOrder = (text, parts) => {
+        let at = -1;
+        for (const part of parts) {
+            at = text.indexOf(part, at + 1);
+            if (at < 0) return false;
+        }
+        return true;
+    };
+    checkBool(
+        'the link chip is in the status line, with a hover text',
+        /<span class="chip" id="stLink" title="[^"]{40,}" hidden><\/span>/.test(html)
+    );
+    const poller = html.slice(
+        html.indexOf('statusPoller = Load.createPoller('),
+        html.indexOf('statusPoller.start();')
+    );
+    checkBool(
+        'the counters are read by the status poller, quietly, behind their gate',
+        inOrder(poller, [
+            'if (st.g.linkCounters) {',
+            'GW.decodeLinkCounters(await poll(GW.encodeGetLinkCounters()))',
+            'linkWatch();',
+            'renderStatus();'
+        ])
+    );
+    check(
+        'the request is sent from two places only: Connect and the poller',
+        html.split('GW.encodeGetLinkCounters()').length - 1,
+        2
+    );
+    checkBool(
+        'the first read of a connection is the base, and a disconnect forgets both',
+        html.includes(
+            'if (st.g.linkCounters) st.link = st.linkBase = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));'
+        ) && html.includes('st.link = st.linkBase = null;')
+    );
+    const read = html.slice(
+        html.indexOf("on('btnReadPanels'"),
+        html.indexOf('function renderPanels()')
+    );
+    checkBool(
+        'Read panels: the controller checks which panels answer before the list is read',
+        inOrder(read, [
+            "await stopAll('Read panels');",
+            'if (st.g.identity) {',
+            'GW.encodeStartIdentitySweep()',
+            '} else if (st.g.inventory) {',
+            'st.inv = await readInventory();',
+            'if (st.inv && !Core.panelsScanned(st.inv)) {',
+            'GW.encodeRescanPresence()',
+            'if (st.g.inventory) st.inv = await readInventory();',
+            'const recs = [];'
+        ])
+    );
+    check(
+        'the presence check is asked for in one place, the identity read in one',
+        [
+            html.split('GW.encodeRescanPresence()').length - 1,
+            html.split('GW.encodeStartIdentitySweep()').length - 1
+        ],
+        [1, 1]
+    );
+    checkBool(
+        'Connect says when the list is not scanned',
+        html.includes(
+            "if (st.inv && !Core.panelsScanned(st.inv)) say('warn', Core.NOT_SCANNED_TEXT);"
+        )
+    );
+}
+
 // ───────────────────────── page wiring ─────────────────────────
 console.log('\n=== page ===');
 {
@@ -1639,15 +3114,16 @@ console.log('\n=== page ===');
         const html = fs.readFileSync(htmlPath, 'utf8');
         const order = [
             'arena-wire-g6.js',
-            'arena-link.js',
+            'g6-studio-frame.js',
+            'g6-studio-link.js',
             'arena-runner-g6.js',
             'arena-session.js',
             'g6-studio-wire.js',
             'g6-studio-core.js'
         ];
-        const at = order.map((f) => html.indexOf('js/' + f));
+        const at = order.map((f) => html.indexOf('src="js/' + f));
         checkBool(
-            "the shared modules load as classic scripts in the session's order",
+            "the modules load as classic scripts in the session's order (wire, the page's own frame and link, runner, session)",
             at.every((p, i) => p > 0 && (i === 0 || p > at[i - 1]))
         );
         checkBool(
@@ -1655,11 +3131,19 @@ console.log('\n=== page ===');
             html.indexOf('id="g6-classic"') > 0 &&
                 html.indexOf('id="g6-classic"') < html.indexOf('<script type="module"')
         );
-        checkBool('the page uses the one shared session', /ArenaSession\.shared\(\)/.test(html));
+        checkBool(
+            "the page uses the one shared session, with the page's own link",
+            /ArenaSession\.shared\(\{ LinkClass: window\.G6StudioLink \}\)/.test(html)
+        );
         checkBool('and its boot gate', /enableBootGate\(\)/.test(html));
         checkBool(
-            'SD reads go through session.readPatternFile',
-            /session\.readPatternFile\(/.test(html)
+            "a pattern file is read with G6 Studio's own block reader, through session.send",
+            /GW\.readFileBlocks\(\(cmd, o\) => session\.send\(cmd, o\), p\.index, \{/.test(html) &&
+                /const lane = \{ structured: true, background: true, silent: true, quiet: true \};/.test(
+                    html
+                ) &&
+                /maxBytes: PREVIEW_MAX_BYTES,/.test(html) &&
+                /cancelled: \(\) => token !== st\.patToken \|\| !live\(gen\),/.test(html)
         );
         checkBool(
             'the page has no raw file reader of its own',
@@ -1703,6 +3187,207 @@ console.log('\n=== page ===');
             (t) => !/\btitle=/.test(t) && !/type="file"/.test(t)
         );
         check('every button, select and input has a tooltip', missingTitle, []);
+    }
+}
+
+// ───────────────────── G6 Studio's own block reader, whole files ─────────────────────
+// Against the simulated controller, through the frame file both ways, with structured
+// replies. It is called from the async part at the end of this file.
+async function blockReaderTests() {
+    console.log('\n=== block reader: whole files in blocks (structured replies) ===');
+    {
+        const FrameFile = require('../js/g6-studio-frame.js');
+        const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+        const sim = Sim.createController({ patterns: pats });
+        const stream = Sim.byteStream(sim);
+        const size = pats[0].bytes.length;
+        let no = 60;
+        const seen = [];
+        const viaWire = (onAsk) => async (cmd, o) => {
+            no = (no % 255) + 1;
+            seen.push({ cmd: Array.from(cmd), o });
+            if (onAsk) {
+                const other = onAsk(cmd);
+                if (other !== undefined) return other;
+            }
+            const outs = stream.feed(FrameFile.commandToWire(cmd, no));
+            const got = FrameFile.replyReader()
+                .feed(outs[0].bytes)
+                .filter((g) => g.fields);
+            return got.length === 1 && got[0].reqNo === no ? got[0].fields : null;
+        };
+        const progress = [];
+        const whole = await GW.readFileBlocks(viaWire(), 1, {
+            send: { background: true },
+            onProgress: (got, sz) => progress.push([got, sz])
+        });
+        check(
+            'a whole file in blocks of 480: every byte, the number of blocks, the progress',
+            [
+                Buffer.from(whole.bytes).equals(Buffer.from(pats[0].bytes)),
+                whole.blocks,
+                seen.length,
+                progress.length,
+                progress[progress.length - 1],
+                seen.every((s) => s.cmd[8] === 0xe0 && s.cmd[9] === 1 && s.o.background === true)
+            ],
+            [
+                true,
+                Math.ceil(size / 480),
+                Math.ceil(size / 480),
+                Math.ceil(size / 480),
+                [size, size],
+                true
+            ]
+        );
+        const big = await GW.readFileBlocks(viaWire(), 1, { blockBytes: 4096 });
+        check(
+            'and in blocks of 4096 (the most the controller gives)',
+            [Buffer.from(big.bytes).equals(Buffer.from(pats[0].bytes)), big.blocks],
+            [true, Math.ceil(size / 4096)]
+        );
+        const fails = async (name, p, re, code) => {
+            let said = null;
+            try {
+                await p;
+            } catch (e) {
+                said = e;
+            }
+            checkBool(
+                name,
+                !!said && re.test(said.message) && (code === undefined || said.code === code),
+                said && said.message
+            );
+        };
+        seen.length = 0;
+        await fails(
+            'a file the controller reports as larger than the limit is not read: one request, nothing allocated',
+            GW.readFileBlocks(viaWire(), 1, { maxBytes: size - 1 }),
+            /refused: the controller reports a file of/
+        );
+        check('one request went out for it', seen.length, 1);
+        let asked = 0;
+        seen.length = 0;
+        await fails(
+            'a read that is no longer wanted ends between two blocks',
+            GW.readFileBlocks(viaWire(), 1, { cancelled: () => ++asked > 4 }),
+            /cancelled at 960\//,
+            GW.READ_CANCELLED
+        );
+        check('two blocks were read, no third request', seen.length, 2);
+        await fails(
+            'no pattern with that index: the text of the controller',
+            GW.readFileBlocks(viaWire(), 200, {}),
+            /failed at byte 0: No such file/
+        );
+        sim.state.displayActive = true;
+        await fails(
+            'a display runs: the text of the controller, which the page reads',
+            GW.readFileBlocks(viaWire(), 1, {}),
+            /stop display first/i
+        );
+        sim.state.displayActive = false;
+        const fake = (change) =>
+            viaWire((cmd) => {
+                const off = (cmd[4] | (cmd[5] << 8) | (cmd[6] << 16) | (cmd[7] << 24)) >>> 0;
+                const base = {
+                    size,
+                    offset: off,
+                    generation: 1,
+                    index: 1,
+                    n: Math.min(480, size - off)
+                };
+                const f = Object.assign(base, change(off) || {});
+                const p = new Uint8Array(12 + f.n);
+                new DataView(p.buffer).setUint32(0, f.size, true);
+                new DataView(p.buffer).setUint32(4, f.offset, true);
+                new DataView(p.buffer).setUint16(8, f.generation, true);
+                new DataView(p.buffer).setUint16(10, f.index, true);
+                return f.raw !== undefined ? f.raw : { status: 0, opcode: 0x8c, payload: p };
+            });
+        await fails(
+            'a reply for another offset',
+            GW.readFileBlocks(
+                fake((off) => (off ? { offset: 0 } : null)),
+                1,
+                {}
+            ),
+            /failed at byte 480: the reply is for pattern 1, byte 0/
+        );
+        await fails(
+            'a reply for another pattern',
+            GW.readFileBlocks(
+                fake(() => ({ index: 2 })),
+                1,
+                {}
+            ),
+            /the reply is for pattern 2/
+        );
+        await fails(
+            'the pattern list changed while the file was read',
+            GW.readFileBlocks(
+                fake((off) => (off ? { generation: 2 } : null)),
+                1,
+                {}
+            ),
+            /the files on the card changed/
+        );
+        await fails(
+            'the file size changed while it was read',
+            GW.readFileBlocks(
+                fake((off) => (off ? { size: size + 1 } : null)),
+                1,
+                {}
+            ),
+            /the files on the card changed/
+        );
+        await fails(
+            'a block with fewer bytes than asked for',
+            GW.readFileBlocks(
+                fake((off) => (off ? { n: 479 } : null)),
+                1,
+                {}
+            ),
+            /a block of 479 bytes, expected 480/
+        );
+        await fails(
+            'a reply to another command',
+            GW.readFileBlocks(
+                fake(() => ({ raw: { status: 0, opcode: 0x88, payload: new Uint8Array(20) } })),
+                1,
+                {}
+            ),
+            /no block reply/
+        );
+        await fails(
+            'a reply in the reply form (not structured)',
+            GW.readFileBlocks(
+                fake(() => ({ raw: Uint8Array.from([2, 0, 0x8c]) })),
+                1,
+                {}
+            ),
+            /no block reply/
+        );
+        await fails(
+            'the time limit',
+            GW.readFileBlocks(
+                viaWire(() => new Promise((r) => setTimeout(() => r(undefined), 30))),
+                1,
+                { timeoutMs: 10 }
+            ),
+            /timed out after 0\/null bytes|timed out after/
+        );
+        let bad = '';
+        try {
+            await GW.readFileBlocks(viaWire(), 1, { blockBytes: 5000 });
+        } catch (e) {
+            bad = e.message;
+        }
+        checkBool(
+            'a block size above 4096 is refused',
+            /blockBytes must be 1\.\.4096/.test(bad),
+            bad
+        );
     }
 }
 
@@ -1792,6 +3477,89 @@ console.log('\n=== page ===');
     check('the number of replies in one read is limited', r.replies, 2);
 
     {
+        // A gap in the middle of one read: its place is kept, so a mean never mixes the
+        // values of the two sides (26 samples at 1 A, 74 lost, 9 at 3 A).
+        const mk = (first, count, ma, next) => ({
+            first,
+            count,
+            next,
+            samples: Array.from({ length: count }, () => ({ ai1Mv: 0, ai2Mv: 0, supplyMa: ma }))
+        });
+        const replies = [mk(0, 26, 1000, 26), mk(100, 9, 3000, 109)];
+        const c2 = Core.createSampleCursor();
+        c2.accept(mk(0, 0, 0, 0));
+        const g = await Core.drainSamples(c2, async () => replies.shift());
+        check(
+            'the drain names where the gap is',
+            [g.samples.length, g.lost, g.gaps],
+            [35, 74, [26]]
+        );
+        const mean = Core.createSupplyMean();
+        let shown = null;
+        g.samples.forEach((smp, i) => {
+            if (g.gaps.includes(i)) mean.clear();
+            shown = mean.add(smp);
+        });
+        check('the mean after the gap is of the new values only', shown, 3000);
+
+        // A later read that fails: the samples already taken are returned, not dropped.
+        const c3 = Core.createSampleCursor();
+        c3.accept(mk(0, 0, 0, 0));
+        let calls = 0;
+        const part = await Core.drainSamples(c3, async () => {
+            if (calls++ === 0) return mk(0, 26, 1000, 60);
+            throw new Error('timeout');
+        });
+        check(
+            'a failed second read keeps the first 26 samples',
+            [part.samples.length, part.replies],
+            [26, 1]
+        );
+        check('and the next read goes on after them', c3.first(), 26);
+        check('the failure is reported with them, not passed over', part.error, 'timeout');
+        check('with the age of the newest sample: 34 ms behind the controller', part.behind, 34);
+        check('a read that reaches the newest sample is 0 ms behind', g.behind, 0);
+        {
+            // The mean takes the time of the newest sample, so a backlog is not shown as now.
+            const old = Core.createSupplyMean();
+            const now = 100000;
+            for (let k = 0; k < 35; k++) old.add({ supplyMa: 1000 }, now - 1500);
+            check('samples that are 1.5 s old give no present value', old.value(now), null);
+            for (let k = 0; k < 35; k++) old.add({ supplyMa: 1000 }, now - 34);
+            check('samples that are 34 ms old do', old.value(now), 1000);
+        }
+
+        // A controller that restarted: its sample numbers start again, which is a gap too.
+        const c4 = Core.createSampleCursor();
+        c4.accept(mk(5000, 10, 1000, 5010));
+        const again = await Core.drainSamples(c4, async () => mk(0, 12, 2000, 12));
+        check(
+            'a restart of the controller is a gap',
+            [again.samples.length, again.gaps],
+            [12, [0]]
+        );
+        check('and it is named', again.restarted, true);
+        // The firmware's answer right after a restart is often empty (the number asked for
+        // is beyond its new count): the gap waits for the first samples.
+        const c5 = Core.createSampleCursor();
+        c5.accept(mk(5000, 10, 4400, 5010));
+        const empty = await Core.drainSamples(c5, async () => mk(5, 0, 0, 5));
+        check(
+            'an empty reply after a restart: named at once, no samples, no gap yet',
+            [empty.restarted, empty.samples.length, empty.gaps],
+            [true, 0, []]
+        );
+        const later = await Core.drainSamples(c5, async () => mk(5, 12, 180, 17));
+        check(
+            'the first samples after it carry the gap',
+            [later.samples.length, later.gaps],
+            [12, [0]]
+        );
+        const next = await Core.drainSamples(c5, async () => mk(17, 3, 180, 20));
+        check('and the ones after that follow on', [next.gaps, next.restarted], [[], false]);
+    }
+
+    {
         const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
         checkBool('the page reads samples with the drain', /Core\.drainSamples\(cursor/.test(html));
         const ms = /const SAMPLE_POLL_MS = (\d+);/.exec(html);
@@ -1799,6 +3567,8 @@ console.log('\n=== page ===');
         checkBool('the page shows the board id of the mode record', /st\.mode\.boardId/.test(html));
         checkBool('no inferred board name on the page', !/inferred/.test(html));
     }
+
+    await blockReaderTests();
 
     console.log(`\n=== Summary ===\n${total - failures} / ${total} checks passed`);
     process.exit(failures > 0 ? 1 : 0);

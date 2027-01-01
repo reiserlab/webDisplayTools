@@ -7,11 +7,17 @@
  * page's logic and layouts, not timing, light or electrical behavior.
  *
  * Two parts:
- *   createController(opts)  the model. handle(requestFrame) → replyFrame. Pure apart
- *                           from the clock it is given (opts.now, milliseconds).
+ *   createController(opts)  the model. handle(command) → reply, in the command form and
+ *                           the reply form of js/g6-studio-frame.js. Pure apart from the
+ *                           clock it is given (opts.now, milliseconds).
  *   installFakeSerial(ctl)  browser only: puts a `navigator.serial` in place whose one
- *                           port talks to the model, so js/arena-link.js runs unchanged.
+ *                           port talks to the model, so the page's link runs unchanged.
  *                           The page calls it only for ?sim=1.
+ *   byteStream(ctl)         the model as a byte stream, for a process that carries the
+ *                           bytes itself.
+ *
+ * The model never reads or writes the wire form: the bytes of the serial line are split
+ * into commands, and replies are put on the line, by js/g6-studio-frame.js (load it first).
  *
  * tests/test-g6-studio-sim.js decodes every reply with the real decoders
  * (js/arena-wire-g6.js, js/g6-studio-wire.js), so a layout that drifts fails there.
@@ -20,6 +26,13 @@
  */
 (function (root) {
     'use strict';
+
+    // The wire form of a command and of a reply: js/g6-studio-frame.js.
+    const Frame =
+        typeof module !== 'undefined' && module.exports
+            ? require('./g6-studio-frame.js')
+            : root && root.G6StudioFrame;
+    if (!Frame) throw new Error('g6-studio-sim.js: js/g6-studio-frame.js is not loaded');
 
     const RANGE_MAX = 6;
     const STORE = 4096;
@@ -55,12 +68,32 @@
      * @param {number[]} [opts.absent]  panel numbers (1-based) with no panel
      * @param {boolean} [opts.uniform]  every panel has the same firmware and tables
      *                                  (default: a mixed arena, as on the bench)
+     * @param {number} [opts.calFlags=0]  flags byte of the calibration record (0xA7)
+     * @param {number} [opts.allOnRange=2]  the all-on range after a start (0 on firmware
+     *                                  before 2026-12-30)
+     * @param {string} [opts.cal]       'none': firmware without the calibration commands (no
+     *                                  `ai_cal` capability, 0xA7 is an unknown command);
+     *                                  'refused': 0xA7 answers with an error; 'v3': a record
+     *                                  of a later version
      * @param {Array} [opts.patterns]   [{name, bytes, frames, gs, storedByte}]
      * @param {number} [opts.features]  override the feature bitmap (uint32)
      * @param {number} [opts.boardId=2] board id in the 0x1E record (2 = arena_10-10 v2)
+     * @param {boolean} [opts.tee]      Analog Out is on a tee to both analog inputs, which are
+     *                                  not calibrated (as on the bench): both read
+     *                                  150 mV + 1.046 x the output, Analog In 2 5 mV more
+     * @param {boolean} [opts.dioLoop]  Digital IO 1 is cabled to 3 and 2 to 4 (as on the
+     *                                  bench): while 3 / 4 are inputs they read the level
+     *                                  that 1 / 2 drive as a programmable output
      */
-    // Feature bits 0 to 4 and 6 to 17.
-    const DEFAULT_FEATURES = (0x3ffff & ~(1 << 5)) >>> 0;
+    // Feature bits 0 to 4 and 6 to 20: the build `arena-10-10-v2` without bit 5 (0x3A, which
+    // this model does not answer). Bits 18 and 19 (LED scan, raw panel message) are set and
+    // their commands are NOT answered: the page must send neither, and one that it sends
+    // is counted in `state.unknown`. Bit 20: the controller speaks wire format version 2
+    // (js/g6-studio-frame.js); the raw transfers 0x84, 0x8A, 0x85 and 0xE0 are retired and
+    // answered like any command this model does not have.
+    const DEFAULT_FEATURES = (0x1fffff & ~(1 << 5)) >>> 0;
+
+    const SUPPLY_RIPPLE = [1, -0.5, 0.5, -1, 0];
 
     function createController(opts) {
         const o = opts || {};
@@ -97,11 +130,14 @@
             modeVersion: 2,
             panelDisplay: 0,
             refreshHz: 400,
-            allOnRange: 0,
+            // The all-on range after a start: 2 (a quarter of full) on firmware from
+            // 2026-12-30, 0 before. `[01 FF]` shows all-on at this range.
+            allOnRange: o.allOnRange === undefined ? 2 : o.allOnRange,
             displayActive: false,
             lit: 0, // share of LEDs lit, 0..1, for the supply model
             range: 0,
             pattern: 0,
+            trialRange: false, // a trial is in force: its range applies to a frame position
             frameIndex: 0,
             frameCount: 0,
             aoMv: 0,
@@ -119,7 +155,31 @@
             runStartedAt: null,
             framesBefore: 0,
             metBase: { late: 0, skippedSlots: 0, skippedFrames: 0, frames: 0 },
-            inject: { late: 0, skippedSlots: 0, skippedFrames: 0 },
+            // windowRead: panel numbers that give no valid reply to the table read (0xDC);
+            // windowSilent: panel numbers whose table read gets no answer from the controller;
+            // windowLate: {panel, ms}: the answer to that panel's table read comes this late
+            // (in the browser transport only); windowSet: {panel number: result code} that a
+            // table request (0xDD) reports for the panel, which then keeps its table;
+            // windowSetSilent: a table request sets the tables and gets no answer;
+            // stopRefuse: this many Stops are refused, after stopSkip Stops that are not
+            inject: {
+                late: 0,
+                skippedSlots: 0,
+                skippedFrames: 0,
+                windowRead: [],
+                windowSilent: [],
+                windowLate: null,
+                windowSet: {},
+                windowSetSilent: false,
+                stopSkip: 0,
+                stopRefuse: 0
+            },
+            // False: the controller has not checked which panels answer (as after a change
+            // of the number of panel rows). The list then has flags 0 and every entry
+            // "unknown". A rescan (0xD0, any action) sets it.
+            presenceValid: o.scanned !== false,
+            calFlags: o.calFlags || 0,
+            unknown: 0, // requests with an opcode this controller does not know
             log: []
         };
         const patterns = (o.patterns || []).slice();
@@ -160,12 +220,44 @@
         function pairsPerFrame() {
             return Math.ceil(panels.filter((p) => p.present).length / 2);
         }
+        // A 1 ms value depends on where in the frame it was taken: with a display on, the
+        // values repeat every 5 ms (1 ms samples against a refresh period of 2.5 ms) around
+        // their mean. SUPPLY_RIPPLE sums to 0, so a mean over whole 5 ms is the level.
+        // In 2P imaging the panels light only on a trigger, and this model has none: dark.
+        function lightNow() {
+            return st.selected === 1 ? 0 : st.lit / (1 << st.range);
+        }
+        function supplyLevelMa() {
+            return 180 + (st.displayActive ? 60 : 0) + 4200 * lightNow();
+        }
         function supplyMa(n) {
-            const light = st.lit / (1 << st.range);
-            const base = 180 + (st.displayActive ? 60 : 0);
-            return Math.max(0, Math.round(base + 4200 * light + 6 * noise(n * 3 + 1)));
+            const light = lightNow();
+            const ripple = st.displayActive ? 0.3 * 4200 * light * SUPPLY_RIPPLE[n % 5] : 0;
+            return Math.max(0, Math.round(supplyLevelMa() + ripple + 6 * noise(n * 3 + 1)));
+        }
+        // The status record's current (0x9B): one reading every 100 ms through a filter
+        // that takes a quarter of each new reading. The readings fall on changing frame
+        // phases, so this value moves less than a 1 ms sample and more than the mean.
+        let imon = null;
+        let imonTick = -1;
+        function statusSupplyMa() {
+            const tick = Math.floor(sampleCount() / 100);
+            if (imon === null || tick - imonTick > 40) {
+                imon = supplyMa(tick * 101);
+                imonTick = tick;
+            }
+            for (; imonTick < tick; imonTick++) imon += (supplyMa((imonTick + 1) * 101) - imon) / 4;
+            return Math.round(imon);
         }
         function sampleAt(n) {
+            if (o.tee) {
+                const v = 150 + 1.046 * st.aoMv;
+                return {
+                    ai1: Math.round(v + 3 * noise(n)),
+                    ai2: Math.round(v + 5 + 3 * noise(n + 7)),
+                    ma: supplyMa(n)
+                };
+            }
             // Analog In 1 follows Analog Out (a loopback cable); Analog In 2 is a 1 Hz sine.
             const ai1 = Math.round(st.aoMv + 3 * noise(n));
             const ai2 = Math.round(
@@ -223,10 +315,19 @@
                 ...le16(st.displayActive ? Math.round(1e6 / st.refreshHz) - 250 : 0)
             ];
         }
-        function inventoryRecord() {
-            const out = [1, nPanels, 0x0b, 0, nPanels, ...le32(0x0b0b0005), ...le32(81920)];
+        // One page of the panel list: 32 panels at most, as the firmware sends it. The
+        // rest is asked for with [02 D1 first].
+        function inventoryRecord(first) {
+            const from = Math.min(first || 0, nPanels);
+            const n = Math.min(32, nPanels - from);
+            if (!st.presenceValid) {
+                const blank = [1, nPanels, 0x00, from, n, ...le32(0), ...le32(0), ...le32(0), 0];
+                for (let k = 0; k < n; k++) blank.push(0, ...le32(0));
+                return blank;
+            }
+            const out = [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
             out.push(...le32(Math.floor(now() - t0)), 1);
-            for (const p of panels) {
+            for (const p of panels.slice(from, from + n)) {
                 const status = !p.present ? 1 : p.fwCrc === 0x0b0b0005 ? 3 : 4;
                 out.push(status, ...le32(p.present ? p.fwCrc : 0));
             }
@@ -304,9 +405,16 @@
             switch (cmd) {
                 case 0x00: // ALL_OFF: blanks the display only
                     setActive(false, 0);
+                    st.trialRange = false; // the trial is over, and its range with it
                     return reply(cmd, 0, 'All-Off Received');
                 case 0x30: // STOP: display dark and every output off
+                    if (st.inject.stopSkip > 0) st.inject.stopSkip--;
+                    else if (st.inject.stopRefuse > 0) {
+                        st.inject.stopRefuse--;
+                        return reply(cmd, 1, 'Stop refused (injected)');
+                    }
                     setActive(false, 0);
+                    st.trialRange = false;
                     stopOutputs();
                     return reply(cmd, 0, 'Display has been stopped');
                 case 0xff: {
@@ -315,6 +423,7 @@
                         st.allOnRange = b[2];
                     }
                     setActive(true, 1, st.allOnRange);
+                    st.trialRange = false; // all on replaces the trial
                     return reply(cmd, 0, 'All-On Received');
                 }
                 case 0x08: {
@@ -364,6 +473,7 @@
                         frameRate: ((b[5] | (b[6] << 8)) << 16) >> 16,
                         param11
                     };
+                    st.trialRange = true;
                     setActive(
                         true,
                         pat.lit === undefined ? 0.5 : pat.lit,
@@ -373,6 +483,22 @@
                 }
                 case 0x70: {
                     if (!st.pattern) return reply(cmd, 1, 'No pattern loaded');
+                    if (!st.trialRange) {
+                        // The range a trial named belongs to that trial. After All off,
+                        // Stop or all on, a frame of the pattern that is still open is
+                        // shown at the byte stored in its file, and a duty there is
+                        // refused (firmware tests/test_trial_range.py).
+                        const pat = patterns[st.pattern - 1];
+                        const stored = pat.storedByte || 0;
+                        if (stored > RANGE_MAX) {
+                            return reply(
+                                cmd,
+                                1,
+                                'SET_FRAME_POSITION: the pattern stores a duty, not a range (old file)'
+                            );
+                        }
+                        setActive(true, pat.lit === undefined ? 0.5 : pat.lit, stored);
+                    }
                     st.frameIndex = (b[2] | (b[3] << 8)) % Math.max(1, st.frameCount);
                     return reply(cmd, 0, []);
                 }
@@ -437,7 +563,7 @@
                     return reply(cmd, 0, out);
                 }
                 case 0x9b: {
-                    const ma = supplyMa(sampleCount());
+                    const ma = statusSupplyMa();
                     const out = [1, 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40, 4, 1, 3, 0x91];
                     out.push(...le16(Math.round((ma / 1000) * 0.492 * (4095 / 3.3) * 16) & 0xffff));
                     out.push(...le16(ma), ...le16(5000), ...le16(5000), 1, 1, ...le16(12));
@@ -453,6 +579,26 @@
                 case 0xa3:
                     st.aoMode = b[2] ? 1 : 0;
                     return reply(cmd, 0, []);
+                case 0xa7: {
+                    if (o.cal === 'none') {
+                        st.unknown++; // not a command of this firmware
+                        return reply(cmd, 3, 'Unknown command');
+                    }
+                    if (o.cal === 'refused') return reply(cmd, 1, 'no calibration record');
+                    // Calibration record, version 2, 34 bytes: both inputs calibrated.
+                    // st.calFlags bit 6 = the Analog In 2 points are from the other converter.
+                    const ch = [
+                        1,
+                        ...le16(100 * 16),
+                        ...le16(0),
+                        ...le16(3900 * 16),
+                        ...le16(5000),
+                        ...le16(0),
+                        ...le32(0)
+                    ];
+                    const version = o.cal === 'v3' ? 3 : 2;
+                    return reply(cmd, 0, [version, 12, 1, st.calFlags & 0xff, ...ch, ...ch]);
+                }
                 case 0xa4: {
                     const s = sampleAt(sampleCount());
                     return reply(cmd, 0, [...le16(s.ai1 & 0xffff), ...le16(s.ai2 & 0xffff), 0x07]);
@@ -511,7 +657,12 @@
                     st.pwmDuty = [0, 0];
                     return reply(cmd, 0, []);
                 case 0xaf: {
-                    const l = (i) => (st.d34Mode === 1 ? st.d34Level[i] : inputLevel(i + 2));
+                    const l = (i) =>
+                        st.d34Mode === 1
+                            ? st.d34Level[i]
+                            : o.dioLoop && st.dioRole[i] === 2
+                              ? st.dioLevel[i]
+                              : inputLevel(i + 2);
                     return reply(cmd, 0, [0x01, st.d34Mode, st.d34Edges, l(0), l(1), 0, 0]);
                 }
                 case 0x93:
@@ -542,7 +693,7 @@
                 case 0xc2: {
                     return reply(cmd, 0, [
                         1,
-                        0xe3,
+                        o.cal === 'none' ? 0xe3 & ~0x40 : 0xe3, // bit 6 = ai_cal
                         0x04,
                         0xe9,
                         0xe5,
@@ -595,6 +746,13 @@
                 }
                 case 0xd0: {
                     if (st.displayActive) return reply(cmd, 10, NEEDS_STOP);
+                    if (b[2] > 2)
+                        return reply(
+                            cmd,
+                            1,
+                            'action must be 0 presence, 1 presence+fingerprint, 2 presence+identity'
+                        );
+                    st.presenceValid = true;
                     if (b[2] === 2) {
                         st.sweepId = (st.sweepId + 1) & 0xff;
                         st.sweepDone = false;
@@ -603,18 +761,27 @@
                     return reply(cmd, 0, inventoryRecord());
                 }
                 case 0xd1:
-                    return reply(cmd, 0, inventoryRecord());
+                    return reply(cmd, 0, inventoryRecord(len >= 2 ? b[2] : 0));
                 case 0xd4: {
+                    // As the firmware counts (src/PanelReply.cpp): a position the panel
+                    // inventory knows as empty is not an error. Its missing replies go to
+                    // `absent` (offset 36), not to `none` and not to the per-panel counts.
                     const out = new Array(69 + 2 * nPanels).fill(0);
                     out[0] = 1;
                     out[1] = 1;
                     out[2] = nPanels;
                     out[3] = nPanels;
-                    const checked = le32(framesNow() * nPanels);
-                    for (let i = 0; i < 4; i++) {
-                        out[4 + i] = checked[i];
-                        out[8 + i] = checked[i];
-                    }
+                    const frames = framesNow();
+                    const empty = panels.filter((q) => !q.present).length;
+                    le32(frames * nPanels).forEach((v, k) => {
+                        out[4 + k] = v;
+                    });
+                    le32(frames * (nPanels - empty)).forEach((v, k) => {
+                        out[8 + k] = v;
+                    });
+                    le32(frames * empty).forEach((v, k) => {
+                        out[36 + k] = v;
+                    });
                     out[56] = 0xff;
                     out[57] = 0xff;
                     return reply(cmd, 0, out);
@@ -636,8 +803,13 @@
                     if (st.displayActive) return reply(cmd, 10, NEEDS_STOP);
                     const p = panels[b[2] - 1];
                     if (!p) return reply(cmd, 1, 'Panel number out of range');
-                    if (!p.present) return reply(cmd, 1, 'no valid reply');
-                    return reply(cmd, 0, [0, ...page0(p)]);
+                    if (st.inject.windowSilent.includes(p.panel)) return new Uint8Array(0);
+                    if (!p.present || st.inject.windowRead.includes(p.panel))
+                        return reply(cmd, 1, 'no valid reply');
+                    const out = reply(cmd, 0, [0, ...page0(p)]);
+                    const late = st.inject.windowLate;
+                    if (late && late.panel === p.panel) out.lateMs = late.ms;
+                    return out;
                 }
                 case 0xdd: {
                     if (st.displayActive) return reply(cmd, 10, NEEDS_STOP);
@@ -657,6 +829,7 @@
                     for (let n = first; n <= last; n++) {
                         const p = panels[n - 1];
                         if (!p.present) out.push(1);
+                        else if (st.inject.windowSet[n]) out.push(st.inject.windowSet[n]);
                         else {
                             p.mode = mode;
                             p.windows = w.slice();
@@ -664,6 +837,7 @@
                             out[2]++;
                         }
                     }
+                    if (st.inject.windowSetSilent) return new Uint8Array(0);
                     return reply(cmd, 0, out);
                 }
                 case 0xde: {
@@ -719,21 +893,42 @@
                 case 0x8c: {
                     const idx = b[2] | (b[3] << 8);
                     const off = (b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)) >>> 0;
-                    const want = Math.min(184, b[8]);
+                    // The length is 8 bits in the command form and 16 bits on the wire
+                    // (js/g6-studio-frame.js gives the wide one when it does not fit in
+                    // one byte). The controller gives 4096 bytes at most.
+                    const want = Math.min(4096, b[0] >= 9 ? b[8] | (b[9] << 8) : b[8]);
+                    // The firmware reads no pattern file while a display runs
+                    // (CE_DISPLAY_ACTIVE, status 10, "Stop display first").
+                    if (st.displayActive) {
+                        st.blockRefused = (st.blockRefused || 0) + 1;
+                        return reply(cmd, 10, 'Stop display first');
+                    }
                     const pat = patterns[idx - 1];
                     if (!pat) return reply(cmd, 1, 'No such file');
+                    // (An offset that is the size gives no bytes and status 0.)
+                    if (off > pat.bytes.length)
+                        return reply(cmd, 1, 'Offset past the end of the file');
+                    st.blockReads = (st.blockReads || 0) + 1;
                     const data = pat.bytes.subarray(off, off + want);
-                    return reply(cmd, 0, [
+                    const head = [
                         ...le32(pat.bytes.length),
                         ...le32(off),
                         ...le16(1),
-                        ...le16(idx),
-                        ...data
-                    ]);
+                        ...le16(idx)
+                    ];
+                    // More than the reply form holds (253 bytes of payload): the frame
+                    // file writes this one from its parts.
+                    if (head.length + data.length > 253)
+                        return {
+                            status: 0,
+                            opcode: cmd,
+                            payload: Uint8Array.from([...head, ...data])
+                        };
+                    return reply(cmd, 0, [...head, ...data]);
                 }
                 default:
                     // The firmware draws an error glyph for a command it does not know.
-                    st.unknown = (st.unknown || 0) + 1;
+                    st.unknown++;
                     return reply(cmd, 3, 'Unknown command');
             }
         }
@@ -753,13 +948,20 @@
                 const last = payload[at + block - 1];
                 if (last > RANGE_MAX) return reply(0x32, 1, 'range must be 0 to 6 in every block');
                 range = last;
-                for (let k = 2; k < block - 1; k++) if (payload[at + k]) lit++;
+                // The light of the block: its levels (two pixels a byte at 16 levels, eight
+                // at 2 levels) as a share of every pixel at its brightest.
+                for (let k = 2; k < block - 1; k++) {
+                    const v = payload[at + k];
+                    if (block === 203) lit += ((v & 15) + (v >> 4)) / 30;
+                    else for (let bit = 0; bit < 8; bit++) lit += ((v >> bit) & 1) / 8;
+                }
             }
             setActive(true, Math.min(1, lit / (nBlocks * (block - 3))), range);
+            st.trialRange = false; // a streamed frame replaces the trial
             return reply(0x32, 0, []);
         }
 
-        return { handle, state: st, panels, patterns, rows, cols, buildRows };
+        return { handle, state: st, panels, patterns, rows, cols, buildRows, supplyLevelMa };
     }
 
     /**
@@ -821,30 +1023,29 @@
     function installFakeSerial(ctl, opts) {
         const delayMs = (opts && opts.delayMs) || 2;
         let reader = null;
-        let rx = new Uint8Array(0);
         let open = false;
         const listeners = {};
 
-        function feed(chunk) {
-            const merged = new Uint8Array(rx.length + chunk.length);
-            merged.set(rx, 0);
-            merged.set(chunk, rx.length);
-            rx = merged;
-            for (;;) {
-                if (rx.length < 2) return;
-                let total;
-                if (rx[0] === 0x32) {
-                    if (rx.length < 3) return;
-                    total = 3 + (rx[1] | (rx[2] << 8));
-                } else total = 1 + rx[0];
-                if (rx.length < total) return;
-                const frame = rx.slice(0, total);
-                rx = rx.slice(total);
-                const out = ctl.handle(frame);
-                setTimeout(() => {
-                    if (open && reader) reader.enqueue(out);
-                }, delayMs);
+        // The bytes the page writes are split into commands, and each reply is put into
+        // its wire form, by js/g6-studio-frame.js (the one place that knows the wire form).
+        const stream = Frame.byteStream((command) => ctl.handle(command));
+
+        function answer(outs) {
+            for (const out of outs) {
+                // A reply goes to the connection that asked: one that comes after the port
+                // was closed, or opened again, is dropped.
+                const to = reader;
+                setTimeout(
+                    () => {
+                        if (open && reader && reader === to && out.bytes.length)
+                            reader.enqueue(out.bytes);
+                    },
+                    delayMs + (out.reply.lateMs || 0)
+                );
             }
+        }
+        function feed(chunk) {
+            answer(stream.feed(chunk));
         }
 
         const port = {
@@ -852,7 +1053,7 @@
             async open() {
                 if (open) throw new Error('port already open');
                 open = true;
-                rx = new Uint8Array(0);
+                stream.reset();
                 port.readable = new ReadableStream({
                     start(c) {
                         reader = c;
@@ -878,6 +1079,8 @@
         };
         const serial = {
             simulated: true,
+            // What the simulated port counted (0x9C). A test may raise a count.
+            linkCounters: stream.counters,
             requestPort: async () => port,
             getPorts: async () => [port],
             addEventListener(type, fn) {
@@ -891,7 +1094,22 @@
         return serial;
     }
 
-    const api = { createController, defaultPatterns, installFakeSerial, DEFAULT_FEATURES };
+    /**
+     * A controller as a byte stream, for a process that carries its bytes itself (the
+     * hardware pass tried without hardware): feed(bytes) → the replies to write back, as
+     * { reply, bytes }. The wire form is the one of js/g6-studio-frame.js.
+     */
+    function byteStream(ctl) {
+        return Frame.byteStream((command) => ctl.handle(command));
+    }
+
+    const api = {
+        createController,
+        defaultPatterns,
+        installFakeSerial,
+        byteStream,
+        DEFAULT_FEATURES
+    };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     if (root) root.G6StudioSim = api;
 })(typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);

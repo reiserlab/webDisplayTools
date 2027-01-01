@@ -41,7 +41,16 @@
             modes: has(F.MODES),
             power: has(F.POWER_INPUT),
             largerPattern: has(F.LARGER_PATTERN),
+            // GET_LINK_COUNTERS 0x9C: part of the wire format this page speaks (version 2).
+            linkCounters: has(F.COMMAND_FRAME),
+            // GET_PATTERN_BLOCK 0x8C: the only way this page reads a pattern file.
+            blockRead: has(F.PATTERN_BLOCK_READ),
+            // Named only: the page has no control for either (contract section 11).
+            ledScan: has(F.LED_SCAN),
+            panelRaw: has(F.PANEL_RAW),
             dio34: !!(fw && fw.dio34),
+            // GET_ANALOG_CAL 0xA7 (the calibration record): capability `ai_cal`.
+            aiCal: cap('ai_cal'),
             // GET_ACTIVE_ROWS 0xD2: the version record says whether the firmware has it.
             rows: !!(fw && fw.rowsSetting)
         };
@@ -99,6 +108,20 @@
         }
         if (name) return shape ? name + ', ' + shape : name;
         return shape ? shape + ', board not reported' : 'board not reported';
+    }
+
+    // The build line of the log and of the board's tooltip. '' when the reply does not say.
+    function buildText(boardId, info) {
+        const name = GW.buildName(boardId, info);
+        if (!name) return '';
+        const scan = GW.hasFeature(info, GW.FEATURE.LED_SCAN);
+        return (
+            'Firmware build ' +
+            name +
+            ' (named from the board and its features). It has ' +
+            (scan ? 'the LED scan and the raw panel message' : 'the raw panel message') +
+            ': this page uses neither.'
+        );
     }
 
     // '' or what is wrong with the controller's stored row setting.
@@ -261,20 +284,81 @@
         return { present, total: inv.entries.length, missing };
     }
 
+    // False when the controller has a panel list and has not checked which panels answer
+    // (its "presence valid" flag is clear: after a change of the number of panel rows, or
+    // when a display started before the check at power-on). Every entry then reads
+    // "unknown", which is not "no answer".
+    function panelsScanned(inv) {
+        if (!inv || !Array.isArray(inv.entries) || typeof inv.flags !== 'number') return true;
+        return !!(inv.flags & 0x01);
+    }
+
+    const NOT_SCANNED_TEXT =
+        'The controller has not checked which panels answer (it clears its list when the ' +
+        'number of panel rows changes). "Read panels" makes it check.';
+
     function panelCountText(inv) {
         const c = panelCount(inv);
         if (!c) return 'panels not read';
+        if (!panelsScanned(inv)) return 'panels not scanned';
         return c.present === c.total
             ? c.present + ' panels'
             : c.present + ' of ' + c.total + ' panels';
     }
 
+    // The controller's link counters (GW.decodeLinkCounters) since `base`, the first read
+    // of this connection. A count below its base (the controller restarted) starts at 0.
+    const LINK_FAULTS = [
+        ['badFrames', 'bad frame', 'bad frames'],
+        ['unfinished', 'unfinished frame', 'unfinished frames'],
+        ['refused', 'refused command', 'refused commands'],
+        ['bytesDropped', 'byte dropped', 'bytes dropped'],
+        ['repliesDropped', 'reply dropped', 'replies dropped']
+    ];
+    const LINK_KEYS = ['run', 'replies'].concat(LINK_FAULTS.map((f) => f[0]));
+    function linkSince(base, now) {
+        if (!now) return null;
+        const d = {};
+        for (const k of LINK_KEYS) d[k] = now[k] - (base && now[k] >= base[k] ? base[k] : 0);
+        d.faults = LINK_FAULTS.reduce((n, f) => n + d[f[0]], 0);
+        return d;
+    }
+    // The counts that must stay 0, as words: '' when all are 0.
+    function linkFaultsText(d) {
+        if (!d) return '';
+        return LINK_FAULTS.filter((f) => d[f[0]] > 0)
+            .map((f) => d[f[0]] + ' ' + (d[f[0]] === 1 ? f[1] : f[2]))
+            .join(', ');
+    }
+    function linkText(d) {
+        if (!d) return 'not read';
+        const faults = linkFaultsText(d);
+        return faults || 'clean · ' + d.run + ' commands';
+    }
+    // Every count, since Connect and since the controller's restart, one per line.
+    function linkDetail(d, now) {
+        if (!d || !now) return '';
+        const line = (k, what) =>
+            what + ': ' + d[k] + ' since Connect, ' + now[k] + ' since the restart';
+        return [
+            line('run', 'commands run'),
+            line('replies', 'replies sent whole'),
+            line('badFrames', 'bad frames'),
+            line('unfinished', 'unfinished frames'),
+            line('refused', 'commands refused before they ran'),
+            line('bytesDropped', 'bytes dropped'),
+            line('repliesDropped', 'replies dropped')
+        ].join('\n');
+    }
+
     // Row 4. The current is the eFuse monitor's nominal conversion: not calibrated.
-    function powerText(p) {
+    // `meanMa` = the mean of the 1 ms samples (createSupplyMean), when the page has one;
+    // without it the single value of the status record is shown.
+    function powerText(p, meanMa) {
         if (!p) return 'supply not read';
         if (!p.powerGood) return 'supply: power-good is low';
         const volts = p.contract && p.contractMv ? p.contractMv / 1000 : 5;
-        const amps = p.supplyMa / 1000;
+        const amps = (typeof meanMa === 'number' ? meanMa : p.supplyMa) / 1000;
         return amps.toFixed(2) + ' A, about ' + (volts * amps).toFixed(1) + ' W';
     }
 
@@ -392,6 +476,31 @@
     }
 
     // Row 23. null = no problem or nothing to compare with.
+    // A pattern rate that does not divide the refresh rate: the frames come at intervals
+    // of two lengths, by design (133 frames/s at 400: 7.5 ms, and 10 ms now and then).
+    // '' = nothing to say. Not a fault and not a warning. `frameCount`, when known: a
+    // pattern of one frame is not stepped.
+    function rateNote(frameRate, refreshHz, frameCount) {
+        const fr = Math.abs(Number(frameRate));
+        const rf = Number(refreshHz);
+        if (!(fr > 0) || !(rf > 0) || fr > rf) return '';
+        if (typeof frameCount === 'number' && frameCount < 2) return ''; // nothing to step
+        const k = Math.floor(rf / fr + 1e-9);
+        if (Math.abs(rf / fr - k) < 1e-9) return '';
+        const ms = (n) => String(Math.round((n * 10000) / rf) / 10);
+        return (
+            'Pattern rate ' +
+            fr +
+            ' per second does not divide the refresh rate ' +
+            rf +
+            ' per second: the frames are expected at intervals of ' +
+            ms(k) +
+            ' ms and ' +
+            ms(k + 1) +
+            ' ms, by design.'
+        );
+    }
+
     function rateProblem(frameRate, refreshHz) {
         const fr = Math.abs(Number(frameRate));
         const rf = Number(refreshHz);
@@ -508,12 +617,99 @@
 
     // ───────────────────────── live traces (rows 4, 17, 18) ─────────────────────────
 
+    // The supply current is shown as a mean, not as one 1 ms value: a single value depends
+    // on where in the frame it was taken, and the controller's conversions repeat every
+    // 7 ms. 35 ms is whole cycles of both at a refresh rate of 400 per second.
+    const SUPPLY_MEAN_MS = 35;
+    // At least this many measured milliseconds in the window before a mean is shown.
+    const SUPPLY_MEAN_MIN_MS = 7;
+    // No sample for this long: the mean is of the past and is not shown.
+    const SUPPLY_STALE_MS = 500;
+
+    /**
+     * The supply current the page shows: the mean of the measured values among the last
+     * SUPPLY_MEAN_MS samples of GET_ANALOG_SAMPLES. The window is of time, not of values:
+     * every sample takes one millisecond of it. A held sample repeats the value before it
+     * and is no measurement, so a long hold empties the window and the mean ends.
+     * add(sample, nowMs): one call per 1 ms sample, in order. value(nowMs): mA, or null
+     * with fewer than SUPPLY_MEAN_MIN_MS measurements in the window, or when the last
+     * sample came more than SUPPLY_STALE_MS before nowMs. clear() after a gap in the samples.
+     */
+    function createSupplyMean() {
+        const buf = new Float64Array(SUPPLY_MEAN_MS).fill(NaN);
+        let head = 0;
+        let valid = 0;
+        let sum = 0;
+        let lastMs = null;
+        const value = (nowMs) => {
+            if (valid < SUPPLY_MEAN_MIN_MS) return null;
+            if (typeof nowMs === 'number' && lastMs !== null && nowMs - lastMs > SUPPLY_STALE_MS)
+                return null;
+            return sum / valid;
+        };
+        return {
+            add(sample, nowMs) {
+                const old = buf[head];
+                if (!Number.isNaN(old)) {
+                    sum -= old;
+                    valid--;
+                }
+                const measured =
+                    sample && !sample.supplyHeld && typeof sample.supplyMa === 'number';
+                buf[head] = measured ? sample.supplyMa : NaN;
+                if (measured) {
+                    sum += sample.supplyMa;
+                    valid++;
+                }
+                head = (head + 1) % SUPPLY_MEAN_MS;
+                if (typeof nowMs === 'number') lastMs = nowMs;
+                return value(nowMs);
+            },
+            value,
+            clear() {
+                buf.fill(NaN);
+                head = 0;
+                valid = 0;
+                sum = 0;
+                lastMs = null;
+            },
+            get size() {
+                return valid;
+            }
+        };
+    }
+
+    // What is said next to the supply current: which value it is. Without samples the
+    // page has the status record's value: one reading every 100 ms through a filter.
+    function supplyValueNote(fromSamples) {
+        return fromSamples
+            ? 'mean over ' + SUPPLY_MEAN_MS + ' ms'
+            : "the controller's filtered reading (one reading every 100 ms)";
+    }
+
+    // What the page says about the calibration of the two Analog In inputs. `flags` =
+    // { cal1, cal2 } as the samples or 0xA4 report them. `record` = what the calibration
+    // record (0xA7) says about Analog In 2: 'repeat' (GW.ai2CalRepeat), 'unread' (the
+    // controller has the record and the page could not read it), else nothing.
+    // '' = both calibrated, nothing to repeat.
+    function calNote(flags, record) {
+        if (!flags) return '';
+        let out = '';
+        if (!flags.cal1) out += 'Analog In 1 is not calibrated. ';
+        if (!flags.cal2) out += 'Analog In 2 is not calibrated. ';
+        else if (record === 'repeat') out += 'Analog In 2: calibrated, repeat the calibration. ';
+        else if (record === 'unread')
+            out += 'Analog In 2: calibrated; its calibration record could not be read. ';
+        return out;
+    }
+
     /**
      * A fixed-size ring of numbers for a strip chart. NaN marks a gap.
      * → { push(v), size, capacity, columns(width) }
      * columns(width) gives one {min, max} per pixel column (null = no data there),
      * newest sample in the last column.
      */
+
     function createTrace(capacity) {
         const cap = Math.max(1, capacity | 0);
         const buf = new Float64Array(cap);
@@ -576,12 +772,13 @@
      * The first request asks for the latest samples; each later one asks for the
      * sample after the last one received. A reply that starts later than asked means
      * the samples between were overwritten: they are counted as lost.
-     * → { first(), accept(decoded) → {samples, lost}, reset(), lost, received }
+     * → { first(), accept(decoded) → {samples, lost, restarted, gapBefore}, reset(), lost, received }
      */
     function createSampleCursor() {
         let next = null;
         let lost = 0;
         let received = 0;
+        let pendingGap = false;
         return {
             first() {
                 return next === null ? GW.SAMPLES_LATEST : next;
@@ -591,20 +788,27 @@
                 let gap = 0;
                 if (next !== null && d.count > 0 && d.first > next) gap = d.first - next;
                 // The controller restarted: its sample numbers start again.
+                let restarted = false;
                 if (next !== null && d.next < next) {
                     next = null;
                     gap = 0;
+                    restarted = true;
+                    pendingGap = true; // the reply after a restart is often empty
                 }
                 if (d.count > 0) next = (d.first + d.count) >>> 0;
                 else if (next === null) next = d.next;
                 lost += gap;
                 received += d.count;
-                return { samples: d.samples, lost: gap };
+                // The samples of this reply do not follow the ones before them.
+                const gapBefore = d.count > 0 && (gap > 0 || pendingGap);
+                if (d.count > 0) pendingGap = false;
+                return { samples: d.samples, lost: gap, restarted, gapBefore };
             },
             reset() {
                 next = null;
                 lost = 0;
                 received = 0;
+                pendingGap = false;
             },
             get lost() {
                 return lost;
@@ -624,13 +828,37 @@
      * @param {object} cursor  createSampleCursor()
      * @param {function(number):Promise<object|null>} readOne  first → decodeAnalogSamples() result
      * @param {number} [maxReplies=160]
-     * @returns {Promise<{samples, lost, replies, last}>}  `last` = the last reply decoded
+     * @returns {Promise<{samples, lost, gaps, restarted, behind, error, replies, last}>}
+     *   `last` = the last reply decoded; `gaps` = the indexes in `samples` before which
+     *   samples are missing (lost, or the controller restarted): values on the two sides do
+     *   not follow each other. `restarted` = the controller's sample numbers started again
+     *   (also when no sample came yet). `behind` = how many samples (ms) the controller
+     *   had beyond the last one returned: the age of the newest sample here. `error` = why
+     *   a later read of this pass failed ('' = none): the samples before it are returned.
      */
     async function drainSamples(cursor, readOne, maxReplies) {
-        const out = { samples: [], lost: 0, replies: 0, last: null };
+        const out = {
+            samples: [],
+            lost: 0,
+            gaps: [],
+            restarted: false,
+            behind: 0,
+            error: '',
+            replies: 0,
+            last: null
+        };
         const limit = maxReplies || 160;
         for (let i = 0; i < limit; i++) {
-            const d = await readOne(cursor.first());
+            let d;
+            try {
+                d = await readOne(cursor.first());
+            } catch (e) {
+                // The samples already taken stay (the cursor has moved past them), and
+                // the failure is reported with them.
+                if (i === 0) throw e;
+                out.error = (e && e.message) || String(e);
+                break;
+            }
             if (!d) {
                 if (i === 0) throw new Error('the samples reply could not be read');
                 break;
@@ -638,9 +866,15 @@
             const r = cursor.accept(d);
             out.replies++;
             out.lost += r.lost;
+            if (r.restarted) out.restarted = true;
+            if (r.gapBefore) out.gaps.push(out.samples.length);
             for (const s of r.samples) out.samples.push(s);
             out.last = d;
             if (d.count < GW.SAMPLES_MAX) break;
+        }
+        if (out.last) {
+            const read = out.last.count > 0 ? out.last.first + out.last.count : out.last.next;
+            out.behind = Math.max(0, out.last.next - read);
         }
         return out;
     }
@@ -771,6 +1005,56 @@
         };
     }
 
+    /**
+     * The panel reply counts of Read panels (`bad` of each record: empty, missing and wrong
+     * replies since the controller started or the counts were cleared; 65535 = at its limit).
+     * The controller does not count a position its panel list knows as empty, so a count
+     * there is from before it knew, or from a panel that has stopped answering: it is named
+     * apart and is not a warning (the missing panel already is one).
+     * `summary` = { checkOn, checked } of the same read: with the check switched off, or
+     * with no reply checked yet, "no bad reply" would say nothing, so the line says that.
+     * → { text, level: '' | 'warn' }, text '' when no count was read.
+     */
+    function replyLine(panels, summary) {
+        const recs = (panels || []).filter((p) => typeof p.bad === 'number');
+        if (!recs.length) return { text: '', level: '' };
+        if (summary && summary.checkOn === false) {
+            return {
+                text: 'Panel replies: the reply check of this controller is switched off, so nothing is counted.',
+                level: ''
+            };
+        }
+        if (summary && summary.checked === 0 && !recs.some((p) => p.bad > 0)) {
+            return {
+                text: 'Panel replies: no reply has been counted yet (no display has run since the controller started or the counts were cleared).',
+                level: ''
+            };
+        }
+        const bad = recs.filter((p) => p.present && p.bad > 0);
+        const empty = recs.filter((p) => !p.present && p.bad > 0);
+        const count = (p) => (p.bad >= 65535 ? '65535 or more' : String(p.bad));
+        let text;
+        if (bad.length) {
+            text =
+                'Panel replies: bad replies from panel' +
+                (bad.length > 1 ? 's ' : ' ') +
+                rangesText(bad.map((p) => p.panel)) +
+                ' (' +
+                bad.map(count).join(', ') +
+                ').';
+        } else text = 'Panel replies: no bad reply from a panel that is present.';
+        if (empty.length) {
+            text +=
+                ' Position' +
+                (empty.length > 1 ? 's ' : ' ') +
+                rangesText(empty.map((p) => p.panel)) +
+                ', where no panel answers: ' +
+                empty.reduce((a, p) => a + p.bad, 0) +
+                ' bad replies counted.';
+        }
+        return { text, level: bad.length ? 'warn' : '' };
+    }
+
     // One sentence per line of comparePanels().
     function compareText(line) {
         if (line.read === 0) return line.label + ': not read.';
@@ -822,6 +1106,20 @@
             }
         }
         return out;
+    }
+
+    /**
+     * Row 21. Which of the asked panels get the test table. Revert can put a table back
+     * only when it was read before the first Apply, so a panel whose table could not be
+     * read is left as it is. `kept` = the panels with a table kept for Revert (a Map or a
+     * Set of panel numbers).
+     * → {apply: [panel], left: [panel]}
+     */
+    function windowTargets(panels, kept) {
+        const apply = [];
+        const left = [];
+        for (const p of panels || []) (kept && kept.has(p) ? apply : left).push(p);
+        return { apply, left };
     }
 
     // ───────────────────────── patterns and protocol (rows 11, 12, 22, 23) ─────────────────────────
@@ -891,7 +1189,10 @@
      * @param {object} o.lookup       patternLookup() of the card
      * @param {boolean} o.rangeFirmware  the controller has the brightness range (bit 14)
      * @param {number|null} o.refreshHz  refresh rate in force, null = not known
-     * @returns {{blockers:string[], warnings:string[], conditionsByName:Map, patterns:[{name,index,by}],
+     * @param {function(number):(number|undefined)} [o.frameCount]  frames of the pattern
+     *        with this card index, when the page has read them (a pattern of one frame is
+     *        not stepped and gets no note about its rate)
+     * @returns {{blockers:string[], warnings:string[], notes:string[], conditionsByName:Map, patterns:[{name,index,by}],
      *            trials:number, seconds:number, resolvePatternId:function}}
      *   A run starts only with no blockers. `conditionsByName` holds copies of the
      *   conditions with each trial's range written where the runner sends it (`duty`,
@@ -901,6 +1202,8 @@
         const opt = o || {};
         const blockers = [];
         const warnings = [];
+        const notes = []; // by design: not a warning. One per rate, with its conditions.
+        const unevenRates = new Map();
         const steps = opt.steps || [];
         const used = new Set(steps.map((s) => s.conditionName).filter(Boolean));
         const conditionsByName = new Map();
@@ -971,6 +1274,15 @@
                 if (mode === 2) {
                     const why = rateProblem(cmd.frame_rate, opt.refreshHz);
                     if (why) warnings.push(where + ': ' + why);
+                    const uneven = rateNote(
+                        cmd.frame_rate,
+                        opt.refreshHz,
+                        opt.frameCount ? opt.frameCount(res.index) : undefined
+                    );
+                    if (uneven) {
+                        if (!unevenRates.has(uneven)) unevenRates.set(uneven, new Set());
+                        unevenRates.get(uneven).add(cond.name);
+                    }
                 }
             }
         }
@@ -979,9 +1291,16 @@
                 blockers.push('Condition ' + name + ' is not defined.');
         }
         if (!steps.length) blockers.push('The protocol has no trials.');
+        for (const [text, names] of unevenRates) {
+            const list = Array.from(names);
+            notes.push(
+                (list.length === 1 ? 'Condition ' : 'Conditions ') + list.join(', ') + ': ' + text
+            );
+        }
         return {
             blockers,
             warnings,
+            notes,
             conditionsByName,
             patterns: Array.from(patterns.values()),
             trials: steps.filter((s) => s.kind !== 'iti').length,
@@ -1012,12 +1331,14 @@
         const now = (opts && opts.now) || (() => new Date());
         const lines = [];
         let dropped = 0;
+        let total = 0; // lines ever added: a mark that stays valid when lines are dropped or cleared
         return {
             lines,
             add(level, text) {
                 const d = now();
                 const line = { t: d.toISOString(), level, text: String(text) };
                 lines.push(line);
+                total++;
                 if (lines.length > max) {
                     lines.shift();
                     dropped++;
@@ -1026,6 +1347,13 @@
             },
             get dropped() {
                 return dropped;
+            },
+            get total() {
+                return total;
+            },
+            /** The lines added after the mark `total` had then (those that are still kept). */
+            since(mark) {
+                return lines.slice(Math.max(0, mark - (total - lines.length)));
             },
             text() {
                 const head = dropped ? ['(' + dropped + ' earlier lines were dropped)'] : [];
@@ -1061,6 +1389,7 @@
         gateReason,
         GATE_REASONS,
         boardText,
+        buildText,
         displayGeom,
         rowsProblem,
         emptyRows,
@@ -1073,6 +1402,12 @@
         firmwareText,
         panelCount,
         panelCountText,
+        panelsScanned,
+        NOT_SCANNED_TEXT,
+        linkSince,
+        linkFaultsText,
+        linkText,
+        linkDetail,
         powerText,
         powerDetail,
         metronomeSince,
@@ -1082,6 +1417,13 @@
         rangeText,
         rangeLimitNote,
         rateProblem,
+        rateNote,
+        SUPPLY_MEAN_MS,
+        SUPPLY_MEAN_MIN_MS,
+        SUPPLY_STALE_MS,
+        createSupplyMean,
+        supplyValueNote,
+        calNote,
         TEST_FRAMES,
         testFrame,
         createTrace,
@@ -1092,7 +1434,9 @@
         rangesText,
         comparePanels,
         compareText,
+        replyLine,
         revertPlan,
+        windowTargets,
         sdLogicalName,
         patternLookup,
         resolvePattern,
