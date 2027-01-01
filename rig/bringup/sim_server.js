@@ -35,6 +35,11 @@
  *   {"crash":true}           the firmware gives the crash record ("fault": and it holds one)
  *   {"sdCard":false}         the firmware does not give the SD card record
  *   {"framedLink":false}     the feature list does not name the frame (bit 20)
+ *   {"dioRoles":[1,1]}       the roles of Digital IO 1 and 2 when the server starts (0 off,
+ *                            1 input, 2 programmable output, 3 frame scan). Default [2,1], as
+ *                            the firmware starts: Digital IO 1 a programmable output (low),
+ *                            Digital IO 2 the trigger input. (The page's model starts both
+ *                            as inputs.)
  *
  * WHAT THIS SERVER CHANGES for every reply: the panel inventory (0xD0, 0xD1) goes out in the
  * firmware's pages of 32 panels. The page's model gives every panel in one record, which for
@@ -144,6 +149,15 @@ const swap = !!opts.swap;
 const aiScale = opts.aiScale || [0, 1];
 const join = !!opts.join; // the two Digital IO lines of the kit are joined: each input sees both outputs
 const aoStartMv = opts.aoStartMv || 0; // Analog Out as another program left it
+const dioRoles = opts.dioRoles === undefined ? [2, 1] : opts.dioRoles;
+if (
+    !Array.isArray(dioRoles) ||
+    dioRoles.length !== 2 ||
+    !dioRoles.every((r) => Number.isInteger(r) && r >= 0 && r <= 3)
+) {
+    process.stderr.write('sim_server: dioRoles must be two roles, each 0 to 3\n');
+    process.exit(2);
+}
 const pwmStartUs = opts.pwmPeriodUs || 0;
 const aoOn = opts.aoOn || 0; // Analog Out is connected to this Digital IO port (1 to 4) by mistake
 const dioHighMv = opts.dioHighMv || 2000; // a Digital IO input reads high above this (5 V logic is sure from 3500 on)
@@ -159,6 +173,7 @@ for (const k of [
     'aiScale',
     'join',
     'aoStartMv',
+    'dioRoles',
     'pwmPeriodUs',
     'aoOn',
     'dioHighMv'
@@ -168,6 +183,7 @@ const ctl = Sim.createController(opts);
 const st = ctl.state;
 st.aoMode = startAoMode;
 st.aoMv = aoStartMv;
+st.dioRole = dioRoles.slice();
 if (pwmStartUs) st.pwmPeriodUs = pwmStartUs;
 
 // Analog Out over time. A 1 ms sample of Analog In is of the moment it was taken: a window

@@ -277,7 +277,7 @@ means = "Bad replies on one panel point at that panel or its connector. Bad repl
 id = "panel-replies-end"
 group = "panels"
 function = "Panel reply errors, end of run"
-script = "Runs after all the other checks but Controller health. Reads the reply counters once more and compares them with the last reading of Panel reply errors (the one after its test frame, when the script cleared the counters). What the counters gained in between came while the script ran its other checks: with `--display`, the displays of the display checks. When Panel reply errors took no reading after the script's clear that can be compared with (its test frame failed, or that reading does not add up), the time starts at the clear. A test frame that was shown is then in it. The summary names the time that was judged."
+script = "Runs after all the other checks but the two last ones (Digital IO roles, end of run, and Controller health). Reads the reply counters once more and compares them with the last reading of Panel reply errors (the one after its test frame, when the script cleared the counters). What the counters gained in between came while the script ran its other checks: with `--display`, the displays of the display checks. When Panel reply errors took no reading after the script's clear that can be compared with (its test frame failed, or that reading does not add up), the time starts at the clear. A test frame that was shown is then in it. The summary names the time that was judged."
 user = ""
 proof = "Replies were checked in that time, some are good, none is bad, and the counters add up (this reading, and what it gained since the reading before). A bad reply in that time is FAIL: it came during this run, whatever the counters held before. The reading must continue the reading before it. Counters that do not (lower, for another number of positions, or the reply check switched on or off: another program did it, or the controller restarted) are FAIL. No reply checked in that time: NOT RUN when the controller accepted no display command of the script (a run without `--display`), CHECK when it accepted one. Replies counted (judged or not) in a run in which the script has shown nothing and sent no Stop: FAIL, whatever those replies were, and the run ends as for an arena in use (the controller counts a reply only when it sends a frame). Replies counted while the controller accepted no display command of the script in that time, after the script did show something: CHECK (they can be the last frames of a display that just ended). CHECK also when there is no earlier reading to compare with, or when the counts do not add up. The reply check switched off: NOT RUN, and FAIL when the counters grew all the same (the controller counts nothing while the check is off, so another program switched it on and off). Missing replies from positions where the scan found no panel are not excused here: after its scan the controller counts an empty position apart. A PASS does not prove that every display was checked: the counters give one total for the whole time, and the script sets no lowest count."
 equipment = "none"
@@ -846,6 +846,22 @@ built = true
 what = "Digital IO 3 and 4 can give a pulse train with a set period and duty. Without a scanner, it is also the trigger for 2P imaging."
 means = "A wrong edge count or duty is a fault of the PWM timer or of the cable. A PWM that keeps running after duty 0 is a firmware fault."
 
+[[check]]
+id = "dio-roles-end"
+group = "digital"
+function = "Digital IO roles, end of run"
+script = "Runs after every check that drives a port, and after the last reading of the panel reply counters. The kit checks make all four Digital IO ports inputs before they drive anything and after each check. This check puts a role back only when no check of the kit failed and the cabling check found every cable. It reads the up-time, then Digital IO 1 and 2, Digital IO 3 and 4 and Analog Out, and judges each reading before the next request: every port must be a plain input and Analog Out at 0 V, as the script left them. Then it gives Digital IO 1 and 2 the role each had when the script first read it (the cabling check reads that before it changes anything), and reads all of it again. It sets no level. Digital IO 3 and 4 stay inputs and Analog Out stays at 0 V. When a read-back does not agree, it makes Digital IO 1 and 2 inputs again."
+user = ""
+proof = "Before: all four ports read as inputs and Analog Out at 0 V. After: Digital IO 1 and 2 read back with the roles of the start of the run, a port that drives reads low and so does the other end of its cable, Digital IO 3 and 4 are still plain inputs and Analog Out is still at 0 V. A port that was a high output at the start is low now, and Digital IO 3 and 4 that were not plain inputs at the start are not put back: both are to check. A port that is not as the script left it (another program) is FAIL, and nothing is put back. Not run, with the ports left as inputs: a check of the kit failed, the cabling check did not find every cable or did not finish, the controller restarted, the run was stopped earlier, or an output could not be confirmed off."
+equipment = "the test kit"
+who = "alone"
+commands = "0xAC, 0xAD, 0xAF, 0xA1, 0xCA"
+firmware = "in the build"
+drives = [["Digital IO 1", "Digital IO 2"]]
+built = true
+what = "A controller starts with Digital IO 1 as a programmable output and Digital IO 2 as the trigger input. It refuses a level for a port that is an input until the port's role is set again. So a run must not leave the ports as its checks need them."
+means = "When this does not pass, read what the ports were at the start and what they are now. Set the role of the port again (command 0xAC, or the page's Digital IO settings), or restart the controller, before an experiment uses the port as an output. Not run after a kit check that did not pass is right: the script makes no port an output on a line it does not know. Running again does not bring the role back: restart the controller."
+
 # ───────────────────────── G. Power and load ─────────────────────────
 
 [[check]]
@@ -1196,6 +1212,7 @@ dio-12-in          = ["quick", 10, 10, "any"]
 dio-34             = ["quick", 10, 10, "any"]
 dio-34-edges       = ["quick", 5, 5, "any"]
 dio-34-pwm         = ["quick", 10, 10, "any"]
+dio-roles-end      = ["quick", 1, 1, "any"]
 power-input        = ["quick", 1, 1, "none"]
 load-steps         = ["quick", 20, 20, "none"]
 current-meter      = ["special", 0, 0, "none"]

@@ -244,6 +244,9 @@ class Unsupported(Exception):
     under it, at the one place every request passes."""
 
 
+PORT_OPS = (0xAC, 0xAE)  # the role of Digital IO 1 or 2, the direction of Digital IO 3 and 4: see Context.ask ("ports_changed")
+
+
 def _request(request: m.Request) -> tuple[bytes, int]:
     """(the command: its opcode and its arguments, the opcode the reply must echo), from a
     Request of the library. Nothing else is taken: a request carries what the firmware must
@@ -391,7 +394,11 @@ class Context:
                 for key in claims:
                     self.state[key] = True
                 reply = self.link.request(frame, timeout=timeout)
+                if op in PORT_OPS:
+                    self.state["ports_changed"] = True
             except BaseException as e:
+                if op in PORT_OPS and getattr(self.link, "wrote", None) is not False:
+                    self.state["ports_changed"] = True  # written, and no answer: the controller may have done it
                 if getattr(self.link, "wrote", None) is False:
                     # Nothing was written (the line was not clean, the link is closed, or the
                     # run was interrupted before the write). The display, the outputs and the
@@ -617,6 +624,7 @@ class Context:
         if not self.state.get("own_outputs"):
             return
         self._quiet_last()
+        self.state["ports_changed"] = True  # these commands set the role and the direction of every port
         end = " (the script's own outputs, at the end)"
         # Seven requests, each with the short wait of the last resort (LAST_TIMEOUT_S). The
         # read-backs are sent also when no command was answered: a reply can be lost while the
@@ -628,6 +636,8 @@ class Context:
         pair = records.decode_dio34(self._send_last(self._last["dio34"], "Digital IO 3 and 4 (after that)"))
         roles = records.decode_dio_role(self._send_last(self._last["dio12"], "Digital IO 1 and 2 (after that)"))
         ao = records.decode_ao_voltage(self._send_last(self._last["ao"], "Analog Out (after that)"))
+        # what the ports were after the last resort, for the run's record (ports_record)
+        self.state["ports_after_last_resort"] = {k: v for k, v in (("roles", roles), ("pair", pair), ("ao", ao)) if v is not None}
         safe = (
             pair is not None
             and pair["present"]
@@ -2181,7 +2191,8 @@ def _foreign_frames(ctx: Context, gained: dict | None, since: str) -> str:
 
 
 def check_panel_replies_end(ctx: Context) -> Result:
-    """Runs last but for the health check (RUN_LAST). Panel reply errors judged the counters
+    """Runs after every check but the two last ones, Digital IO roles at the end of the run
+    and Controller health (RUN_LAST). Panel reply errors judged the counters
     up to its own last reading, and the display checks come after it. This reads the counters
     once more: what they gained since is of this run, so a bad reply in it is FAIL. The
     reading must continue the one before it, as every reading of the run.
@@ -4279,7 +4290,8 @@ KIT_NOTE = (
     "With --kit plain the script drives Analog Out (0 to 5 V) and the Digital IO ports through the test kit without an AD3: "
     "Analog Out to Analog In 1, Digital IO 1 to Digital IO 3, Digital IO 2 to Digital IO 4, and nothing else on these connectors: what is connected to them gets these signals. "
     "Before and after each of these checks the script makes all four Digital IO ports inputs and sets Analog Out to 0 V, and reads that back. "
-    "It leaves them so: a controller start makes Digital IO 1 an output again. No setting is stored."
+    "At the end of the run, when no check of the kit failed and every cable was found, it gives Digital IO 1 and 2 the roles they had at the start (after a controller start: Digital IO 1 an output, low) and reads that back. "
+    "Otherwise it puts no role back: the ports that it made inputs stay inputs. Digital IO 3 and 4 stay inputs and Analog Out stays at 0 V. No setting is stored."
 )
 OUTPUTS_LEFT_ON = (
     "The script could not confirm that the outputs it set are off. ANALOG OUT OR A DIGITAL IO PORT MAY STILL BE DRIVEN. "
@@ -4428,6 +4440,8 @@ def _kit_safe(ctx: Context) -> str:
         # drives=True: "own_outputs" is set when the command is written (Context.ask), not
         # before. A command that the link did not send changes nothing, and the ports are
         # then not the script's to take back.
+        if "ports_found" not in ctx.state:  # the cabling check keeps it; this is for a way here that did not pass it
+            _note_ports_found(ctx, _roles(ctx, "as found"), _pair(ctx, "as found"))
         _must(ctx, m.set_dio34(records.DIO34_INPUTS), "Digital IO 3 and 4: inputs", drives=True)
         _must(ctx, m.set_dio_role(1, records.ROLE_IN), "Digital IO 1: input", drives=True)
         _must(ctx, m.set_dio_role(2, records.ROLE_IN), "Digital IO 2: input", drives=True)
@@ -4520,6 +4534,260 @@ def _driven(ctx: Context, cid: str, body) -> Result:
     return res
 
 
+# --- The roles of Digital IO 1 and 2, put back at the end of the run -----------------------
+# The kit checks make every Digital IO port an input before anything is driven and after each
+# check. A controller starts with Digital IO 1 as a programmable output, and it refuses a
+# level for a port that is not one (0xAA) until the role is set again (0xAC). A run that left
+# the port an input would leave an arena that refuses the next program's level. So the last
+# thing a run does to the ports is to give Digital IO 1 and 2 the roles they had when the
+# script first read them. Digital IO 3 and 4 stay inputs and Analog Out stays at 0 V: each of
+# them is at the other end of a cable of the kit, and a level is not the script's to put back.
+
+ROLES_DRIVING = (records.ROLE_OUT, records.ROLE_FRAMESCAN)
+
+
+def _note_ports_found(ctx: Context, roles: list, pair: dict, ao: dict | None = None) -> None:
+    """Keep what the ports were when the script first read them, before it changed any."""
+    if "ports_found" not in ctx.state:
+        ctx.state["ports_found"] = {"roles": [dict(r) for r in roles], "pair": dict(pair), "ao_mv": ao["mv"] if ao else None}
+
+
+def _port_text(port: dict) -> str:
+    """"Digital IO 1 out_programmable (low)". The level of a port that is not a programmable
+    output is the level on its connector, or follows the display: it is not named."""
+    text = f"Digital IO {port['port']} {port['role']}"
+    return f"{text} ({_level_text(port['level'])})" if port["role_code"] == records.ROLE_OUT else text
+
+
+def _pair_text(pair: dict) -> str:
+    if not pair["present"]:
+        return "Digital IO 3 and 4 not there (the controller does not report them)"
+    return f"Digital IO 3 and 4 {pair['mode']}" + (", with edges recorded" if pair["edges"] else "")
+
+
+PORTS_FOREIGN = "a port is not as the script left it at the end of the run: another program is using this controller"
+PORTS_NOT_AS_SET = "a port did not read back as the script set it at the end of the run: another program is using this controller, or something else drives a line of the kit"
+
+
+def _ports_not_as(ctx: Context, what: str, want: list, seen: dict) -> str:
+    """Read Digital IO 1 and 2, then Digital IO 3 and 4, then Analog Out, and judge each
+    reading before the next request is sent: a port that is wrong is known at once, and is
+    not lost when a later read fails. `want`: the role that each of Digital IO 1 and 2 must
+    have. Digital IO 3 and 4 must be plain inputs and Analog Out at 0 V. A port that drives
+    must read low, and so must the other end of its cable: the script sets no level here, and
+    no display runs. Returns what is not so, or ''. `seen` gets what was read, for the details.
+    Raises _Refused or LinkError when a reading cannot be had."""
+    seen["roles"] = roles = _roles(ctx, what)
+    for port, role in zip(roles, want, strict=True):
+        if port["role_code"] != role:
+            return _port_text(port)
+        if port["role_code"] in ROLES_DRIVING and port["level"]:
+            return f"Digital IO {port['port']} ({port['role']}) reads high"
+    seen["pair"] = pair = _pair(ctx, what)
+    if not pair["present"] or pair["mode_code"] != records.DIO34_INPUTS or pair["edges"]:
+        return _pair_text(pair)
+    for port, far in zip(roles, (pair["level3"], pair["level4"]), strict=True):
+        if port["role_code"] in ROLES_DRIVING and far:
+            return f"Digital IO {port['port'] + 2} reads high, and it is at the other end of the cable of Digital IO {port['port']}, which drives low"
+    seen["ao"] = ao = _ao_back(ctx, what)
+    if ao["mv"] > AO_BACK_MV:
+        return f"Analog Out {ao['mv']} mV"
+    return ""
+
+
+def _ports_plain(seen: dict | None) -> dict | None:
+    """One reading of the ports, for bringup.json. A part that was not read is null."""
+    if not seen:
+        return None
+    pair = seen.get("pair")
+    ao = seen.get("ao_mv", (seen.get("ao") or {}).get("mv"))
+    return {
+        "dio_1_2": [{"port": r["port"], "role": r["role"], "level": r["level"]} for r in seen["roles"]] if "roles" in seen else None,
+        "dio_3_4": {"present": bool(pair["present"]), "mode": pair["mode"], "edges_recorded": bool(pair["edges"]), "levels": [pair["level3"], pair["level4"]]} if pair else None,
+        "analog_out_mv": ao,
+    }
+
+
+def ports_record(state: dict) -> dict:
+    """For bringup.json: the Digital IO ports and Analog Out as the script first read them,
+    and as its last check read them. A program reads the roles found and left here, not in
+    the text of a check. Each reading is kept apart, and none is taken for the state now:
+    `at_start`: the first reading, before the script changed a port. `end_read`: the last
+    reading of the last check of the ports (null when that check read nothing).
+    `after_last_resort`: the reading after the script made every port an input as its last
+    resort (null when it did not have to). `port_commands_written`: the script wrote a
+    command that sets the role of Digital IO 1 or 2 or the direction of Digital IO 3 and 4
+    (Analog Out is not in it). The flags say what came after a reading: a fault of the run,
+    a restart of the controller."""
+    found = state.get("ports_found")
+    if found is None or not state.get("ports_changed"):
+        # a reading alone is not a change: the script wrote no role and no direction
+        return {"port_commands_written": False, "at_start": _ports_plain(found)}
+    return {
+        "port_commands_written": True,
+        "at_start": _ports_plain(found),
+        "end_read": _ports_plain(state.get("ports_last")),
+        "after_last_resort": _ports_plain(state.get("ports_after_last_resort")),
+        "roles_put_back": bool(state.get("ports_back")),
+        "end_check_failed": bool(state.get("ports_end_failed")),
+        "outputs_not_confirmed_off": bool(state.get("own_outputs") or state.get("outputs_left_on")),
+        "controller_restarted": bool(state.get("restarted")),
+        "run_fault": state.get("link_failed") or "",
+    }
+
+
+def _seen_text(seen: dict) -> str:
+    parts = [f"{_port_text(seen['roles'][0])}, {_port_text(seen['roles'][1])}"] if "roles" in seen else []
+    if "pair" in seen:
+        parts.append(_pair_text(seen["pair"]))
+    if "ao" in seen:
+        parts.append(f"Analog Out {seen['ao']['mv']} mV")
+    return ", ".join(parts) or "nothing could be read"
+
+
+def check_dio_roles_end(ctx: Context) -> Result:
+    """The one check that drives and does not end in the safe state (see _driven): when it
+    passes, Digital IO 1 and 2 have the roles of the start of the run, and one of them may be
+    an output. So it makes an output only when no check of the kit failed and the cabling
+    check found every cable (_no_kit), from the safe state read just before, and it lets the
+    role stay only when every port reads back as expected. Every other way out makes the
+    ports inputs again.
+
+    What it cannot know: whether something else drives a line before the port is made an
+    output. An input with nothing driving it reads high about as often as low on the bench
+    (the as-found readings of 2026-12-31 and 2027-01-01), so a level read before says nothing.
+    That is the same for every kit check that makes a port an output (_driven). The first
+    reading after the command says it: the port and the other end of its cable must read low."""
+    cid = "dio-roles-end"
+    found = ctx.state.get("ports_found")
+    if found is None or not ctx.state.get("ports_changed"):
+        why = "No check of the test kit got as far as a port." if ctx.answers.get("kit") == "plain" else "Only the checks of the test kit change a port (--kit plain)."
+        return Result(cid, NOT_RUN, f"The script changed no Digital IO port in this run, so there is nothing to put back. {why}")
+    was = found["roles"]
+    start = f"{_port_text(was[0])}, {_port_text(was[1])}, {_pair_text(found['pair'])}"
+    details = [("At the start of the run", start + (f", Analog Out {found['ao_mv']} mV" if found["ao_mv"] is not None else ""))]
+    other = [p for p in was if p["role_code"] != records.ROLE_IN]
+    if other:
+        # what the reader must know whenever a role is not put back
+        stays = (
+            " ".join(f"Digital IO {p['port']} was {p['role']} at the start of the run and may be an input now." for p in other)
+            + " The controller refuses a level for a port that is an input. Set the role again (0xAC), or restart the controller, before you use the port as an output."
+        )
+    else:
+        # no claim about what the ports are now: this text also ends a summary that found a port changed by somebody else
+        stays = "Digital IO 1 and 2 were inputs at the start of the run, so the script had no role to put back."
+
+    def failed(summary: str) -> Result:
+        ctx.state["ports_end_failed"] = True  # the report does not say what the ports are: it points here
+        return Result(cid, FAIL, summary, details)
+
+    if not ctx.state.get("link_failed"):
+        _health_now(ctx)  # a restart of the controller, or a fault of the link, since the last check
+    if ctx.state.get("restarted"):
+        return Result(
+            cid,
+            NOT_RUN,
+            "The controller restarted during the run. A controller starts with Digital IO 1 as a programmable output, and a check may have made the ports inputs after the restart: what they are now was not read. Nothing was put back.",
+            details,
+        )
+    if ctx.state.get("own_outputs") and not ctx.state.get("outputs_left_on"):
+        return Result(cid, NOT_RUN, f"{OUTPUTS_LEFT_ON} No role was put back. {stays}", details)
+    # The same gate as every check that drives through the kit, with all three cables: a role
+    # that drives is put back only onto a line that the cabling check found, alone on its cable.
+    no = _no_kit(ctx, cid, needs=("ao_ai1", "d1_d3", "d2_d4"))
+    if no:
+        return Result(cid, NOT_RUN, f"{no.summary} No role was put back. {stays}", details)
+    # ... and only when nothing that the kit checks found since speaks against it: a check of
+    # the kit that failed (also one after a cabling check that passed) leaves the ports as inputs.
+    status = ctx.state.get("kit_status") or {}
+    bad = [c for c, st in status.items() if st == FAIL]
+    if status.get("cabling") not in (PASS, CHECK) or bad:
+        names = {c["id"]: c["function"] for c in (ctx.state.get("catalog") or {}).get("checks", [])}
+        which = ", ".join(names.get(c, c) for c in bad) if bad else "Cabling of the test kit did not pass"
+        return Result(cid, NOT_RUN, f"A check of the test kit did not go well ({which}). The script makes no port an output at the end of such a run. No role was put back. {stays}", details)
+    seen: dict = {}
+    foreign = unread = ""
+    try:
+        # Every kit check ended in the safe state, read back: every port an input, Analog Out
+        # 0 V. Anything else now was set by somebody else, also a role that is the one of the start.
+        foreign = _ports_not_as(ctx, "at the end of the run", [records.ROLE_IN, records.ROLE_IN], seen)
+    except _Refused as e:
+        unread = str(e)
+    except LinkError as e:
+        ctx.fault(f"{cid}: {e}")
+        unread = f"The controller did not answer as expected when the script read the ports at the end of the run: {e}."
+    details.append(("At the end of the run, before anything was put back", _seen_text(seen)))
+    ctx.state["ports_last"] = seen
+    if unread:
+        # not every port could be read: the report claims no state for them (ports_end_failed)
+        return failed(f"{unread} No role was put back. {stays}")
+    if foreign:
+        ctx.fault(PORTS_FOREIGN)
+        return failed(f"{foreign} at the end of the run. The script left every Digital IO port an input and Analog Out at 0 V: another program is using the controller. No role was put back. {stays}")
+    back: list[str] = []
+    now = seen
+    if other:
+        problem = ""
+        now = {}
+        want = [records.ROLE_IN, records.ROLE_IN]
+        try:
+            for port in other:
+                # drives=True: from this command on, every way out but the one below makes the
+                # ports inputs again (Context.last_outputs_off). Only read-backs that say the
+                # roles of the start, every driving port and its far end low, Digital IO 3 and 4
+                # still plain inputs and Analog Out still at 0 V let the role stay. Each port is
+                # read back before the next one is made an output.
+                _must(ctx, m.set_dio_role(port["port"], port["role_code"]), f"Digital IO {port['port']}: {port['role']} again, as at the start of the run", drives=True)
+                back.append(f"Digital IO {port['port']}")
+                want[port["port"] - 1] = port["role_code"]
+                reading: dict = {}
+                try:
+                    wrong = _ports_not_as(ctx, f"after Digital IO {port['port']} got the role of the start again", want, reading)
+                finally:
+                    if reading:
+                        # kept at once, also in part: a later reading that fails must not put an older one in its place
+                        now = ctx.state["ports_last"] = reading
+                if wrong:
+                    # as in _one_end_drives: the script did not set that, so the run ends here
+                    ctx.fault(PORTS_NOT_AS_SET)
+                    problem = f"{wrong} after the script gave {' and '.join(back)} the role of the start again. That is not what the script set."
+                    break
+        except _Refused as e:
+            problem = str(e)
+        except LinkError as e:
+            ctx.fault(f"{cid}: {e}")
+            problem = f"The controller did not answer as expected while the roles were put back: {e}."
+        if now:
+            details.append(("After the roles were put back", _seen_text(now)))
+        if problem:
+            if ctx.state.get("own_outputs"):
+                # still set: the end of this check (run_checks) makes every port an input again, at once
+                then = "The script makes all four Digital IO ports inputs again and sets Analog Out to 0 V (its last resort, also for a port that another program set)."
+            else:
+                then = "No command that makes a port an output was written, so the script changes nothing more."  # nothing is the script's own: no last resort
+            return failed(f"{problem} {then} {stays}")
+        ctx.state["own_outputs"] = False  # read back: the roles of the start, and nothing else drives
+    ctx.state["ports_back"] = True
+    roles_now = f"{_port_text(now['roles'][0])}, {_port_text(now['roles'][1])}"
+    if back:
+        summary = f"The script made every Digital IO port an input for its checks. At the end it gave {' and '.join(back)} the role of the start of the run again. Now: {roles_now}."
+    else:
+        summary = f"Digital IO 1 and 2 have the roles of the start of the run ({roles_now}). Nothing had to be put back."
+    look = []
+    low = [w for w in was if w["role_code"] == records.ROLE_OUT and w["level"]]
+    if low:
+        names_ = " and ".join(f"Digital IO {w['port']}" for w in low)
+        look.append(f"{names_} {'was' if len(low) == 1 else 'were'} high at the start of the run and {'is' if len(low) == 1 else 'are'} low now: the script sets no level at the end.")
+    pair_was = found["pair"]
+    if pair_was["mode_code"] != now["pair"]["mode_code"] or pair_was["edges"] != now["pair"]["edges"]:
+        look.append(f"At the start: {_pair_text(pair_was)}. Now: {_pair_text(now['pair'])}. The script does not put that back: each of the two ports is joined to Digital IO 1 or 2 by a cable of the kit.")
+    if found["ao_mv"] is not None and found["ao_mv"] > AO_BACK_MV:
+        details.append(("Analog Out", f"{found['ao_mv']} mV at the start of the run, 0 V now: the script leaves it at 0 V"))
+    if look:
+        return Result(cid, CHECK, f"{summary} {' '.join(look)}", details)
+    return Result(cid, PASS, summary, details)
+
+
 def _level_text(level: int) -> str:
     return "high" if level else "low"
 
@@ -4534,6 +4802,7 @@ def check_cabling(ctx: Context) -> Result:
         roles0, pair0, ao0 = _roles(ctx, "as found"), _pair(ctx, "as found"), _ao_back(ctx, "as found")
     except _Refused as e:
         return Result(cid, FAIL, str(e))
+    _note_ports_found(ctx, roles0, pair0, ao0)  # before the first command that changes a port: see check_dio_roles_end
     found = (
         f"Digital IO 1 {roles0[0]['role']} ({_level_text(roles0[0]['level'])}), Digital IO 2 {roles0[1]['role']} ({_level_text(roles0[1]['level'])}), "
         f"Digital IO 3 and 4 {pair0['mode']}, Analog Out {ao0['mv']} mV"
@@ -4649,7 +4918,7 @@ def check_cabling(ctx: Context) -> Result:
             rows.append([f"Digital IO {port} to Digital IO {far}", f"Digital IO {port} high, then low", text, verdict])
         ctx.state["kit"] = {"ao_ai1": follows[1], "ao_ai2": follows[2], "d1_d3": cable[1] and not joined, "d2_d4": cable[2] and not joined}
         table = {"head": ["Connection", "The script set", "The other end", "Result"], "rows": rows}
-        notes = ["The script leaves all four Digital IO ports as inputs and Analog Out at 0 V. A controller start makes Digital IO 1 an output again."]
+        notes = ["After each check of the kit all four Digital IO ports are inputs and Analog Out is at 0 V. At the end of the run the script gives Digital IO 1 and 2 the roles of the start again, when no check of the kit failed and every cable was found (see Digital IO roles, end of run)."]
         if not follows[2]:
             notes.append("Analog In 2 does not follow Analog Out. With the light sensor of the kit on it, that is right. The checks of Analog Out then read Analog In 1 only.")
         missing = [name for name, key in (("Analog Out to Analog In 1", "ao_ai1"), ("Digital IO 1 to Digital IO 3", "d1_d3"), ("Digital IO 2 to Digital IO 4", "d2_d4")) if not ctx.state["kit"][key]]
@@ -6138,6 +6407,7 @@ CHECKS = {
     "panels-same": check_panels_same,
     "panel-replies": check_panel_replies,
     "panel-replies-end": check_panel_replies_end,
+    "dio-roles-end": check_dio_roles_end,
     "panel-temperature": check_panel_temperature,
     "metronome-rest": check_metronome_rest,
     "power-input": check_power_input,
@@ -6171,8 +6441,10 @@ CHECKS = {
 
 # Checks that run after all the others, in this order, wherever the catalog lists them: the
 # last reading of the panel reply counters judges the replies of every display the run
-# showed, and the health check looks at every up-time the run read.
-RUN_LAST = ("panel-replies-end", "health")
+# showed (and finds another program's frames before anything is put back), the roles of
+# Digital IO 1 and 2 are put back when no check drives a port any more, and the health check
+# looks at every up-time the run read.
+RUN_LAST = ("panel-replies-end", "dio-roles-end", "health")
 
 
 def missing_features(ctx: Context, check: dict) -> list[str]:
@@ -6266,6 +6538,12 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
             ctx.state["display_left_on_said"] = True  # the check in which it happened says so, whatever else it found
             if DISPLAY_LEFT_ON not in res.summary:
                 res = Result(cid, FAIL, f"{DISPLAY_LEFT_ON} ({res.summary})", res.details, res.notes, res.table)
+        if check.get("kit") == "any" and cid != "dio-roles-end":
+            # how each check of the kit went: the last check of the ports makes no port an
+            # output again after one that failed (check_dio_roles_end)
+            ctx.state.setdefault("kit_status", {})[cid] = res.status
+        if cid == "dio-roles-end" and res.status == FAIL:
+            ctx.state["ports_end_failed"] = True  # however it failed, also by an exception: the report claims no state for the ports
         results[cid] = res
         if on_result:
             on_result(check, res)

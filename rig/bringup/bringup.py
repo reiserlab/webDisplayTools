@@ -36,8 +36,11 @@ WITH --kit plain (or a yes to the question at the start) the checks of the test 
 AD3 run, with or without --display: the script drives Analog Out (0 to 5 V) and the Digital IO
 ports and reads them back over the kit's cables. Before and after each of these checks it
 makes all four Digital IO ports inputs and sets Analog Out to 0 V, and reads that back; it
-does the same on every way out. When it cannot confirm that, the run ends there. `--cabling`
-shows the cables.
+does the same on every way out. When it cannot confirm that, the run ends there. At the end
+of a run in which no check of the kit failed and every cable was found, it gives Digital IO 1
+and 2 the roles they had at the start (after a controller start: Digital IO 1 an output, low)
+and reads all ports back; otherwise it puts no role back, and the ports that it made inputs
+stay inputs. `--cabling` shows the cables.
 
 The checks that need an AD3, calibrate or store are in the catalog (checks.toml) as planned.
 
@@ -441,7 +444,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--kit",
         choices=["plain"],
-        help="the test kit that is connected. plain: Analog Out to Analog In 1, Digital IO 1 to 3, Digital IO 2 to 4 (see --cabling). It allows the checks that drive Analog Out (up to 5 V) and the Digital IO ports; the script makes the ports inputs and Analog Out 0 V before and after each. Give it only when nothing but the kit is on these connectors: what is connected to them gets these signals",
+        help="the test kit that is connected. plain: Analog Out to Analog In 1, Digital IO 1 to 3, Digital IO 2 to 4 (see --cabling). It allows the checks that drive Analog Out (up to 5 V) and the Digital IO ports; the script makes the ports inputs and Analog Out 0 V before and after each, and at the end of a run in which none of them failed and every cable was found it gives Digital IO 1 and 2 the roles they had at the start. Give it only when nothing but the kit is on these connectors: what is connected to them gets these signals",
     )
     ap.add_argument("--save-record", action="store_true", help="make this run's hardware record the rig's record (only a complete run with no failure, on a controller whose metronome runs at 8000 ticks per second, does)")
     ap.add_argument("--list", action="store_true", help="list the checks and stop")
@@ -551,7 +554,7 @@ def run(args, cat: dict, answers: dict, link, last: dict | None = None) -> int:
     if answers.get("display"):
         print("You allowed the display checks: the script shows light on the arena, ends every display it starts, and clears the panel reply counters.")
     if answers.get("kit"):
-        print("You allowed the checks of the test kit: the script drives Analog Out and the Digital IO ports, and makes the ports inputs and Analog Out 0 V after each check.")
+        print("You allowed the checks of the test kit: the script drives Analog Out and the Digital IO ports, and makes the ports inputs and Analog Out 0 V after each check. At the end it gives Digital IO 1 and 2 the roles it found, when no check of the kit failed and every cable was found.")
     if answers.get("display") or answers.get("kit"):
         print("It drives no other output and changes no stored setting, calibration or file.")
     else:
@@ -665,7 +668,7 @@ def run(args, cat: dict, answers: dict, link, last: dict | None = None) -> int:
     write_atomic(html_path, report.build_html(meta, cat, results, ctx.trace, ctx.state))
     write_atomic(
         run_dir / "bringup.json",
-        json.dumps({"meta": meta, "results": [r.as_dict() for r in results.values()], "trace": ctx.trace}, indent=1),
+        json.dumps({"meta": meta, "ports": checks.ports_record(ctx.state), "results": [r.as_dict() for r in results.values()], "trace": ctx.trace}, indent=1),
     )
 
     planned = sum(1 for c in cat["checks"] if not c["built"])

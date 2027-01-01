@@ -21,7 +21,7 @@ shows no frame, drives no output and changes no setting, calibration or file. Th
 your OK, each with its own question: the panel identity query (see "The panel identity query"),
 the display checks, which show light on the arena (see "The display checks"), and the checks of
 the test kit, which drive Analog Out and the Digital IO ports (see "The checks of the test
-kit"). 39 of 65 checks are built. It has run on one bench arena (a 10-10 v2 with 2 rows of
+kit"). 40 of 66 checks are built. It has run on one bench arena (a 10-10 v2 with 2 rows of
 panels) and against a simulated controller. The other checks are in the catalog as planned: they
 need an AD3, a light sensor, or a part of the firmware that is not there yet.
 
@@ -160,7 +160,10 @@ the controller, through the kit without an AD3:
 
 They run only when you allow it: type `y` at the question "May the script drive Analog Out and
 the Digital IO ports through this kit", or give `--kit plain`. Enter alone means no. Without it
-the eight checks are NOT RUN, and the script drives nothing.
+the eight checks are NOT RUN, and the script drives nothing and changes no port.
+
+A ninth check ends them: "Digital IO roles, end of run". It gives Digital IO 1 and 2 the roles
+they had at the start of the run (see the list below).
 
 | Check | What the script drives | What proves it |
 |---|---|---|
@@ -177,7 +180,9 @@ What the script does around them:
 
 - Before it drives anything it makes all four Digital IO ports inputs and sets Analog Out to
   0 V, and reads that back. Digital IO 3 and 4 come first. It does the same after each check
-  and on every way out: a failed check, a lost reply, Ctrl-C.
+  and on every way out: a failed check, a lost reply, Ctrl-C. (One step at the very end of
+  the run is the exception: it gives Digital IO 1 and 2 the roles of the start again. See
+  below.)
 - At a terminal the cabling check asks you to connect the kit only after the ports are inputs.
   With `--yes` it cannot ask, so the kit must be connected before. Stop does not change the
   direction of a port: a port that an earlier program left as an output drives against the
@@ -213,8 +218,50 @@ What the script does around them:
   display check reads it before it starts.
 - When the Stop check fails, no later check shows light or drives an output: Stop is how every
   display and output is ended.
-- The run ends with all four ports as inputs and Analog Out at 0 V. It does not put back what it
-  found: after a start Digital IO 1 is an output again.
+- The kit checks leave all four ports as inputs and Analog Out at 0 V. At the end of the run
+  the check "Digital IO roles, end of run" gives Digital IO 1 and 2 the roles they had when
+  the script first read them, and reads that back. After a start that is: Digital IO 1 a
+  programmable output (low), Digital IO 2 the trigger input. The controller refuses a level for
+  a port that is an input, so a run that left Digital IO 1 an input would leave an arena that
+  refuses the next program's level.
+- It does that only when no check of the kit failed and the cabling check found every
+  cable. When a kit check failed, the cabling check did not finish, or you did
+  not confirm the kit, the script does not know what is on the connectors: it puts no role
+  back, and the ports that it made inputs stay inputs. The report then says "DIGITAL IO 1 AND 2 WERE
+  NOT PUT BACK". Running again does not bring the role back: the next run finds the ports as
+  inputs and leaves them so. Put the cabling right, then restart the controller.
+- Before it puts a role back, it reads Digital IO 1 and 2, then Digital IO 3 and 4, then
+  Analog Out, and judges each reading before it sends the next request. They must be as the
+  script left them: plain inputs, and 0 V. Anything else was set by another program: the check
+  fails, the run ends, and nothing is put back. After it has put the roles back it reads
+  them again in the same way. A role that does not read back, a port that drives and reads
+  high, a high level at the other end of its cable, Digital IO 3 and 4 that are not plain
+  inputs, or Analog Out above 0 V fail the check and end the run. All four ports are then made
+  inputs and Analog Out is set to 0 V (the last resort: also for a port that another program
+  set). With two roles to put back, the first is read back before the second is set.
+  The readings and the commands are separate requests: a program that writes between them is
+  seen at the next reading at the earliest, and one that writes after the last reading is not
+  seen.
+- What the script cannot know before it makes a port an output: whether something else
+  drives that line. A port that is an input with nothing driving it reads high about as often
+  as low on the bench arena, so a level read before says nothing. That is so for every check
+  of the kit, and it is why the kit is allowed only when nothing else is on these connectors.
+  The first reading after the command says it: the port and the other end of its cable must
+  read low, or the port is made an input again and the run ends.
+- After the roles are back the script does not take them away again: a run that is stopped
+  in the very last check (Controller health), or by Ctrl-C after this step, leaves Digital
+  IO 1 and 2 with the roles of the start.
+- `bringup.json` has the same as numbers and names, under `ports`: the ports at the start,
+  the last reading of the last check, the reading after a last resort, and whether the
+  roles were put back. Each reading is what was read then, not the state now.
+- The script puts back roles only. It sets no level: a port that was a high output at the start
+  is low at the end. Digital IO 3 and 4 stay inputs and Analog Out stays at 0 V, whatever they
+  were at the start: each is at the other end of a cable of the kit. The check says so (to
+  check).
+- The roles are not put back either when the run was stopped early, when the controller
+  restarted, or when the script could not confirm that its outputs are off. The check and the
+  report say which of these happened. One limit: Controller health runs after this check, so
+  a restart that only that last check finds comes after the roles were put back.
 - When Analog Out was left in frame-number mode, the script sets it to programmable and says
   so. That stays until the controller restarts.
 - "Cannot confirm" also means a safe state that is not read back before anything was driven:
@@ -552,7 +599,10 @@ empty bus fails. An empty bus with no part listed passes, but it does not prove 
 - It never shows a frame unless you allow the display checks. With them it never shows all LEDs
   on brighter than range 2, and it never leaves a display on.
 - It never sets Analog Out or a Digital IO port unless you allow the checks of the test kit.
-  With them it never drives both ends of a cable, and it never leaves an output on. (Stop, at
+  With them its own commands never drive both ends of a cable (it cannot stop another
+  program that writes to the same controller), and it never leaves an output on, but for a
+  role of Digital IO 1 or 2 that it found at the start of the run and puts back at the end (an
+  output that is low, as after a controller start). (Stop, at
   the end of a display, sets Analog Out to 0 V and the Digital IO outputs low. An output that
   was set to follow the display follows the script's displays: see "The display checks".)
 - It never leaves a mode or a refresh rate changed. Only "Standard mode" and "Mode rules" set
@@ -593,6 +643,7 @@ stored change will ask first.
 | Panel reply errors, end of run is FAIL and names a panel | The panel gave bad replies during this run, in the time that the summary names. Look at that panel's connector and power, and run again. The counters do not say which display the bad replies came with. If "Panel reply errors" passed in the same run, its test frame was clean and the fault came with a later display. If it comes back, report it with the run folder. |
 | Panel reply errors, end of run is CHECK: "checked no reply in that time" | The controller accepted display commands and counted no reply. Another program may have switched the reply check or cleared the counters. Close every other program on the port and run again. |
 | Panel reply errors (or Panel reply errors, end of run) is FAIL: "the script has shown nothing in this run" | The controller counted panel replies, and it does that only while it sends frames. The script had sent none, so another program shows a display on this arena. On a real port the run ends there. Close that program, then run again. |
+| Digital IO roles, end of run is FAIL, or the report says "DIGITAL IO 1 AND 2 WERE NOT PUT BACK" | The kit checks made Digital IO 1 and 2 inputs, and the script did not give them the roles of the start again. The check says why: most often the cabling check did not find every cable. The controller refuses a level for a port that is an input. Running again does not bring the role back: the next run finds the port as an input and leaves it so. Put right what the check names, then restart the controller, or set the role of the port again in Arena Studio, before an experiment uses the port as an output. (NOT RUN with "changed no Digital IO port" is a run without the kit: nothing to do.) |
 | Panel reply errors is FAIL and names positions where the scan found no panel | The position is in a row with panels, or the counters do not account for every bad reply. For a position in a row with panels: check the panel's power and connector. Otherwise restart the controller, run again, and report it if it stays. |
 | Test patterns on the card is CHECK | A test pattern is missing on the SD card or has other content. Missing: load it with Arena Studio from `rig/bringup/patterns/10-10/card`. Other content: delete that file from the card in Arena Studio first, then load the test pattern. Run again. |
 | Test patterns on the card fails: "no SD card that it can read" | Put a card in the controller or seat it again, restart the controller, run again. |
@@ -828,6 +879,13 @@ Rules:
   after the body. `Context.last_outputs_off` sends the same commands after the link has failed.
   A check that also shows light wraps the two: `_shown(ctx, cid, lambda: _driven(ctx, cid, body))`.
   A new check of the kit uses these and nothing else.
+- One check is the exception, and there must be no second one: `check_dio_roles_end` ends with
+  Digital IO 1 or 2 as an output when that was its role at the start. It runs after every
+  check that drives, passes `_no_kit` with all three cables, runs only when no kit check failed
+  (`state["kit_status"]`, kept by `run_checks`), starts from the safe state as it reads it (it
+  does not make it), sends the role with `drives_output=True`, and clears `own_outputs` only
+  after every port read back as expected (`_ports_not_as`, which judges each reading before the
+  next request).
 - A check that changes the mode or the refresh rate sends each such command with
   `changes_mode=True` (never sets `state["own_mode"]` itself) and runs through `_mode_owned`,
   outside `_shown`:

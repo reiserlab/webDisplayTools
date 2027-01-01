@@ -333,10 +333,33 @@ def _kit_said(meta: dict, state: dict) -> str:
     if state.get("outputs_left_on") or state.get("own_outputs"):
         return "allowed (the kit without an AD3). THE SCRIPT COULD NOT CONFIRM THAT ITS OUTPUTS ARE OFF"
     if state.get("restarted"):
-        return "allowed (the kit without an AD3). THE CONTROLLER RESTARTED DURING THE RUN: its ports are as after a start (Digital IO 1 is an output), not as the script left them"
+        return "allowed (the kit without an AD3). THE CONTROLLER RESTARTED DURING THE RUN: a controller starts with Digital IO 1 as an output, and a check may have made the ports inputs after the restart. What they are now was not read (see Digital IO roles, end of run)"
+    if state.get("ports_end_failed"):
+        # a port was not as the script left it, or could not be read, or a role did not read back: this line claims no state
+        return "allowed (the kit without an AD3). THE LAST CHECK OF THE PORTS FAILED: what the Digital IO ports and Analog Out are now is in that check, not here (see Digital IO roles, end of run)"
+    # Digital IO 1 and 2: the last check of the ports gives them the roles of the start again.
+    found = state.get("ports_found") or {}
+    other = [r for r in found.get("roles", []) if r.get("role_code") != records.ROLE_IN]
+    changed = state.get("ports_changed")  # a command that sets a role or a direction was written (checks.Context.ask): a reading alone is no change
+    stopped = state.get("link_failed")
+    if stopped:
+        # every kit check ended with the ports read back; after a fault of the run nothing says that they are still so
+        what = "Digital IO 3 and 4 were inputs, Analog Out was at 0 V, and Digital IO 1 and 2 had the roles of the start of the run again" if state.get("ports_back") else "all four Digital IO ports were inputs and Analog Out was at 0 V"
+        roles = " DIGITAL IO 1 AND 2 WERE NOT PUT BACK TO THE ROLES OF THE START OF THE RUN (see Digital IO roles, end of run)" if other and changed and not state.get("ports_back") else ""
+        if state.get("kit") is None:
+            return "allowed (the kit without an AD3); the cabling check did not finish, so nothing more was driven." + roles
+        return f"allowed (the kit without an AD3): {what}, when the script last read them. The run had a fault ({stopped}), so that is not confirmed for the end of the run." + roles
+    if state.get("ports_back"):
+        roles = " Digital IO 1 and 2 have the roles of the start of the run again (see Digital IO roles, end of run)"
+    elif other and changed:
+        roles = " DIGITAL IO 1 AND 2 WERE NOT PUT BACK TO THE ROLES OF THE START OF THE RUN (see Digital IO roles, end of run)"
+    else:
+        roles = ""
     if state.get("kit") is None:
-        return "allowed (the kit without an AD3); the cabling check did not finish, so nothing more was driven"
-    return "allowed (the kit without an AD3): all four Digital IO ports were left as inputs and Analog Out at 0 V"
+        return "allowed (the kit without an AD3); the cabling check did not finish, so nothing more was driven." + roles
+    if state.get("ports_back"):
+        return "allowed (the kit without an AD3): Digital IO 3 and 4 were left as inputs and Analog Out at 0 V." + roles
+    return "allowed (the kit without an AD3): all four Digital IO ports were left as inputs and Analog Out at 0 V." + roles
 
 
 def build_html(meta: dict, cat: dict, results: dict, trace: list, state: dict | None = None) -> str:
