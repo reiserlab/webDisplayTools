@@ -41,6 +41,8 @@
             modes: has(F.MODES),
             power: has(F.POWER_INPUT),
             largerPattern: has(F.LARGER_PATTERN),
+            // GET_LINK_COUNTERS 0x9C: part of the wire format this page speaks (version 2).
+            linkCounters: has(F.COMMAND_FRAME),
             // GET_PATTERN_BLOCK 0x8C: the only way this page reads a pattern file.
             blockRead: has(F.PATTERN_BLOCK_READ),
             // Named only: the page has no control for either (contract section 11).
@@ -282,12 +284,71 @@
         return { present, total: inv.entries.length, missing };
     }
 
+    // False when the controller has a panel list and has not checked which panels answer
+    // (its "presence valid" flag is clear: after a change of the number of panel rows, or
+    // when a display started before the check at power-on). Every entry then reads
+    // "unknown", which is not "no answer".
+    function panelsScanned(inv) {
+        if (!inv || !Array.isArray(inv.entries) || typeof inv.flags !== 'number') return true;
+        return !!(inv.flags & 0x01);
+    }
+
+    const NOT_SCANNED_TEXT =
+        'The controller has not checked which panels answer (it clears its list when the ' +
+        'number of panel rows changes). "Read panels" makes it check.';
+
     function panelCountText(inv) {
         const c = panelCount(inv);
         if (!c) return 'panels not read';
+        if (!panelsScanned(inv)) return 'panels not scanned';
         return c.present === c.total
             ? c.present + ' panels'
             : c.present + ' of ' + c.total + ' panels';
+    }
+
+    // The controller's link counters (GW.decodeLinkCounters) since `base`, the first read
+    // of this connection. A count below its base (the controller restarted) starts at 0.
+    const LINK_FAULTS = [
+        ['badFrames', 'bad frame', 'bad frames'],
+        ['unfinished', 'unfinished frame', 'unfinished frames'],
+        ['refused', 'refused command', 'refused commands'],
+        ['bytesDropped', 'byte dropped', 'bytes dropped'],
+        ['repliesDropped', 'reply dropped', 'replies dropped']
+    ];
+    const LINK_KEYS = ['run', 'replies'].concat(LINK_FAULTS.map((f) => f[0]));
+    function linkSince(base, now) {
+        if (!now) return null;
+        const d = {};
+        for (const k of LINK_KEYS) d[k] = now[k] - (base && now[k] >= base[k] ? base[k] : 0);
+        d.faults = LINK_FAULTS.reduce((n, f) => n + d[f[0]], 0);
+        return d;
+    }
+    // The counts that must stay 0, as words: '' when all are 0.
+    function linkFaultsText(d) {
+        if (!d) return '';
+        return LINK_FAULTS.filter((f) => d[f[0]] > 0)
+            .map((f) => d[f[0]] + ' ' + (d[f[0]] === 1 ? f[1] : f[2]))
+            .join(', ');
+    }
+    function linkText(d) {
+        if (!d) return 'not read';
+        const faults = linkFaultsText(d);
+        return faults || 'clean · ' + d.run + ' commands';
+    }
+    // Every count, since Connect and since the controller's restart, one per line.
+    function linkDetail(d, now) {
+        if (!d || !now) return '';
+        const line = (k, what) =>
+            what + ': ' + d[k] + ' since Connect, ' + now[k] + ' since the restart';
+        return [
+            line('run', 'commands run'),
+            line('replies', 'replies sent whole'),
+            line('badFrames', 'bad frames'),
+            line('unfinished', 'unfinished frames'),
+            line('refused', 'commands refused before they ran'),
+            line('bytesDropped', 'bytes dropped'),
+            line('repliesDropped', 'replies dropped')
+        ].join('\n');
     }
 
     // Row 4. The current is the eFuse monitor's nominal conversion: not calibrated.
@@ -1341,6 +1402,12 @@
         firmwareText,
         panelCount,
         panelCountText,
+        panelsScanned,
+        NOT_SCANNED_TEXT,
+        linkSince,
+        linkFaultsText,
+        linkText,
+        linkDetail,
         powerText,
         powerDetail,
         metronomeSince,

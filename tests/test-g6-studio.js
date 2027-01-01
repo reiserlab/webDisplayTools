@@ -2906,6 +2906,204 @@ console.log('\n=== simulated controller: panel list of 40 in two parts ===');
     check('a list of 20 panels is one part', [small.panelCount, small.n], [20, 20]);
 }
 
+// ───────────────────────── panels not scanned ─────────────────────────
+console.log('\n=== a controller that has not checked which panels answer ===');
+{
+    const ctl = Sim.createController({ rows: 2, cols: 10, absent: [8], scanned: false });
+    const before = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    check('the list has no "presence valid" flag', before.flags & 0x01, 0);
+    check(
+        'every entry is "unknown" (status 0), not "no answer" (status 1)',
+        before.entries.every((e) => e.status === 0 && e.statusName === 'unknown'),
+        true
+    );
+    check('the page: not scanned', Core.panelsScanned(before), false);
+    check('the chip says so', Core.panelCountText(before), 'panels not scanned');
+    check(
+        'no row is named as empty: nothing was asked',
+        Core.emptyRowsText(before, { rows: 2, cols: 10 }),
+        ''
+    );
+    checkBool(
+        'the words name the cure',
+        /has not checked which panels answer/.test(Core.NOT_SCANNED_TEXT) &&
+            /Read panels/.test(Core.NOT_SCANNED_TEXT)
+    );
+    check('the presence check is [02 D0 00]', Array.from(GW.encodeRescanPresence()), [2, 0xd0, 0]);
+    const reply = Wire.decodePanelInventory(ctl.handle(GW.encodeRescanPresence()));
+    check('its reply is the list, checked', Core.panelsScanned(reply), true);
+    check('19 of 20 answer after it', Core.panelCountText(reply), '19 of 20 panels');
+    const later = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    check('and a later read says the same', Core.panelCountText(later), '19 of 20 panels');
+
+    const two = Sim.createController({ rows: 2, cols: 10, scanned: false });
+    two.handle(GW.encodeStartIdentitySweep());
+    check(
+        'the identity read (action 2) checks presence first',
+        Core.panelsScanned(Wire.decodePanelInventory(two.handle(Wire.encodeGetPanelInventory()))),
+        true
+    );
+    const three = Sim.createController({ rows: 2, cols: 10, scanned: false });
+    const bad = { status: three.handle(Uint8Array.from([2, 0xd0, 3]))[1] };
+    check('an action above 2 is refused', bad.status, 1);
+    check(
+        '… and checks nothing',
+        Core.panelsScanned(Wire.decodePanelInventory(three.handle(Wire.encodeGetPanelInventory()))),
+        false
+    );
+    check('a list from a controller that ran its check: scanned', Core.panelsScanned(later), true);
+    check('no list: nothing to say', Core.panelsScanned(null), true);
+}
+
+// ───────────────────────── link counters ─────────────────────────
+console.log('\n=== link counters (0x9C) ===');
+{
+    const Frame = require('../js/g6-studio-frame.js');
+    check('the request is [01 9C]', Array.from(GW.encodeGetLinkCounters()), [1, 0x9c]);
+    const stream = Sim.byteStream(Sim.createController({ rows: 2, cols: 10 }));
+    const ask = (command, n) => {
+        const outs = stream.feed(Frame.commandToWire(command, n));
+        return outs.length ? outs[outs.length - 1].reply : null;
+    };
+    ask(Wire.encodeGetControllerInfo(), 1);
+    ask(Wire.encodeGetControllerInfo(), 2);
+    const base = GW.decodeLinkCounters(ask(GW.encodeGetLinkCounters(), 3));
+    check(
+        'two commands and this read ran; two replies were sent before this one',
+        [base.version, base.run, base.replies],
+        [2, 3, 2]
+    );
+    check(
+        'nothing that must stay 0 was counted',
+        [base.badFrames, base.unfinished, base.refused, base.bytesDropped, base.repliesDropped],
+        [0, 0, 0, 0, 0]
+    );
+    // A damaged frame: one byte of a good frame changed.
+    const hurt = Frame.commandToWire(Wire.encodeGetControllerInfo(), 4);
+    hurt[hurt.length - 1] ^= 0x55;
+    stream.feed(hurt);
+    stream.counters.repliesDropped += 2;
+    const now = GW.decodeLinkCounters(ask(GW.encodeGetLinkCounters(), 5));
+    const d = Core.linkSince(base, now);
+    check('since the first read: one more command ran (the read itself)', d.run, 1);
+    check('one bad frame', d.badFrames, 1);
+    check('its bytes were dropped', d.bytesDropped, hurt.length);
+    check('two replies dropped', d.repliesDropped, 2);
+    check('faults: the sum of the counts that must stay 0', d.faults, 3 + hurt.length);
+    check(
+        'the chip names them',
+        Core.linkText(d),
+        '1 bad frame, ' + hurt.length + ' bytes dropped, 2 replies dropped'
+    );
+    check('a clean link', Core.linkText(Core.linkSince(base, base)), 'clean · 0 commands');
+    check('no read: not read', Core.linkText(Core.linkSince(base, null)), 'not read');
+    checkBool(
+        'the detail has every count, since Connect and since the restart',
+        Core.linkDetail(d, now).split('\n').length === 7 &&
+            /replies dropped: 2 since Connect, 2 since the restart/.test(Core.linkDetail(d, now))
+    );
+    // A controller that restarted counts from 0 again: no negative numbers.
+    const after = Core.linkSince(now, base);
+    check('counts below the base start at 0', after.badFrames >= 0 && after.run >= 0, true);
+    check(
+        'a reply of another version is not read',
+        GW.decodeLinkCounters(Uint8Array.from([2 + 29, 0, 0x9c, 3, ...new Array(28).fill(0)])),
+        null
+    );
+    check(
+        'a short reply is not read',
+        GW.decodeLinkCounters(Uint8Array.from([2 + 5, 0, 0x9c, 2, 0, 0, 0, 0])),
+        null
+    );
+    check(
+        'a refusal is not read',
+        GW.decodeLinkCounters(Uint8Array.from([2 + 1, 3, 0x9c, 0x55])),
+        null
+    );
+    check(
+        'the gate is the feature bit of the wire format (20)',
+        [
+            Core.gates({ featureBits: 1 << 20, capabilities: [] }, null).linkCounters,
+            Core.gates({ featureBits: 0xfffff, capabilities: [] }, null).linkCounters
+        ],
+        [true, false]
+    );
+}
+
+// ───────────────────────── page: link chip, panel scan order ─────────────────────────
+console.log('\n=== page: the link chip and the order of Read panels ===');
+{
+    const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+    const inOrder = (text, parts) => {
+        let at = -1;
+        for (const part of parts) {
+            at = text.indexOf(part, at + 1);
+            if (at < 0) return false;
+        }
+        return true;
+    };
+    checkBool(
+        'the link chip is in the status line, with a hover text',
+        /<span class="chip" id="stLink" title="[^"]{40,}" hidden><\/span>/.test(html)
+    );
+    const poller = html.slice(
+        html.indexOf('statusPoller = Load.createPoller('),
+        html.indexOf('statusPoller.start();')
+    );
+    checkBool(
+        'the counters are read by the status poller, quietly, behind their gate',
+        inOrder(poller, [
+            'if (st.g.linkCounters) {',
+            'GW.decodeLinkCounters(await poll(GW.encodeGetLinkCounters()))',
+            'linkWatch();',
+            'renderStatus();'
+        ])
+    );
+    check(
+        'the request is sent from two places only: Connect and the poller',
+        html.split('GW.encodeGetLinkCounters()').length - 1,
+        2
+    );
+    checkBool(
+        'the first read of a connection is the base, and a disconnect forgets both',
+        html.includes(
+            'if (st.g.linkCounters) st.link = st.linkBase = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));'
+        ) && html.includes('st.link = st.linkBase = null;')
+    );
+    const read = html.slice(
+        html.indexOf("on('btnReadPanels'"),
+        html.indexOf('function renderPanels()')
+    );
+    checkBool(
+        'Read panels: the controller checks which panels answer before the list is read',
+        inOrder(read, [
+            "await stopAll('Read panels');",
+            'if (st.g.identity) {',
+            'GW.encodeStartIdentitySweep()',
+            '} else if (st.g.inventory) {',
+            'st.inv = await readInventory();',
+            'if (st.inv && !Core.panelsScanned(st.inv)) {',
+            'GW.encodeRescanPresence()',
+            'if (st.g.inventory) st.inv = await readInventory();',
+            'const recs = [];'
+        ])
+    );
+    check(
+        'the presence check is asked for in one place, the identity read in one',
+        [
+            html.split('GW.encodeRescanPresence()').length - 1,
+            html.split('GW.encodeStartIdentitySweep()').length - 1
+        ],
+        [1, 1]
+    );
+    checkBool(
+        'Connect says when the list is not scanned',
+        html.includes(
+            "if (st.inv && !Core.panelsScanned(st.inv)) say('warn', Core.NOT_SCANNED_TEXT);"
+        )
+    );
+}
+
 // ───────────────────────── page wiring ─────────────────────────
 console.log('\n=== page ===');
 {

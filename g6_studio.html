@@ -61,7 +61,7 @@ h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: 
 .chip.ok b { color: var(--accent); }
 .chip.warn { border-color: var(--warn); }
 .chip.warn b { color: var(--warn); }
-#stTiming { cursor: pointer; }
+#stTiming, #stLink { cursor: pointer; }
 
 button, select, input { font: inherit; color: var(--text); background: var(--surface2); border: 1px solid var(--border); border-radius: 3px; padding: 4px 9px; }
 button { cursor: pointer; }
@@ -145,6 +145,7 @@ footer a { color: var(--dim); }
         <span class="chip" id="stPower" title="Supply current and power at the controller's power input" hidden></span>
         <span class="chip" id="stLoad" title="Controller load: share of time the main loop is busy" hidden></span>
         <span class="chip" id="stTiming" title="Frame timing since the display started: frames sent late or skipped, and the time to send one frame. Click to clear the counts." hidden></span>
+        <span class="chip" id="stLink" title="USB link, as the controller counts it since Connect: commands it ran, and frames, bytes or replies that were damaged or dropped. Click to start the counts from now." hidden></span>
     </div>
     <button id="btnStop" class="stop" title="Stop: the display goes dark and every output goes off (Analog Out 0 V, digital outputs low, PWM off)" disabled>STOP</button>
 </header>
@@ -348,8 +349,8 @@ footer a { color: var(--dim); }
      else (wire format version 2: marker, request number, check sum; js/g6-studio-frame.js).
      The page does not load js/arena-link.js (decision of 2026-12-31). -->
 <script src="js/arena-wire-g6.js"></script>
-<script src="js/g6-studio-frame.js?v=20261231e"></script>
-<script src="js/g6-studio-link.js?v=20261231e"></script>
+<script src="js/g6-studio-frame.js?v=20261231f"></script>
+<script src="js/g6-studio-link.js?v=20261231f"></script>
 <script src="js/arena-runner-g6.js"></script>
 <script src="js/arena-session.js"></script>
 <script src="js/pat-encoder.js"></script>
@@ -362,12 +363,12 @@ footer a { color: var(--dim); }
 <!-- The page and its five own modules (frame and link above, these two, the simulated controller)
      are one set: change the ?v= token of all five whenever the page uses something new of them
      (a cached older module would stop the page). -->
-<script src="js/g6-studio-wire.js?v=20261231e"></script>
-<script src="js/g6-studio-core.js?v=20261231e"></script>
+<script src="js/g6-studio-wire.js?v=20261231f"></script>
+<script src="js/g6-studio-core.js?v=20261231f"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js?v=20261231e"><\/script>');
+    document.write('<script src="js/g6-studio-sim.js?v=20261231f"><\/script>');
 }
 </script>
 
@@ -405,13 +406,17 @@ if (sim) {
         // ?sim=1&build=4: a build with 4 rows that is set to drive 2
         buildRows: Number(new URLSearchParams(location.search).get('build')) || undefined,
         // ?sim=1&bit17=0: firmware that refuses a pattern with more rows than it drives
-        features: new URLSearchParams(location.search).get('bit17') === '0' ? (window.G6StudioSim.DEFAULT_FEATURES & ~(1 << 17)) >>> 0 : undefined,
+        // ?sim=1&bit11=0: firmware without the panel identity read
+        features: [17, 11].reduce((f, bit) => new URLSearchParams(location.search).get('bit' + bit) === '0' ? (f & ~(1 << bit)) >>> 0 : f, window.G6StudioSim.DEFAULT_FEATURES),
+        // ?sim=1&scan=0: a controller that has not checked which panels answer (as after a change of its panel rows)
+        scanned: new URLSearchParams(location.search).get('scan') !== '0',
         // ?sim=1&cal=64: a calibration record whose Analog In 2 points are from the other converter.
         // cal=none: firmware without the calibration commands; cal=refused, cal=v3: a record the page cannot read
         calFlags: Number(new URLSearchParams(location.search).get('cal')) || 0,
         cal: new URLSearchParams(location.search).get('cal') || undefined
     });
-    window.G6StudioSim.installFakeSerial(ctl);
+    // The link counters of the simulated port (0x9C), for a test that wants one to rise.
+    window.G6SimLinkCounters = window.G6StudioSim.installFakeSerial(ctl).linkCounters;
     window.G6SimController = ctl;
     $('simBanner').hidden = false;
 }
@@ -647,7 +652,7 @@ function renderStatus() {
     const bw = session.bootWait;
     chip('stConn', '', c ? 'connected' : session.starting ? 'controller is starting' + (bw ? ' (' + Math.round(bw.elapsedMs / 1000) + ' s)' : '') : 'not connected', c ? 'ok' : session.starting ? 'warn' : '');
     if (!c) {
-        ['stBoard', 'stFw', 'stPanels', 'stMode', 'stPower', 'stLoad', 'stTiming'].forEach((id) => { $(id).hidden = true; });
+        ['stBoard', 'stFw', 'stPanels', 'stMode', 'stPower', 'stLoad', 'stTiming', 'stLink'].forEach((id) => { $(id).hidden = true; });
         return;
     }
     const rowsBad = Core.rowsProblem(st.rows);
@@ -658,7 +663,9 @@ function renderStatus() {
     const pc = Core.panelCount(st.inv);
     chip('stPanels', '', st.g ? Core.panelCountText(st.inv) : null, pc && pc.present < pc.total ? 'warn' : '');
     const emptyRows = st.g ? Core.emptyRowsText(st.inv, Core.displayGeom(st.fw, st.rows)) : '';
-    if (pc && pc.missing.length) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\nNo answer from panel ' + Core.rangesText(pc.missing) + (emptyRows ? '\n' + emptyRows : '');
+    // "Not scanned" is not "no answer": the controller has not asked the panels.
+    if (pc && !Core.panelsScanned(st.inv)) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\n' + Core.NOT_SCANNED_TEXT;
+    else if (pc && pc.missing.length) $('stPanels').title = $('stPanels').title.split('\n')[0] + '\nNo answer from panel ' + Core.rangesText(pc.missing) + (emptyRows ? '\n' + emptyRows : '');
     if (st.g && st.g.modes) {
         const ms = Core.modeStatus(st.mode);
         chip('stMode', 'mode', ms ? ms.text : 'not read', ms && ms.level === 'warn' ? 'warn' : 'ok');
@@ -673,6 +680,20 @@ function renderStatus() {
         const m = Core.metronomeSince(st.metBase, st.met);
         chip('stTiming', 'frames', Core.metronomeText(m, refreshHz()), m.clean ? '' : 'warn');
     } else chip('stTiming', '', null);
+    if (st.g && st.g.linkCounters) {
+        const ld = Core.linkSince(st.linkBase, st.link);
+        chip('stLink', 'link', Core.linkText(ld), ld && ld.faults ? 'warn' : '');
+        if (ld) $('stLink').title = $('stLink').title.split('\n')[0] + '\n' + Core.linkDetail(ld, st.link);
+    } else chip('stLink', '', null);
+}
+// A count of the controller's link that must stay 0 went up: said once for each rise.
+function linkWatch() {
+    const d = Core.linkSince(st.linkBase, st.link);
+    if (!d) return;
+    if (d.faults > (st.linkSaid || 0)) {
+        say('warn', 'USB link: the controller counted ' + Core.linkFaultsText(d) + ' since Connect.' + (d.repliesDropped ? ' It drops a reply when the browser takes nothing from the port for 1 s.' : ''));
+    }
+    st.linkSaid = d.faults;
 }
 
 // ───────────── connect, disconnect, stop (rows 1, 6) ─────────────
@@ -759,6 +780,8 @@ function teardown() {
     stopPollers();
     stopStream();
     st.info = st.fw = st.g = st.inv = st.rows = st.mode = st.met = st.metBase = st.power = st.health = st.cal = null;
+    st.link = st.linkBase = null;
+    st.linkSaid = 0;
     supMean.clear();
     st.dio = st.d34 = st.pwm = st.ao = null;
     st.showing = null;
@@ -820,6 +843,7 @@ async function initController(gen) {
             st.inv = await readInventory();
             const empty = Core.emptyRowsText(st.inv, Core.displayGeom(st.fw, st.rows));
             if (empty) say('warn', empty);
+            if (st.inv && !Core.panelsScanned(st.inv)) say('warn', Core.NOT_SCANNED_TEXT);
         }
         if (st.g.modes) {
             st.mode = GW.decodeOperatingMode(await ask(GW.encodeGetOperatingMode()));
@@ -832,6 +856,8 @@ async function initController(gen) {
         if (st.g.dio34) st.d34 = Wire.decodeDio34(await ask(Wire.encodeGetDio34()));
         if (st.g.pwm) st.pwm = Wire.decodeDio34Pwm(await ask(Wire.encodeGetDio34Pwm()));
         await refreshOutputs(gen);
+        // The controller counts since its restart: the first read is where this connection starts.
+        if (st.g.linkCounters) st.link = st.linkBase = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));
     } catch (e) {
         say('error', 'Reading the controller: ' + errText(e));
     }
@@ -930,10 +956,18 @@ function startPollers(gen) {
             if (st.g.power) st.power = GW.decodePowerInput(await poll(GW.encodeGetPowerInput()));
             if (st.g.ioExt) st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
             if (st.g.dio34 && st.d34 && st.d34.present) st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
+            if (st.g.linkCounters) {
+                const lc = GW.decodeLinkCounters(await poll(GW.encodeGetLinkCounters()));
+                if (lc) {
+                    st.link = lc;
+                    if (!st.linkBase) st.linkBase = lc;
+                }
+            }
             return st.health;
         },
         onHealth: () => {
             if (!live(gen)) return;
+            linkWatch();
             renderStatus();
             renderMode();
             renderDisplayNotes();
@@ -1912,6 +1946,19 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
     note.textContent = 'Stopping the display …';
     await stopAll('Read panels');
     note.textContent = 'Reading the panel list …';
+    // The controller checks which panels answer before the list is read: the identity read
+    // (0xD0 action 2) starts with that check; firmware without it is asked for the check
+    // when its list has none ("not scanned").
+    if (st.g.identity) {
+        await command('Read the identity of every panel', GW.encodeStartIdentitySweep(), { timeoutMs: 5000 });
+    } else if (st.g.inventory) {
+        st.inv = await readInventory();
+        if (st.inv && !Core.panelsScanned(st.inv)) {
+            note.textContent = 'The controller checks which panels answer …';
+            await command('Check which panels answer', GW.encodeRescanPresence(), { timeoutMs: 8000 });
+        }
+    }
+    if (!live(gen)) return;
     if (st.g.inventory) st.inv = await readInventory();
     const geom = frameGeom();
     const total = st.inv ? st.inv.entries.length : geom.rows * geom.cols;
@@ -1922,7 +1969,6 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
     }
     const present = recs.filter((r) => r.present);
     if (st.g.identity) {
-        await command('Read the identity of every panel', GW.encodeStartIdentitySweep(), { timeoutMs: 5000 });
         const t0 = Date.now();
         for (;;) {
             await sleep(200);
@@ -2451,6 +2497,13 @@ on('stTiming', 'click', async () => {
     st.met = GW.decodeMetronome(resp) || st.met;
     st.metBase = null;
     renderStatus();
+});
+on('stLink', 'click', () => {
+    if (!st.link) return;
+    st.linkBase = st.link;
+    st.linkSaid = 0;
+    renderStatus();
+    say('info', 'USB link: the counts start from now.');
 });
 on('btnConnect', 'click', connectClick);
 on('btnStop', 'click', () => stopAll(''));

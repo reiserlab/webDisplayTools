@@ -1737,10 +1737,49 @@ request-number rule, they may run without him, and the pass itself must be the g
   before it shows anything and ends when it is not so.
 - **The gate is open since 2026-12-31 15:14.** Two points were open. "No pass has run against a controller that speaks the frame" was taken out after hardware run 11. The other: both reviews said that a plain pass does not show the rule under faults (the controller can restart or change state between the read of the other side and the output request), and asked that a person stays until the controller itself refuses two outputs on one cable or the test wiring has a fixed direction. Michael was asked "May the hardware pass drive Digital IO 1 to 4 as outputs through the loop cables with nobody at the arena?" and answered "Yes, allow it". The reviews' point is not disproved; the risk is accepted. `--dio` / `--d34` now run without `--attended` on a controller that says it speaks the frame. `--attended` is still given only when somebody is at the arena. Hardware run 12 (17:21) is the first such pass: Digital IO 1 and 2 as outputs, 106 passed. Digital IO 3 / 4 as outputs have not run on the frame.
 
+### For the hands-on session: link counters and a panel list that is not scanned (2026-12-31, evening)
+
+Asked by the planning session for Michael's first session with the page in Chrome's own Web Serial, and
+by the firmware session after hardware run 13.
+
+- **Link counters (`9C`).** A chip "link" at the end of the status line shows what the controller
+  counted on its side of the USB link since Connect: "clean · N commands", or the counts that must stay
+  0 (bad frames, unfinished frames, commands refused before they ran, bytes dropped, replies dropped)
+  as a warning. Its hover text has all seven counts, since Connect and since the controller's restart.
+  A rise of a count that must stay 0 is said once in the Log. A click starts the counts from now. The
+  read is part of the status poll (once a second, not logged), behind feature bit 20. The first read of
+  a connection is the base: the controller counts since its restart, and other programs' tests leave
+  counts behind.
+- **"Panels not scanned".** A controller that has not checked which panels answer (its list has no
+  "presence valid" flag and every entry reads "unknown": after a change of the number of panel rows, as
+  in run 13) is shown as "panels not scanned", as a warning, with the cure in the hover text and in the
+  Log. Before, the page showed "0 of 40 panels", as if no panel answered. No row is called empty then.
+- **Read panels makes the controller check.** The identity read (`D0` action 2) starts with a check of
+  which panels answer; the page now reads the list after it, not before it, so a list that was not
+  scanned no longer leaves the grid empty. Firmware without the identity read (no feature bit 11) is
+  asked for the check alone (`D0` action 0) when its list has none. With the display stopped, as before.
+- The simulated controller has the state (`scanned: false`, `?sim=1&scan=0` on the page;
+  `?sim=1&bit11=0` for firmware without the identity read), refuses a `D0` action above 2 as the
+  firmware does, and its port's counters can be raised by a test.
+- The hardware pass's guard knows `9C` as a read.
+
+Checks: unit test 574 / 574, browser smoke 216 / 216 (19 new: the chip, a dropped reply, the click,
+both firmware kinds with a list that is not scanned), bridge test 763 / 763, the simulated pass with
+every option 116 / 0 / 0 and with the bench options 106 / 0 / 4, `pixi run test` 88 of 89 files in one
+run (the bridge test failed on its own list of reads, which had no `9C`; 763 / 763 after that line was
+added, run alone). The page's decoder read the firmware's own `9C` reply in the firmware's simulator
+(the script above, now 26 of 26, with `arena-sim-9884f90` and `arena-sim-c4102ae`). **Not run on the
+controller**: the bench was Michael's after run 14. No review.
+
+Not done here, from section 12 of `frame-findings-2026-12-31.md` ("after the controller has dropped a
+reply, read first, then ask"): the page's link reads all the time and Chrome's serial buffer is 1 MiB,
+so a tab held in the background should not stop the port from being read; this is not shown. The
+"replies dropped" count on the page would show it.
+
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
 Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;
-panel firmware; recorded experiments; the card backup; the link counters (`9C`); telemetry. None of them
+panel firmware; recorded experiments; the card backup; telemetry. None of them
 was in the scope of this page. (Michael, 12:16: uploads through the Python library count for the gate of
 decision 2; upload from the G6 Studio page comes later.)
 

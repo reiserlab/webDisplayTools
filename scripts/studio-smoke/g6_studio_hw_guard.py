@@ -94,7 +94,8 @@ class Guard:
     # Reads: command -> the length bytes it may have. They change nothing on the controller.
     READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,),
              0x93: (1,), 0xA1: (1,), 0xAD: (1,), 0xA7: (1,), 0xCA: (1,), 0x80: (1,), 0x82: (3,), 0x97: (6,),
-             0xD4: (1,), 0x88: (3,), 0x8C: (8, 9), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,)}
+             0xD4: (1,), 0x88: (3,), 0x8C: (8, 9), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,),
+             0x9C: (1,)}
     # A block read (0x8C) has two lengths in the command form: 8 when the block is at most
     # 255 bytes (the length narrowed to one byte), 9 with the 16-bit length of the wire
     # (the page's own reader asks for 480 bytes a block).

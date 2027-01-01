@@ -836,6 +836,64 @@ async def run(args):
             rep.check(await p.js("window.G6Studio.session.connected && !document.getElementById('btnAllOn').disabled"),
                       'the rest of the page works')
 
+        print('\n== link counters of the controller ==')
+        await p.goto(f'{base}/g6_studio.html?sim=1', settle=1.5)
+        await click(p, '#btnConnect')
+        await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+        ok = await wait_for(p, "window.G6Studio.st.link && window.G6Studio.st.link.run > window.G6Studio.st.linkBase.run", 6)
+        chip = await text('#stLink')
+        rep.check(ok and chip.startswith('link clean') and 'commands' in chip
+                  and not await p.js("document.getElementById('stLink').classList.contains('warn')"),
+                  'the link chip shows a clean link and the commands the controller ran since Connect', chip)
+        tip = await p.js("document.getElementById('stLink').title")
+        rep.check('replies dropped: 0 since Connect' in tip and 'bad frames: 0 since Connect' in tip
+                  and len(tip.split('\n')) == 8, 'its hover text has every count', tip)
+        rep.check(await p.js(f'{SIM}.unknown === 0 && !{SIM}.log.includes(0x9c)'),
+                  'the read is answered by the link, not by the controller model')
+        await p.js('window.G6SimLinkCounters.repliesDropped += 1; true')
+        ok = await wait_for(p, "document.getElementById('stLink').classList.contains('warn')", 5)
+        chip = await text('#stLink')
+        rep.check(ok and '1 reply dropped' in chip, 'a dropped reply turns the chip into a warning', chip)
+        said = await p.js(LOG)
+        rep.check('USB link: the controller counted 1 reply dropped since Connect.' in said
+                  and 'takes nothing from the port for 1 s' in said, 'and the log says it')
+        await asyncio.sleep(2.2)
+        rep.check((await p.js(LOG)).count('USB link: the controller counted') == 1, 'once, not at every read')
+        await click(p, '#stLink')
+        await wait_for(p, "!document.getElementById('stLink').classList.contains('warn')", 3)
+        chip = await text('#stLink')
+        rep.check(chip.startswith('link clean'), 'a click starts the counts from now', chip)
+        rep.check(not errors(), 'no console errors', errors())
+
+        print('\n== a controller that has not checked which panels answer ==')
+        for bits, what in (('', 'with the identity read'), ('&bit11=0', 'without the identity read')):
+            await p.goto(f'{base}/g6_studio.html?sim=1&scan=0{bits}', settle=1.5)
+            await click(p, '#btnConnect')
+            await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+            chip = await text('#stPanels')
+            rep.check(chip == 'panels not scanned' and await p.js("document.getElementById('stPanels').classList.contains('warn')"),
+                      f'{what}: the chip says "panels not scanned", as a warning', chip)
+            rep.check('has not checked which panels answer' in await p.js("document.getElementById('stPanels').title")
+                      and 'has not checked which panels answer' in await p.js(LOG)
+                      and 'No panel answers' not in await p.js(LOG),
+                      'the hover text and the log say what it means; no row is called empty')
+            d0 = await p.js(f'{SIM}.log.filter((c) => c === 0xd0).length')
+            await click(p, '#btnReadPanels')
+            ok = await wait_for(p, 'window.G6Studio.st.panels.length === 20 && !window.G6Studio.st.busy', 30)
+            chip = await text('#stPanels')
+            rep.check(ok and chip == '19 of 20 panels', 'Read panels makes the controller check: 19 of 20 panels', chip)
+            rep.check(await p.js(f'{SIM}.log.filter((c) => c === 0xd0).length') == d0 + 1
+                      and await p.js("document.querySelectorAll('#panelGrid .pcell.absent').length === 1"),
+                      'with one scan request; the absent panel is marked')
+            rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
+        await p.goto(f'{base}/g6_studio.html?sim=1&bit11=0', settle=1.5)
+        await click(p, '#btnConnect')
+        await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+        await click(p, '#btnReadPanels')
+        await wait_for(p, 'window.G6Studio.st.panels.length === 20 && !window.G6Studio.st.busy', 30)
+        rep.check(await p.js(f'!{SIM}.log.includes(0xd0)'),
+                  'a list that is checked, on firmware without the identity read: no scan request')
+
         print('\n== Stop while Run is still reading the patterns ==')
         await p.goto(f'{base}/g6_studio.html?sim=1', settle=1.5)
         await click(p, '#btnConnect')

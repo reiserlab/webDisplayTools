@@ -174,6 +174,10 @@
                 stopSkip: 0,
                 stopRefuse: 0
             },
+            // False: the controller has not checked which panels answer (as after a change
+            // of the number of panel rows). The list then has flags 0 and every entry
+            // "unknown". A rescan (0xD0, any action) sets it.
+            presenceValid: o.scanned !== false,
             calFlags: o.calFlags || 0,
             unknown: 0, // requests with an opcode this controller does not know
             log: []
@@ -316,6 +320,11 @@
         function inventoryRecord(first) {
             const from = Math.min(first || 0, nPanels);
             const n = Math.min(32, nPanels - from);
+            if (!st.presenceValid) {
+                const blank = [1, nPanels, 0x00, from, n, ...le32(0), ...le32(0), ...le32(0), 0];
+                for (let k = 0; k < n; k++) blank.push(0, ...le32(0));
+                return blank;
+            }
             const out = [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
             out.push(...le32(Math.floor(now() - t0)), 1);
             for (const p of panels.slice(from, from + n)) {
@@ -737,6 +746,13 @@
                 }
                 case 0xd0: {
                     if (st.displayActive) return reply(cmd, 10, NEEDS_STOP);
+                    if (b[2] > 2)
+                        return reply(
+                            cmd,
+                            1,
+                            'action must be 0 presence, 1 presence+fingerprint, 2 presence+identity'
+                        );
+                    st.presenceValid = true;
                     if (b[2] === 2) {
                         st.sweepId = (st.sweepId + 1) & 0xff;
                         st.sweepDone = false;
@@ -1063,6 +1079,8 @@
         };
         const serial = {
             simulated: true,
+            // What the simulated port counted (0x9C). A test may raise a count.
+            linkCounters: stream.counters,
             requestPort: async () => port,
             getPorts: async () => [port],
             addEventListener(type, fn) {

@@ -31,6 +31,7 @@
         GET_METRONOME: 0x95,
         GET_ANALOG_SAMPLES: 0x97,
         GET_POWER_INPUT: 0x9b,
+        GET_LINK_COUNTERS: 0x9c,
         PANEL_INVENTORY_SCAN: 0xd0,
         GET_PANEL_BANK_WINDOWS: 0xdc,
         SET_PANEL_BANK_WINDOWS: 0xdd,
@@ -504,6 +505,52 @@
         };
     }
 
+    // ───────────────────────── link counters (bit 20) ─────────────────────────
+
+    // [01 9C]: what the controller counted on its side of the link since its restart
+    // (wire format version 2, section 8). No arguments, changes nothing.
+    function encodeGetLinkCounters() {
+        return Uint8Array.from([0x01, OPCODES.GET_LINK_COUNTERS]);
+    }
+
+    const LINK_COUNTERS_VERSION = 2;
+    const LINK_COUNTERS_BYTES = 29; // version u8, then seven u32
+
+    /**
+     * 0x9C reply -> the seven counts, or null for a reply this page cannot read.
+     *   run            commands the controller ran (a refusal by the command itself counts)
+     *   badFrames      frames with a wrong check sum, length or escape
+     *   unfinished     frames ended by the next start marker
+     *   refused        commands refused before they ran (number 0, too long, busy)
+     *   bytesDropped   bytes received that were not part of a good frame
+     *   replies        replies sent whole
+     *   repliesDropped replies dropped because USB did not take them
+     */
+    function decodeLinkCounters(resp) {
+        const p = okPayload(resp, LINK_COUNTERS_BYTES);
+        if (!p || p[0] !== LINK_COUNTERS_VERSION || p.length !== LINK_COUNTERS_BYTES) return null;
+        return {
+            version: p[0],
+            run: u32(p, 1),
+            badFrames: u32(p, 5),
+            unfinished: u32(p, 9),
+            refused: u32(p, 13),
+            bytesDropped: u32(p, 17),
+            replies: u32(p, 21),
+            repliesDropped: u32(p, 25)
+        };
+    }
+
+    // ───────────────────────── panel presence (bit 0) ─────────────────────────
+
+    // [02 D0 00]: the controller checks again which panels answer, then replies with the
+    // first page of its panel list (0xD1 form). Display stopped; the controller turns its
+    // outputs off first. For firmware without the identity read (bit 11), whose
+    // [02 D0 02] does the same check before it reads the panels.
+    function encodeRescanPresence() {
+        return Uint8Array.from([0x02, OPCODES.PANEL_INVENTORY_SCAN, 0x00]);
+    }
+
     // ───────────────────────── panel identity (bit 11) ─────────────────────────
 
     // [02 D0 02]: rescan presence, then read every panel's three pages. Display stopped.
@@ -940,6 +987,9 @@
         encodeGetPowerInput,
         decodePowerInput,
         POWER_INPUT_BYTES,
+        encodeGetLinkCounters,
+        decodeLinkCounters,
+        encodeRescanPresence,
         encodeStartIdentitySweep,
         encodeGetPanelIdentity,
         decodeIdentitySummary,
