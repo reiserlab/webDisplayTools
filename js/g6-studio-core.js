@@ -306,6 +306,23 @@
             : c.present + ' of ' + c.total + ' panels';
     }
 
+    // How much of each panel's firmware the check sums of the panel list cover. With a panel
+    // firmware image on the card: the whole image (-> null). Without one the controller
+    // takes the sum over the start of the firmware only (list flag 0x10, "prefix"), and
+    // equal sums then do not show that two panels run the same firmware: the bench gave one
+    // sum for two images. -> the number of bytes of that start (0 = the list does not say).
+    function firmwareStartBytes(inv) {
+        if (!inv || typeof inv.flags !== 'number' || !(inv.flags & 0x10)) return null;
+        return typeof inv.fpLen === 'number' && inv.fpLen > 0 ? inv.fpLen : 0;
+    }
+
+    // "the first 64 KB" for firmwareStartBytes().
+    function startText(bytes) {
+        if (bytes >= 1024) return 'the first ' + Math.round(bytes / 1024) + ' KB';
+        if (bytes > 0) return 'the first ' + bytes + ' bytes';
+        return 'the start';
+    }
+
     // The controller's link counters (GW.decodeLinkCounters) since `base`, the first read
     // of this connection. A count below its base (the controller restarted) starts at 0.
     const LINK_FAULTS = [
@@ -923,11 +940,15 @@
 
     /**
      * Row 20. Are the things that must agree across an arena the same on every panel?
-     * @param {Array} panels  [{panel, present, fwCrc?, identity?}] with identity =
-     *        G6StudioWire.decodePanelIdentity() or null when it was not read
-     * @returns {{allSame, checked, lines:[{key,label,same,read,groups:[{value,panels}]}]}}
-     *   A line with read === 0 was not checked. `allSame` is true only when every
-     *   line was read on every present panel and has one group.
+     * @param {Array} panels  [{panel, present, fwCrc?, fwStartBytes?, identity?}] with
+     *        identity = G6StudioWire.decodePanelIdentity() or null when it was not read, and
+     *        fwStartBytes = firmwareStartBytes() of the panel list the sums came from
+     * @returns {{allSame, noDifference, checked,
+     *            lines:[{key,label,same,read,startOnly,startBytes,groups:[{value,panels}]}]}}
+     *   A line with read === 0 was not checked. `noDifference` is true when every line was
+     *   read on every present panel and has one group. `allSame` is that, and no line is
+     *   `startOnly`: a firmware sum over the start of the firmware (no image on the card)
+     *   that is equal on every panel does not show that the firmware is the same.
      */
     function comparePanels(panels) {
         const present = (panels || []).filter((p) => p.present);
@@ -939,7 +960,8 @@
                 value: (p) =>
                     typeof p.fwCrc === 'number' && p.fwCrc !== 0
                         ? p.fwCrc.toString(16).padStart(8, '0').toUpperCase()
-                        : undefined
+                        : undefined,
+                startBytes: (p) => (typeof p.fwStartBytes === 'number' ? p.fwStartBytes : null)
             },
             {
                 key: 'standard',
@@ -979,10 +1001,12 @@
         const lines = items.map((it) => {
             const groups = new Map();
             let read = 0;
+            let startBytes = null;
             for (const p of present) {
                 const v = it.value(p);
                 if (v === undefined) continue;
                 read++;
+                if (it.startBytes && startBytes === null) startBytes = it.startBytes(p);
                 if (!groups.has(v)) groups.set(v, []);
                 groups.get(v).push(p.panel);
             }
@@ -995,14 +1019,42 @@
                 read,
                 complete: read === present.length && present.length > 0,
                 same: list.length === 1,
+                startOnly: startBytes !== null,
+                startBytes,
                 groups: list
             };
         });
+        const noDifference = present.length > 0 && lines.every((l) => l.complete && l.same);
         return {
             checked: present.length,
-            allSame: present.length > 0 && lines.every((l) => l.complete && l.same),
+            allSame: noDifference && !lines.some((l) => l.startOnly),
+            noDifference,
             lines
         };
+    }
+
+    /**
+     * The one sentence over the lines of comparePanels().
+     * -> { text, level: 'ok' | 'warn' | '' }. '' = nothing differs, and not everything
+     * could be compared in full: neither "the same" nor a warning.
+     */
+    function compareVerdict(cmp) {
+        if (cmp.allSame) return { text: 'The same on every panel.', level: 'ok' };
+        if (cmp.noDifference) {
+            const part = cmp.lines.filter((l) => l.startOnly);
+            return {
+                text:
+                    'No difference found. ' +
+                    part
+                        .map(
+                            (l) =>
+                                l.label + ' was compared on ' + startText(l.startBytes) + ' only.'
+                        )
+                        .join(' '),
+                level: ''
+            };
+        }
+        return { text: 'Not the same on every panel.', level: 'warn' };
     }
 
     /**
@@ -1058,6 +1110,25 @@
     // One sentence per line of comparePanels().
     function compareText(line) {
         if (line.read === 0) return line.label + ': not read.';
+        // Sums over the start of the firmware (no image on the card): say what was compared.
+        // Equal sums are not "the same"; different sums do show different firmware.
+        const startNote = line.startOnly
+            ? ' The card has no panel firmware image, so the controller compared only ' +
+              startText(line.startBytes) +
+              " of each panel's firmware."
+            : '';
+        if (line.same && line.startOnly) {
+            return (
+                line.label +
+                ': no difference found in ' +
+                startText(line.startBytes) +
+                (line.complete ? '' : ' of the ' + line.read + ' panels read') +
+                ' (' +
+                line.groups[0].value +
+                ').' +
+                startNote
+            );
+        }
         if (line.same) {
             return (
                 line.label +
@@ -1074,7 +1145,8 @@
             line.groups.length +
             ' different. ' +
             line.groups.map((g) => 'Panels ' + rangesText(g.panels) + ': ' + g.value).join('; ') +
-            '.'
+            '.' +
+            startNote
         );
     }
 
@@ -1404,6 +1476,8 @@
         panelCountText,
         panelsScanned,
         NOT_SCANNED_TEXT,
+        firmwareStartBytes,
+        startText,
         linkSince,
         linkFaultsText,
         linkText,
@@ -1433,6 +1507,7 @@
         toRanges,
         rangesText,
         comparePanels,
+        compareVerdict,
         compareText,
         replyLine,
         revertPlan,

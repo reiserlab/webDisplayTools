@@ -789,6 +789,96 @@ console.log('\n=== core: panels (rows 19 to 21) ===');
     ]);
     check('a panel that was not read is never "all the same"', partial.allSame, false);
     check('nothing present is never "all the same"', Core.comparePanels([]).allSame, false);
+
+    // No panel firmware image on the card: the controller's sums cover the first 64 KB only.
+    // The bench gave ONE sum (9DF5BF79) for panels that ran two images, and the page said
+    // "the same on every panel".
+    check(
+        'a list with the "prefix" flag: the sums cover the start of the firmware',
+        [
+            Core.firmwareStartBytes({ flags: 0x13, fpLen: 65536 }),
+            Core.firmwareStartBytes({ flags: 0x0b, fpLen: 81920 }),
+            Core.firmwareStartBytes({ flags: 0x13, fpLen: 0 }),
+            Core.firmwareStartBytes(null)
+        ],
+        [65536, null, 0, null]
+    );
+    check(
+        'in words',
+        [Core.startText(65536), Core.startText(500), Core.startText(0)],
+        ['the first 64 KB', 'the first 500 bytes', 'the start']
+    );
+    const startOnly = uniform.map((r) =>
+        Object.assign({}, r, { fwCrc: 0x9df5bf79, fwStartBytes: 65536 })
+    );
+    const so = Core.comparePanels(startOnly);
+    const soFw = so.lines.find((l) => l.key === 'firmware');
+    check(
+        'equal sums over the start only are not "all the same"; nothing differs either',
+        [so.allSame, so.noDifference, soFw.same, soFw.startOnly, soFw.startBytes],
+        [false, true, true, true, 65536]
+    );
+    check(
+        'the firmware line says what was compared, and not "the same"',
+        Core.compareText(soFw),
+        'Panel firmware: no difference found in the first 64 KB (9DF5BF79). The card has no ' +
+            "panel firmware image, so the controller compared only the first 64 KB of each panel's firmware."
+    );
+    check(
+        'the other lines keep their sentence',
+        so.lines
+            .filter((l) => l.key !== 'firmware')
+            .every((l) => !l.startOnly && / the same on every panel /.test(Core.compareText(l))),
+        true
+    );
+    check('the verdict is neither "the same" nor a warning', Core.compareVerdict(so), {
+        text: 'No difference found. Panel firmware was compared on the first 64 KB only.',
+        level: ''
+    });
+    check(
+        'the verdicts of the two other cases are the old ones',
+        [Core.compareVerdict(u), Core.compareVerdict(m)],
+        [
+            { text: 'The same on every panel.', level: 'ok' },
+            { text: 'Not the same on every panel.', level: 'warn' }
+        ]
+    );
+    check(
+        'with an image on the card no line is "start only"',
+        [u.noDifference, u.lines.some((l) => l.startOnly), Core.compareText(u.lines[0])],
+        [true, false, 'Panel firmware: the same on every panel (00000ABC).']
+    );
+    const soDiff = Core.comparePanels(
+        startOnly.concat([
+            {
+                panel: 4,
+                present: true,
+                fwCrc: 0x11112222,
+                fwStartBytes: 65536,
+                identity: ident(v05, '5790')
+            }
+        ])
+    );
+    check(
+        'different sums over the start do show different firmware; the line says what the sums are of',
+        [soDiff.noDifference, Core.compareVerdict(soDiff).level, Core.compareText(soDiff.lines[0])],
+        [
+            false,
+            'warn',
+            'Panel firmware: 2 different. Panels 1-3: 9DF5BF79; Panels 4: 11112222. The card has no ' +
+                "panel firmware image, so the controller compared only the first 64 KB of each panel's firmware."
+        ]
+    );
+    const soPart = Core.comparePanels([
+        { panel: 1, present: true, fwCrc: 7, fwStartBytes: 0, identity: null },
+        { panel: 2, present: true, identity: null }
+    ]);
+    check(
+        'a list that does not say how much it covers, read on one of two panels',
+        Core.compareText(soPart.lines[0]),
+        'Panel firmware: no difference found in the start of the 1 panels read (00000007). The card has no ' +
+            "panel firmware image, so the controller compared only the start of each panel's firmware."
+    );
     check(
         'revert plan groups neighbors with the same table',
         Core.revertPlan([
@@ -2904,6 +2994,42 @@ console.log('\n=== simulated controller: panel list of 40 in two parts ===');
         Sim.createController({ rows: 2, cols: 10 }).handle(Wire.encodeGetPanelInventory())
     );
     check('a list of 20 panels is one part', [small.panelCount, small.n], [20, 20]);
+}
+
+// ───────────────────────── no panel firmware image on the card ─────────────────────────
+console.log('\n=== a card without a panel firmware image ===');
+{
+    const ctl = Sim.createController({ rows: 2, cols: 10, absent: [8], noImage: true });
+    const inv = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    check(
+        'the list: presence and sums valid, "prefix", no reference',
+        [inv.flags, inv.flagNames, inv.refCrc32, inv.fpLen],
+        [0x13, ['PRESENCE_VALID', 'FP_VALID', 'FP_PREFIX'], 0, 65536]
+    );
+    check(
+        'every present panel is "fw_no_reference" with one sum, the absent one has none',
+        [
+            inv.entries.filter((e) => e.statusName === 'fw_no_reference' && e.crc32 === 0x9df5bf79)
+                .length,
+            inv.entries[7].statusName,
+            inv.entries[7].crc32
+        ],
+        [19, 'absent', 0]
+    );
+    check('the page: the sums cover 64 KB', Core.firmwareStartBytes(inv), 65536);
+    check('the panels count as before', Core.panelCountText(inv), '19 of 20 panels');
+    const withImage = Wire.decodePanelInventory(
+        Sim.createController({ rows: 2, cols: 10 }).handle(Wire.encodeGetPanelInventory())
+    );
+    check(
+        'with an image (the default): "match" for one half, "differs" for the other, whole image',
+        [
+            withImage.entries.map((e) => e.status).join(''),
+            withImage.flags & 0x10,
+            Core.firmwareStartBytes(withImage)
+        ],
+        ['33333333334444444444', 0, null]
+    );
 }
 
 // ───────────────────────── panels not scanned ─────────────────────────

@@ -894,6 +894,31 @@ async def run(args):
         rep.check(await p.js(f'!{SIM}.log.includes(0xd0)'),
                   'a list that is checked, on firmware without the identity read: no scan request')
 
+        print('\n== a card without a panel firmware image ==')
+        FW_LINE = "[...document.querySelectorAll('#panelLines > *')].find(e => e.textContent.startsWith('Panel firmware'))"
+        for bits, verdict, level in (('', 'Not the same on every panel.', 'warn'),
+                                     ('&uniform=1', 'No difference found. Panel firmware was compared on the first 64 KB only.', '')):
+            await p.goto(f'{base}/g6_studio.html?sim=1&image=0{bits}', settle=1.5)
+            await click(p, '#btnConnect')
+            await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+            await click(p, '#btnReadPanels')
+            ok = await wait_for(p, 'window.G6Studio.st.panels.length === 20 && !window.G6Studio.st.busy', 30)
+            line = await p.js(FW_LINE + '.textContent')
+            what = 'panels that differ in their tables' if not bits else 'panels that agree in everything read'
+            rep.check(ok and line.startswith('Panel firmware: no difference found in the first 64 KB (9DF5BF79).')
+                      and 'compared only the first 64 KB' in line and 'the same on every panel' not in line,
+                      f'{what}: the firmware line says what was compared, not "the same on every panel"', line)
+            rep.check(await p.js(FW_LINE + ".className === ''"), 'the line is neither marked as the same nor as a difference')
+            rep.check(await text('#panelVerdict') == verdict
+                      and await p.js("document.getElementById('panelVerdict').className") == ('verdict ' + level).strip(),
+                      f'the verdict: {verdict}', await text('#panelVerdict'))
+            rep.check('Panel firmware: no difference found in the first 64 KB' in await p.js(LOG), 'the log has the line too')
+            await p.js("document.querySelectorAll('#panelGrid .pcell')[12].click(); true")  # bottom row, third cell: panel 3
+            det = await text('#panelDetail')
+            rep.check('Panel 3' in det and 'firmware 9DF5BF79 (check sum of the first 64 KB only)' in det,
+                      'the panel detail says what its sum covers', det)
+            rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
+
         print('\n== Stop while Run is still reading the patterns ==')
         await p.goto(f'{base}/g6_studio.html?sim=1', settle=1.5)
         await click(p, '#btnConnect')

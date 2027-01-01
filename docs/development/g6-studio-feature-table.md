@@ -1856,6 +1856,36 @@ bridge:
 
 Checked with the starts pinned to 0, 64, 126 and 127 and as the suite runs it: 763 / 763 each.
 
+### Read panels without a panel firmware image on the card (2027-01-01, 00:00)
+
+Row 20 compares the panels with each other; the firmware line uses each panel's check sum from the
+panel list (`0xD1`). With a panel firmware image on the card (`/firmware/panel.bin`) the controller
+takes the sum over the length of that image. Without one it takes the sum over the first 64 KB only
+and sets list flag 0x10 ("prefix"); the firmware's own note says that equal sums then only suggest
+the same firmware. The page did not read the flag. On the bench (no image on the card until
+2026-12-31 23:04) all 20 panels gave 9DF5BF79 and the page said "Panel firmware: the same on every
+panel" while the panels ran two images.
+
+Now, when the list has the flag:
+
+- `Core.firmwareStartBytes(inv)` gives the bytes covered (`fp_len` of the list), `null` with an image.
+- The firmware line reads "Panel firmware: no difference found in the first 64 KB (9DF5BF79). The
+  card has no panel firmware image, so the controller compared only the first 64 KB of each panel's
+  firmware." It is marked neither as the same nor as a difference. Sums that differ still read
+  "2 different …" (different sums do show different firmware), with the same second sentence.
+- `comparePanels().allSame` is false for it. When nothing else differs the verdict is "No difference
+  found. Panel firmware was compared on the first 64 KB only." in the normal color
+  (`Core.compareVerdict`), not "The same on every panel".
+- A panel's detail says "firmware 9DF5BF79 (check sum of the first 64 KB only)".
+
+Nothing changes with an image on the card. The page still does not show the controller's own
+`fw_match` / `fw_differs`, it still marks the smaller group of a line, and an arena of two panel
+versions still reads as a warning: those wait for Michael's points on the page's look.
+
+Simulated controller: `noImage` (`?sim=1&image=0`), and `?sim=1&uniform=1` for panels that agree in
+everything. Checks: 15 in `tests/test-g6-studio.js`, 12 in the browser smoke test. Not read on the
+board: its card has an image now.
+
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
 Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;

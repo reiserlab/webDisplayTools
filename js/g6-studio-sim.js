@@ -68,6 +68,10 @@
      * @param {number[]} [opts.absent]  panel numbers (1-based) with no panel
      * @param {boolean} [opts.uniform]  every panel has the same firmware and tables
      *                                  (default: a mixed arena, as on the bench)
+     * @param {boolean} [opts.noImage]  the card has no panel firmware image: the panel list
+     *                                  has check sums over the first 64 KB only (flag 0x10),
+     *                                  the same on every panel, and no "match" / "differs"
+     *                                  (as on the bench until 2026-12-31 23:04)
      * @param {number} [opts.calFlags=0]  flags byte of the calibration record (0xA7)
      * @param {number} [opts.allOnRange=2]  the all-on range after a start (0 on firmware
      *                                  before 2026-12-30)
@@ -325,9 +329,18 @@
                 for (let k = 0; k < n; k++) blank.push(0, ...le32(0));
                 return blank;
             }
-            const out = [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
+            // No image on the card: flags "presence valid", "sums valid" and "prefix" (no
+            // "reference present"), reference sum 0, 64 KB covered, every panel "no
+            // reference" with the sum of a start that both images share.
+            const out = o.noImage
+                ? [1, nPanels, 0x13, from, n, ...le32(0), ...le32(65536)]
+                : [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
             out.push(...le32(Math.floor(now() - t0)), 1);
             for (const p of panels.slice(from, from + n)) {
+                if (o.noImage) {
+                    out.push(p.present ? 5 : 1, ...le32(p.present ? 0x9df5bf79 : 0));
+                    continue;
+                }
                 const status = !p.present ? 1 : p.fwCrc === 0x0b0b0005 ? 3 : 4;
                 out.push(status, ...le32(p.present ? p.fwCrc : 0));
             }

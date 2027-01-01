@@ -349,8 +349,8 @@ footer a { color: var(--dim); }
      else (wire format version 2: marker, request number, check sum; js/g6-studio-frame.js).
      The page does not load js/arena-link.js (decision of 2026-12-31). -->
 <script src="js/arena-wire-g6.js"></script>
-<script src="js/g6-studio-frame.js?v=20261231h"></script>
-<script src="js/g6-studio-link.js?v=20261231h"></script>
+<script src="js/g6-studio-frame.js?v=20261231i"></script>
+<script src="js/g6-studio-link.js?v=20261231i"></script>
 <script src="js/arena-runner-g6.js"></script>
 <script src="js/arena-session.js"></script>
 <script src="js/pat-encoder.js"></script>
@@ -363,12 +363,12 @@ footer a { color: var(--dim); }
 <!-- The page and its five own modules (frame and link above, these two, the simulated controller)
      are one set: change the ?v= token of all five whenever the page uses something new of them
      (a cached older module would stop the page). -->
-<script src="js/g6-studio-wire.js?v=20261231h"></script>
-<script src="js/g6-studio-core.js?v=20261231h"></script>
+<script src="js/g6-studio-wire.js?v=20261231i"></script>
+<script src="js/g6-studio-core.js?v=20261231i"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js?v=20261231h"><\/script>');
+    document.write('<script src="js/g6-studio-sim.js?v=20261231i"><\/script>');
 }
 </script>
 
@@ -410,6 +410,10 @@ if (sim) {
         features: [17, 11].reduce((f, bit) => new URLSearchParams(location.search).get('bit' + bit) === '0' ? (f & ~(1 << bit)) >>> 0 : f, window.G6StudioSim.DEFAULT_FEATURES),
         // ?sim=1&scan=0: a controller that has not checked which panels answer (as after a change of its panel rows)
         scanned: new URLSearchParams(location.search).get('scan') !== '0',
+        // ?sim=1&image=0: a card without a panel firmware image (the panel list compares the first 64 KB only)
+        noImage: new URLSearchParams(location.search).get('image') === '0',
+        // ?sim=1&uniform=1: every panel has the same firmware and tables
+        uniform: new URLSearchParams(location.search).get('uniform') === '1',
         // ?sim=1&cal=64: a calibration record whose Analog In 2 points are from the other converter.
         // cal=none: firmware without the calibration commands; cal=refused, cal=v3: a record the page cannot read
         calFlags: Number(new URLSearchParams(location.search).get('cal')) || 0,
@@ -1965,7 +1969,7 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
     const recs = [];
     for (let p = 1; p <= total; p++) {
         const e = st.inv ? st.inv.entries[p - 1] : null;
-        recs.push({ panel: p, present: e ? e.status >= 2 : true, statusName: e ? e.statusName : 'not scanned', fwCrc: e ? e.crc32 : undefined, identity: null, tempC: null, tempAgeS: null, flagNames: [], bad: null });
+        recs.push({ panel: p, present: e ? e.status >= 2 : true, statusName: e ? e.statusName : 'not scanned', fwCrc: e ? e.crc32 : undefined, fwStartBytes: Core.firmwareStartBytes(st.inv), identity: null, tempC: null, tempAgeS: null, flagNames: [], bad: null });
     }
     const present = recs.filter((r) => r.present);
     if (st.g.identity) {
@@ -2011,8 +2015,11 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
     renderPanels();
     renderStatus();
     const cmp = Core.comparePanels(recs);
-    say(cmp.allSame ? 'info' : 'warn', 'Panels: ' + present.length + ' of ' + total + ' present. ' + (cmp.allSame ? 'Everything that must agree is the same on every panel.' : 'Not the same on every panel:'));
-    if (!cmp.allSame) cmp.lines.filter((l) => !(l.same && l.complete)).forEach((l) => say('warn', '  ' + Core.compareText(l)));
+    const vd = Core.compareVerdict(cmp);
+    say(vd.level === 'warn' ? 'warn' : 'info', 'Panels: ' + present.length + ' of ' + total + ' present. ' + (cmp.allSame ? 'Everything that must agree is the same on every panel.' : vd.level === 'warn' ? 'Not the same on every panel:' : vd.text));
+    // A line that differs is a warning. A firmware line from sums over the start of the
+    // firmware (no image on the card) is always shown: it says what was compared.
+    if (!cmp.allSame) cmp.lines.filter((l) => !(l.same && l.complete) || l.startOnly).forEach((l) => say(l.same && l.complete ? 'info' : 'warn', '  ' + Core.compareText(l)));
     const rl = Core.replyLine(recs, st.replySum);
     if (rl.text) say(rl.level === 'warn' ? 'warn' : 'info', rl.text);
 }));
@@ -2054,12 +2061,13 @@ function renderPanels() {
     const present = recs.filter((r) => r.present).length;
     $('panelsNote').textContent = present + ' of ' + recs.length + ' panels present. Temperatures are the last ones the panels sent while a pattern ran.';
     const v = $('panelVerdict');
-    v.textContent = cmp.allSame ? 'The same on every panel.' : 'Not the same on every panel.';
-    v.className = 'verdict ' + (cmp.allSame ? 'ok' : 'warn');
+    const vd = Core.compareVerdict(cmp);
+    v.textContent = vd.text;
+    v.className = 'verdict' + (vd.level ? ' ' + vd.level : '');
     cmp.lines.forEach((l) => {
         const li = document.createElement('li');
         li.textContent = Core.compareText(l);
-        li.className = l.read === 0 ? '' : l.same && l.complete ? 'same' : 'diff';
+        li.className = l.read === 0 || (l.same && l.startOnly) ? '' : l.same && l.complete ? 'same' : 'diff';
         $('panelLines').appendChild(li);
     });
     const rl = Core.replyLine(recs, st.replySum);
@@ -2075,7 +2083,7 @@ function renderPanels() {
 function panelDetail(r) {
     if (!r.present) return 'Panel ' + r.panel + ': no answer (' + r.statusName + ').';
     const parts = ['Panel ' + r.panel];
-    if (typeof r.fwCrc === 'number' && r.fwCrc) parts.push('firmware ' + r.fwCrc.toString(16).padStart(8, '0').toUpperCase());
+    if (typeof r.fwCrc === 'number' && r.fwCrc) parts.push('firmware ' + r.fwCrc.toString(16).padStart(8, '0').toUpperCase() + (typeof r.fwStartBytes === 'number' ? ' (check sum of ' + Core.startText(r.fwStartBytes) + ' only)' : ''));
     const id = r.identity;
     if (id && id.id) {
         parts.push('chip ' + id.id.chipId);
