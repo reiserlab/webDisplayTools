@@ -1627,6 +1627,13 @@ carries the number of its request, and the bridge uses it:
   the blocking finding of the second review.) After 128 such reads with one opcode the next output
   request is held back; a pass makes a few dozen. A reply that carries the number of an earlier read of
   the bridge's own, with that read not open, puts replies out of step.
+  **Answered by the firmware session (18:45, commit `a72a323` of the firmware, wire format section 5):**
+  the controller has room for one reply, so it sends at most one reply for a command, never one twice,
+  never a dropped one later, and always in the order the commands ran. A reply can come late, but
+  before the reply to any later command. So the copy above cannot come from this firmware, and a
+  number is free again when the reply to it or to a later command has come; a timeout alone does not
+  free it. What is left for a host that sends one command at a time: 255 commands in a row without any
+  reply. See "The request number after the firmware's answer" below.
 - **A reply is an answer** only when its number and opcode are those of the oldest open request, and its
   first byte came at or after the moment the device had taken that request whole. A reply with a number
   that is not open and was not answered lately is dropped, counted and written into the wire trace; the
@@ -1775,6 +1782,37 @@ Not done here, from section 12 of `frame-findings-2026-12-31.md` ("after the con
 reply, read first, then ask"): the page's link reads all the time and Chrome's serial buffer is 1 MiB,
 so a tab held in the background should not stop the port from being read; this is not shown. The
 "replies dropped" count on the page would show it.
+
+### The request number after the firmware's answer (2026-12-31, 19:20)
+
+The doubt of 18:10 ("a request number of 8 bits cannot make a reply unique") is answered: no byte
+changes. The rule for every host: **a request number is free again when the reply to it or to a later
+command has come; a timeout alone does not free it.** Checked against that sentence:
+
+- **The page's link** writes one command at a time, with numbers 1 to 255 in order, and takes a reply
+  only with the number and opcode of the request in flight. After a timeout the number stays in use
+  until it comes round, 254 commands later. So it was wrong in one case only: 255 commands in a row
+  without any reply, then the late reply to the first of them with the opcode of the request in flight.
+  **Closed now:** the link counts the commands written since a reply was last taken as an answer. At
+  254 it writes no more: the request fails with `ARENA_NO_FREE_NUMBER` ("the controller answered none
+  of the last 254 commands"), nothing is written, and the connection ends. Connect again reads until
+  the port is quiet and starts at a random number. A late reply that is dropped does not lower the
+  count (its number is not trusted). In use this means: a controller that has said nothing for a few
+  minutes of status reads ends the connection in place of an endless row of "Status read failed".
+- **The test bridge** gives the page's ordinary requests the numbers 1 to 127 in order. It gives up no
+  request on a timeout: a request stays open until its reply comes or until a later request is
+  answered (those before it are then closed as "no reply", and the output rule is closed for the rest of
+  the pass). A reply is matched to the oldest open request with its number and opcode. With replies that
+  come once and in order this is right however many requests wait: of two open requests with one
+  number, the older one's reply comes first. So the bridge needs no change for the sentence above.
+- **The numbers 128 to 255, once per opcode in a pass** (the bridge's own reads, the script's requests,
+  Stop, a trial, a frame position, the arming read): by the promise they are no longer needed. **Kept**:
+  they cost nothing, and with them the pass's output gate does not rest on a promise of the firmware
+  that the pass is there to check. If the planning session wants the bridge simpler, they can go.
+
+Checks with the link's new rule (19:25, no hardware): link test 144 / 144 (12 new; they fail without
+the rule), unit 574 / 574, browser smoke 216 / 216, simulated passes 116 / 0 / 0 and 106 / 0 / 4,
+`pixi run test` 89 of 89 files, the page stack against the firmware's own simulator 26 of 26. No review.
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 

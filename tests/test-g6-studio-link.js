@@ -447,6 +447,91 @@ async function main() {
         await t.link.close();
     }
 
+    // ───────────────────────── 4b. a timeout does not free a number ─────────────────────────
+    // The controller answers each command once and in order (wire format, section 5), so
+    // a number is free when the reply to it or to a later command has come. After 254
+    // commands in a row without a reply the next number could be one whose reply is
+    // still owed: the link writes nothing more.
+    console.log('\n=== a timeout alone does not free a request number ===');
+    {
+        const t = setup();
+        const errors = [];
+        t.link._onError = (e) => errors.push(e);
+        await t.link.connect();
+        const silent = async (count) => {
+            const nos = [];
+            for (let i = 0; i < count; i++) {
+                await t.link
+                    .send(Wire.encodeGetControllerInfo(), { timeoutMs: 2, quiet: true })
+                    .catch(() => {});
+                nos.push(t.last().reqNo);
+            }
+            return nos;
+        };
+        // 253 without a reply, then one that is answered: every number is free again
+        let nos = await silent(253);
+        check('253 commands without a reply are counted', t.link._unanswered, 253);
+        let p = t.link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 400 });
+        await flush();
+        t.answer(INFO_OK);
+        check('the next one is written and answered', arr(await p), INFO_OK);
+        check('a reply taken as an answer sets the count to 0', t.link._unanswered, 0);
+
+        // a late reply that is dropped frees nothing
+        nos = await silent(10);
+        t.reader.push(Frame.replyToWire(INFO_OK, nos[3]));
+        await flush();
+        check(
+            'a late reply is dropped and the count stays',
+            [t.link._unanswered, t.link._inflight],
+            [10, null]
+        );
+
+        // 244 more: 254 in a row
+        nos = nos.concat(await silent(244));
+        check(
+            '254 commands in a row without a reply: 254 numbers, none twice',
+            new Set(nos).size,
+            254
+        );
+        check('… all written', t.link._unanswered, 254);
+        const writes = t.writer.writes.length;
+        await rejects(
+            'the 255th is not sent: its number could be one whose reply is still owed',
+            t.link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 400 }),
+            /answered none of the last 254 commands.*was not sent/,
+            'ARENA_NO_FREE_NUMBER'
+        );
+        check('nothing was written for it', t.writer.writes.length, writes);
+        check(
+            'the connection ended, and the page is told why',
+            [t.link.connected, t.lost.length, errors.length, errors[0] && errors[0].code],
+            [false, 1, 1, 'ARENA_NO_FREE_NUMBER']
+        );
+        // the reply to the first of them, late, finds no request it could answer
+        t.reader.push(Frame.replyToWire(INFO_OK, nos[0]));
+        await flush();
+        await rejects(
+            'a request on the ended connection is refused as not sent',
+            t.link.send(Wire.encodeGetControllerInfo()),
+            /not connected/,
+            'ARENA_NOT_SENT'
+        );
+
+        // a new connection starts at 0
+        await t.link.connect();
+        check(
+            'connect again works, and the count starts at 0',
+            [t.link.connected, t.link._unanswered],
+            [true, 0]
+        );
+        p = t.link.send(Wire.encodeGetControllerInfo(), { timeoutMs: 400 });
+        await flush();
+        t.answer(INFO_OK);
+        check('… and a command is answered', arr(await p), INFO_OK);
+        await t.link.close();
+    }
+
     // ───────────────────────── 5. the reader ─────────────────────────
     console.log('\n=== the reader ===');
     {

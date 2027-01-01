@@ -102,10 +102,19 @@ const HEADER = `/**
  * fields, { status, opcode, payload (Uint8Array) }, whatever its length (up to the reader's
  * limit, Frame.MAX_N_REPLY). G6 Studio's block read asks this way (js/g6-studio-wire.js).
  *
- * KNOWN LIMITS: the request number is 8 bits, so a reply that is 255 commands late and
- * has the opcode of the request in flight would be taken. A reply longer than 253 bytes
- * of payload has no place in the reply form: a request that did not ask for a structured
- * reply is rejected (ARENA_REPLY_TOO_LONG).
+ * THE REQUEST NUMBER HAS 8 BITS, AND THAT IS ENOUGH: the controller sends at most one
+ * reply for a command, never one twice, never a dropped one later, and always in the
+ * order the commands ran (wire format, section 5). A reply can come late, but before the
+ * reply to any later command. So a number is free again when the reply to it or to a later
+ * command has come, and a timeout alone does not free it. This link writes one command at
+ * a time and counts the commands written since a reply was last taken as an answer
+ * (\`_unanswered\`). At 254 (MAX_UNANSWERED) it writes no more: the next number could be one
+ * whose reply is still owed. The request fails with ARENA_NO_FREE_NUMBER and the
+ * connection ends; a new connection reads until the port is quiet and starts at a random
+ * number.
+ *
+ * KNOWN LIMIT: a reply longer than 253 bytes of payload has no place in the reply form: a
+ * request that did not ask for a structured reply is rejected (ARENA_REPLY_TOO_LONG).
  *
  * The description of the link itself (single flight, two lanes, one teardown, one port at
  * a time, read errors, the gotchas) is the header of js/arena-link.js and holds here,
@@ -143,6 +152,7 @@ const NEW_MATCHING = `            for (const got of this._frames.feed(chunk)) {
 
                 clearTimeout(entry.timer);
                 this._inflight = null;
+                this._unanswered = 0; // this reply, and so every one before it, has come
                 if (entry.structured) {
                     // The caller reads the fields: no reply form, so no limit of 253 bytes.
                     if (!entry.quiet) {
@@ -230,6 +240,11 @@ function make(shared, opts) {
               : undefined;
     if (!Frame) throw new Error('g6-studio-link.js: js/g6-studio-frame.js is not loaded');
 
+    // Commands in a row without a reply after which no more is written. There are 255
+    // request numbers; after 255 unanswered commands the next number is one whose reply
+    // is still owed. One less, so that the count itself cannot be off by one.
+    const MAX_UNANSWERED = 254;
+
     // The text of a debug frame (UTF-8, one line).
     function debugText(body) {
         try {
@@ -256,6 +271,9 @@ function make(shared, opts) {
             this._reqNo = 0;
             // Frames dropped because they answer no request in flight.
             this._dropped = 0;
+            // Commands written since a reply was last taken as an answer (see the header:
+            // a timeout alone does not free a request number).
+            this._unanswered = 0;
             // The reader of the bytes received (js/g6-studio-frame.js). It keeps a frame
             // that is under way; every open starts a new one.
             this._frames = Frame.replyReader();
@@ -270,6 +288,7 @@ function make(shared, opts) {
             this._rxBuf = new Uint8Array(0);
             this._frames = Frame.replyReader();
             this._reqNo = 1 + Math.floor(Math.random() * 255);
+            this._unanswered = 0;
 `
     );
 
@@ -340,6 +359,20 @@ function make(shared, opts) {
             }
             const timeoutMs = (opts && opts.timeoutMs) || DEFAULT_TIMEOUT_MS;
             const payload = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
+            // No request number is free: the controller answered none of the last
+            // MAX_UNANSWERED commands, and the reply to any of them can still come. Nothing
+            // is written, and the connection ends.
+            if (this._unanswered >= MAX_UNANSWERED) {
+                const silent = new Error(
+                    'the controller answered none of the last ' +
+                        this._unanswered +
+                        ' commands: no request number is free, so this command was not sent. ' +
+                        'The connection is ended; connect again.'
+                );
+                silent.code = 'ARENA_NO_FREE_NUMBER';
+                this._failConnection(silent, true);
+                throw silent;
+            }
             // The frame to write. A command the wire format does not have is refused here,
             // before anything is written.
             const reqNo = this._nextReqNo();
@@ -447,6 +480,7 @@ function make(shared, opts) {
         }
 `,
         `            // The port's own word on the write: written, or failed.
+            this._unanswered++;
             const written = this._writer.write(wire).then(
                 () => {
                     entry.taken = true;
