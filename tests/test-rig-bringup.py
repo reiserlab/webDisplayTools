@@ -1164,14 +1164,20 @@ def wire_and_records() -> None:
             ok = True
         check(f"a streamed frame from {what} is refused before it is sent", ok)
     check("the board table equals the page's", {str(k): v for k, v in records.BOARDS.items()} == const["boards"], str(const["boards"]))
-    js_feature = {k.lower(): v for k, v in const["feature"].items()}
+    # One bit has two names: the page calls bit 20 COMMAND_FRAME; the firmware (constants.h:
+    # feature_bit_framed_link) and the library (Feature.FRAMED_LINK) call it framed_link, and
+    # records.py follows those two. The number is what goes over the wire.
+    PAGE_NAME = {"command_frame": "framed_link"}
+    check("the page names bit 20 (the command frame), under its own name", const["feature"].get("COMMAND_FRAME") == records.FEATURE["framed_link"] == 20, str(const["feature"]))
+    js_feature = {PAGE_NAME.get(k.lower(), k.lower()): v for k, v in const["feature"].items()}
+    check("no two names of the page fall on one name here, and the page uses no bit twice", len(js_feature) == len(const["feature"]) == len(set(const["feature"].values())), str(const["feature"]))
     off = {k: v for k, v in js_feature.items() if records.FEATURE.get(k) != v}
     check("the feature bits equal the page's", not off, str(off))
     # The bits the page does not name, by number: from the firmware contract, section 1.
     check(
         "the feature bits the page does not name are the contract's, and no bit is used twice",
         {k: v for k, v in records.FEATURE.items() if k not in js_feature}
-        == {"ai_sampler": 2, "mode4_input": 4, "psram_range": 5, "panel_diag": 6, "ai_cal_short_span": 7, "boot_scan_flag": 12, "led_scan": 18, "panel_raw": 19, "framed_link": 20}
+        == {"ai_sampler": 2, "mode4_input": 4, "psram_range": 5, "panel_diag": 6, "ai_cal_short_span": 7, "boot_scan_flag": 12}
         and sorted(records.FEATURE.values()) == list(range(21))
         and set(records.FEATURE_TEXT) == set(records.FEATURE.values()),
         str({k: v for k, v in records.FEATURE.items() if k not in js_feature}),
@@ -1252,6 +1258,21 @@ def wire_and_records() -> None:
         "a crash record that is cut is no record, at 40 bytes and at 127 (the JavaScript reads one from 44); all 128 bytes decode",
         len(crash_good) - 2 == m.CRASH_REPORT_SIZE == 128 and records.decode_crash_report(crash_good) is not None and all(rec is None and unread(why) for rec, why in cuts.values()),
         f"{len(crash_good) - 2} bytes; {cuts}",
+    )
+    # The simulated controller's bit 20 (the frame) follows `framedLink` alone, whatever the
+    # page's model lists by itself, and no other bit moves with it.
+    all_21, no_20 = (1 << 21) - 1, ((1 << 21) - 1) & ~(1 << 20)
+    listed = {}
+    for key, options in (("listed, taken away", {"features": all_21, "framedLink": False}), ("not listed, added", {"features": no_20}), ("the model's own list, taken away", {"framedLink": False}), ("the model's own list", {})):
+        one = SimLink({"uniform": True, **options})
+        try:
+            listed[key] = records.decode_controller_info(one.request(cmd.get_controller_info()))["feature_bits"]
+        finally:
+            one.close()
+    check(
+        "the simulated controller: {'framedLink': false} takes bit 20 away also from a feature list that names it, every other bit stays; without it bit 20 is named also when `features` leaves it out",
+        listed["listed, taken away"] == no_20 and listed["not listed, added"] == all_21 and listed["the model's own list, taken away"] == listed["the model's own list"] & ~(1 << 20) and listed["the model's own list"] & (1 << 20),
+        str({k: hex(v) for k, v in listed.items()}),
     )
     lists = [cut_to(info_good, 8) + tail for tail in (b"", bytes([0]), bytes([2, 0, 0]), bytes([2, 0x01, 0x40]))]
     check(

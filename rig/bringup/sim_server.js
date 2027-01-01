@@ -563,14 +563,13 @@ function receive(number, opcode, body) {
         reply = send(Uint8Array.from([1 + body.length, opcode, ...body]));
     }
     // 0xC2: the feature list is payload [8] = its bytes, then the bits, low byte first.
-    if (
-        FRAMED_LINK &&
-        opcode === 0xc2 &&
-        reply[1] === 0 &&
-        reply.length >= 3 + 12 &&
-        reply[3 + 8] >= 3
-    )
-        reply[3 + 9 + 2] |= 0x10; // bit 20
+    // Bit 20 (the frame) follows `framedLink` alone, whatever the page's model lists: this
+    // server speaks the frame, so it names the bit, also when `features` leaves it out;
+    // and {"framedLink": false} takes it away, also from a model that lists it itself.
+    if (opcode === 0xc2 && reply[1] === 0 && reply.length >= 3 + 12 && reply[3 + 8] >= 3) {
+        if (FRAMED_LINK) reply[3 + 9 + 2] |= 0x10;
+        else reply[3 + 9 + 2] &= ~0x10;
+    }
     process.stdout.write(wireOf(number, reply[2], [reply[1], ...reply.subarray(3)]));
 }
 let got = null; // the frame begun: its bytes behind the marker, as they were sent. null: none
