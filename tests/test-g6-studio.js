@@ -1125,6 +1125,57 @@ console.log('\n=== core: protocol plan (rows 22 and 23) ===');
         Core.protocolPlan({ conditions: [] }, { steps: [] }).blockers.length === 1
     );
     check('time format', [Core.formatSeconds(9), Core.formatSeconds(125)], ['9 s', '2 min 05 s']);
+
+    // A level on Digital IO 1 or 2 in a protocol, and a port that is no output.
+    const dout = (channel, state) => ({
+        type: 'controller',
+        command_name: 'setDigitalOut',
+        channel,
+        state
+    });
+    const dExp = {
+        conditions: [
+            { name: 'a', commands: [tp({ pattern: 'all_on' }), dout(1, 1), dout(1, 0)] },
+            { name: 'unused', commands: [dout(2, 1)] }
+        ],
+        sequence: [{ kind: 'ref', condition_name: 'a' }]
+    };
+    const dSteps = Runner.flattenStructure(dExp, {}).steps;
+    check(
+        'the ports a protocol sets a level on: the conditions in the trial order only',
+        Core.digitalOutPorts(dExp, dSteps),
+        [1]
+    );
+    check('a protocol without a level: no port', Core.digitalOutPorts(exp, steps), []);
+    const roles = (r1, r2) => [
+        { port: 1, role: r1 },
+        { port: 2, role: r2 }
+    ];
+    check(
+        'a port that is an output: nothing is said',
+        Core.digitalOutWarnings([1], roles('out_programmable', 'in_trigger')),
+        []
+    );
+    check(
+        'a port that is off: nothing is said (its first level makes it an output)',
+        Core.digitalOutWarnings([1, 2], roles('off', 'off')),
+        []
+    );
+    const asInput = Core.digitalOutWarnings([1, 2], roles('in_trigger', 'out_programmable'));
+    checkBool(
+        'a port that is a trigger input is named, with what the controller does and what to do',
+        asInput.length === 1 &&
+            /Digital IO 1 is an input now: the controller refuses the level, and the run goes on without it\. Set Digital IO 1 to Output before the run\./.test(
+                asInput[0]
+            )
+    );
+    checkBool(
+        'a port that is the frame-start output is named too',
+        /Digital IO 2 is the frame-start output now/.test(
+            Core.digitalOutWarnings([2], roles('out_programmable', 'out_debug_framescan'))[0]
+        )
+    );
+    check('roles that were not read: nothing is said', Core.digitalOutWarnings([1], null), []);
 }
 
 console.log('\n=== core: log (row 24) ===');
@@ -1363,6 +1414,35 @@ console.log('\n=== simulator: every reply decodes with the real decoders ===');
     ask(Wire.encodeSetAoVoltage(1000));
     ask(Wire.encodeAllOff());
     check('all off leaves the outputs', Wire.decodeAoVoltage(ask(Wire.encodeGetAoVoltage())), 1000);
+
+    // The roles of Digital IO 1 and 2 after a start are the firmware's.
+    {
+        const fresh = Sim.createController({ patterns: pats });
+        const r = Wire.decodeDioRole(fresh.handle(Wire.encodeGetDioRole()));
+        check(
+            'after a start Digital IO 1 is an output that drives low and 2 is the trigger input',
+            [r[0].role, r[0].level, r[1].role],
+            ['out_programmable', 0, 'in_trigger']
+        );
+        checkBool(
+            'a level on Digital IO 1 is taken without a role request',
+            Wire.decodeResponse(fresh.handle(Wire.encodeSetDigitalOut(1, 1))).ok
+        );
+        check(
+            'a level on Digital IO 2, the trigger input, is refused',
+            Wire.decodeResponse(fresh.handle(Wire.encodeSetDigitalOut(2, 1))).ok,
+            false
+        );
+        const left = Sim.createController({ patterns: pats, dioRoles: [1, 1] });
+        check(
+            'a controller that a program left with Digital IO 1 as an input: roles as given, and its level is refused',
+            [
+                Wire.decodeDioRole(left.handle(Wire.encodeGetDioRole())).map((d) => d.role),
+                Wire.decodeResponse(left.handle(Wire.encodeSetDigitalOut(1, 1))).ok
+            ],
+            [['in_trigger', 'in_trigger'], false]
+        );
+    }
 
     // Inputs.
     const ai = Wire.decodeAnalogIn(ask(Wire.encodeGetAnalogIn()));

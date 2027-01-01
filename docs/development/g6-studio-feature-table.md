@@ -2091,6 +2091,41 @@ they are shown on fake devices only. The page ran in headless Chrome through the
 write report is the bridge's, not the one of Chrome's own Web Serial. `f674042` is not reviewed by
 Codex.
 
+### The smoke script's click, and the Digital IO roles (2027-01-01, 07:35 and 09:00)
+
+Two changes after run 16. Neither changes the link or what the page sends. Not reviewed by Codex.
+
+**The smoke script's click (`7c273c8`).** One browser run in about a hundred lost the **Set** of
+Analog Out: three checks failed, and the page logged no Analog Out command. The page shows an error in
+its notice bar for 8 s; when the bar goes, every row below it moves up by its height (47 px). The
+script read where the button was and then pressed there, 0.22 to 0.28 s before the bar went; in a
+slower run the press went to where the button had been. Sent on purpose within 2 ms before the bar
+went, 3 of 15 clicks reached nothing. The script's click now notes what it reached and is sent again
+when the page moved the element (6 of 20 first clicks were sent again, and the level was set 20 times
+of 20), and two places wait for the pattern's preview. The hardware pass script has its own click of
+the old kind and is not changed. On the page itself a notice that ends moves the controls under the
+pointer; that belongs to the look of the page and is open.
+
+**The simulated controller's start roles.** `js/g6-studio-sim.js` started Digital IO 1 and 2 as
+trigger inputs. The firmware starts Digital IO 1 as an output that drives low and Digital IO 2 as the
+trigger input (`CommandProcessor::begin()`; the board answers `ad 00 02 00 01 01` after a start; found
+by the bring-up session). The simulated controller now starts so. `dioRoles` starts it otherwise,
+and the simulated controller of the hardware pass's bridge keeps both as trigger inputs, as the bench
+controller is after a program that left Digital IO 1 an input (`G6_SIM_DIO1_OUT=1` gives the roles
+after a start).
+
+**A level on a Digital IO port that is no output (row 22).** The controller refuses a level
+(`0xAA`) for Digital IO 1 or 2 when the port is a trigger input or the frame-start output. The
+runner (`js/arena-runner-g6.js`, shared with Arena Studio, not changed here) sets no role and does
+not look at the reply: on the simulated controller with Digital IO 1 as an input, a protocol with two
+levels got two refusals, and the run ended with 0 errors. The page now says so in the protocol's
+lines (when a protocol is opened and when a role changes) and in the log at **Run**: "The protocol
+sets a level on Digital IO 1, and Digital IO 1 is an input now: the controller refuses the level,
+and the run goes on without it. Set Digital IO 1 to Output before the run." It does not block the
+run and does not change the role by itself:
+the port may be cabled to a signal source. A port that is off gets no line (its first level makes
+it an output).
+
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
 Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;

@@ -32,9 +32,12 @@ const Sim = require(path.join(root, 'js/g6-studio-sim.js'));
 // is on a tee to both analog inputs, Digital IO 1 is cabled to 3 and 2 to 4.
 const absent = [];
 for (let n = 21; n <= 40; n++) absent.push(n);
-const ctl = Sim.createController({ rows: 4, cols: 10, patterns: Sim.defaultPatterns(PatEncoder, 4, 10), absent, tee: true, dioLoop: true });
-// For a test of the pass's --d34-free: Digital IO 1 found as an output (the bench controller of 2026-12-31).
-if (process.env.G6_SIM_DIO1_OUT === '1') ctl.state.dioRole[0] = 2;
+// Digital IO 1 and 2 are trigger inputs, as the bench controller was found on 2026-12-30 and
+// since 2027-01-01 02:06 (a program had left Digital IO 1 an input). G6_SIM_DIO1_OUT=1: the
+// roles after a start of the firmware (Digital IO 1 an output driving low), as the bench
+// controller was found on 2026-12-31; for a test of the pass's --d34-free.
+const dioRoles = process.env.G6_SIM_DIO1_OUT === '1' ? [2, 1] : [1, 1];
+const ctl = Sim.createController({ rows: 4, cols: 10, patterns: Sim.defaultPatterns(PatEncoder, 4, 10), absent, tee: true, dioLoop: true, dioRoles });
 // The wire form is the simulated controller's business (js/g6-studio-frame.js), not this script's.
 const stream = Sim.byteStream(ctl);
 process.stdin.on('data', (chunk) => {

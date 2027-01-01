@@ -671,6 +671,22 @@ async def run(args):
         lines = await text('#protoLines')
         rep.check('004_tall_4x10.pat is 4 x 10 panels' in lines and 'rows 1 to 2 of 4 reach the arena' in lines,
                   'a protocol with a larger pattern: the rows that reach the arena are named before the run', lines)
+        # A level on a Digital IO port that is no output: the controller refuses it and the
+        # run goes on without it, so the page says so before the run. Digital IO 2 is the
+        # frame-start output here, Digital IO 1 an output.
+        ttl = PROTOCOL.replace('        range: 3\n', '        range: 3\n      - type: "controller"\n        command_name: "setDigitalOut"\n'
+                               '        channel: 2\n        state: 1\n      - type: "controller"\n        command_name: "setDigitalOut"\n'
+                               '        channel: 1\n        state: 1\n')
+        await p.js('window.G6Studio.openProtocol(%s, "ttl.yaml"); true' % json.dumps(ttl))
+        lines = await text('#protoLines')
+        rep.check('Digital IO 2 is the frame-start output now: the controller refuses the level' in lines and 'Digital IO 1 is' not in lines,
+                  'a protocol that sets a level on a port that is no output: the port is named before the run, the output port is not', lines)
+        await set_value(p, '#d2Role', 'out_programmable')
+        gone = await wait_for(p, "!document.getElementById('protoLines').textContent.includes('refuses the level')", 5)
+        rep.check(gone, 'with the port set to Output the line is gone', await text('#protoLines'))
+        await set_value(p, '#d2Role', 'out_debug_framescan')
+        back = await wait_for(p, "document.getElementById('protoLines').textContent.includes('refuses the level')", 5)
+        rep.check(back and await p.js(f'{SIM}.dioRole[1] === 3'), 'and it is back when the port is the frame-start output again', await text('#protoLines'))
         await p.js('window.G6Studio.openProtocol(%s, "smoke.yaml"); true' % json.dumps(PROTOCOL))
         await click(p, '#btnRun')
         ran = await wait_for(p, 'window.G6Studio.session.running', 3)
