@@ -1962,6 +1962,31 @@ Checks (01:20, no hardware): link test 159 / 159 (15 new; 10 fail on the link be
 frame 349 / 349, browser smoke 239 / 239, bridge test 769 / 769, simulated passes 116 / 0 / 0 and
 106 / 0 / 4. These fixes have had no review: one run was given.
 
+### Hardware run 15: the link after the third review, on the board (2027-01-01, 01:44)
+
+Asked for by the planning session: the link of `ad154b5` and `448ae49` had not run on the board.
+One run from the committed `448ae49` on the bench controller (build `9884f90`, frame version 2, 20 of
+40 panels), nobody at the arena, range 3, `--d34 --d34-free --strict --no-trigger`, no `--attended`: the
+same pass as run 14. **107 passed, 0 failed, 4 skipped** (not asked for: Qwiic, Analog Out, Digital IO
+1 / 2 as outputs, window tables). Record: `g6-studio-hw-10-10-2027-01-01-run15-448ae49`.
+
+| | |
+|---|---|
+| On the wire | 4911 reads and 35 other requests of the page, 5 reads of the bridge itself. No request without a reply, no reply that answered no open request, no byte that was not part of a frame, no unasked frame; the reply order was never lost |
+| The link | No command refused or held back; no `ARENA_WRITE_STALLED`, `ARENA_NOT_SENT` or `ARENA_NO_FREE_NUMBER` in the page's log; 5 Stops, 5 acknowledged; Disconnect, then Connect again without a reload |
+| The controller's link counts (`9C`) | Between the first and the last read of the pass: 4921 commands run, 4921 replies sent whole; bad frames, unfinished frames, refused commands, dropped bytes and dropped replies unchanged |
+| Panels | Reply counts at the start and after the displays: no mismatch, no bad reply on any position, 217,940 replies matched from the 20 present panels. Read panels: "Panel firmware: 2 different" (panels 1 to 10 and 11 to 20; the card has an image now) |
+| Displays | 6 x all on, 4 x pattern, 3 x streamed frame, none brighter than range 3; no late or skipped frame |
+| Digital IO 3 / 4 | Digital IO 1 (found as an output) off on a grant, 3 / 4 outputs, PWM 25 % at 500 Hz read back, all put back by the pass itself |
+| End | The script's own Stop acknowledged; no display running; Analog Out 0 V; roles, direction, mode and all-on range as found; the controller did not restart |
+
+What this run does not show: the faults the third review fixed. A command refused before it is written,
+a connection that ends while the link waits for the write report, the page's 97th Stop and an ended
+pass that must put Digital IO 1 back after 3 / 4 did not occur, and a healthy board does not make them
+occur: they are shown on fake devices only. The pass itself put everything back, so the script's end
+had nothing to put back. The page ran in headless Chrome through the serial bridge: the write report
+is the bridge's, not the one of Chrome's own Web Serial.
+
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
 Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;
