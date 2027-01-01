@@ -12,9 +12,10 @@ two interview rounds (28 answers, section 1.2). Tracked in Linear as LAB-220 (se
   ([320](https://github.com/reiserlab/webDisplayTools/pull/320)):
   `docs/development/g6-protocol-yaml-review.md`. **Where it differs from section 4 of this plan, the
   review wins.**
-- Stage 1 (the stack) is a draft
+- Stage 1 (the stack) is done and merged
   ([322](https://github.com/reiserlab/webDisplayTools/pull/322)): all checks pass with the controller
-  simulated; the pass on the bench 10-10 v2 has not run.
+  simulated, and the pass on the bench 10-10 v2 had 0 failed. Not tested on hardware: a write that
+  stalls, Chrome's own serial connection, Qwiic sensors.
 - Stage 3 (the Console mock-up) is done: reviewed by Michael and merged ([323](https://github.com/reiserlab/webDisplayTools/pull/323)). His
   answers are in section 2.
 - Stages 2 and 4 to 9 are not started.
