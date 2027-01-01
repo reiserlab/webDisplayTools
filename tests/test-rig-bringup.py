@@ -1164,12 +1164,10 @@ def wire_and_records() -> None:
             ok = True
         check(f"a streamed frame from {what} is refused before it is sent", ok)
     check("the board table equals the page's", {str(k): v for k, v in records.BOARDS.items()} == const["boards"], str(const["boards"]))
-    # One bit has two names: the page calls bit 20 COMMAND_FRAME; the firmware (constants.h:
-    # feature_bit_framed_link) and the library (Feature.FRAMED_LINK) call it framed_link, and
-    # records.py follows those two. The number is what goes over the wire.
-    PAGE_NAME = {"command_frame": "framed_link"}
-    check("the page names bit 20 (the command frame), under its own name", const["feature"].get("COMMAND_FRAME") == records.FEATURE["framed_link"] == 20, str(const["feature"]))
-    js_feature = {PAGE_NAME.get(k.lower(), k.lower()): v for k, v in const["feature"].items()}
+    # Bit 20 has one name everywhere: the firmware's (constants.h: feature_bit_framed_link),
+    # the library's (Feature.FRAMED_LINK), the page's and records.py's.
+    check("the page names bit 20 (the command frame) as the firmware does", const["feature"].get("FRAMED_LINK") == records.FEATURE["framed_link"] == 20, str(const["feature"]))
+    js_feature = {k.lower(): v for k, v in const["feature"].items()}
     check("no two names of the page fall on one name here, and the page uses no bit twice", len(js_feature) == len(const["feature"]) == len(set(const["feature"].values())), str(const["feature"]))
     off = {k: v for k, v in js_feature.items() if records.FEATURE.get(k) != v}
     check("the feature bits equal the page's", not off, str(off))
