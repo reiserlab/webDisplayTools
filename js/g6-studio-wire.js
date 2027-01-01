@@ -60,8 +60,9 @@
         LED_SCAN: 18,
         PANEL_RAW: 19,
         // "G6 controller link: wire format, version 2" (js/g6-studio-frame.js). A controller
-        // that answers this page at all speaks it: the bit is shown, not asked for.
-        COMMAND_FRAME: 20
+        // that answers this page at all speaks it: the bit is shown, not asked for. The name
+        // is the firmware's (feature_bit_framed_link), as in the library and the bring-up.
+        FRAMED_LINK: 20
     };
 
     // `info` is ArenaWireG6.decodeControllerInfo(); a reply without the list has no feature.

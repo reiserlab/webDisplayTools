@@ -307,8 +307,32 @@ def is_cmd(data, cmd):
 
 
 def other_no(no):
-    """A request number that is not `no`: the number an old reply has."""
-    return (no + 126) % 255 + 1
+    """A request number that is not `no`: the number an old reply has.
+
+    It is half a round away from `no` in `no`'s own range of the bridge (1 to 127, or 128
+    to 255: `Bridge.ORDINARY_MAX`), so no request of a short test has had it. The bridge
+    starts both ranges at a random place, and a number it has already answered with that
+    opcode is not an old reply to it but a second answer (it gives up the order). The
+    rule before, `(no + 126) % 255 + 1`, gave 255 for 128: the number of the request
+    before it whenever the random start was one of the last two of the range."""
+    if no > 127:
+        return 128 + (no - 128 + 64) % 128
+    return 1 + (no - 1 + 63) % 127
+
+
+def wrong_sum(status, opcode, payload, req_no):
+    """A reply as the frame a controller writes, with a wrong check sum, as `Raw` bytes.
+
+    The wrong sum is escaped like a right one, so with every request number this is a
+    whole frame whose sum is wrong. A bit flipped in the last byte on the wire is not:
+    for 4 request numbers of 255 that byte becomes a marker or an escape byte, or is
+    the second byte of an escape, and the bytes are then no frame at all."""
+    body = bytes([status]) + bytes(payload)
+    n = 1 + len(body)
+    core = bytes([n & 0xFF, n >> 8, req_no & 0xFF, opcode & 0xFF]) + body
+    crc = wire.crc16(core) ^ 0x4000
+    core += bytes([crc & 0xFF, crc >> 8])
+    return Raw(bytes([wire.MARKER]) + core.replace(b'\xF6', b'\xF6\x02').replace(b'\xF5', b'\xF6\x01'))
 
 
 class Numbered:
@@ -4300,9 +4324,7 @@ async def main():
     # stored in the file), and the pass has not read it: no frame position after it.
     def spoiled(req):
         if req[1] == 0x70:
-            bad = bytearray(wire.reply_to_wire(1, 0x70, b'', dev.numbers[-1]))
-            bad[-1] ^= 0x40
-            return Raw(bad)
+            return wrong_sum(1, 0x70, b'', dev.numbers[-1])
         return acks(req)
     dev, g, bridge, ws, page = await paged(spoiled)
     await ws.q.put(hold)

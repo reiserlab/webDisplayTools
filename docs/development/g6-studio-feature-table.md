@@ -1823,6 +1823,39 @@ Checks with the link's new rule (19:25, no hardware): link test 144 / 144 (12 ne
 the rule), unit 574 / 574, browser smoke 216 / 216, simulated passes 116 / 0 / 0 and 106 / 0 / 4,
 `pixi run test` 89 of 89 files, the page stack against the firmware's own simulator 26 of 26. No review.
 
+### The page's name for feature bit 20 (2026-12-31, 20:30)
+
+The page named feature bit 20 `COMMAND_FRAME`; the firmware (`feature_bit_framed_link`), the library
+and the bring-up name it `framed_link`. The plan's rule is one name per feature, the firmware's, so
+the page now says `FRAMED_LINK` (`js/g6-studio-wire.js`, one use in `js/g6-studio-core.js`). Nothing
+on the wire changes, and no text on the page shows the name. Bits 18 and 19 already had the
+firmware's names. Four older names of the page still differ from the firmware's and are left as they
+are: `QWIIC` (`qwiic_i2c`), `PANEL_WINDOWS` (`panel_bank_windows`), `RANGE` (`range_byte`), `MODES`
+(`modes_metronome`). The bring-up's test failed on the merge with this branch for this name (pull
+request 318); it now reads the page's name through an alias.
+
+The merge of pull request 312's branch (`c0552a6`) into this one (`aa3a831`) changed
+`js/arena-link.js`, so `js/g6-studio-link.js` was generated again (`24651ec`): the two changes of
+the shared link, nothing else. The same is needed after every change of the shared link on the base.
+
+### Two checks of the bridge test that depended on a random number (2026-12-31, 21:10)
+
+The bridge starts its two ranges of request numbers at random places. Two checks of
+`tests/test-g6-studio-hw-bridge.py` failed for a few of those starts; one of them failed pull
+request 317's check once (third attempt at `24651ec`). Both were faults of the test, not of the
+bridge:
+
+- `other_no()` (the number an old reply carries) gave 255 for 128, which is the number of the
+  request before it when the start is one of the last two of the range. The bridge then sees a
+  second answer to an answered request and gives up the order, as it should. Now the number is half
+  a round away in the same range. (2 starts of 128.)
+- The damaged refusal of a frame position was made by flipping a bit of the last byte on the wire.
+  For request numbers 201, 217, 238 and 254 that byte becomes a marker or an escape byte, or is
+  part of an escape, and the bytes are no frame at all instead of a frame with a wrong check sum.
+  Now `wrong_sum()` builds a whole frame with a wrong sum for every number (checked for all 255).
+
+Checked with the starts pinned to 0, 64, 126 and 127 and as the suite runs it: 763 / 763 each.
+
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 
 Pattern upload, replace, rename, delete and format of the card; the Analog In calibration; storing rows;

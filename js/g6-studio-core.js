@@ -42,7 +42,7 @@
             power: has(F.POWER_INPUT),
             largerPattern: has(F.LARGER_PATTERN),
             // GET_LINK_COUNTERS 0x9C: part of the wire format this page speaks (version 2).
-            linkCounters: has(F.COMMAND_FRAME),
+            linkCounters: has(F.FRAMED_LINK),
             // GET_PATTERN_BLOCK 0x8C: the only way this page reads a pattern file.
             blockRead: has(F.PATTERN_BLOCK_READ),
             // Named only: the page has no control for either (contract section 11).
