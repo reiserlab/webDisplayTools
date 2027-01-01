@@ -178,6 +178,9 @@ Some JavaScript modules are shared between multiple tools and must support diffe
 - Owns ONE `ArenaLink` + ONE `ArenaRunner` per page and multicasts the link callbacks (`log`/`error`/`disconnect`) to subscribers via `on(event, fn)`. Run mechanism: `runTrial` / `runSequence` / `stop` / `running`; lifecycle: `connect` / `disconnect` / `connected` / `send`. Page-wide singleton via `ArenaSession.shared()`.
 - **Must stay a classic `<script src>` module** (window-global + CommonJS dual-export, **no bare ES `export`**), loaded AFTER `arena-wire-g6.js` / `arena-link.js` / `arena-runner-g6.js` and BEFORE any `<script type="module">` that reads `window.ArenaSession`. This keeps Connect/STOP/run-state alive even if a stale ES-module import fails (the catastrophic-cache gotcha) — never move connection ownership into the module block.
 - **Link lanes + read buffer (`js/arena-link.js`, 2026-10-07):** the port opens with a 1 MiB `bufferSize` (Chrome's 255-byte default loses bulk bytes or ends in "Break received" on macOS), and sends have two FIFO lanes: `{ background: true }` waits while any foreground send is queued. Connect-time sweeps and prefetches (GET_PATTERN_INFO frame counts, picker thumbnails) MUST use the background lane. Nothing on the wire is preempted, so a background bulk read must stay small (thumbnails: `PatPreview.liveFetchVerdict`, ≤ 1 MiB). A bulk body fails after `idleTimeoutMs` (5 s) without a byte instead of waiting out `timeoutMs`. Tests: `tests/test-arena-link.js`, `tests/test-studio-link-priority.js`.
+- **Pattern files and the SD archive are read in blocks on macOS (`session.readPatternFile`, `session.readSdArchive`, 2026-12-21):** Chrome's Web Serial on macOS reads the port in a tty mode whose kernel input queue holds about 1 KB and drops what does not fit, whatever `bufferSize` is. A raw stream from the controller (0x84 pattern download, 0x8A SD archive) loses bytes there: next to 0xFF they read as "Break received" and the link closes, elsewhere the download is silently short. Python tools do not see it. With firmware feature bit 13 (`pattern_block_read`) a file is read with GET_PATTERN_BLOCK 0x8C: one framed reply of at most 184 data bytes per request, each naming its index, offset and the card's pattern-list generation; a mismatch or a generation change stops the read. Indexes 0xFF00 / 0xFF01 are the card's MANIFEST.bin / MANIFEST.txt, so `readSdArchive` reads both manifests and every pattern by blocks and builds the ZIP itself (`Wire.buildSdArchiveZip`), byte for byte the firmware's 0x8A archive (same content hash on every host). `session.usesBlockReads()` decides: only on a host that loses stream bytes (macOS; Windows and Linux keep the faster streams) and only with the firmware feature, asked once per connection through 0xC2; never probe the 0x8C opcode (old firmware shows an error on the arena). `localStorage['arena.blockReads'] = 'on' | 'off'` overrides the host choice for bench tests. No page calls `sendBulkRead` itself (pinned in `tests/test-studio-link-priority.js`). New controller-to-browser traffic must be framed replies, one per request. Tests: `tests/test-pattern-block-read.js`, `tests/test-studio-link-priority.js`; the ZIP layout is tied to the firmware by a shared sample hash (firmware `tests/test_pattern_block.py`).
+- **Boot gate (`ArenaSession.enableBootGate()`, opt-in; the Studio turns it on):** after a reset the controller is silent for seconds, then scans its panels (firmware with 0xC2 feature bit 12 reports it: GET_PANEL_INVENTORY flag `BOOT_SCAN_PENDING` 0x20). With the gate on, `connect()` / `reconnect()` **resolve only when the controller is ready**; until then the session is *starting* (`connected` false: startup never announces a connected session, though `'state'` can fire, for example on `stop()`), only the gate's own read-only requests use the link, and `send` / `sendBulkRead` / `runTrial` / `runSequence` are **refused** (`ARENA_STARTING_UP`). Nothing is queued: do not add a hold or a deferred send (a queued run started after its STOP). `connect()` rejects with `ARENA_NO_REPLY` (nothing from the controller for 25 s in a row at any point of the wait, 29 s for a request under way; port closed), `ARENA_NOT_READY` (below), `ARENA_CONNECT_CANCELLED` (`disconnect()` meanwhile: no error banner), `ARENA_CONNECTION_LOST`, `ARENA_WRONG_CONTROLLER` (the caller named a unit with `expectMac` and another one answered: port closed, never connected; only the post-mortem's automatic reconnect passes a MAC) or `ARENA_OPEN_TIMEOUT` (the port did not open within 10 s; until that open settles a new connect is refused with `ARENA_OPEN_PENDING`). A controller that answers but does not report ready by its limit (the panel scan still pending 25 s after the port opened, or the panel firmware check still running at 120 s: a sweep with every panel failing takes up to 102 s on 30 panels; the three numbers and their reasons are in `BOOT_GATE_DEFAULTS`) is a **refused connect**: `connect()` rejects with `ARENA_NOT_READY`, the port is closed through the shared teardown (a later Connect works), and the session never was `connected`. The session has **three states only**: disconnected, starting, ready (`connected`). There is no "connected but not ready" state, no allowlist of commands and no deferred configuration: do not add them back. The Studio shows ONE message for that refusal (`#bootAlert`, with a link to `arena_console.html`, which does not use the gate); callers of `connect()` show no banner of their own for it (`Studio.connectQuiet`). The gate reads 0xC2 / 0xD1 through ONE function (`readBootReply`); the feature, capability and inventory bit numbers are defined once, in `js/arena-wire-g6.js`. No gate request has a short timeout; one that fails while the link stays connected is asked again (a desync counts as an answer that cannot be read, a failed write as no answer). So a page just awaits `connect()` and needs no startup check of its own; a caller must allow for a connect that takes up to about 2 minutes. The Studio's wait dialog is **modal** (everything else `inert`; its only control is Disconnect). **No run starts as the continuation of that wait:** a run request made while the session is starting is refused with a message (`Studio.runRefused()`), and a run handler connects through `Studio.readyForRun()`, which **never goes on to the run after its own connect**, waited or not ("Connected. Start the run again."): a run starts only from a request made while already connected. A remote run request is refused in the step it arrives (`Studio.runRefusal()`, status `rejected` over the bridge). A Console display handler that awaits before it writes asks `displayGuard()` at the click and again before each write after an `await` (it refuses while starting, on another connection: `session.connectionCount`, and after a STOP or All off from any sender: `session.stopCount`). Do not call `session.connect()` from a run handler. **Automatic recovery** (`js/studio-postmortem.js`) is "recovered" only when the reset was really sent (`ARENA_NOT_SENT` from the link = never written), the reconnect found the same MAC, and no display was still running at that reconnect (gate outcome `display_active` = the controller did not reset). Detail: `docs/development/arena-studio-rules-detail.md` ("Controller boot gate"). Tests: `tests/test-arena-boot-gate.js` (real runner and the page's real handlers), `tests/test-arena-link.js`.
+- **Link connections (`js/arena-link.js`, 2026-12-20):** a request belongs to its connection: a send on a link that is closed, closing or lost is refused at once, and when a connection ends the request in flight and every queued request (both lanes) are rejected; nothing queued for one connection is written on the next. `close()` and a lost connection share ONE teardown (`open()` / `reconnect()` wait for it) that closes the port, once, and gives up after 2 s (that port is then refused until its close settles, and never closed a second time). One port at a time: a `connect()` / `open()` / `reconnect()` on a connected link returns the port in use, one made during an open joins it, and `requestPort()` is refused in both cases, so the port in use is never replaced. **Any serial read error ends the connection** (Break, overrun, framing, parity, device lost): requests are rejected, nothing more is read or written, the port is closed, the session reports an involuntary disconnect, and Connect on the same port works without a reload. Do not restart the reader after a read error. **Known limits:** replies carry no request id, so a reply that arrives after its request timed out is told apart only by opcode and a 5 s window (a late reply with the same opcode as the request in flight is accepted as its answer), and a pattern file body that is still arriving after its download was given up can be read as frames; the planned fix is a request tag in the firmware's replies. Detail: same section of the rules file. Tests: `tests/test-arena-link-recovery.js`, `tests/test-arena-link.js`.
 - Both `arena_console.html` and `experiment_designer_v3.html` use `window.ArenaSession.shared()` instead of constructing their own `ArenaLink` (the console uses only connect/send/events; the designer uses the run mechanism). On involuntary disconnect the broker calls `runner.abort()` (public, added to `arena-runner-g6.js`) — falling back to the legacy private `_clear()` to tolerate a stale-cache runner. Tests: `tests/test-arena-session.js` (`pixi run test` runs the full suite; run a single file with `pixi run node tests/test-arena-session.js`).
 
 **Pat-Parser Dual Export Pattern** (`js/pat-parser.js`):
@@ -322,6 +325,22 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   equal to both the silkscreen number and the 0xAA wire channel (one number
   everywhere; `parseRigIo` rejects `port: 0` with a warning). Label new I/O UI
   with the silkscreen names, not DO1/DO2/J3/J4 refdes.
+  **A rig picked by hand while connected is applied to the controller at once** (no port
+  close): `setSessionRig` (explicit + changed + connected) asks `StudioIo.rigChangeBlocked`
+  FIRST (run, soak, post-mortem, batch program, open calibration, replay → the pick is refused
+  and the selector goes back), then `Studio.rigApply.request(name)` runs `applyRigToController`:
+  role selectors → `applyRigIo` (sets Analog Out, as Connect does) → `readControllerFields` →
+  run gate → `qwiicSetup` (a real scan). `StudioIo.createRigApply` is one-at-a-time, latest rig
+  wins; a pick during the connect-time setup waits for its end (`Studio.controllerInitBusy`,
+  `initFromController` calls `rigApply.kick()`); a run is refused while `rigApply.busy`. The
+  queue stays busy until the apply has RETURNED: the time limit and `reset()` only cancel its
+  token, and `applyRigIo({ stop })` asks before every write (never release the queue on a timer).
+  A loopback sweep, a calibration, panel programming, soak and "Apply rig I/O" also wait for it. A
+  DERIVED rig change (protocol load) is not applied. Rig-dependent connect-time setup added
+  later must also go into `applyRigToController`.
+  **Rig that follows the controller** (no rig picked by hand): `StudioIo.rigForController`.
+  The controller reports no board name; 10 columns + the `qwiic_i2c` feature = the arena_10-14
+  board → the `…of14` rig, 12 columns → `…of18`, else the full-circle rig with those rows.
 - **Controller-fault lifecycle (fw #50, v0.76) — THE fail-closed rule:** a Mode-3 controller wedge is
   detected in `js/fictrac-bridge-client.js` (≥ 3 failed applies in the last 10, NOT "3 consecutive") →
   latched `fault`, apply forced OFF → `runner.fault()` → outcome `CONTROLLER_FAULT`, which auto-commits.
@@ -635,6 +654,13 @@ fix flows to every page automatically; two hand-written HTML pages never will.
   collected, and the Console says so (`StudioDio34.recordingState`). Pure logic lives in `js/studio-dio34.js`;
   never switch the pair to outputs without the confirm (`d34ConfirmOutputs`, rig files included; a signal source on the BNC would fight the driver), and a rig file makes them outputs only when it lists BOTH ports as `out_programmable`. Every configuration goes through `d34Configure` (checks each reply, reads back, queues the latest request). A
   later per-port "trigger" action sits BESIDE edge logging (edges-byte bits 7:4, rig key `trigger:`, both reserved).
+  **PWM (0x93 get / 0x92 set, Console only):** gate on the 0xC2 feature `dio34_pwm` (bit 9) AND the `present` flag
+  of the 0x93 reply, and show the controls only in output mode. Duty is in thousandths (0 = LOW, 1000 = HIGH); the
+  period (100 µs to 1 s) is shared by both ports. The controller drops a duty when it gets no command for its
+  host timeout (10 s after a reset; the 14-byte reply of the first build has none → `timeoutS: null`), so
+  `d34PwmKeepAlive` (the tested ticker `D34.createPwmKeepAlive`; a failed read keeps the last state and retries after 1 s, never `d34.pwm = null`) reads 0x93 at a third of that timeout (`pwmKeepAliveMs`, 5 s at most) while a duty is set (Worker timer, background lane, also during a run)
+  and shows a drop (`timedOut`). `Studio.dio34.stopPwm()` still sets a switching port to 0 % before Disconnect
+  (call it from any new path that lets go of the link). Not in rig YAML and not in run metadata.
 - **Telemetry drain interval** = ⚙ Settings → Run logging → Controller events (`studio_telemetry_poll_ms`,
   `ArenaTelemetry.POLL_PRESETS_MS` 10/25/50/100/500, default 50; `Studio.telemetryPollMs()`). Start the poller
   with that value, never a literal. The poller ticks on the runner's Worker-backed `sleepTimer()` (a page
@@ -647,17 +673,53 @@ fix flows to every page automatically; two hand-written HTML pages never will.
 - **Controller load.** `js/studio-load.js` samples GET_HEALTH through `createPoller` (single-flight, direct
   `session.send`, never `send()`), writes `cl` run-log rows and a per-run summary (`createRunRecorder`). `cl` is
   one more string-tagged stream row: readers skip it like `cc`/`cf`/`cs`.
-- **Panel temps (Console tool, fw GET_PANEL_DIAG 0xD6).** Pure logic + the read loop in `js/studio-panel-temps.js`.
+- **Panels info (Console tool; it replaced "Panel temps", and its `data-panel` is still `ptemp`).** One cell per
+  panel, laid out like the arena: temperature, health, the error code a panel shows, a ≠ mark when its firmware
+  differs. Pure logic in `js/studio-panels-info.js` (`cellInfo` decides a cell from every source; add a new
+  source there, never in the page). Three sources, each behind its own 0xC2 feature: live values
+  `GET_PANEL_TAIL` 0xD8 (`panel_tail`, bit 8) and reply counts `GET_PANEL_REPLY_STATS` 0xD4
+  (`panel_reply_check`, bit 3), and the stopped read below (`panel_diag`). The live poller (`piPoller`, 1 Hz)
+  is the second poller that keeps reading DURING a run (the controller load line is the first): the panels
+  report only while a pattern runs. It sends with `{ silent, background }`, only while the tool is open and
+  the Console is visible, and yields to a post-mortem, a replay, a batch program and a stopped read. Status
+  During a run a pass is one table + one count summary every 5 s with a 400 ms reply timeout, and nothing
+  while the closed loop is on (`PI.livePlan`); a pass that does not ask returns `AI.POLL_SKIPPED` (not a
+  sample, the poller keeps its error state). Rows are aged by the time since the table arrived
+  (`piLive.row(panel, now)`); the controller's age byte at its limit (25.4 s) means "unknown" and never
+  outranks a stopped read. Status
+  flags have no age of their own: a newer stopped read that the panel answered outranks them. "Program…"
+  (advanced only) turns the grid into the target selector for panel firmware and calls the batch programmer
+  with a set (`Studio.ispBatchRun({ panels, verify })`, `Studio.ispVerifySet(panels)`); in that mode the
+  grid shows panel numbers, not temperatures, and "All present" selects ONLY what a finished scan
+  found (`PI.selectPresent` returns nothing without one; `PI.presentProblem` says why); the old "Panel firmware"
+  tool stays until this one is checked on a real arena. The stopped read: pure logic + the read loop in
+  `js/studio-panel-temps.js`.
   Gate on the 0xC2 feature `panel_diag` (bit 6; bit 5 is `psram_duty`). A panel on firmware without the query
   shows PE04 and the controller cannot tell, so the first read for a set of panel firmware asks (`ptPanelsKey`);
   positions the inventory reports empty are never asked. The display must be stopped: Read stops it, Repeat
   never does. A position that gives no valid reply is drawn as ✕ and the read goes on (bench arenas are often
   not fully populated); Repeat leaves out the positions that gave no reply to the last Read (`pt.skip`; only a Read decides, a panel that fails later is asked again and logged). After a failed query the loop sends STOP before the
   next one, but only after re-checking the gate (a run may have started). A multi-step Console operation that sends a STOP of its own makes `PT.displayGuard(session)` BEFORE its first request and sends its own requests inside `guard.own()`: the session counts display requests from every sender (`displayCommandCount`, `Wire.isDisplayCommand`; add a new display opcode there), and the STOP is skipped when anyone else moved the count or the page cannot count. Not written to run logs.
-- **Analog-in wire layer (no UI yet).** Calibration 0xA5–0xA7, sampler config 0x90 set / 0x91 get (decided
+- **Analog In calibration (Console → Analog In tool).** The controller samples and stores the two points
+  (0xA6, record version 2); `StudioAnalogIn.createCalFlow` drives discard → sample A → sample B → commit and
+  shows the controller's own refusal text. Gate every calibration write on the `ai_cal` capability AND a
+  version-2 record read on THIS connection; the Analog Out loopback method also needs feature bit 7
+  `ai_cal_short_span` (commit with a method byte; driven-point commits go WITHOUT it, the frame every
+  firmware knows). "Calibrated" is `valid !== 0` (the byte holds the method 1–3). Writes are advanced-only
+  (`SAFE_BLOCKED_CMDS`), refused during a run, and Start stops the display first. Any Analog Out write
+  restores the previous level (5000 mV = LED dark) and calls `Studio.ioTool.markStale('ao')`.
+  An open calibration (`Studio.analogCalOpen()`, true from the first moment of Start) and a run exclude
+  each other: `refuseOpenCalibration()` runs at the run entry points AND right before `runSequence`;
+  Cancel during a run leaves Analog Out alone (`AI.cancelPlan`); Disconnect calls `Studio.analogCalClose()`
+  first. The gates are pure (`AI.calBlocked` / `AI.checkBlocked`, fed by `aiCalGateState()`): add a new
+  condition there, with a test. Sessions and checks carry their controller's address (`aiCalMine`). The record is
+  read on every link-up (`Studio.refreshAnalogCal`, background lane) → `run_metadata.analog_cal`. "Save to
+  repo" writes `rigs/<rig-id>/calibration/*.json`, the ONLY writable path under `rigs/`
+  (`RIG_CALIBRATION_PATH` in js/studio-github.js).
+- **Analog-in wire layer (sampler and Mode 4 input: no UI yet).** Sampler config 0x90 set / 0x91 get (decided
   2026-12-13; 0xB2–0xBF stay reserved for Qwiic), Mode 4 loop input = optional 13th trial-params byte. Feature
-  bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`; gate each command on its bit. STATE kinds 16–19;
-  kind 18 is backdated like kind 15.
+  bits: 2 `ai_sampler`, 3 `panel_reply_check`, 4 `mode4_input`, 7 `ai_cal_short_span` (8 is set aside for the
+  per-panel reply table); gate each command on its bit. STATE kinds 16–19; kind 18 is backdated like kind 15.
 - **Test display streams at the CONTROLLER's frame geometry** (0xCB rows × cols = fw
   `panel_count_per_frame`), not a fixed 20 panels. The mapping lives in `js/studio-stream-geometry.js`
   (Node-tested): figures are drawn on the rig's FULL arena grid (`activeArenaGeom()` = num_rows ×

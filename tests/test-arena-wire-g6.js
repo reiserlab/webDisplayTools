@@ -1064,8 +1064,18 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     check(
         'FEATURE_BITS exported',
         Wire.FEATURE_BITS.map(([, n]) => n).join(','),
-        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag'
+        'panel_inventory,qwiic_i2c,ai_sampler,panel_reply_check,mode4_input,psram_duty,panel_diag,ai_cal_short_span,panel_tail,dio34_pwm,boot_scan_flag,pattern_block_read'
     );
+    // Feature bit 12 (boot_scan_flag): the second bitmap byte, 0x10.
+    const fb = Wire.decodeControllerInfo(
+        Uint8Array.from([0x0d, 0x00, 0xc2, 0x02, 0xa3, 1, 2, 3, 4, 5, 6, 0x02, 0x01, 0x10])
+    );
+    check(
+        'feature bit 12 → boot_scan_flag',
+        fb.features.join(','),
+        'panel_inventory,boot_scan_flag'
+    );
+    checkBool('feature bit 12 in featureBits', fb.featureBits === 0x1001);
 
     checkBytes('panel-inventory-scan presence', Wire.encodePanelInventoryScan(0), '02 d0 00');
     checkBytes('panel-inventory-scan fingerprints', Wire.encodePanelInventoryScan(1), '02 d0 01');
@@ -1119,6 +1129,17 @@ console.log('\n=== panel inventory (0xC2 features, 0xD0 / 0xD1) ===');
     checkBool('decodePanelInventory parses', !!pi);
     check('inventory panelCount', pi.panelCount, 3);
     check('inventory flags', pi.flagNames.join(','), 'PRESENCE_VALID,FP_VALID,FP_PREFIX');
+    {
+        // flags 0x24: the boot scan has not run yet and a fingerprint sweep is running.
+        const boot = Uint8Array.from(page);
+        boot[5] = 0x24; // [len, status, echo, version, panel_count, flags, …]
+        check(
+            'inventory flags: BOOT_SCAN_PENDING named',
+            Wire.decodePanelInventory(boot).flagNames.join(','),
+            'FP_IN_PROGRESS,BOOT_SCAN_PENDING'
+        );
+        check('BOOT_SCAN_PENDING is 0x20', Wire.PANEL_INVENTORY_FLAGS.BOOT_SCAN_PENDING, 0x20);
+    }
     check('inventory fpLen', pi.fpLen, 65536);
     check('inventory ageMs', pi.ageMs, 1234);
     check('inventory scanId', pi.scanId, 7);
@@ -1460,6 +1481,14 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
         Wire.encodeAnalogCalCommit(2, 0x675a1234),
         '07 a6 02 03 34 12 5a 67'
     );
+    checkBytes(
+        'commit with method 3 (Analog Out, commanded values)',
+        Wire.encodeAnalogCalCommit(1, 0x675a1234, Wire.ANALOG_CAL_METHODS.aoCommanded),
+        '08 a6 01 03 34 12 5a 67 03'
+    );
+    checkThrows('method 0 refused', () => Wire.encodeAnalogCalCommit(1, 0, 0));
+    checkThrows('method 4 refused', () => Wire.encodeAnalogCalCommit(1, 0, 4));
+    check('methods', J(Wire.ANALOG_CAL_METHODS), J({ driven: 1, aoMeter: 2, aoCommanded: 3 }));
     checkBytes('discard', Wire.encodeAnalogCalDiscard(1), '03 a6 01 04');
     checkBytes('clear', Wire.encodeAnalogCalClear(2), '03 a6 02 ff');
     checkThrows('channel 0 refused', () => Wire.encodeAnalogCalDiscard(0));
@@ -1510,6 +1539,7 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
         J(cal.channels[0]),
         J({
             valid: true,
+            method: 1,
             rawA: 400,
             mvA: -5000,
             rawB: 3700.25,
@@ -1533,6 +1563,16 @@ console.log('\n=== analog-in calibration v2 + sampler + Mode 4 loop input ===');
             )
         ),
         J([false, true])
+    );
+    // The valid byte carries the method (ai_cal_short_span firmware): nonzero = calibrated.
+    const rec3 = [2, 12, 1, 0].concat(
+        chan(3, 2171 * 16, 500, 2999 * 16, 4500, 20, 1765000000),
+        chan(0, 0, 0, 0, 0, 0, 0)
+    );
+    check(
+        'method 3 record: valid, method 3',
+        J(((c) => [c.valid, c.method])(Wire.decodeAnalogCal(reply(0xa7, 0, rec3)).channels[0])),
+        J([true, 3])
     );
     check('version 1 record → null', Wire.decodeAnalogCal(reply(0xa7, 0, recBytes(1, 0))), null);
     check(
@@ -1694,6 +1734,60 @@ console.log('\n=== isDisplayCommand ===');
     );
 }
 
+console.log('\n=== controller info: a feature bitmap that was cut ===');
+{
+    const reply = (payload) => Uint8Array.from([payload.length + 2, 0x00, 0xc2].concat(payload));
+    const mac = [1, 2, 3, 4, 5, 6];
+    const whole = Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [2, 0x01, 0x10])));
+    check(
+        'a whole bitmap: features, not truncated',
+        JSON.stringify([whole.featureBits, whole.featuresTruncated]),
+        JSON.stringify([0x1001, false])
+    );
+    const cut = Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [2, 0x01])));
+    check(
+        'a bitmap that says 2 bytes and has 1: no features, flagged as truncated',
+        JSON.stringify([cut.featureBits, cut.featuresTruncated]),
+        JSON.stringify([null, true])
+    );
+    const old = Wire.decodeControllerInfo(reply([2, 0x80]));
+    check(
+        'firmware before the bitmap: no features, not truncated',
+        JSON.stringify([old.featureBits, old.featuresTruncated]),
+        JSON.stringify([null, false])
+    );
+    const none = Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [0])));
+    check(
+        'an empty bitmap: no features, not truncated',
+        JSON.stringify([none.featureBits, none.featuresTruncated]),
+        JSON.stringify([null, false])
+    );
+    const same = (name, got, expected) =>
+        check(name, JSON.stringify(got), JSON.stringify(expected));
+    // The supported shapes of the payload: 2 bytes (before the MAC), 8 (with the MAC), 9 or
+    // more (with the bitmap). A payload that stops inside the MAC is no reply at all: a
+    // caller must not read it as "firmware without the feature bitmap".
+    same(
+        'payload of 2, 8 and 9 bytes decodes',
+        [2, 8, 9].map(
+            (n) => !!Wire.decodeControllerInfo(reply([2, 0x80].concat(mac, [0]).slice(0, n)))
+        ),
+        [true, true, true]
+    );
+    same(
+        'payload of 3 to 7 bytes (cut inside the MAC): null',
+        [3, 4, 5, 6, 7].map((n) =>
+            Wire.decodeControllerInfo(reply([2, 0x80].concat(mac).slice(0, n)))
+        ),
+        [null, null, null, null, null]
+    );
+    same(
+        'payload of 0 or 1 byte: null',
+        [0, 1].map((n) => Wire.decodeControllerInfo(reply([2, 0x80].slice(0, n)))),
+        [null, null]
+    );
+}
+
 console.log('\n=== panel diagnostics query (GET_PANEL_DIAG 0xD6) ===');
 {
     const OP = 0xd6;
@@ -1754,6 +1848,235 @@ console.log('\n=== panel diagnostics query (GET_PANEL_DIAG 0xD6) ===');
         ])
     );
     check('0xC2 feature bit 6 → panel_diag', info.features.join(','), 'panel_diag');
+}
+
+// ── Panel reply stats (0xD4) and panel tail snapshot (0xD8) ──
+{
+    const check = (name, got, expected) =>
+        checkBool(name, JSON.stringify(got) === JSON.stringify(expected), JSON.stringify(got));
+    const rep = (cmd, status, payload) =>
+        Uint8Array.from([payload.length + 2, status, cmd].concat(payload));
+    const le32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+    const le16 = (v) => [v & 0xff, (v >>> 8) & 0xff];
+    check('reply stats summary request', Array.from(Wire.encodeGetPanelReplyStats()), [1, 0xd4]);
+    check('reply stats one panel', Array.from(Wire.encodeGetPanelReplyStats(7)), [2, 0xd4, 7]);
+    let threw = false;
+    try {
+        Wire.encodeGetPanelReplyStats(0);
+    } catch (_) {
+        threw = true;
+    }
+    check('reply stats panel 0 refused', threw, true);
+    // summary: ver 1, check on, 2 panels addressed, 3 of the build
+    const sum = [1, 1, 2, 3]
+        .concat(le32(1000), le32(990), le32(4), le32(3), le32(3)) // checked match empty none mismatch
+        .concat(le32(0), le32(0), le32(0), le32(5), le32(2)) // psram x3, absent, unchecked
+        .concat(le32(0), le32(990), le32(0)) // shift
+        .concat([1, 3, 0xe0, 0xc0, 0, 0, 0x81, 0x10, 0x55]) // last bad: panel index 1, class 3
+        .concat(le32(123456))
+        .concat(le16(0), le16(10), le16(65535));
+    const ds = Wire.decodePanelReplySummary(rep(0xd4, 0, sum));
+    check(
+        'summary counters',
+        [ds.checked, ds.match, ds.empty, ds.none, ds.mismatch, ds.absent],
+        [1000, 990, 4, 3, 3, 5]
+    );
+    check('summary per panel', ds.badPerPanel, [0, 10, 65535]);
+    check('summary last bad is 1-based', [ds.lastBadPanel, ds.lastBadClass], [2, 3]);
+    check('summary hex', [ds.lastBadRawHex, ds.lastBadExpHex], ['e0 c0 00 00', '81 10 55']);
+    check('summary flags', [ds.checkOn, ds.panels, ds.panelsMax, ds.shift[1]], [true, 2, 3, 990]);
+    check(
+        'summary wrong length → null',
+        Wire.decodePanelReplySummary(rep(0xd4, 0, sum.slice(0, -2))),
+        null
+    );
+    const v2 = sum.slice();
+    v2[0] = 2;
+    check('summary unknown version → null', Wire.decodePanelReplySummary(rep(0xd4, 0, v2)), null);
+    check('summary error status → null', Wire.decodePanelReplySummary(rep(0xd4, 1, sum)), null);
+    const none = sum.slice();
+    none[56] = 0xff;
+    none[57] = 0xff;
+    check(
+        'summary no bad reply yet',
+        Wire.decodePanelReplySummary(rep(0xd4, 0, none)).lastBadPanel,
+        null
+    );
+    const one = [1, 7, 0x03, 1]
+        .concat(le32(500), le32(2), le32(0), le32(1), le32(0), le32(0), le32(0), le32(0))
+        .concat([0x81, 0, 0, 0, 0x01, 0x10, 0x55]);
+    const d1 = Wire.decodePanelReplyOne(rep(0xd4, 0, one));
+    check(
+        'one panel',
+        [d1.panel, d1.addressed, d1.known, d1.inventoryAbsent, d1.lastClassName],
+        [7, true, true, false, 'empty']
+    );
+    check('one panel counts', [d1.match, d1.empty, d1.mismatch], [500, 2, 1]);
+    check('one panel short → null', Wire.decodePanelReplyOne(rep(0xd4, 0, one.slice(1))), null);
+
+    check('tail table request', Array.from(Wire.encodeGetPanelTail()), [1, 0xd8]);
+    check('tail one panel request', Array.from(Wire.encodeGetPanelTail(20)), [2, 0xd8, 20]);
+    // header: ver 1, check on + logging, period 10, 2 addressed; 3 records
+    const table = [1, 3, 10, 2]
+        .concat(le16(312), [0x00, 3]) // 31.2 °C, no flags, 0.3 s old
+        .concat(le16(405), [0x12, 254]) // 40.5 °C, error showing + scan fault, >= 25.4 s
+        .concat(le16(0xffff), [0xff, 0xff]); // never sent
+    const dt = Wire.decodePanelTailTable(rep(0xd8, 0, table));
+    check(
+        'tail header',
+        [dt.checkOn, dt.logging, dt.tempPeriod, dt.panels, dt.panelsMax],
+        [true, true, 10, 2, 3]
+    );
+    check('tail row 1', [dt.rows[0].tempC, dt.rows[0].flags, dt.rows[0].tempAgeS], [31.2, 0, 0.3]);
+    check('tail row 2 flags', dt.rows[1].flagNames.join(','), 'error_showing,scan_fault');
+    check('tail row 2 age saturates', dt.rows[1].tempAgeS, 25.4);
+    check(
+        'tail row 3 never sent',
+        [dt.rows[2].tempC, dt.rows[2].flags, dt.rows[2].tempAgeS],
+        [null, null, null]
+    );
+    check(
+        'tail ragged length → null',
+        Wire.decodePanelTailTable(rep(0xd8, 0, table.slice(0, -1))),
+        null
+    );
+    const bad = table.slice();
+    bad[7] = 0xff; // a temperature with the "no temperature" age
+    check(
+        'tail temperature without age → null',
+        Wire.decodePanelTailTable(rep(0xd8, 0, bad)),
+        null
+    );
+    const more = table.slice();
+    more[3] = 4;
+    check(
+        'tail more addressed than records → null',
+        Wire.decodePanelTailTable(rep(0xd8, 0, more)),
+        null
+    );
+    const rec = [1, 5, 0x01]
+        .concat(le16(298), [0x06, 3])
+        .concat(le32(120), le32(950), le32(0xffffffff))
+        .concat(le32(1000), le32(2), le32(1), le32(0))
+        .concat(le16(4), le32(99999));
+    const dp = Wire.decodePanelTailOne(rep(0xd8, 0, rec));
+    check(
+        'tail one',
+        [dp.panel, dp.addressed, dp.tempC, dp.lastErrorName, dp.errorAgeMs],
+        [5, true, 29.8, 'PE03', null]
+    );
+    check(
+        'tail one counts',
+        [dp.accepted, dp.rejected, dp.stale, dp.unknown, dp.errorEvents, dp.match],
+        [1000, 2, 1, 0, 4, 99999]
+    );
+    check('tail one flags', dp.flagNames.join(','), 'error_showing,error_event');
+    check(
+        'tail one wrong length → null',
+        Wire.decodePanelTailOne(rep(0xd8, 0, rec.concat([0]))),
+        null
+    );
+    check('error names', [0, 4, 99, 100, null].map(Wire.panelErrorName), [
+        'ERR',
+        'PE04',
+        'PE99',
+        'CE',
+        null
+    ]);
+    const info = Wire.decodeControllerInfo(
+        Uint8Array.from([
+            0x0f, 0x00, 0xc2, 0x02, 0xe3, 1, 2, 3, 4, 5, 6, 0x04, 0x08, 0x01, 0x00, 0x00
+        ])
+    );
+    check('0xC2 feature bits 3 and 8', info.features.join(','), 'panel_reply_check,panel_tail');
+}
+
+// ── PWM on Digital IO 3/4 (0x93 / 0x92) ──
+{
+    const eq = (name, got, expected) =>
+        checkBool(name, JSON.stringify(got) === JSON.stringify(expected), JSON.stringify(got));
+    const throws = (fn) => {
+        try {
+            fn();
+            return false;
+        } catch (_) {
+            return true;
+        }
+    };
+    eq('get', Array.from(Wire.encodeGetDio34Pwm()), [1, 0x93]);
+    eq('duty of port 3', Array.from(Wire.encodeSetDio34PwmDuty(3, 250)), [4, 0x92, 3, 250, 0]);
+    eq(
+        'duty 100 % of port 4',
+        Array.from(Wire.encodeSetDio34PwmDuty(4, 1000)),
+        [4, 0x92, 4, 0xe8, 3]
+    );
+    eq(
+        'period of both',
+        Array.from(Wire.encodeSetDio34PwmPeriod(20000)),
+        [5, 0x92, 0x20, 0x4e, 0, 0]
+    );
+    eq(
+        'duty and period in one step',
+        Array.from(Wire.encodeSetDio34Pwm(3, 500, 1000000)),
+        [8, 0x92, 3, 0xf4, 1, 0x40, 0x42, 0x0f, 0]
+    );
+    eq(
+        'out-of-range values are refused before they are sent',
+        [
+            throws(() => Wire.encodeSetDio34PwmDuty(2, 10)),
+            throws(() => Wire.encodeSetDio34PwmDuty(3, 1001)),
+            throws(() => Wire.encodeSetDio34PwmDuty(3, 2.5)),
+            throws(() => Wire.encodeSetDio34PwmPeriod(99)),
+            throws(() => Wire.encodeSetDio34PwmPeriod(1000001)),
+            throws(() => Wire.encodeSetDio34Pwm(4, 500, 50))
+        ],
+        [true, true, true, true, true, true]
+    );
+    const rep = (status, p) => Uint8Array.from([p.length + 2, status, 0x93].concat(p));
+    const st = [1, 0x07, 250, 0, 0xe8, 3, 0xe8, 3, 0, 0, 0x10, 0x27, 0, 0];
+    eq('state', Wire.decodeDio34Pwm(rep(0, st)), {
+        ver: 1,
+        present: true,
+        outputs: true,
+        running: true,
+        duty3: 250,
+        duty4: 1000,
+        periodUs: 1000,
+        periods: 10000,
+        timedOut: false,
+        timeoutS: null,
+        timeouts: null
+    });
+    const st16 = [1, 0x0b].concat(st.slice(2, 14), [30, 2]);
+    eq(
+        'host timeout fields of the 16-byte reply',
+        (({ timedOut, timeoutS, timeouts, running }) => [timedOut, timeoutS, timeouts, running])(
+            Wire.decodeDio34Pwm(rep(0, st16))
+        ),
+        [true, 30, 2, false]
+    );
+    eq('host timeout request', Array.from(Wire.encodeSetDio34PwmTimeout(30)), [2, 0x92, 30]);
+    eq(
+        'a bad host timeout is refused before it is sent',
+        [
+            throws(() => Wire.encodeSetDio34PwmTimeout(256)),
+            throws(() => Wire.encodeSetDio34PwmTimeout(-1))
+        ],
+        [true, true]
+    );
+    eq(
+        'a board without the ports',
+        Wire.decodeDio34Pwm(rep(0, [1, 0].concat(st.slice(2)))).present,
+        false
+    );
+    eq('refused → null', Wire.decodeDio34Pwm(rep(1, st)), null);
+    eq('short → null', Wire.decodeDio34Pwm(rep(0, st.slice(0, 13))), null);
+    eq('unknown version → null', Wire.decodeDio34Pwm(rep(0, [2].concat(st.slice(1)))), null);
+    eq(
+        'limits',
+        [Wire.DIO34_PWM_DUTY_MAX, Wire.DIO34_PWM_PERIOD_MIN_US, Wire.DIO34_PWM_PERIOD_MAX_US],
+        [1000, 100, 1000000]
+    );
 }
 
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);

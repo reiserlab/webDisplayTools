@@ -35,6 +35,10 @@
         controllerBusyUs: 50000
     };
 
+    // The request never left the page: the session refused to send (ArenaSession.send), or
+    // the link rejected it before any byte of it was written (ArenaLink: ARENA_NOT_SENT).
+    const UNSENT_CODES = ['ARENA_STARTING_UP', 'ARENA_OUTPUT_INHIBITED', 'ARENA_NOT_SENT'];
+
     const hex = (u8) =>
         u8 && u8.length
             ? Array.from(u8)
@@ -337,31 +341,83 @@
                     const d = W.decodeResponse(resp);
                     out.resetAck = !!(d && d.ok);
                     out.resetDt = Math.round(now() - t0);
+                    // The controller answered with an error status: it refused the reset
+                    // and is the controller it was. Whatever the probes below say, this
+                    // is not a controller that recovered after a reset (isRecovered).
+                    if (d && !d.ok) {
+                        out.resetRefused = true;
+                        out.resetStatus = d.status;
+                    }
                 } catch (e) {
                     out.resetAck = false;
                     out.resetDt = Math.round(now() - t0);
                     out.resetError = (e && e.message) || String(e);
+                    // The session refused the request (starting up, replay holds the
+                    // outputs) or the link never wrote it (not connected): no reset was
+                    // sent. Not recovered either. A reset that WAS written and lost its
+                    // acknowledgement (the controller reset before it answered) is sent.
+                    if (e && UNSENT_CODES.indexOf(e.code) >= 0) out.resetUnsent = true;
                 }
                 record(Object.assign({ name: 'system_reset' }, out));
                 say(
-                    'SYSTEM_RESET sent (' +
-                        (out.resetAck ? 'acked' : 'no ack') +
-                        ') — waiting for re-enumeration',
-                    'warn'
+                    out.resetRefused
+                        ? 'SYSTEM_RESET refused by the controller (status ' +
+                              out.resetStatus +
+                              ') — it was NOT reset'
+                        : out.resetUnsent
+                          ? 'SYSTEM_RESET not sent (' +
+                            out.resetError +
+                            ') — the controller was NOT reset'
+                          : 'SYSTEM_RESET sent (' +
+                            (out.resetAck ? 'acked' : 'no ack') +
+                            ') — waiting for re-enumeration',
+                    out.resetRefused || out.resetUnsent ? 'err' : 'warn'
                 );
                 await sleep(opts.resetSettleMs);
             }
             const t1 = now();
+            const bootBefore = session.bootGateResult || null;
             try {
-                await session.reconnect({ timeoutMs: opts.reconnectTimeoutMs });
+                // The session's boot gate checks the unit before the session is connected
+                // (`expectMac`): another controller is never initialized or written to.
+                await session.reconnect({
+                    timeoutMs: opts.reconnectTimeoutMs,
+                    expectMac: a.expectMac || undefined
+                });
                 out.reconnected = true;
                 out.reconnectDt = Math.round(now() - t1);
             } catch (e) {
                 out.reconnected = false;
                 out.reconnectDt = Math.round(now() - t1);
                 out.reconnectError = (e && e.message) || String(e);
+                // The session's boot gate: ARENA_NO_REPLY (the controller never answered
+                // after the reset), ARENA_NOT_READY (it answered, but did not report ready
+                // within the gate's limit: the port is closed again),
+                // ARENA_WRONG_CONTROLLER (another unit answered: the port is closed again),
+                // ARENA_CONNECT_CANCELLED (the operator disconnected).
+                if (e && e.code) out.reconnectCode = e.code;
+                if (e && e.code === 'ARENA_WRONG_CONTROLLER') {
+                    out.identityOk = false;
+                    out.identityError = out.reconnectError;
+                    say('⚠ ' + out.identityError, 'err');
+                }
                 record(Object.assign({ name: 'reconnect' }, out));
                 return out;
+            }
+            // reconnect() resolved: with the session's boot gate on, that is only when
+            // the controller has started up (up to 120 s; it rejects, above, when the
+            // controller never answered or never reported ready). So the probe times
+            // below are the controller's own. A gate that had to wait goes into the record.
+            const boot = session.bootGateResult || null;
+            if (boot && boot.waited) {
+                out.bootWait = { outcome: boot.outcome, ms: boot.elapsedMs };
+            }
+            // The gate of THIS reconnect found a display running. A controller that has
+            // reset runs none: it did not reset, so this is no recovery (isRecovered). The
+            // probes below still run, for the record.
+            if (boot && boot !== bootBefore && boot.outcome === 'display_active') {
+                out.displayActive = true;
+                say('⚠ a display is still running: the controller did not reset', 'err');
             }
             // Identity check — VID/PID names a product, the MAC names the unit.
             const c = await confirm();
@@ -414,21 +470,47 @@
                 out.prevBreadcrumb = h.decoded.prevBreadcrumbOp;
                 out.resetCause = h.decoded.resetCause;
             }
+            // The health replies of THIS reconnect. The gate asks whether a display runs
+            // only while a fingerprint sweep is under way: with the scan and the sweep
+            // done it answers 'ready' (and 'not_needed' without the boot feature) and
+            // never asks. So both readings are looked at here: a controller that has
+            // reset runs no display, and nothing above starts one. Either reading vetoes
+            // recovery (isRecovered), and which one said so goes into the record. (The
+            // firmware's flag is "not all off": an error glyph counts as a display too.)
+            const activeIn = [];
+            if (out.health && out.health.decoded && out.health.decoded.displayActive)
+                activeIn.push('post-reset-first');
+            if (h && h.decoded.displayActive) activeIn.push('post-reset');
+            if (activeIn.length) {
+                out.displayActiveHealth = activeIn;
+                if (!out.displayActive) {
+                    out.displayActive = true;
+                    say('⚠ a display is still running: the controller did not reset', 'err');
+                }
+            }
             record(Object.assign({ name: 'reconnect' }, out));
             return out;
         }
 
         /**
-         * "Recovered" = reconnected to the SAME controller, every required probe answered ok,
-         * no timeouts / errors, and the controller is not slow BY ITS OWN ACCOUNT. Slow replies
-         * (summary.degraded) veto recovery only when the health probe says the controller loop
-         * is slow too, or when there is no health reading to tell host latency from a wedge.
+         * "Recovered" = the reset was carried out (the controller did not refuse it and the
+         * request was sent), reconnected to the SAME controller (with the
+         * session's boot gate on, reconnect() resolves only for a controller that has
+         * started up; one that never reported ready is a failed reconnect), no display was
+         * still running at that reconnect (a controller that has reset runs none),
+         * every required probe answered ok, no timeouts / errors, and the controller is not
+         * slow BY ITS OWN ACCOUNT. Slow replies (summary.degraded) veto recovery only when the
+         * health probe says the controller loop is slow too, or when there is no health
+         * reading to tell host latency from a wedge.
          */
         function isRecovered(reset) {
             const ps = reset && reset.postSummary;
             if (!ps) return false;
             const hostSideOnly = ps.degraded && ps.controllerSlow === false;
             return !!(
+                !reset.resetRefused &&
+                !reset.resetUnsent &&
+                !reset.displayActive &&
                 reset.reconnected &&
                 reset.identityOk &&
                 (!ps.degraded || hostSideOnly) &&
@@ -477,7 +559,9 @@
                           (reset.prevBreadcrumb || '?') +
                           ')' +
                           slowNote(reset)
-                    : 'controller reset itself but did NOT come back healthy — halting',
+                    : reset.displayActive
+                      ? 'a display is still running: the controller did not reset — halting'
+                      : 'controller reset itself but did NOT come back healthy — halting',
                 recovered ? 'warn' : 'err'
             );
             return { confirmed: true, selfReset: true, reset, outcome, recovered };
@@ -550,7 +634,13 @@
                           (reset.prevBreadcrumb || '?') +
                           ')' +
                           slowNote(reset)
-                    : 'controller did NOT recover after SYSTEM_RESET — halting',
+                    : reset.resetRefused || reset.resetUnsent
+                      ? 'the controller was NOT reset (SYSTEM_RESET ' +
+                        (reset.resetRefused ? 'refused' : 'not sent') +
+                        ') — halting'
+                      : reset.displayActive
+                        ? 'a display is still running: the controller did not reset — halting'
+                        : 'controller did NOT recover after SYSTEM_RESET — halting',
                 recovered ? 'warn' : 'err'
             );
             return {

@@ -330,10 +330,22 @@
                         (strict ? 'strongly recommended on this rig' : 'optional') +
                         ')'
                 );
+            } else if (v.ok === null || v.ok === undefined) {
+                warnings.push(
+                    'only ' +
+                        v.verified +
+                        ' of ' +
+                        v.total +
+                        ' panels verified against the SD footer this session — run Verify panels (' +
+                        (strict ? 'strongly recommended on this rig' : 'optional') +
+                        ')'
+                );
             } else if (v.ok === false) {
                 blocking.push(
                     'panel verify failed: ' +
-                        (v.total - v.verified) +
+                        (Array.isArray(v.mismatched) && v.mismatched.length
+                            ? v.mismatched.length
+                            : v.total - v.verified) +
                         ' of ' +
                         v.total +
                         ' panels do not match the SD footer "' +
@@ -375,7 +387,11 @@
                     s.verified.verified +
                     '/' +
                     s.verified.total +
-                    (s.verified.ok ? '' : ' MISMATCH')
+                    (s.verified.ok
+                        ? ''
+                        : s.verified.ok === false
+                          ? ' MISMATCH'
+                          : ' (not all checked)')
             );
         if (s.controller_firmware) parts.push('controller ' + s.controller_firmware);
         return parts.join(' · ');

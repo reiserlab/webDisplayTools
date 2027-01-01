@@ -69,16 +69,61 @@ check(
 );
 check(
     '0x84 goes in the background lane',
-    /encodeGetPatternFile\(p\.index\), \{[^}]*background: true/.test(src)
+    /readPatternFile\(p\.index, \{[^}]*background: true/.test(src)
 );
 check('no 60 s thumbnail fetch', !/timeoutMs: 60000/.test(src));
+check(
+    'the thumbnail read is block by block where the firmware can',
+    /const blocks = await s\.usesBlockReads\(\{ background: true \}\);/.test(src) &&
+        /readPatternFile\(p\.index, \{\s*blocks,/.test(src)
+);
+check(
+    'the old stream keeps its 10 s limit (it holds the link until it ends)',
+    /timeoutMs: blocks \? 30000 : 10000/.test(src)
+);
 const thumb = fnBody('async function renderPatThumb(name)');
 check('renderPatThumb found', thumb.length > 0);
 check('only the newest pick draws', (thumb.match(/seq !== patThumbSeq/g) || []).length >= 2);
 check(
     'no other live 0x84 fetch in the picker/preview code',
-    (studio.match(/sendBulkRead\(Wire\.encodeGetPatternFile\(/g) || []).length === 2,
+    (studio.match(/readPatternFile\(/g) || []).length === 2 &&
+        (studio.match(/sendBulkRead\(Wire\.encodeGetPatternFile\(/g) || []).length === 0,
     'expected exactly patByteSource + the SD table Download button'
+);
+const consolePage = fs.readFileSync(path.join(__dirname, '..', 'arena_console.html'), 'utf8');
+check(
+    'no page reads a raw 0x84 or 0x8A stream itself (session.readPatternFile / readSdArchive decide)',
+    (studio.match(/sendBulkRead\(/g) || []).length === 0 &&
+        (consolePage.match(/sendBulkRead\(/g) || []).length === 0 &&
+        (studio.match(/readSdArchive\(/g) || []).length === 2 &&
+        (consolePage.match(/readSdArchive\(/g) || []).length === 1 &&
+        (consolePage.match(/readPatternFile\(/g) || []).length === 2
+);
+
+console.log('\n=== the listing is locked during the connect-time SD scan (issue 311) ===');
+const listing = fnBody('Studio.onSdListing = function (names)');
+check(
+    'the lock waits for the frame-count sweep AND the first thumbnail',
+    /const sweep = fillPatternFramesFromCard\(m\);/.test(listing) &&
+        /Promise\.allSettled\(\[sweep, patThumbPending\]\)/.test(listing)
+);
+check(
+    'a hard time limit releases it whatever happens, and only the newest listing releases',
+    /setTimeout\(release, PAT_SCAN_MAX_MS\)/.test(listing) &&
+        /if \(scan === patScanGen\) patScanLock\(false\)/.test(listing) &&
+        /const PAT_SCAN_MAX_MS = \d{4};/.test(studio)
+);
+check(
+    'the first thumbnail is the one the pick started',
+    /patThumbPending = renderPatThumb\(name\);/.test(studio)
+);
+const lock = fnBody('function patScanLock(on)');
+check(
+    'the lock makes the listing inert, says so, and never touches Arena Trial (its Stop button)',
+    /\$\('cSdBody'\)/.test(lock) &&
+        /el\.inert = !!on;/.test(lock) &&
+        /PAT_SCAN_TEXT/.test(lock) &&
+        !/data-panel="trial"/.test(lock)
 );
 
 console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
