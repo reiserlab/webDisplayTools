@@ -297,6 +297,70 @@
         'The controller has not checked which panels answer (it clears its list when the ' +
         'number of panel rows changes). "Read panels" makes it check.';
 
+    // One page of the panel list against the first page of the same read: '' when it fits.
+    // `at` = the number of positions read so far (the page must start there).
+    // -> { why, changed }: `changed` = the list itself changed under the read (another
+    // read may give one list), not a page that is missing.
+    function panelPageProblem(first, at, page) {
+        const from = 'the page from panel ' + (at + 1) + ' on';
+        if (!page) return { why: from + ' was refused or not understood', changed: false };
+        if (!page.n || !page.entries || !page.entries.length) {
+            return { why: from + ' was empty', changed: false };
+        }
+        if (page.first !== at) {
+            return {
+                why: from + ' starts at panel ' + (page.first + 1),
+                changed: false
+            };
+        }
+        if (page.panelCount !== first.panelCount) {
+            return { why: 'the number of panels changed during the read', changed: true };
+        }
+        if (page.scanId !== first.scanId) {
+            return {
+                why: 'the controller checked its panels again during the read',
+                changed: true
+            };
+        }
+        if (page.flags !== first.flags) {
+            return { why: 'the state of the list changed during the read', changed: true };
+        }
+        if (at + page.entries.length > first.panelCount) {
+            return { why: from + ' has more panels than the list', changed: false };
+        }
+        return null;
+    }
+    /**
+     * Read the WHOLE panel list, page by page. `readPage(first)` resolves with the decoded
+     * page that starts at position `first` (null: refused or not understood).
+     * A list is one list only when every page was read and all pages are of one check of
+     * the panels (same scan number, same count, same state): half a list would be shown as
+     * "N panels" and compared as "every panel". A list that changed under the read is read
+     * again (`tries`, 3); a page that is missing is not.
+     * -> { inv, why }: `inv` null with `why` '' = the first page was not read (no list);
+     *    `inv` null with `why` = the list was not read in full, and why.
+     */
+    async function readPanelList(readPage, tries) {
+        const max = tries || 3;
+        let why = '';
+        for (let attempt = 0; attempt < max; attempt++) {
+            const first = await readPage(0);
+            if (!first) return { inv: null, why };
+            const entries = [];
+            let bad = panelPageProblem(first, 0, first);
+            if (!bad) entries.push(...first.entries);
+            while (!bad && entries.length < first.panelCount) {
+                const page = await readPage(entries.length);
+                bad = panelPageProblem(first, entries.length, page);
+                if (!bad) entries.push(...page.entries);
+            }
+            if (!bad) return { inv: Object.assign({}, first, { entries }), why: '' };
+            why = bad.why;
+            if (!bad.changed) break;
+        }
+        return { inv: null, why };
+    }
+
     function panelCountText(inv) {
         const c = panelCount(inv);
         if (!c) return 'panels not read';
@@ -352,8 +416,12 @@
     /**
      * The base for the samples after `now`. `prev` = the sample before it (null: none).
      * A count that is below the base or below the sample before it: the controller's counts
-     * started again, and the base is 0 for every count from here on.
-     * -> { base, restarted }. No sample (`now` null): the base stays.
+     * went back, and the base is 0 for every count from here on. Why they went back is not
+     * known from the counts (a controller that restarts drops its USB connection, so within
+     * one connection it is more likely that the counts were cleared or ran over): the page
+     * says "went back", not "restarted".
+     * -> { base, restarted } (`restarted` = the counts went back). No sample (`now` null):
+     * the base stays.
      */
     function linkRebase(base, prev, now) {
         if (!now) return { base: base || null, restarted: false };
@@ -365,11 +433,12 @@
         return { base: zero, restarted: true };
     }
     // What the counts are counted from, as words: `from` = 'connect' (the first read of the
-    // connection), 'click' (the user started them on the page), 'restart' (linkRebase).
+    // connection), 'click' (the user started them on the page), 'restart' (the counts went
+    // back: linkRebase).
     const LINK_FROM = {
         connect: 'since Connect',
         click: 'since the counts were started here',
-        restart: 'since the controller restarted'
+        restart: 'since the counts went back'
     };
     function linkFromText(from) {
         return LINK_FROM[from] || LINK_FROM.connect;
@@ -386,12 +455,19 @@
         const faults = linkFaultsText(d);
         return faults || 'clean · ' + d.run + ' commands';
     }
-    // Every count, since Connect (or what `from` says, linkFromText) and since the
-    // controller's restart, one per line.
+    // Every count, since Connect (or what `from` says, linkFromText) and as the controller
+    // counts it (from its start, or from where its counts were cleared), one per line.
     function linkDetail(d, now, from) {
         if (!d || !now) return '';
         const line = (k, what) =>
-            what + ': ' + d[k] + ' ' + linkFromText(from) + ', ' + now[k] + ' since the restart';
+            what +
+            ': ' +
+            d[k] +
+            ' ' +
+            linkFromText(from) +
+            ', ' +
+            now[k] +
+            " in the controller's count";
         return [
             line('run', 'commands run'),
             line('replies', 'replies sent whole'),
@@ -1544,6 +1620,8 @@
         firmwareText,
         panelCount,
         panelCountText,
+        panelPageProblem,
+        readPanelList,
         panelsScanned,
         NOT_SCANNED_TEXT,
         firmwareStartBytes,

@@ -3232,9 +3232,11 @@ console.log('\n=== link counters (0x9C) ===');
     check('a clean link', Core.linkText(Core.linkSince(base, base)), 'clean · 0 commands');
     check('no read: not read', Core.linkText(Core.linkSince(base, null)), 'not read');
     checkBool(
-        'the detail has every count, since Connect and since the restart',
+        "the detail has every count, since Connect and in the controller's count",
         Core.linkDetail(d, now).split('\n').length === 7 &&
-            /replies dropped: 2 since Connect, 2 since the restart/.test(Core.linkDetail(d, now))
+            /replies dropped: 2 since Connect, 2 in the controller's count/.test(
+                Core.linkDetail(d, now)
+            )
     );
     // A controller that restarted counts from 0 again: no negative numbers.
     const after = Core.linkSince(now, base);
@@ -3305,13 +3307,13 @@ console.log('\n=== link counters (0x9C) ===');
         [
             'since Connect',
             'since the counts were started here',
-            'since the controller restarted',
+            'since the counts went back',
             'since Connect'
         ]
     );
     checkBool(
         'the detail says so after a click',
-        /replies dropped: 2 since the counts were started here, 2 since the restart/.test(
+        /replies dropped: 2 since the counts were started here, 2 in the controller's count/.test(
             Core.linkDetail(d, now, 'click')
         )
     );
@@ -3410,7 +3412,10 @@ console.log('\n=== page: the link chip and the order of Read panels ===');
             'st.inv = await readInventory();',
             'if (st.inv && !Core.panelsScanned(st.inv)) {',
             'Wire.encodePanelInventoryScan(0)',
-            'if (st.g.inventory) st.inv = await readInventory();',
+            'if (st.g.inventory) {',
+            'st.inv = await readInventory();',
+            'if (!st.inv && st.invWhy) {',
+            'throw new Error(',
             'const recs = [];'
         ])
     );
@@ -3892,6 +3897,115 @@ async function blockReaderTests() {
         checkBool('the page reads at least 50 times a second', ms && Number(ms[1]) <= 20);
         checkBool('the page shows the board id of the mode record', /st\.mode\.boardId/.test(html));
         checkBool('no inferred board name on the page', !/inferred/.test(html));
+    }
+
+    // ───────────── the whole panel list, or none (fourth review, 2027-01-01) ─────────────
+    console.log('\n=== the panel list is read whole, or not at all ===');
+    {
+        const pats = Sim.defaultPatterns(PatEncoder, 2, 10);
+        const make = () => Sim.createController({ patterns: pats, rows: 4, buildRows: 4 });
+        // As the page reads a page of the list (g6_studio.html readInventory).
+        const reads = [];
+        const pageOf = (ctl) => async (first) => {
+            reads.push(first);
+            return Wire.decodePanelInventory(
+                ctl.handle(
+                    first ? Wire.encodeGetPanelInventory(first) : Wire.encodeGetPanelInventory()
+                )
+            );
+        };
+        let ctl = make();
+        let r = await Core.readPanelList(pageOf(ctl));
+        check(
+            'a 40-panel controller: two pages, one list',
+            [r.inv && r.inv.entries.length, r.why, reads],
+            [40, '', [0, 32]]
+        );
+        check(
+            'and the list counts as before',
+            Core.panelCountText(r.inv),
+            Core.panelCount(r.inv).present + ' panels'
+        );
+
+        // The second page is refused: no list, and the page says why. Before, the first
+        // 32 entries were the list ("32 panels", "The same on every panel.").
+        ctl = make();
+        ctl.state.listFault.refuseFrom = 32;
+        reads.length = 0;
+        r = await Core.readPanelList(pageOf(ctl));
+        check(
+            'a second page that is refused: no list, with the reason, and no second try',
+            [r.inv, r.why, reads],
+            [null, 'the page from panel 33 on was refused or not understood', [0, 32]]
+        );
+        check('which the chip shows as not read', Core.panelCountText(r.inv), 'panels not read');
+
+        // The controller checks its panels between the two pages: the read starts again,
+        // and the list it gives is of one check.
+        ctl = make();
+        ctl.state.listFault.rescanOnRead = 1;
+        reads.length = 0;
+        r = await Core.readPanelList(pageOf(ctl));
+        check(
+            'pages of two checks of the panels are not joined: the list is read again',
+            [r.inv && r.inv.entries.length, r.why, reads],
+            [40, '', [0, 32, 0, 32]]
+        );
+        checkBool(
+            'and every page of the list that is kept has one scan number',
+            r.inv.scanId === ctl.state.scanId
+        );
+
+        // A controller that checks its panels again and again: no list after three tries.
+        ctl = make();
+        ctl.state.listFault.rescanOnRead = 99;
+        reads.length = 0;
+        r = await Core.readPanelList(pageOf(ctl));
+        check(
+            'a list that keeps changing is given up after three reads',
+            [r.inv, r.why, reads.length],
+            [null, 'the controller checked its panels again during the read', 6]
+        );
+
+        // The first page is not read at all: no list, and no reason to report.
+        r = await Core.readPanelList(async () => null);
+        check('no first page: no list, nothing to say', [r.inv, r.why], [null, '']);
+
+        // One page as the pure check sees it.
+        const first = { first: 0, n: 32, panelCount: 40, scanId: 7, flags: 0x0b };
+        const page = (over) =>
+            Object.assign(
+                { first: 32, n: 8, panelCount: 40, scanId: 7, flags: 0x0b, entries: new Array(8) },
+                over
+            );
+        check(
+            'a page is held against the first: position, count, scan number, state, size',
+            [
+                Core.panelPageProblem(first, 32, page()),
+                Core.panelPageProblem(first, 32, page({ first: 0 })).why,
+                Core.panelPageProblem(first, 32, page({ panelCount: 20 })).changed,
+                Core.panelPageProblem(first, 32, page({ scanId: 8 })).changed,
+                Core.panelPageProblem(first, 32, page({ flags: 0x0f })).changed,
+                Core.panelPageProblem(first, 32, page({ entries: new Array(9) })).why,
+                Core.panelPageProblem(first, 32, page({ n: 0, entries: [] })).why
+            ],
+            [
+                null,
+                'the page from panel 33 on starts at panel 1',
+                true,
+                true,
+                true,
+                'the page from panel 33 on has more panels than the list',
+                'the page from panel 33 on was empty'
+            ]
+        );
+
+        const html = fs.readFileSync(path.join(__dirname, '..', 'g6_studio.html'), 'utf8');
+        checkBool(
+            'the page reads the list through it, in one place',
+            html.split('Core.readPanelList(').length - 1 === 1 &&
+                html.split('Wire.decodePanelInventory(').length - 1 === 1
+        );
     }
 
     await blockReaderTests();

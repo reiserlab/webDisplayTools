@@ -64,7 +64,9 @@ class Guard:
 
     Two phases. Until the pass calls `arm()` only reads go through. After it, also:
     Stop, All off, all on / a pattern / a streamed frame with a range named in the
-    request and no brighter than `floor`, the mode, and the panel identity read.
+    request and no brighter than `floor`, the mode, the panel identity read (0xD0
+    action 2) and the check of which panels answer (0xD0 action 0). The third action
+    of that command, the check sums of the panel firmware (action 1), is held back.
 
     Some requests are safe only after others, so the guard keeps state:
       - a frame position (0x70) shows a frame of the open pattern. Inside a trial it has
@@ -796,6 +798,7 @@ class Guard:
             self.reads += 1
             if tag[1] in self.open:
                 self.open[tag[1]] += 1
+            self._raw_before = self.raw  # for `unsent`
             if tag[1] in self.RAW:
                 self.raw = True
             return
@@ -808,8 +811,13 @@ class Guard:
 
     def unsent(self, tag):
         """The device took no byte of a request that `sent` had counted (it was held back
-        at the write): it is not one the bridge wrote."""
+        at the write): it is not one the bridge wrote. (A read is taken out of the
+        counts too: before, a read that was not written stayed in "reads on the wire".)"""
         if tag[0] == 'read':
+            self.reads -= 1
+            if tag[1] in self.open:
+                self.open[tag[1]] = max(0, self.open[tag[1]] - 1)
+            self.raw = getattr(self, '_raw_before', self.raw)
             return
         if tag[0] == 'pattern' and self.trials:
             self.trials.pop()
