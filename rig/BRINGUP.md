@@ -412,11 +412,15 @@ Five checks show light on the arena, and "Panel reply errors" shows a test frame
 more are in "The checks of the test kit" and "Stop, range limits and mode rules".) They do
 so only when you allow it: type `y` at the question "May the script show light on the arena", or
 give `--display`. Enter alone means no. A simulated run needs the same OK. Without it the five
-checks are NOT RUN, and "Panel reply errors" judges the counters as they are.
+checks are NOT RUN, and "Panel reply errors" judges the counters as they are. In both cases
+the script reads the counters once at the start of the run, so it can tell a bad reply that
+came during the run (FAIL) from a count that was there before (CHECK). "During the run" is
+the time from that reading to the end of "Panel reply errors". The display checks that come
+after it are not covered: a bad reply during those shows as an old count in the next run.
 
 | Check | What the arena shows | What proves it |
 |---|---|---|
-| Panel reply errors | All LEDs on at range 6 (the dimmest) for 4 s. | The controller checks every panel reply in that time. None may be bad. |
+| Panel reply errors | All LEDs on at range 6 (the dimmest) for 4 s. | The controller checks every panel reply in that time. None may be bad. A count from before the run is named and is CHECK. |
 | Panel order | The panel-map frame: each panel shows its own number. | You. With nobody to ask the check is CHECK. |
 | All on, all off | All LEDs on at range 2, then all off. | The supply current rises and comes back. The mode record follows. |
 | Color banks and gray levels | One frame per LED bank, then all banks, then the 16 gray levels. | Each bank adds current. The current does not fall from one level to the next. |
@@ -455,6 +459,7 @@ What the script does around them:
   itself, a read that was refused), also when the next reading is good again: the next
   display command is not sent, and no later check shows light.
 - "Panel reply errors" clears the panel reply counters before its test frame. Nothing is stored.
+  It reads them first: a count of bad replies that it clears is in the report.
   The controller keeps the range of the last all-on until it restarts.
 - These checks set no output. But an output that an earlier program set to follow the display
   follows these displays too: Analog Out in frame-number mode, or a Digital IO port that gives a
@@ -578,6 +583,8 @@ stored change will ask first.
 | Arena shape is CHECK: "The controller is set to drive ... rows" | Panels answer in fewer rows than the controller drives. If the other rows have no panels, set the active panel rows in Arena Studio (Controller, Panel rows), then run again. That setting is stored in the controller. If those rows have panels, they have no power: check their power and cables. |
 | Arena shape fails: "and a later row has panels" | A row with no panel lies before a row with panels. Do not change the row setting: check the power and the cables of that row. |
 | Panel reply errors names positions "beyond the ... rows" and passes | Positions that are meant to be empty give missing replies until the controller has scanned its panels after a start. They are counted and not judged. See Arena shape. |
+| Panel reply errors is CHECK: "the count is old" | The counters held bad replies before the run started, and none came during the run. The counters keep a fault until they are cleared or the controller restarts. Look at the panel that is named: its connector, its power. Run again with `--display`: the script then clears the counters and shows a test frame, so the old count is gone and a count in a later run is newer. If the count comes back, the panel or its connector has a fault that comes and goes. |
+| Panel reply errors is FAIL: "lower than at the start of this run" (or "than at an earlier reading") | Another program cleared the panel reply counters during the run, or the controller restarted. The script cleared nothing and showed no test frame, and on a real port the run ends there. Close every other program on the port, check the controller's power, run again. |
 | Panel reply errors is FAIL and names positions where the scan found no panel | The position is in a row with panels, or the counters do not account for every bad reply. For a position in a row with panels: check the panel's power and connector. Otherwise restart the controller, run again, and report it if it stays. |
 | Test patterns on the card is CHECK | A test pattern is missing on the SD card or has other content. Missing: load it with Arena Studio from `rig/bringup/patterns/10-10/card`. Other content: delete that file from the card in Arena Studio first, then load the test pattern. Run again. |
 | Test patterns on the card fails: "no SD card that it can read" | Put a card in the controller or seat it again, restart the controller, run again. |

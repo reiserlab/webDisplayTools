@@ -71,7 +71,7 @@ import patfile  # noqa: E402
 import records  # noqa: E402
 from arena_interface import frame as lib_frame  # noqa: E402  (the frame of the host link: the fake ports of the serial-link tests build replies with it)
 from arena_interface import messages as m  # noqa: E402  (the lab's Python interface: the checks build their commands with it)
-from link import LinkError, SerialLink, SimLink  # noqa: E402
+from link import LinkError, NotSent, SerialLink, SimLink  # noqa: E402
 
 
 class _Commands:
@@ -217,6 +217,8 @@ class PatchLink:
 
     name = "patched simulated controller"
 
+    not_sent: set = set()  # opcodes that are never written (NotSent), for the one test that sets it
+
     def __init__(self, inner: SimLink, patches: dict | None = None, dead: set | None = None, late: set | None = None, simulated: bool = True, raw: dict | None = None) -> None:
         self.inner = inner
         self.raw = raw or {}  # {opcode: fn(reply frame) -> reply frame}: for a wrong echo or a cut frame
@@ -235,6 +237,8 @@ class PatchLink:
 
     def _request(self, frame: bytes, timeout: float, send) -> bytes:
         self.sent.append(bytes(frame))
+        if frame[0] in self.not_sent:
+            raise NotSent("not sent: the port took none of the request's bytes (test)")
         if frame[0] in self.dead:
             raise LinkError("no answer (test)")
         if frame[0] in self.late:
@@ -513,6 +517,20 @@ def bad_on(panels, total=None):
     return fn
 
 
+def during_run(fn):
+    """A patch of the reply counters that is not yet there at the start of the run: the first
+    reading (right after the feature list) is the simulated controller's own, so what the
+    patch adds came during the run. Without it a patched count is there from the start: old."""
+    seen = []
+
+    def patch(p: bytearray) -> None:
+        seen.append(1)
+        if len(seen) > 1:
+            fn(p)
+
+    return patch
+
+
 bench = {"uniform": True, "rows": 4, "absent": list(range(21, 41))}
 two_rows = {**ANSWERS, "rows": 2}
 
@@ -522,10 +540,12 @@ def pairs_of_40(p: bytearray) -> None:  # the firmware counts the pairs of the p
 
 
 
-def run_bench(d4=None, more=None, answers=None, sim=None):
+def run_bench(d4=None, more=None, answers=None, sim=None, old=False):
+    """d4: a patch of the reply counters. It comes during the run; with old=True it is there
+    from the first reading on, as a count from before the run."""
     patches = {0x1E: pairs_of_40, **(more or {})}
     if d4:
-        patches[0xD4] = d4
+        patches[0xD4] = d4 if old else during_run(d4)
     return run_patched(cat, sim_options=sim or bench, patches=patches, answers=answers or two_rows)
 
 
@@ -2113,7 +2133,7 @@ def verdicts() -> None:
         p[16] = 3  # none
         p[69 + 2 * 4] = 3  # panel 5
 
-    res, _, _ = run_patched(cat, patches={0xD4: bad_replies})
+    res, _, _ = run_patched(cat, patches={0xD4: during_run(bad_replies)})
     check("bad panel replies fail and name the panel", res["panel-replies"].status == "fail" and "panel: 5" in res["panel-replies"].summary, res["panel-replies"].summary)
 
     def good_replies(p: bytearray) -> None:
@@ -2526,6 +2546,134 @@ def review_cases() -> None:
         res["panels-same"].summary,
     )
 
+    # Two panel versions, each with its own firmware image (the bench of 2026-12-31, once its
+    # card held a reference image): the firmware splits the panels as the tables do.
+    def images(first_image_on: set):
+        def patch(p: bytearray) -> None:
+            p[2] = (p[2] | records.INVENTORY_FLAGS["ref_present"] | records.INVENTORY_FLAGS["fp_valid"]) & ~records.INVENTORY_FLAGS["fp_prefix"]
+            for k in range(p[4]):
+                if p[18 + 5 * k] in records.PANEL_FINGERPRINTED:
+                    on_card = p[3] + k + 1 in first_image_on
+                    p[18 + 5 * k] = 3 if on_card else 4  # fw_match, fw_differs
+                    p[19 + 5 * k : 23 + 5 * k] = bytes(p[5:9]) if on_card else bytes([0x11, 0x22, 0x33, 0x44])
+
+        return patch
+
+    def same_with(sim: dict, first_image_on: set):
+        pt = images(first_image_on)
+        res_, _, ctx_ = run_patched(cat, sim_options=sim, patches={0xD0: pt, 0xD1: pt})
+        return res_, ctx_
+
+    res, ctx = same_with({"uniform": False}, set(range(1, 11)))
+    s_ = res["panels-same"].summary
+    rows_ = res["panels-same"].table["rows"]
+    check(
+        "two panel versions, each with its own image: CHECK, the summary says that firmware and tables split the panels into the same 2 groups, and which panels run the card's image",
+        res["panels-same"].status == "check" and "The firmware and the window tables split the panels into the same 2 groups" in s_ and "That fits an arena with 2 panel versions" in s_ and "cannot read the panel version" in s_
+        and "At the controller's last firmware scan, panel 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 ran the image on its SD card" in s_ and "should run one image" not in s_
+        and ["Against the image on the SD card (at the controller's last firmware scan)", "the same image", "1, 2, 3, 4, 5, 6, 7, 8, 9, 10"] in rows_
+        and ["Against the image on the SD card (at the controller's last firmware scan)", "another image", "11, 12, 13, 14, 15, 16, 17, 18, 19, 20"] in rows_
+        and res["panel-identity"].status == "pass" and res["panels-present"].status == "pass",
+        s_,
+    )
+    rec = report.hardware_record({"rig": "r", "by": "b", "when": "w", "simulated": True}, ctx.state)
+    states_ = {pn["panel"]: pn["firmware_state"] for pn in rec["panels"]}
+    check("the record of that run names both states: fw_match on panels 1 to 10, fw_differs on 11 to 20", all(states_[n] == ("fw_match" if n <= 10 else "fw_differs") for n in range(1, 21)), str(states_))
+    res, _ = same_with({"uniform": True}, set(range(1, 11)))
+    s_ = res["panels-same"].summary
+    check(
+        "one panel version with two images: CHECK, and the summary says that panels with the same tables run different images",
+        res["panels-same"].status == "check" and "Not the same on every panel: panel firmware." in s_ and "Panels with the same window tables run different firmware images" in s_ and "update the panels" in s_ and "That fits" not in s_,
+        s_,
+    )
+    res, _ = same_with({"uniform": False}, set(range(1, 6)))
+    s_ = res["panels-same"].summary
+    check(
+        "two panel versions whose images split the panels otherwise than the tables: CHECK, and the summary says that panels of one version run different images",
+        res["panels-same"].status == "check" and "does not split the panels into the same groups as the window tables" in s_ and "should run one image" in s_ and "That fits" not in s_,
+        s_,
+    )
+    real_same = checks.CHECKS["panels-same"]
+
+    def edges_differ(ctx_):  # the trigger edge of panels 11 to 20 is another: a setting of a panel, not a window table
+        for n, rec_ in ctx_.state["identity"].items():
+            if n > 10 and rec_["trig"]:
+                rec_["trig"]["rising_edge"] = not rec_["trig"]["rising_edge"]
+        return real_same(ctx_)
+
+    checks.CHECKS["panels-same"] = edges_differ
+    try:
+        res, _ = same_with({"uniform": True}, set(range(1, 11)))
+    finally:
+        checks.CHECKS["panels-same"] = real_same
+    s_ = res["panels-same"].summary
+    check(
+        "two images on panels with the same window tables and another trigger edge: the trigger edge is no sign of two panel versions",
+        res["panels-same"].status == "check" and "panel firmware, trigger edge" in s_ and "Panels with the same window tables run different firmware images" in s_ and "That fits" not in s_,
+        s_,
+    )
+
+    def only_edges(ctx_):  # no other difference: the trigger edge of panels 11 to 20
+        for n, rec_ in ctx_.state["identity"].items():
+            if n > 10 and rec_["trig"]:
+                rec_["trig"]["rising_edge"] = not rec_["trig"]["rising_edge"]
+        return real_same(ctx_)
+
+    checks.CHECKS["panels-same"] = only_edges
+    try:
+        res, _, _ = run_patched(cat)
+    finally:
+        checks.CHECKS["panels-same"] = real_same
+    s_ = res["panels-same"].summary
+    check(
+        "only the trigger edge differs: CHECK, and it is not put down to two panel versions",
+        res["panels-same"].status == "check" and "Not the same on every panel: trigger edge." in s_ and "settings of a single panel" in s_ and "two panel versions" not in s_,
+        s_,
+    )
+
+    def modes_differ(ctx_):  # the same windows, another mode in force on panels 11 to 20
+        for n, rec_ in ctx_.state["identity"].items():
+            if n > 10 and rec_["scan"]:
+                rec_["scan"]["active_mode"] += 1
+        return real_same(ctx_)
+
+    checks.CHECKS["panels-same"] = modes_differ
+    try:
+        res, _ = same_with({"uniform": True}, set(range(1, 11)))
+    finally:
+        checks.CHECKS["panels-same"] = real_same
+    s_ = res["panels-same"].summary
+    check(
+        "two images on panels with the same windows and another mode in force: the mode is no window table, so this does not 'fit' two panel versions",
+        res["panels-same"].status == "check" and "Panels with the same window tables run different firmware images" in s_ and "That fits" not in s_,
+        s_,
+    )
+
+    def fp_not_valid(p: bytearray) -> None:
+        p[2] = (p[2] | records.INVENTORY_FLAGS["ref_present"]) & ~records.INVENTORY_FLAGS["fp_valid"]
+
+    res, _, _ = run_patched(cat, patches={0xD0: fp_not_valid, 0xD1: fp_not_valid})
+    check(
+        "fingerprints that are not marked valid: no panel is said to run the card's image",
+        not [r for r in res["panels-same"].table["rows"] if "SD card" in r[0]] and "SD card" not in res["panels-same"].summary,
+        f"{res['panels-same'].summary} {res['panels-same'].table['rows']}",
+    )
+
+    def images_with_one_failed(p: bytearray) -> None:
+        images(set(range(1, 11)))(p)
+        for k in range(p[4]):
+            if p[3] + k + 1 == 4:
+                p[18 + 5 * k] = 6  # fw_failed: no fingerprint of panel 4
+                p[19 + 5 * k : 23 + 5 * k] = bytes(4)
+
+    res, _, _ = run_patched(cat, sim_options={"uniform": False}, patches={0xD0: images_with_one_failed, 0xD1: images_with_one_failed})
+    s_ = res["panels-same"].summary
+    check(
+        "a fingerprint that was not read on one panel: the groups are not compared, and nobody is told to update panels",
+        res["panels-same"].status == "check" and "was not read on every panel, so the script cannot say" in s_ and "update the panels" not in s_ and "That fits" not in s_ and "Not read on every panel: panel firmware" in s_,
+        s_,
+    )
+
     def put16(at: int, value: int):
         def fn(p: bytearray) -> None:
             p[at : at + 2] = value.to_bytes(2, "little")
@@ -2730,7 +2878,7 @@ def review_cases() -> None:
         p[8:12] = (9).to_bytes(4, "little")
         p[32:36] = (1).to_bytes(4, "little")
 
-    res, _, _ = run_patched(cat, patches={0xD4: psram_only})
+    res, _, _ = run_patched(cat, patches={0xD4: during_run(psram_only)})
     check(
         "a reply that did not match after a PSRAM frame fails (an error count for the block this firmware sends), and does not say 'on panel: none'",
         res["panel-replies"].status == "fail" and "1 bad replies after a frame from panel memory (PSRAM)" in res["panel-replies"].summary and "on panel: none" not in res["panel-replies"].summary,
@@ -2748,16 +2896,16 @@ def review_cases() -> None:
         and "(active-rows)" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET),
         f"{failed(res)} {res['panel-replies'].summary} / {bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)}",
     )
-    res, _, ctx = run_bench(bad_on(range(21, 41)))
+    res, _, ctx = run_bench(bad_on(range(21, 41)), old=True)
     s_ = res["panel-replies"].summary
     check(
-        "missing replies only from positions beyond the rows the tester named, all accounted for, pass and point to Arena shape",
+        "missing replies from before the run, only from positions beyond the rows the tester named, all accounted for, pass and point to Arena shape",
         res["panel-replies"].status == "pass" and "No bad reply from a panel" in s_ and "40 missing replies" in s_ and "beyond the 2 rows you named" in s_ and "See Arena shape" in s_ and failed(res) == [],
         f"{failed(res)} {s_}",
     )
     why_ = bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)
     check("that run does not become the rig's record: Arena shape needs a person's look, and it is the only check named", "(active-rows)" in why_ and "row setting" in why_, why_)
-    res, _, _ = run_bench(bad_on(range(21, 41)), answers=dict(ANSWERS))
+    res, _, _ = run_bench(bad_on(range(21, 41)), answers=dict(ANSWERS), old=True)
     check(
         "the same with no rows named passes too: the scan found the 2 rows, and Arena shape carries the caveat that a row without power looks the same",
         res["panel-replies"].status == "pass" and "beyond the 2 rows with panels" in res["panel-replies"].summary and res["active-rows"].status == "check" and "a row without power looks the same" in res["active-rows"].summary,
@@ -2783,8 +2931,8 @@ def review_cases() -> None:
     for checked, match, none in ((0, 0, 2), (1, 100, 2), (100, 99, 2)):
         res, _, _ = run_bench(totals(checked, match, none))
         check(f"counters that do not add up get no exemption: {checked} checked, {match} good, {none} missing fails", res["panel-replies"].status == "fail" and "do not add up" in res["panel-replies"].summary, res["panel-replies"].summary)
-    res, _, _ = run_bench(totals(101, 99, 2))
-    check("the same counters when they add up pass", res["panel-replies"].status == "pass" and "2 missing replies" in res["panel-replies"].summary, res["panel-replies"].summary)
+    res, _, _ = run_bench(totals(101, 99, 2), old=True)
+    check("the same counters when they add up, as a count from before the run, pass", res["panel-replies"].status == "pass" and "2 missing replies" in res["panel-replies"].summary, res["panel-replies"].summary)
 
     def also(fn, more):
         def patch(p: bytearray) -> None:
@@ -2858,10 +3006,774 @@ def review_cases() -> None:
     res, _, _ = run_bench(bad_on([3] + list(range(21, 41))))
     s_ = res["panel-replies"].summary
     check("a bad reply from a fitted panel fails and names that panel, apart from the empty positions", res["panel-replies"].status == "fail" and "Bad replies on panel: 3." in s_ and "Also on positions beyond the 2 rows you named" in s_, s_)
-    res, _, _ = run_patched(cat, sim_options=bench, patches={0xD4: bad_on([], total=5)})
+    res, _, _ = run_patched(cat, sim_options=bench, patches={0xD4: during_run(bad_on([], total=5))})
     check("bad replies that no panel is named for fail", res["panel-replies"].status == "fail" and "names no panel" in res["panel-replies"].summary, res["panel-replies"].summary)
-    res, _, _ = run_patched(cat, patches={0xD4: bad_on([7])})
+    res, _, _ = run_patched(cat, patches={0xD4: during_run(bad_on([7]))})
     check("on a full arena a bad reply still fails", res["panel-replies"].status == "fail" and "on panel: 7." in res["panel-replies"].summary, res["panel-replies"].summary)
+    # A count that was there before the run is old: CHECK, with the count and the panel named.
+    # Bad replies that came during the run are FAIL. (The bench of 2026-12-31: panel 16 had 95
+    # bad replies from hours before, none new, and the run failed.)
+    res, link, ctx = run_patched(cat, patches={0xD4: bad_on([7])})
+    s_ = res["panel-replies"].summary
+    check(
+        "a count of bad replies that was there at the start of the run is CHECK: the count and the panel are named, no check fails, and the run is no record",
+        res["panel-replies"].status == "check" and "2 bad replies since start-up or the last clear. Bad replies on panel: 7." in s_ and "The count is old" in s_ and "No reply was checked during this run" in s_
+        and "With --display" in s_ and failed(res) == [] and "(panel-replies)" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET),
+        f"{failed(res)} {s_}",
+    )
+    sent_ = [f[0] for f in link.sent]
+    before_first = sent_[: sent_.index(0xD4)]
+    check("the counters are read once early in the run, before the panels are scanned (0xD0), and once by the check", 0xD0 not in before_first and sent_.count(0xD4) == 2, str(sent_[:12]))
+    res, link, _ = run_patched(cat, sim_options={"uniform": True, "features": 0x1FFFFF & ~(1 << 3)})
+    check("a build without the reply check is never asked for the counters", 0xD4 not in [f[0] for f in link.sent] and res["panel-replies"].status == "not_run", res["panel-replies"].summary)
+
+    def put32_(p: bytearray, at: int, value: int) -> None:
+        p[at : at + 4] = value.to_bytes(4, "little")
+
+    def bench_1231(p: bytearray) -> None:  # the counters of the bench on 2026-12-31, 22:56 (they add up)
+        put32_(p, 4, 45994980)
+        put32_(p, 8, 22997485)
+        put32_(p, 12, 1)
+        put32_(p, 16, 1422794)
+        put32_(p, 36, 21574700)
+        p[69 + 2 * 15 : 71 + 2 * 15] = (95).to_bytes(2, "little")  # panel 16
+        for q in range(21, 41):
+            p[69 + 2 * (q - 1) : 71 + 2 * (q - 1)] = (65535).to_bytes(2, "little")  # at their limit
+
+    def then(base, more):
+        """`base` on every reading, `more` as well from the second reading on."""
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            base(p)
+            if len(seen) > 1:
+                more(p)
+
+        return patch
+
+    def gains(checked: int, match: int, none: int = 0, panel: int = 0):
+        def fn(p: bytearray) -> None:
+            put32_(p, 4, int.from_bytes(p[4:8], "little") + checked)
+            put32_(p, 8, int.from_bytes(p[8:12], "little") + match)
+            put32_(p, 16, int.from_bytes(p[16:20], "little") + none)
+            if panel:
+                at = 69 + 2 * (panel - 1)
+                p[at : at + 2] = (int.from_bytes(p[at : at + 2], "little") + none).to_bytes(2, "little")
+
+        return fn
+
+    res, _, _ = run_bench(bench_1231, old=True)
+    s_ = res["panel-replies"].summary
+    check(
+        "the bench of 2026-12-31 (95 old bad replies on panel 16, counts at their limit on the empty positions, none new): CHECK, not FAIL, and panel 16 is named",
+        res["panel-replies"].status == "check" and "1422795 bad replies since start-up or the last clear. Bad replies on panel: 16. Counts: panel 16: 95." in s_ and "The count is old" in s_ and failed(res) == [],
+        f"{failed(res)} {s_}",
+    )
+    res, _, _ = run_bench(then(bench_1231, gains(120, 120)), old=True)
+    s_ = res["panel-replies"].summary
+    check(
+        "the same with 120 good replies during the run: CHECK, and the summary says how many replies the run checked",
+        res["panel-replies"].status == "check" and "No bad reply from a panel came during this run (120 replies checked in" in s_ and "the count is old" in s_ and ("Bad replies during this run", "0") in [(k.split(" (")[0], v) for k, v in res["panel-replies"].details],
+        s_,
+    )
+    res, _, _ = run_bench(then(bench_1231, gains(121, 120, 1, panel=16)), old=True)
+    s_ = res["panel-replies"].summary
+    check(
+        "the same with one more bad reply on panel 16 during the run: FAIL, for that one reply, and the old count is told apart",
+        res["panel-replies"].status == "fail" and s_.startswith("1 bad replies during this run") and "Bad replies on panel: 16." in s_ and "In all the counters hold 1422796 bad replies" in s_ and "older than this run" in s_ and "21" not in s_.split("In all")[0],
+        s_,
+    )
+    res, _, _ = run_bench(then(bench_1231, gains(103, 100, 3)), old=True)
+    check(
+        "3 more bad replies during the run that no count per panel shows (the counts are at their limit): FAIL, not accounted for",
+        res["panel-replies"].status == "fail" and "3 bad replies during this run" in res["panel-replies"].summary and "names no panel" in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
+
+    def cleared_in_run():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 1:
+                bench_1231(p)
+            else:  # lower than before: another program cleared the counters, and 2 bad replies came after that
+                put32_(p, 4, 50)
+                put32_(p, 8, 48)
+                put32_(p, 16, 2)
+                p[69 + 2 * 2 : 71 + 2 * 2] = (2).to_bytes(2, "little")
+
+        return patch
+
+    res, _, ctx = run_bench(cleared_in_run(), old=True)
+    s_ = res["panel-replies"].summary
+    check(
+        "counters that are lower than at the start of the run were set back during it: FAIL, a fault of the run, and the summary says what they hold now",
+        res["panel-replies"].status == "fail" and "lower than at the start of this run" in s_ and "The counters now hold 50 checked replies, 2 of them bad." in s_ and "set back during the run" in str(ctx.state.get("link_failed")),
+        f"{s_} / {ctx.state.get('link_failed')}",
+    )
+
+    def set_back_clean():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 1:
+                bad_on([7])(p)
+                put32_(p, 4, int.from_bytes(p[4:8], "little") + 1000)
+                put32_(p, 8, int.from_bytes(p[8:12], "little") + 1000)
+            else:  # the 2 bad replies on panel 7 are gone, and 20 good ones came
+                put32_(p, 4, 20)
+                put32_(p, 8, 20)
+                put32_(p, 16, 0)
+                p[69:] = bytes(len(p) - 69)
+
+        return patch
+
+    res, _, ctx = run_patched(cat, patches={0xD4: set_back_clean()})
+    check(
+        "counters that were set back and are clean since do not pass: FAIL, and the run is no record",
+        res["panel-replies"].status == "fail" and "lower than at the start of this run" in res["panel-replies"].summary and bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET) is not None,
+        res["panel-replies"].summary,
+    )
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD4: set_back_clean()}, simulated=False)
+    sent_ = [f[0] for f in link.sent]
+    check(
+        "on a real port, with the display checks allowed: counters that were set back end the run before anything is cleared or shown",
+        res["panel-replies"].status == "fail" and "cleared nothing and showed no test frame" in res["panel-replies"].summary and 0xD5 not in sent_ and 0xFF not in sent_
+        and res["all-on-off"].status == "not_run" and "failed earlier" in res["all-on-off"].summary,
+        f"{res['panel-replies'].summary} / {res['all-on-off'].summary} {[hex(o) for o in sent_[-6:]]}",
+    )
+
+    def wraps():  # 2 old bad replies on panel 7; then 40 good replies carry the 32-bit counters past their end
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            first = len(seen) == 1
+            put32_(p, 4, 2**32 - 10 if first else 30)
+            put32_(p, 8, 2**32 - 12 if first else 28)
+            put32_(p, 16, 2)
+            p[69 + 2 * 6 : 71 + 2 * 6] = (2).to_bytes(2, "little")
+
+        return patch
+
+    res, _, _ = run_patched(cat, patches={0xD4: wraps()})
+    s_ = res["panel-replies"].summary
+    check(
+        "32-bit counters that wrap during the run are not taken for a clear: the 2 old bad replies stay old (CHECK), and 40 good replies are counted for the run",
+        res["panel-replies"].status == "check" and "Bad replies on panel: 7." in s_ and "(40 replies checked in" in s_ and "the count is old" in s_,
+        s_,
+    )
+
+    def cut_short(p: bytearray) -> None:
+        del p[20:]
+
+    def first_readings(n: int, fn):
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) <= n:
+                fn(p)
+
+        return patch
+
+    def reading(n: int, fn):
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == n:
+                fn(p)
+
+        return patch
+
+    def cut_then_good():  # the first reading does not decode; later the counters hold 100 good replies
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 1:
+                cut_short(p)
+            else:
+                put32_(p, 4, 100)
+                put32_(p, 8, 100)
+
+        return patch
+
+    res, _, ctx = run_patched(cat, patches={0xD4: cut_then_good()})
+    s_ = res["panel-replies"].summary
+    check(
+        "a reading at the start of the run that does not decode is a fault of the run, and clean counters later are not a PASS: CHECK, and the run is no record",
+        res["panel-replies"].status == "check" and "100 replies checked since start-up or the last clear, none bad." in s_ and "at the start of this run failed" in s_ and "does not decode" in str(ctx.state.get("link_failed")) and bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET) is not None,
+        f"{s_} / {ctx.state.get('link_failed')}",
+    )
+    res, link, ctx = display_run(["panel-replies"], patches={0xD4: reading(1, cut_short)}, simulated=False)
+    check(
+        "on a real port that reading ends the run: Panel reply errors is NOT RUN and nothing is cleared or shown",
+        res["panel-replies"].status == "not_run" and "failed earlier" in res["panel-replies"].summary and 0xD5 not in [f[0] for f in link.sent] and 0xFF not in [f[0] for f in link.sent],
+        res["panel-replies"].summary,
+    )
+
+    # With the test frame the script clears the counters itself. What it clears is still judged.
+    res, link, _ = display_run(["panel-replies"], patches={0xD4: first_readings(2, bad_on([7]))})
+    s_ = res["panel-replies"].summary
+    check(
+        "with the test frame: an old count that the script clears is CHECK, names the panel, and the details hold what was cleared",
+        res["panel-replies"].status == "check" and "no bad reply from a panel" in s_ and "which the script has cleared" in s_ and "Bad replies on panel: 7." in s_ and "the count is old" in s_
+        and ("Before the script cleared the counters: bad replies", "2") in res["panel-replies"].details and [f[0] for f in link.sent if f[0] in (0xD4, 0xD5, 0xFF, 0x30)] == [0xD4, 0xD4, 0xD5, 0xFF, 0x30, 0xD4],
+        f"{s_} {res['panel-replies'].details}",
+    )
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: reading(2, bad_on([7]))})
+    s_ = res["panel-replies"].summary
+    check(
+        "with the test frame: bad replies that came during the run, before the script cleared the counters, are FAIL though the test frame is clean",
+        res["panel-replies"].status == "fail" and "2 bad replies during this run, before the test frame. Bad replies on panel: 7." in s_ and "The test frame after that" in s_ and "0 bad" in s_,
+        s_,
+    )
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: reading(3, bad_on([7]))})
+    check("with the test frame: a bad reply in the test frame is FAIL as before", res["panel-replies"].status == "fail" and "in a test frame" in res["panel-replies"].summary and "panel: 7." in res["panel-replies"].summary, res["panel-replies"].summary)
+    res, _, _ = display_run(["panel-replies"], sim_options=bench, patches={0x1E: pairs_of_40, 0xD4: first_readings(2, bad_on(range(21, 41)))}, answers={**DISPLAY_ANSWERS, "rows": 2})
+    check(
+        "with the test frame: an old count that is explained (missing replies from positions beyond the rows) stays a PASS",
+        res["panel-replies"].status == "pass" and ("Before the script cleared the counters: bad replies", "40") in res["panel-replies"].details,
+        f"{res['panel-replies'].summary} {res['panel-replies'].details}",
+    )
+
+    # After its scan the controller counts the silence of an empty position apart. A missing
+    # reply from such a position during the run is no left-over of the start.
+    res, _, _ = run_bench(bad_on([21]))
+    s_ = res["panel-replies"].summary
+    check(
+        "missing replies that came during the run from a position beyond the fitted rows are not explained by the start: FAIL",
+        res["panel-replies"].status == "fail" and "where the scan found no panel (21)" in s_ and "answered at some time after the scan and then stopped" in s_,
+        s_,
+    )
+    res, _, _ = display_run(["panel-replies"], sim_options=bench, patches={0x1E: pairs_of_40, 0xD4: reading(3, bad_on([21]))}, answers={**DISPLAY_ANSWERS, "rows": 2})
+    s_ = res["panel-replies"].summary
+    check(
+        "the same in the test frame, after the script's own clear: FAIL",
+        res["panel-replies"].status == "fail" and "where the scan found no panel (21)" in s_ and "answered at some time after the scan and then stopped" in s_,
+        s_,
+    )
+
+    res, link, _ = display_run(["panel-replies"], patches={0xD4: first_readings(2, bad_on([7]))}, raw={0xFF: refuse("Not now (test)")})
+    s_ = res["panel-replies"].summary
+    check(
+        "the test frame is refused after the script cleared an old count: FAIL for the refusal, and the result still holds what was cleared",
+        res["panel-replies"].status == "fail" and "refused the test frame" in s_ and "The counters that the script cleared held 2 bad replies" in s_ and "on position: 7." in s_
+        and ("Before the script cleared the counters: positions with bad replies", "7") in res["panel-replies"].details,
+        f"{s_} {res['panel-replies'].details}",
+    )
+
+    def old_then_frame():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) <= 2:
+                bad_on([7])(p)  # before the clear
+            else:
+                bad_on([9])(p)  # in the test frame
+
+        return patch
+
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: old_then_frame()})
+    s_ = res["panel-replies"].summary
+    check(
+        "an old count on panel 7 and a bad reply on panel 9 in the test frame: FAIL for panel 9, and panel 7's cleared count is named too",
+        res["panel-replies"].status == "fail" and "in a test frame" in s_ and "Bad replies on panel: 9." in s_ and "The counters that the script cleared held 2 bad replies" in s_ and "on position: 7." in s_,
+        s_,
+    )
+
+    # The continuity of the counters is judged whatever the state of the reply check.
+    def check_off_and_back():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 1:
+                bad_on([7])(p)
+            else:  # another program cleared the counters and switched the check off
+                p[1] &= ~0x01
+                put32_(p, 4, 0)
+                put32_(p, 8, 0)
+                put32_(p, 16, 0)
+                p[69:] = bytes(len(p) - 69)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD4: check_off_and_back()}, simulated=False)
+    sent_ = [f[0] for f in link.sent]
+    check(
+        "on a real port: the reply check switched off and the counters set back during the run end the run, and no light is shown",
+        res["panel-replies"].status == "fail" and "At the start of this run it was on" in res["panel-replies"].summary and bool(ctx.state.get("link_failed")) and 0xD5 not in sent_ and 0xFF not in sent_ and res["all-on-off"].status == "not_run",
+        f"{res['panel-replies'].summary} / {res['all-on-off'].summary}",
+    )
+
+    def unchecked_falls():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            put32_(p, 4, 100 if len(seen) == 1 else 120)
+            put32_(p, 8, 100 if len(seen) == 1 else 120)
+            put32_(p, 40, 20 if len(seen) == 1 else 0)  # the counter of unchecked replies
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies"], patches={0xD4: unchecked_falls()})
+    check(
+        "the counter of unchecked replies falls while the others grow: set back, FAIL, and nothing is cleared or shown",
+        res["panel-replies"].status == "fail" and "lower than at the start of this run" in res["panel-replies"].summary and 0xD5 not in [f[0] for f in link.sent] and 0xFF not in [f[0] for f in link.sent],
+        res["panel-replies"].summary,
+    )
+
+    def once(fn):
+        seen = []
+
+        def raw_(reply: bytes) -> bytes:
+            seen.append(1)
+            return fn(reply) if len(seen) == 1 else reply
+
+        return raw_
+
+    link_ = PatchLink(SimLink({"uniform": True}), raw={0xD4: once(refuse("Busy (test)"))})
+    try:
+        ctx = checks.Context(link_, dict(ANSWERS))
+        res = checks.run_checks(ctx, cat)
+    finally:
+        link_.close()
+    s_ = res["panel-replies"].summary
+    check(
+        "the controller refuses the reading at the start of the run, and no reply is checked later: CHECK (not NOT RUN), so the run is no record",
+        res["panel-replies"].status == "check" and "at the start of this run failed" in s_ and "(panel-replies)" in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        f"{res['panel-replies'].status} {s_} / {bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)}",
+    )
+
+    def do_not_add_up(p: bytearray) -> None:
+        put32_(p, 4, 100)
+        put32_(p, 8, 80)
+
+    res, link, _ = display_run(["panel-replies"], patches={0xD4: first_readings(2, do_not_add_up)})
+    check(
+        "counters that do not add up before the test frame: FAIL, and the script clears nothing and shows no test frame",
+        res["panel-replies"].status == "fail" and "The counters do not add up: 100 replies checked, 80 good" in res["panel-replies"].summary and "cleared nothing" in res["panel-replies"].summary
+        and 0xD5 not in [f[0] for f in link.sent] and 0xFF not in [f[0] for f in link.sent],
+        res["panel-replies"].summary,
+    )
+
+    def only_start_wrong():  # 100 checked and 80 good at the start; 120 checked and 120 good later
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            put32_(p, 4, 100 if len(seen) == 1 else 120)
+            put32_(p, 8, 80 if len(seen) == 1 else 120)
+
+        return patch
+
+    res, _, ctx = run_patched(cat, patches={0xD4: only_start_wrong()})
+    s_ = res["panel-replies"].summary
+    check(
+        "a reading at the start of the run that does not add up is no reading: clean counters later are CHECK, not PASS, and the run is no record",
+        res["panel-replies"].status == "check" and "at the start of this run failed (it does not fit: The counters do not add up: 100 replies checked, 80 good" in s_
+        and "(panel-replies)" in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        s_,
+    )
+
+    def ack_check_off(p: bytearray) -> None:
+        p[1] &= ~0x01
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD5: ack_check_off}, simulated=False)
+    sent_ = [f[0] for f in link.sent]
+    check(
+        "on a real port: the answer to the clear says that the reply check is off: FAIL, no test frame, and the run ends",
+        res["panel-replies"].status == "fail" and "does not fit what the script asked for" in res["panel-replies"].summary and 0xFF not in sent_ and res["all-on-off"].status == "not_run",
+        f"{res['panel-replies'].summary} / {res['all-on-off'].summary}",
+    )
+
+    def ack_with_bad(p: bytearray) -> None:
+        put32_(p, 16, 2)
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD5: ack_with_bad}, simulated=False)
+    check(
+        "on a real port: the answer to the clear holds 2 missing replies and 0 checked: FAIL, no test frame, and no later check shows light (frames are being sent: the arena is in use)",
+        res["panel-replies"].status == "fail" and "still hold counts (2 bad replies, 0 replies not judged). No test frame was shown." in res["panel-replies"].summary
+        and 0xFF not in [f[0] for f in link.sent] and bool(ctx.state.get("link_failed")) and res["all-on-off"].status == "not_run",
+        res["panel-replies"].summary,
+    )
+
+    def half_the_positions(p: bytearray) -> None:
+        p[2] = 10
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD4: reading(3, half_the_positions)}, simulated=False)
+    check(
+        "on a real port: the counters are for 10 positions after the test frame and were for 20 before: FAIL, a fault of the run, and no later check shows light",
+        res["panel-replies"].status == "fail" and "for 10 positions after the test frame" in res["panel-replies"].summary and bool(ctx.state.get("link_failed")) and res["all-on-off"].status == "not_run",
+        f"{res['panel-replies'].summary} / {res['all-on-off'].summary}",
+    )
+
+    def ack_off_and_counting(p: bytearray) -> None:
+        p[1] &= ~0x01
+        put32_(p, 4, 20)
+        put32_(p, 8, 20)
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD5: ack_off_and_counting}, simulated=False)
+    check(
+        "on a real port: the answer to the clear says that the check is off and that 20 replies were checked: a fault of the run whatever the counts, and no later check shows light",
+        res["panel-replies"].status == "fail" and "does not fit what the script asked for" in res["panel-replies"].summary and bool(ctx.state.get("link_failed"))
+        and 0xFF not in [f[0] for f in link.sent] and res["all-on-off"].status == "not_run",
+        f"{res['panel-replies'].summary} / {res['all-on-off'].summary}",
+    )
+
+    def ack_with_unchecked(p: bytearray) -> None:
+        put32_(p, 40, 17)
+
+    res, link, _ = display_run(["panel-replies"], patches={0xD5: ack_with_unchecked})
+    check(
+        "the answer to the clear holds 17 replies that were not judged and nothing else: the counters are not clear, FAIL, no test frame",
+        res["panel-replies"].status == "fail" and "still hold counts (0 bad replies, 17 replies not judged)" in res["panel-replies"].summary and 0xFF not in [f[0] for f in link.sent],
+        res["panel-replies"].summary,
+    )
+
+    def ten_positions(p: bytearray, link) -> None:  # from the first reading of the counters on: the row setting was changed after it
+        if 0xD4 in [f[0] for f in link.sent]:
+            p[1] = 10
+
+    def ten_counted(p: bytearray) -> None:
+        p[2] = 10
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD0: ten_positions, 0xD1: ten_positions, 0xD4: during_run(ten_counted)}, simulated=False)
+    sent_ = [f[0] for f in link.sent]
+    check(
+        "on a real port: the counters were for 20 positions at the start, and now they and the inventory are for 10: the first reading is kept, "
+        "the change is a fault of the run, nothing is cleared and no light is shown",
+        res["panel-replies"].status == "fail" and "At the start of this run they were for 20" in res["panel-replies"].summary and bool(ctx.state.get("link_failed"))
+        and 0xD5 not in sent_ and 0xFF not in sent_ and res["all-on-off"].status == "not_run",
+        f"{res['panel-replies'].summary} / {res['all-on-off'].summary}",
+    )
+
+    def wraps_and_does_not_add_up():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            put32_(p, 4, 2**32 - 16 if len(seen) == 1 else 0)
+            put32_(p, 8, 2**32 - 16 if len(seen) == 1 else 1)
+
+        return patch
+
+    res, _, _ = run_patched(cat, patches={0xD4: wraps_and_does_not_add_up()})
+    check(
+        "counters that wrap to 0 checked replies and 1 good one: the sums do not agree, so no PASS",
+        res["panel-replies"].status == "check" and "The counters do not add up: 0 replies checked, 1 good" in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
+
+    def start_wrong_then_old():  # a first reading that does not add up; then 2 bad replies on position 7 before the test frame; a clean test frame
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 1:
+                put32_(p, 4, 100)
+                put32_(p, 8, 80)
+            elif len(seen) == 2:
+                bad_on([7])(p)
+
+        return patch
+
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: start_wrong_then_old()})
+    s_ = res["panel-replies"].summary
+    check(
+        "with the test frame and no reading from the start: a count that the script cleared is of unknown age, and is not called old",
+        res["panel-replies"].status == "check" and "a count of unknown age, which the script has cleared" in s_ and "Bad replies on panel: 7." in s_ and "older count" not in s_ and "the count is old" not in s_,
+        s_,
+    )
+
+    # ── the cases the fifth review found ──
+    def supply_not_good(p: bytearray) -> None:
+        p[1] &= ~0x02  # the power-good flag: the script shows no test frame
+
+    def seen_then_gone():  # before the test frame: 2 bad replies on position 7. Then another program clears, and 1000 good replies follow.
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 2:
+                bad_on([7])(p)
+            elif len(seen) > 2:
+                put32_(p, 4, int.from_bytes(p[4:8], "little") + 1000)
+                put32_(p, 8, int.from_bytes(p[8:12], "little") + 1000)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies"], patches={0x9B: supply_not_good, 0xD4: seen_then_gone()}, simulated=False)
+    check(
+        "bad replies that the script read before a test frame it could not show, and that are gone at the next reading: not a PASS, a fault of the run "
+        "(every reading must continue the one before it)",
+        res["panel-replies"].status == "fail" and "lower than at an earlier reading of this run" in res["panel-replies"].summary and bool(ctx.state.get("link_failed"))
+        and 0xD5 not in [f[0] for f in link.sent],
+        res["panel-replies"].summary,
+    )
+
+    def start_wrong_off_and_ten():  # the first reading: sums wrong, check off, 10 positions. Later: as the controller is.
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 1:
+                p[1] &= ~0x01
+                p[2] = 10
+                put32_(p, 4, 100)
+                put32_(p, 8, 80)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD4: start_wrong_off_and_ten()}, simulated=False)
+    sent_ = [f[0] for f in link.sent]
+    check(
+        "on a real port: a first reading whose sums are wrong still says that the check was off: the check is on later, a fault of the run, nothing cleared, no light",
+        res["panel-replies"].status == "fail" and "The panel reply check is on. At the start of this run it was off" in res["panel-replies"].summary and bool(ctx.state.get("link_failed"))
+        and 0xD5 not in sent_ and 0xFF not in sent_ and res["all-on-off"].status == "not_run",
+        f"{res['panel-replies'].summary} / {res['all-on-off'].summary}",
+    )
+
+    def start_wrong_and_ten():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 1:
+                p[2] = 10
+                put32_(p, 4, 100)
+                put32_(p, 8, 80)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies"], patches={0xD4: start_wrong_and_ten()}, simulated=False)
+    check(
+        "on a real port: a first reading whose sums are wrong still says that it was for 10 positions: 20 later is a fault of the run, nothing cleared",
+        res["panel-replies"].status == "fail" and "At the start of this run they were for 10" in res["panel-replies"].summary and bool(ctx.state.get("link_failed")) and 0xD5 not in [f[0] for f in link.sent],
+        res["panel-replies"].summary,
+    )
+
+    def good_count_wraps():  # the count of good replies wraps to 0 during the run; 20 replies from empty positions keep "checked" above 0
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            put32_(p, 36, 20)
+            put32_(p, 8, 2**32 - 10 if len(seen) == 1 else 0)
+            put32_(p, 4, 10 if len(seen) == 1 else 20)
+
+        return patch
+
+    res, _, _ = run_patched(cat, patches={0xD4: good_count_wraps()})
+    check(
+        "the count of good replies wraps to 0 during the run, which saw 10 good ones: not 'not one good'",
+        res["panel-replies"].status == "pass" and "not one good" not in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
+
+    def old_and_all_bad(p: bytearray) -> None:  # there from the start: 2 replies checked, both missing, on position 7
+        put32_(p, 4, 2)
+        put32_(p, 8, 0)
+        put32_(p, 16, 2)
+        p[69 + 12 : 71 + 12] = (2).to_bytes(2, "little")
+
+    res, _, _ = run_patched(cat, patches={0xD4: old_and_all_bad})
+    s_ = res["panel-replies"].summary
+    check(
+        "an old count with not one good reply: CHECK, and the panel and its count are still named",
+        res["panel-replies"].status == "check" and "and not one good." in s_ and "Bad replies on panel: 7." in s_ and "Counts: panel 7: 2." in s_,
+        s_,
+    )
+
+    PatchLink.not_sent = {0xD5}
+    try:
+        res, link, _ = display_run(["panel-replies"], patches={0xD4: bad_on([7])})
+    finally:
+        PatchLink.not_sent = set()
+    s_ = res["panel-replies"].summary
+    check(
+        "a clear that never left this computer: the result does not say that the script sent a clear or cleared a count, and no test frame is shown",
+        res["panel-replies"].status == "fail" and "not sent" in s_ and "sent a clear" not in s_ and "script cleared" not in s_ and 0xFF not in [f[0] for f in link.sent],
+        s_,
+    )
+
+    # ── the cases the sixth review found ──
+    res, link, ctx = display_run(["panel-replies"], patches={0x9B: supply_not_good})
+    s_ = res["panel-replies"].summary
+    check(
+        "with --display and a supply that is not good: no test frame, so clean counters are CHECK, not PASS or NOT RUN, and the run is no record",
+        res["panel-replies"].status == "check" and "The script showed no test frame" in s_ and "These are the counters as they are, not the replies of a test frame." in s_
+        and 0xD5 not in [f[0] for f in link.sent] and "(panel-replies)" in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        s_,
+    )
+
+    def two_billion(p: bytearray) -> None:
+        put32_(p, 4, 2 * 10**9)
+        put32_(p, 8, 2 * 10**9)
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off"], patches={0xD4: reading(3, two_billion)}, simulated=False)
+    check(
+        "on a real port: two billion replies after a test frame of 4 s are not the counters that the script cleared: FAIL, a fault of the run",
+        res["panel-replies"].status == "fail" and "cannot check that many" in res["panel-replies"].summary and bool(ctx.state.get("link_failed")) and res["all-on-off"].status == "not_run",
+        res["panel-replies"].summary,
+    )
+
+    res, _, _ = display_run(["panel-replies"], patches={0x9B: supply_not_good, 0xD4: reading(3, bad_on([7]))}, raw={0xD4: once(refuse("Busy (test)"))})
+    s_ = res["panel-replies"].summary
+    check(
+        "no reading from the start, a clean reading before a test frame that could not be shown, then 2 bad replies on panel 7: they came during this run, FAIL",
+        res["panel-replies"].status == "fail" and "Bad replies on panel: 7." in s_ and "after the script's reading before the test frame" in s_,
+        s_,
+    )
+
+    def good_count_wraps_before_the_frame():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) <= 2:
+                put32_(p, 36, 20)
+                put32_(p, 8, 2**32 - 10 if len(seen) == 1 else 0)
+                put32_(p, 4, 10 if len(seen) == 1 else 20)
+
+        return patch
+
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: good_count_wraps_before_the_frame()})
+    check(
+        "with the test frame: the count of good replies wraps to 0 before the clear, in a run that saw 10 good ones: not 'not one good'",
+        res["panel-replies"].status == "pass" and "not one good" not in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
+
+    def old_then_frame_unaccounted():  # 2 old bad replies on position 7; after the test frame 60 replies that no counter accounts for
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) <= 2:
+                bad_on([7])(p)
+            else:
+                put32_(p, 4, int.from_bytes(p[4:8], "little") + 60)
+
+        return patch
+
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: old_then_frame_unaccounted()})
+    s_ = res["panel-replies"].summary
+    check(
+        "with the test frame: an old count, and sums that are wrong after the frame: CHECK, and the result does not say that the frame or the run was clean",
+        res["panel-replies"].status == "check" and "The counters do not add up" in s_ and "Bad replies on panel: 7." in s_ and "no bad reply from a panel" not in s_ and "No bad reply from a panel came" not in s_,
+        s_,
+    )
+
+    def nth_raw(n: int, fn):
+        seen = []
+
+        def raw_(reply: bytes) -> bytes:
+            seen.append(1)
+            return fn(reply) if len(seen) == n else reply
+
+        return raw_
+
+    res, link, ctx = display_run(["panel-replies"], raw={0xD4: nth_raw(2, refuse("Busy (test)"))})
+    s_ = res["panel-replies"].summary
+    check(
+        "with --display: the reading before the test frame is refused, so no test frame is shown: CHECK, not PASS or NOT RUN, and the run is no record",
+        res["panel-replies"].status == "check" and "The script showed no test frame: The controller refused the reading of the counters before it. These are the counters as they are" in s_
+        and 0xD5 not in [f[0] for f in link.sent] and "(panel-replies)" in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        s_,
+    )
+
+    def old_then_unaccounted():  # 2 old bad replies on position 7; at the last reading 50 more checked and only 10 more good
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            bad_on([7])(p)
+            if len(seen) > 1:
+                put32_(p, 4, int.from_bytes(p[4:8], "little") + 50)
+                put32_(p, 8, int.from_bytes(p[8:12], "little") + 10)
+
+        return patch
+
+    res, _, _ = run_patched(cat, patches={0xD4: old_then_unaccounted()})
+    s_ = res["panel-replies"].summary
+    check(
+        "an old count, and a last reading whose sums are wrong: CHECK, and the script does not say that no bad reply came during the run",
+        res["panel-replies"].status == "check" and "Bad replies on panel: 7." in s_ and "The counters do not add up" in s_ and "cannot say what came during this run" in s_ and "No bad reply from a panel came" not in s_,
+        s_,
+    )
+
+    def wraps_to_zero():
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            put32_(p, 4, 2**32 - 16 if len(seen) == 1 else 0)
+            put32_(p, 8, 2**32 - 16 if len(seen) == 1 else 0)
+
+        return patch
+
+    res, _, _ = run_patched(cat, patches={0xD4: wraps_to_zero()})
+    check(
+        "counters that wrap to exactly 0 during the run: the 16 good replies of the run are judged (PASS), not 'no reply has been checked'",
+        res["panel-replies"].status == "pass" and "16 replies checked during this run" in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
+
+    def pixel_and_stored(p: bytearray) -> None:
+        bad_on([7])(p)
+        put32_(p, 32, 3)  # 3 bad replies after a frame from panel memory: no panel is named for them
+        put32_(p, 4, int.from_bytes(p[4:8], "little") + 3)
+
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: first_readings(2, pixel_and_stored)}, raw={0xFF: refuse("Not now (test)")})
+    s_ = res["panel-replies"].summary
+    check(
+        "what the script cleared: 2 bad replies on position 7 and 3 after frames from panel memory are told apart (no position is named for the 3)",
+        res["panel-replies"].status == "fail" and "held 2 bad replies since start-up or the last clear, on position: 7, and 3 bad replies after a frame from panel memory." in s_,
+        s_,
+    )
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: first_readings(2, bad_on([7]))}, raw={0xD5: refuse("Busy (test)")})
+    s_ = res["panel-replies"].summary
+    check(
+        "the controller refuses the clear: FAIL for that, and the result does not say that the script cleared anything",
+        res["panel-replies"].status == "fail" and "refused to clear" in s_ and "script cleared" not in s_ and not [d for d in res["panel-replies"].details if "cleared" in d[0]],
+        f"{s_} {res['panel-replies'].details}",
+    )
+    res, _, _ = display_run(["panel-replies"], patches={0xD4: first_readings(2, bad_on([7]))}, dead={0xFF})
+    s_ = res["panel-replies"].summary
+    check(
+        "the reply to the test frame is lost after the script cleared an old count: the failed result still says what was cleared",
+        res["panel-replies"].status == "fail" and "The counters that the script cleared held 2 bad replies" in s_ and "on position: 7." in s_,
+        s_,
+    )
+
+    # What two readings differ by.
+    def counts(checked=0, match=0, none=0, per=(0, 0, 0), panels=3, unchecked=0):
+        return {"panels": panels, "checked": checked, "match": match, "absent": 0, "empty": 0, "none": none, "mismatch": 0, "psram_empty": 0, "psram_none": 0, "psram_mismatch": 0, "unchecked": unchecked, "bad_per_panel": list(per)}
+
+    d, why = checks._replies_since(counts(100, 98, 2, (2, 0, 0)), counts(150, 147, 3, (2, 1, 0)), 1000)
+    check("what the counters gained between two readings: 50 checked, 49 good, 1 bad, on panel 2", why == "" and (d["checked"], d["match"], d["none"], d["bad_per_panel"], d["at_limit"]) == (50, 49, 1, [0, 1, 0], []), str(d))
+    check("a counter that went down between two readings was set back", checks._replies_since(counts(100, 98, 2, (2, 0, 0)), counts(10, 10), 1000) == (None, "set back"))
+    check("counters that went down to a clean state were set back too", checks._replies_since(counts(1102, 1100, 2, (2, 0, 0)), counts(20, 20), 10**6) == (None, "set back"))
+    check("a count per panel that went down: set back (it stops at 65535 and never wraps)", checks._replies_since(counts(100, 98, 2, (2, 0, 0)), counts(100, 98, 2, (0, 2, 0)), 1000) == (None, "set back"))
+    check("a counter that gained more than the controller can check in the time was set back", checks._replies_since(counts(100, 100), counts(5000, 5000), 1000) == (None, "set back"))
+    check("the counter of unchecked replies that went down while the others grew: set back", checks._replies_since(counts(100, 100, unchecked=20), counts(120, 120, unchecked=0), 1000) == (None, "set back"))
+    check("readings for another number of positions do not continue each other", checks._replies_since(counts(panels=3), counts(panels=2), 1000) == (None, "positions"))
+    d, why = checks._replies_since(counts(2**32 - 10, 2**32 - 12, 2, (2, 0, 0)), counts(30, 28, 2, (2, 0, 0)), 1000)
+    check("32-bit counters that wrapped between two readings: 40 checked, 40 good, no bad reply gained", why == "" and (d["checked"], d["match"], checks._bad_count(d), d["bad_per_panel"]) == (40, 40, 0, [0, 0, 0]), str(d))
+    d, why = checks._replies_since(counts(100, 0, 100, (65000, 0, 0)), counts(1100, 0, 1100, (65535, 0, 0)), 10**6)
+    check("a count per panel that reached its limit between two readings is marked: what it gained is a lower bound", d["at_limit"] == [1] and d["bad_per_panel"][0] == 535, str(d))
+    d, why = checks._replies_since(counts(100, 0, 100, (65535, 0, 0)), counts(100, 0, 100, (65535, 0, 0)), 1000)
+    check("a count per panel that was at its limit before and gained nothing is not marked", d["at_limit"] == [] and checks._bad_count(d) == 0, str(d))
+
     res, _, _ = run_patched(cat, sim_options=bench, answers={**ANSWERS, "rows": 2})
     s_ = res["panels-present"].summary
     check(
@@ -3860,7 +4772,7 @@ def review_cases_card() -> None:
         p[4:8] = (42).to_bytes(4, "little")
         p[28:32] = (42).to_bytes(4, "little")  # all 42 missing while a stored pattern played
 
-    res, _, _ = run_patched(cat, patches={0xD4: replies_none_good})
+    res, _, _ = run_patched(cat, patches={0xD4: during_run(replies_none_good)})
     check("42 replies checked, none good (missing after PSRAM frames) fails", res["panel-replies"].status == "fail" and "not one good" in res["panel-replies"].summary, res["panel-replies"].summary)
 
     def replies(checked: int, match: int, absent: int = 0):
@@ -3871,7 +4783,7 @@ def review_cases_card() -> None:
 
         return fn
 
-    res, _, _ = run_patched(cat, patches={0xD4: replies(42, 0)})
+    res, _, _ = run_patched(cat, patches={0xD4: during_run(replies(42, 0))})
     check("42 replies checked and not one good fails", res["panel-replies"].status == "fail" and "not one good" in res["panel-replies"].summary, res["panel-replies"].summary)
     res, _, _ = run_patched(cat, patches={0xD4: replies(42, 40)})
     check("42 replies checked, 40 good, none counted bad: the counters do not add up (CHECK)", res["panel-replies"].status == "check" and "add up" in res["panel-replies"].summary, res["panel-replies"].summary)

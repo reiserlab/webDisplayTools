@@ -89,6 +89,7 @@ IDENTITY_WAIT_S = 60.0
 PRESENT = records.PANEL_PRESENT  # inventory statuses of a panel that answered the scan
 ABSENT = 1  # inventory status of a position where the scan found no panel (0 = not scanned)
 FINGERPRINTED = records.PANEL_FINGERPRINTED  # only these carry a firmware fingerprint
+FW_MATCH, FW_DIFFERS = records.PANEL_STATUS_NAMES.index("fw_match"), records.PANEL_STATUS_NAMES.index("fw_differs")
 
 
 # ── catalog ──────────────────────────────────────────────────────────────────────────────
@@ -892,6 +893,7 @@ def check_features(ctx: Context) -> Result:
     bits = info["feature_bits"]
     if bits is None:
         return Result("features", FAIL, "This firmware has no feature list. It is older than this bring-up expects.")
+    _note_replies_start(ctx)  # the first moment at which it is known that the build has the counters
     rows = [[str(bit), text, "yes" if (bits >> bit) & 1 else "no"] for bit, text in sorted(records.FEATURE_TEXT.items())]
     unknown = [b for b in range(32) if (bits >> b) & 1 and b not in records.FEATURE_TEXT]
     notes = []
@@ -1521,6 +1523,8 @@ def check_panels_same(ctx: Context) -> Result:
     rows = []
     differ = []
     unread = []
+    split: dict[str, set] = {}  # a setting that differs -> the groups of panels it splits the arena into
+    FIRMWARE, TABLES = "Panel firmware", ("Standard table", "Triggered table")
     for name, get in aspects.items():
         groups: dict[str, list[int]] = {}
         for panel, rec in sorted(by_panel.items()):
@@ -1529,13 +1533,57 @@ def check_panels_same(ctx: Context) -> Result:
             unread.append(name.lower())
         if len([v for v in groups if v != NOT_READ]) > 1:
             differ.append(name.lower())
+            split[name] = {tuple(members) for members in groups.values()}
         for value, members in groups.items():
             rows.append([name, value, _panels(members)])
+    # Against the reference image on the controller's SD card, when it holds one: the
+    # controller's own verdict per panel (the inventory's state), not a comparison by this script.
+    # Only for a panel whose fingerprint is a value (as the table above and the report).
+    on_card = [e["panel"] for e in inv["entries"] if e["panel"] in by_panel and e["panel"] in crc and e["status"] == FW_MATCH] if records.reference_present(inv) else []
+    not_on_card = [e["panel"] for e in inv["entries"] if e["panel"] in by_panel and e["panel"] in crc and e["status"] == FW_DIFFERS] if records.reference_present(inv) else []
+    if on_card:
+        rows.append(["Against the image on the SD card (at the controller's last firmware scan)", "the same image", _panels(on_card)])
+    if not_on_card:
+        rows.append(["Against the image on the SD card (at the controller's last firmware scan)", "another image", _panels(not_on_card)])
     table = {"head": ["Setting", "Value", "Panels"], "rows": rows}
     not_covered = sorted(set(_present(ctx)) - set(by_panel))
     covered_text = f" No identity was read from panel: {_panels(not_covered)}, so the comparison leaves them out." if not_covered else ""
     if differ:
-        text = "Not the same on every panel: " + ", ".join(differ) + ". This is expected only for an arena with two panel versions."
+        text = "Not the same on every panel: " + ", ".join(differ) + "."
+        # The script cannot read a panel's hardware version. It says what the groups show: two
+        # panel versions have two firmware images and two sets of window tables, so the firmware
+        # and the window tables then split the panels into the same groups. (The trigger edge
+        # and the checksum are settings of one panel, not of a panel version.)
+        # A window table is its four windows: the mode in force is a setting, not the table.
+        windows = (lambda r: tuple(r["scan"]["active_windows"]) if r["scan"] else None, lambda r: tuple(r["trig"]["windows"]) if r["trig"] else None)
+        tables = []
+        for get_windows in windows:
+            by_value: dict = {}
+            for panel, rec in sorted(by_panel.items()):
+                by_value.setdefault(get_windows(rec), []).append(panel)
+            if len([v for v in by_value if v is not None]) > 1:
+                tables.append({tuple(members) for members in by_value.values()})
+        firmware = split.get(FIRMWARE)
+        if firmware is None and tables:
+            text += " Window tables that differ are expected only for an arena with two panel versions."
+        elif firmware is None:
+            text += " These are settings of a single panel, not of a panel version: the panels of one arena should agree in them."
+        elif any(k.lower() in unread for k in (FIRMWARE, *TABLES)):
+            text += " The firmware or a window table was not read on every panel, so the script cannot say whether they differ between the same groups of panels."
+        elif tables and all(v == firmware for v in tables):
+            n = len(firmware)
+            text += (
+                f" The firmware and the window tables split the panels into the same {n} groups (" + "; ".join("panel " + _panels(list(g)) for g in sorted(firmware)) + "). "
+                f"That fits an arena with {n} panel versions, each with its own firmware image and tables. The script cannot read the panel version itself: "
+                "on an arena with one panel version, update the panels."
+            )
+        elif tables:
+            text += " The firmware does not split the panels into the same groups as the window tables, so this does not fit two panel versions that each have their own image: see the groups in the table. Panels of one version should run one image."
+        else:
+            text += " Panels with the same window tables run different firmware images. Panels of one version should run one image: update the panels."
+        if on_card and not_on_card:
+            # the controller's verdict from its start-up: a panel that got new firmware since then shows its old state
+            text += f" At the controller's last firmware scan, panel {_panels(on_card)} ran the image on its SD card, and panel {_panels(not_on_card)} another image."
         if unread:
             text += " Not read on every panel: " + ", ".join(unread) + "."
         return Result("panels-same", CHECK, text + covered_text, table=table)
@@ -1567,10 +1615,328 @@ def _test_frame_hint(ctx: Context) -> str:
     return f"The script showed no test frame: {no.summary}" if no else ""
 
 
+# The counters of the panel reply check (32 bits each; they wrap). Between two clears they only grow.
+REPLY_COUNTS = ("checked", "match", "absent", "empty", "none", "mismatch", "psram_empty", "psram_none", "psram_mismatch")
+SINCE_START_UP = "since start-up or the last clear"
+# No arena gets near this many frames a second. It bounds what a counter can gain between two
+# readings, which tells a counter that wrapped from a counter that was set back.
+REPLY_FRAMES_PER_S_MAX = 2000
+REPLIES_SET_BACK = "the panel reply counters were set back during the run: another program is using this controller, or the controller restarted"
+
+
+def _note_replies_start(ctx: Context) -> None:
+    """Read the panel reply counters once, early in the run. Panel reply errors compares its
+    own reading with this one: a bad reply that came during the run is a fault of now, and a
+    count that was there before the run is old. Only a build that has the counters is asked.
+    When the reading fails, the state holds why, and Panel reply errors does not pass."""
+    if "replies_start" in ctx.state or not ctx.has(records.FEATURE["panel_reply_check"]):
+        return
+    ctx.state["replies_start"] = None
+    what = "panel reply counters, at the start of the run"
+    try:
+        rec = ctx.read(records.decode_panel_reply_summary, m.get_panel_reply_stats(), what)  # a record that does not decode stops the run, as everywhere
+    except Unsupported as e:
+        ctx.state["replies_start_problem"] = f"the command was {e}"
+        return
+    except LinkError as e:
+        ctx.fault(f"{what}: {e}")  # as in any check: on a real port the run ends here
+        ctx.state["replies_start_problem"] = str(e)
+        return
+    if rec is None:
+        ctx.state["replies_start_problem"] = "the controller refused it, or its record does not decode"
+        return
+    # "unfit": the reading does not fit itself. Its counts are then no base for a comparison,
+    # but what it says about the switch of the check and the number of positions still is.
+    unfit = _reading_problem(ctx, rec, arena=False)
+    ctx.state["replies_start"] = {"rec": rec, "at": time.monotonic(), "unfit": unfit}
+    if unfit:
+        ctx.state["replies_start_problem"] = "it does not fit: " + unfit
+
+
+def _replies_since(before: dict, now: dict, gain_max: int) -> tuple[dict | None, str]:
+    """What the counters gained between two readings, as a record of the same form: (gained, "").
+    Or (None, why) when `now` does not continue `before`:
+      "positions"  the two readings are for another number of positions;
+      "set back"   a counter is lower than it was and did not wrap: the counters were cleared
+                   (by another program) or the controller restarted.
+    A 32-bit counter wraps; a count per panel stops at 65535 and never wraps. `gain_max`: the
+    most replies the controller can have checked between the two readings. A counter that
+    gained more than that (taken with the wrap) was set back."""
+    a, b = before["bad_per_panel"], now["bad_per_panel"]
+    if before["panels"] != now["panels"] or len(a) != len(b):
+        return None, "positions"
+    gained = {k: _delta32(now[k], before[k]) for k in REPLY_COUNTS}
+    # "unchecked" is not a class of checked replies (it is no part of the sums), but it is a
+    # counter of the same record, and a clear sets it back with the others.
+    unchecked = _delta32(now["unchecked"], before["unchecked"])
+    if any(g > gain_max for g in (*gained.values(), unchecked)) or any(y < x for x, y in zip(a, b)):
+        return None, "set back"
+    out = dict(now)
+    out.update(gained)
+    out["unchecked"] = unchecked
+    out["bad_per_panel"] = [y - x for x, y in zip(a, b)]
+    # A count per panel stops at 65535: what such a panel gained is then a lower bound.
+    out["at_limit"] = [i + 1 for i, (x, y) in enumerate(zip(a, b)) if y >= 0xFFFF and y > x]
+    return out, ""
+
+
+def _continues(ctx: Context, earlier: dict, rec: dict, when: str) -> tuple[dict | None, str]:
+    """(what the counters gained since an earlier reading of this run, ""), or (None, what is
+    wrong) when `rec` does not continue it: a fault of the run (see Context.fault). (None, "")
+    when the earlier reading does not fit itself: its counts are then not compared."""
+    was = earlier["rec"]
+    if was["check_on"] != rec["check_on"]:
+        # The script switches the check on only with its own clear, after this comparison.
+        now_, then = ("on", "off") if rec["check_on"] else ("off", "on")
+        ctx.fault(f"the panel reply check was switched {now_} during the run: another program is using this controller, or the controller restarted")
+        return None, f"The panel reply check is {now_}. {when[0].upper() + when[1:]} it was {then}: another program switched it, or the controller restarted. The replies of this run cannot be judged."
+    positions = f"The panel reply counters are for {rec['panels']} positions. {when[0].upper() + when[1:]} they were for {was['panels']}: the row setting was changed during the run."
+    if earlier.get("unfit"):
+        if was["panels"] != rec["panels"] or len(was["bad_per_panel"]) != len(rec["bad_per_panel"]):
+            ctx.fault("the panel reply counters are for another number of positions than earlier in the run: another program is using this controller")
+            return None, positions
+        if any(y < x for x, y in zip(was["bad_per_panel"], rec["bad_per_panel"])):
+            # a count per panel never falls (it stops at 65535), whatever the sums of that reading were
+            ctx.fault(REPLIES_SET_BACK)
+            return None, f"The panel reply counters are lower than {when}: another program cleared them, or the controller restarted. What they held is lost, so the replies of this run cannot be judged."
+        return None, ""
+    seconds = time.monotonic() - earlier["at"] + 10  # generous: the controller's clock is not this computer's
+    gained, why = _replies_since(was, rec, int(seconds * REPLY_FRAMES_PER_S_MAX * max(len(rec["bad_per_panel"]), 1)))
+    if gained is not None:
+        return gained, ""
+    ctx.fault(REPLIES_SET_BACK if why == "set back" else "the panel reply counters are for another number of positions than earlier in the run: another program is using this controller")
+    if why == "positions":
+        return None, positions
+    return None, f"The panel reply counters are lower than {when}: another program cleared them, or the controller restarted. What they held is lost, so the replies of this run cannot be judged."
+
+
+def _replies_of_run(ctx: Context, rec: dict) -> tuple[dict | None, str]:
+    """(what the counters gained since the reading at the start of the run, ""), or (None, what
+    is wrong) when `rec` does not continue that reading or the reading before it. That is a
+    fault of the run (see Context.fault): somebody else uses the controller, or it restarted.
+    (None, "") when there is no reading from the start to compare the counts with.
+
+    Every reading that passes here is kept as the last one, and the next must continue it: a
+    reading with bad replies that the script took and did not judge (the test frame was not
+    shown after it) cannot be followed by counters that no longer hold them."""
+    gained = None
+    start = ctx.state.get("replies_start")
+    if start:
+        gained, lost = _continues(ctx, start, rec, "at the start of this run")
+        if lost:
+            return None, lost
+    last = ctx.state.get("replies_last")
+    if last is not None and last["rec"] is not rec:
+        since_last, lost = _continues(ctx, last, rec, "at an earlier reading of this run")
+        if lost:
+            return None, lost
+        if gained is None and since_last is not None:
+            # No reading from the start. What came since the last reading is of this run all the same.
+            gained = dict(since_last, since_last_reading=True)
+    if last is None or last["rec"] is not rec:
+        ctx.state["replies_last"] = {"rec": rec, "at": time.monotonic()}
+    return gained, ""
+
+
+def _cleared_note(before_clear: dict) -> tuple[str, list]:
+    """What the script's own clear took away: a sentence for a result that is about something
+    else, and the rows for the details of every result after the clear. `before_clear`: the
+    reading before the clear, and whether the clear took effect (see _reply_test_frame)."""
+    rec, done = before_clear["rec"], before_clear["done"]
+    if done is False:
+        return "", []  # nothing was cleared: the counters still hold it
+    bad = _bad_count(rec)
+    stored = rec["psram_empty"] + rec["psram_none"] + rec["psram_mismatch"]  # the controller names no panel for these
+    panels = [i + 1 for i, n in enumerate(rec["bad_per_panel"]) if n]
+    head = "Before the script cleared the counters" if done else "Before the script's clear (it is not known whether it took effect)"
+    rows = [(f"{head}: replies checked {SINCE_START_UP}", str(rec["checked"])), (f"{head}: bad replies", str(bad))]
+    if panels:
+        rows.append((f"{head}: positions with bad replies", _panels(panels)))
+    if stored:
+        rows.append((f"{head}: bad replies after a frame from panel memory (no position named)", str(stored)))
+    if not (bad or panels):
+        return "", rows
+    held = f"{bad - stored} bad replies {SINCE_START_UP}" + (f", on position: {_panels(panels)}" if panels else "")
+    if stored:
+        held += f", and {stored} bad replies after a frame from panel memory"
+    if done:
+        return f" The counters that the script cleared held {held}.", rows
+    return f" The script sent a clear of the counters and does not know whether it took effect. Before it they held {held}.", rows
+
+
+def _adds_up(rec: dict) -> bool:
+    """The firmware counts every checked reply in exactly one of eight counters (32 bits each)."""
+    return (rec["match"] + rec["absent"] + _bad_count(rec)) & 0xFFFFFFFF == rec["checked"] & 0xFFFFFFFF
+
+
+def _reading_problem(ctx: Context, rec: dict, arena: bool = True) -> str:
+    """"" when a reading of the reply counters fits itself and the arena, else what does not.
+    Every reading that a verdict rests on is held against this: the one from the start of the
+    run, the one before the script's clear, and the last one. `arena=False` for the reading
+    from the start: the inventory in the state is the latest one, and positions that changed
+    since the start are a fault of the run that the comparison of the readings finds
+    (_replies_of_run), not a reason to drop the reading."""
+    if len(rec["bad_per_panel"]) < rec["panels"]:
+        return f"The reply counters name {rec['panels']} positions but hold counts for {len(rec['bad_per_panel'])}. The record does not fit itself."
+    inv = ctx.state.get("inventory")
+    if arena and inv and rec["panels"] != inv["panel_count"]:
+        return f"The reply counters are for {rec['panels']} positions and the panel inventory has {inv['panel_count']}. The two must agree."
+    if not _adds_up(rec):
+        return f"The counters do not add up: {rec['checked']} replies checked, {rec['match']} good, {rec['absent']} from empty positions, {_bad_count(rec)} bad."
+    return ""
+
+
+def _bad_count(rec: dict) -> int:
+    return rec["empty"] + rec["none"] + rec["mismatch"] + rec["psram_empty"] + rec["psram_none"] + rec["psram_mismatch"]
+
+
+def _bad_replies(ctx: Context, rec: dict, since: str, of_run: bool = False) -> tuple[str, str] | None:
+    """Judge the bad replies of one set of counts: a reading, or what the counters gained
+    between two readings (_replies_since). None when no reply is bad. Else (FAIL, text), or
+    (PASS, text) for the one case that is not a fault to repair (below). `of_run`: the counts
+    came during this run, after the controller's scan of its panels: that case does not hold
+    for them."""
+    inv = ctx.state.get("inventory")
+    stored = rec["psram_empty"] + rec["psram_none"] + rec["psram_mismatch"]
+    pixel_bad = rec["empty"] + rec["none"] + rec["mismatch"]
+    # The counts per panel hold the three classes after a pixel frame (not the PSRAM ones) and stop at 65535.
+    bad_panels = [i + 1 for i, n in enumerate(rec["bad_per_panel"]) if n]
+    if not (stored or pixel_bad or bad_panels):
+        return None
+    adds_up = _adds_up(rec)
+    parts = []
+    if pixel_bad or bad_panels:
+        parts.append(f"{pixel_bad} bad replies {since}")
+    if stored:
+        # For the five-byte block this firmware sends, these are error counts like the others
+        # (firmware README, panel reply check). The summary names no panel for them.
+        parts.append(f"{stored} bad replies after a frame from panel memory (PSRAM)")
+    head = " and ".join(parts) + "."
+    rows_named = ctx.answers.get("rows")
+    scanned = bool(inv and inv["flags"] & records.INVENTORY_FLAGS["presence_valid"])
+    no_panel = {e["panel"] for e in inv["entries"] if e["status"] == ABSENT} if scanned else set()
+    # Positions that are meant to be empty: beyond the rows that are fitted (named by the
+    # tester, else the rows in which the scan found panels: the Arena shape check says what
+    # that rests on). That needs the rows the controller drives (firmware that reports the
+    # setting). A position in a fitted row where the scan found no panel is not explained.
+    fitted = _fitted(ctx) if scanned else None
+    shape_known = bool(fitted)
+    beyond = {p for p in no_panel if p > fitted[0] * fitted[1]} if shape_known else set()
+    words = fitted[2] if fitted else ""
+    on_beyond = [p for p in bad_panels if p in beyond]
+    on_silent = [p for p in bad_panels if p in no_panel and p not in beyond]
+    on_answering = [p for p in bad_panels if p not in no_panel]
+    if on_answering or on_silent:
+        where = []
+        if on_answering:
+            where.append(f"Bad replies on panel: {_panels(on_answering)}.")
+        if on_silent:
+            if shape_known:
+                why = f"These are in {words}, so a panel there has no power or a bad connector."
+            elif not rows_named:
+                why = "An empty position and a panel without power look the same: say how many rows are fitted (--rows)."
+            else:
+                why = "An empty position and a panel without power look the same, and this firmware does not say which rows it drives, so the script cannot tell which of these are meant to be empty."
+            where.append(f"Bad replies on positions where the scan found no panel: {_panels(on_silent)}. {why}")
+        per = rec["bad_per_panel"]
+        limit = set(rec.get("at_limit", [i + 1 for i, n in enumerate(per) if n >= 0xFFFF]))
+        where.append("Counts: " + ", ".join(f"panel {q}: {per[q - 1]}" + (" or more" if q in limit else "") for q in sorted(on_answering + on_silent)) + ".")
+        if on_beyond:
+            where.append(f"Also on positions beyond {words}: {_panels(on_beyond)}.")
+        return FAIL, head + " " + " ".join(where)
+    # One case is not a fault to repair: a position that is meant to be empty gives "missing"
+    # replies until the controller has scanned its panels (the dark frames at start-up go out
+    # before the scan). It is accepted only when the records leave nothing else open.
+    why_not = ""
+    if not adds_up:
+        why_not = f"The counters do not add up: {rec['checked']} replies checked, {rec['match']} good, {rec['absent']} from empty positions, {pixel_bad + stored} bad."
+    elif stored:
+        why_not = "The replies after a frame from panel memory are not named by panel."
+    elif not bad_panels:
+        why_not = "The controller names no panel."
+    elif rec["empty"] or rec["mismatch"]:
+        why_not = f"{rec['empty']} empty and {rec['mismatch']} wrong replies cannot come from a position with no panel, and the controller's counts per panel do not say which reply came from where."
+    elif rec.get("at_limit", [i + 1 for i, n in enumerate(rec["bad_per_panel"]) if n >= 0xFFFF]):
+        why_not = "A count per panel is at its limit (65535), so the counts cannot account for every bad reply."
+    elif sum(rec["bad_per_panel"]) != pixel_bad:
+        why_not = f"The counts per panel add up to {sum(rec['bad_per_panel'])}, not {pixel_bad}, so some bad replies are not accounted for."
+    elif ctx.state.get("inventory_changed"):
+        why_not = "The panels found changed during this run, so a position that is empty now may have held a panel."
+    if why_not:
+        seen = f" The counts per panel name only positions beyond {words} ({_panels(on_beyond)})." if on_beyond else ""
+        return FAIL, head + seen + " " + why_not
+    if of_run:
+        # Once the scan is done the firmware counts the silence of a position it found empty
+        # apart ("from positions known to be empty"), until that position drives the return
+        # line. A missing reply from such a position during the run is therefore no left-over
+        # of the start: something answered there after the scan, and then did not.
+        return (
+            FAIL,
+            f"{head} They are from positions beyond {words}, where the scan found no panel ({_panels(on_beyond)}). Once it has scanned its panels, the controller counts the silence of "
+            "an empty position apart. So these positions answered at some time after the scan and then stopped: look for a panel or a loose connector there.",
+        )
+    # Not a finding of its own: the positions are empty because the controller drives more
+    # rows than are fitted, and the Arena shape check carries that (and what it rests on).
+    return (
+        PASS,
+        f"No bad reply from a panel. {pixel_bad} missing replies {since} are all from positions beyond {words}, where the scan found no panel ({_panels(on_beyond)}). "
+        "The controller counts such replies until it has scanned its panels after a start. The counts per panel account for every one. See Arena shape.",
+    )
+
+
 def check_panel_replies(ctx: Context) -> Result:
-    since = "since start-up or the last clear"
+    """A bad reply that came during this run is a fault of now: FAIL. A count that was there
+    before the run (a fault of hours ago stays in the counters until they are cleared or the
+    controller restarts) is old: CHECK, with the count and the panel named.
+
+    Three readings say which is which: one early in the run (_note_replies_start), one before
+    the script clears the counters for its test frame, and one at the end of this check. What
+    the check covers is the time between the first and the last of them: the display checks
+    that come after this check are not in it."""
+    ctx.state.pop("replies_before_clear", None)
+    ctx.state.pop("replies_cleared_said", None)
+    ctx.state.pop("replies_frame_skipped", None)
+    try:
+        res = _panel_replies(ctx)
+    except BaseException:
+        # The runner makes the result (see run_checks). What the script cleared goes with it.
+        before_clear = ctx.state.pop("replies_before_clear", None)
+        text = _cleared_note(before_clear)[0].strip() if before_clear else ""
+        if text:
+            ctx.state["unwound_problem"] = (ctx.state.get("unwound_problem", "") + " " + text).strip()
+        raise
+    before_clear = ctx.state.pop("replies_before_clear", None)
+    if before_clear is not None:
+        # The script sent a clear. Whatever the result: what the counters held before is in it.
+        text, rows = _cleared_note(before_clear)
+        if ctx.state.pop("replies_cleared_said", None):
+            text = ""  # the result is about those counts already
+        res = Result(res.id, res.status, res.summary + text, list(res.details) + [r for r in rows if r not in res.details], res.notes, res.table)
+    skipped = ctx.state.pop("replies_frame_skipped", None)
+    if skipped and res.status in (PASS, NOT_RUN, CHECK):
+        # The tester asked for the test frame, and the script could not show it. The counters
+        # as they are may hold no reply of this run at all. (NOT RUN would let the run become
+        # the rig's record.)
+        said = "" if "The script showed no test frame" in res.summary else f" The script showed no test frame: {skipped}"
+        res = Result(res.id, CHECK, f"{res.summary}{said} These are the counters as they are, not the replies of a test frame.", res.details, res.notes, res.table)
+    return res
+
+
+def _panel_replies(ctx: Context) -> Result:
+    _note_replies_start(ctx)
+    start = ctx.state.get("replies_start")
+    if start and start["unfit"]:
+        start = None  # a reading that does not fit itself: no counts to compare with (see _continues for what is still compared)
+    no_start = ""
+    if not start:
+        why = ctx.state.get("replies_start_problem")
+        no_start = "The reading of the counters at the start of this run failed" + (f" ({why})" if why else "") + ", so the script cannot tell what came during the run, or whether the counters were cleared during it."
+    since = SINCE_START_UP
     framed = False
-    if ctx.answers.get("display") and _no_display(ctx, "panel-replies") is None:
+    no_light = _no_display(ctx, "panel-replies") if ctx.answers.get("display") else None
+    if no_light is not None:
+        ctx.state["replies_frame_skipped"] = no_light.summary  # asked for, and not shown: no PASS (see check_panel_replies)
+    elif ctx.answers.get("display"):
         # With the tester's OK the counters are cleared and a test frame is shown, so that the
         # replies judged are those of this run. It also gives the panels a frame to report
         # their temperature with (the next check).
@@ -1586,8 +1952,7 @@ def check_panel_replies(ctx: Context) -> Result:
     ctx.state["replies"] = rec
     stored = rec["psram_empty"] + rec["psram_none"] + rec["psram_mismatch"]
     pixel_bad = rec["empty"] + rec["none"] + rec["mismatch"]
-    # The firmware counts every checked reply in exactly one of eight counters (32 bits each).
-    adds_up = (rec["match"] + rec["absent"] + pixel_bad + stored) & 0xFFFFFFFF == rec["checked"]
+    adds_up = _adds_up(rec)
     sum_text = f"The counters do not add up: {rec['checked']} replies checked, {rec['match']} good, {rec['absent']} from empty positions, {pixel_bad + stored} bad."
     details = [
         ("Reply check", "on" if rec["check_on"] else "off"),
@@ -1599,8 +1964,47 @@ def check_panel_replies(ctx: Context) -> Result:
         ("Bad after a frame from panel memory (PSRAM)", str(stored)),
         ("From positions known to be empty", str(rec["absent"])),
     ]
-    if not rec["check_on"]:
-        return Result("panel-replies", CHECK, "The reply check is switched off on this controller.", details)
+    # Which counts are of this run (`new`: what the counters gained since the reading at the
+    # start; with the test frame also the whole of `rec`, counted after the script's own clear)
+    # and which were there before it (`old`). First of all, and whatever the state of the reply
+    # check: do the counters continue the reading from the start of the run?
+    run_s = time.monotonic() - start["at"] if start else 0.0
+    before_clear = ctx.state["replies_before_clear"]["rec"] if framed else None
+    new = old = None
+    new_since = f"during this run ({run_s:.0f} s)"
+    if framed:
+        if not rec["check_on"]:
+            # the script's own clear switched the check on
+            ctx.fault("the panel reply check was switched off during the test frame: another program is using this controller, or the controller restarted")
+            return Result("panel-replies", FAIL, "The panel reply check is off after the test frame, and the script had switched it on: another program switched it off, or the controller restarted. The replies of the test frame cannot be judged.", details)
+        if rec["panels"] != before_clear["panels"] or len(rec["bad_per_panel"]) != len(before_clear["bad_per_panel"]):
+            ctx.fault("the panel reply counters are for another number of positions than before the test frame: another program is using this controller")
+            return Result("panel-replies", FAIL, f"The panel reply counters are for {rec['panels']} positions after the test frame. Before it they were for {before_clear['panels']}: the row setting was changed during the run.", details)
+        most = int((time.monotonic() - ctx.state["replies_clear_at"] + 10) * REPLY_FRAMES_PER_S_MAX * max(len(rec["bad_per_panel"]), 1))
+        if max(rec["unchecked"], *(rec[k] for k in REPLY_COUNTS)) > most:
+            ctx.fault("the panel reply counters hold more after the test frame than the controller can count in that time: they are not those of the test frame")
+            return Result(
+                "panel-replies",
+                FAIL,
+                f"The counters hold {rec['checked']} checked replies after a test frame of {TEST_FRAME_S:.0f} s. The controller cannot check that many in that time, so these are not the counters that the script cleared.",
+                details,
+            )
+        new_since = "during this run, before the test frame"
+        new, _ = _replies_of_run(ctx, before_clear)  # the test frame was shown only because this reading continues the first
+        old = before_clear
+    else:
+        new, lost = _replies_of_run(ctx, rec)
+        if lost:
+            return Result("panel-replies", FAIL, f"{lost} The counters now hold {rec['checked']} checked replies, {_bad_count(rec)} of them bad.", details)
+        if new is not None and new.get("since_last_reading"):
+            new_since = "during this run, after the script's reading before the test frame"
+        if not rec["check_on"]:
+            return Result("panel-replies", CHECK, "The reply check is switched off on this controller.", details)
+        old = rec
+    if new is not None:
+        details.append((f"Replies checked {new_since}", str(new["checked"])))
+        details.append((f"Bad replies {new_since}", str(_bad_count(new))))
+
     if framed:
         details.insert(0, ("Test frame", f"all-on at range {TEST_FRAME_RANGE} for {TEST_FRAME_S:.0f} s, after the counters were cleared"))
         mode = ctx.state.get("mode") or {}
@@ -1619,88 +2023,82 @@ def check_panel_replies(ctx: Context) -> Result:
         return Result("panel-replies", FAIL, f"The reply counters name {rec['panels']} positions but hold counts for {len(rec['bad_per_panel'])}. The record does not fit itself.", details)
     if inv and rec["panels"] != inv["panel_count"]:
         return Result("panel-replies", FAIL, f"The reply counters are for {rec['panels']} positions and the panel inventory has {inv['panel_count']}. The two must agree.", details)
-    if rec["checked"] and rec["match"] == 0:
-        # before any explanation below: an arena on which no reply is good is not explained by empty positions
-        return Result("panel-replies", FAIL, f"{rec['checked']} replies checked {since}, and not one good.", details)
-    # The counts per panel hold the three classes after a pixel frame (not the PSRAM ones) and stop at 65535.
-    bad_panels = [i + 1 for i, n in enumerate(rec["bad_per_panel"]) if n]
-    if stored or pixel_bad or bad_panels:
-        parts = []
-        if pixel_bad or bad_panels:
-            parts.append(f"{pixel_bad} bad replies {since}")
-        if stored:
-            # For the five-byte block this firmware sends, these are error counts like the others
-            # (firmware README, panel reply check). The summary names no panel for them.
-            parts.append(f"{stored} bad replies after a frame from panel memory (PSRAM)")
-        head = " and ".join(parts) + "."
-        rows_named = ctx.answers.get("rows")
-        scanned = bool(inv and inv["flags"] & records.INVENTORY_FLAGS["presence_valid"])
-        no_panel = {e["panel"] for e in inv["entries"] if e["status"] == ABSENT} if scanned else set()
-        # Positions that are meant to be empty: beyond the rows that are fitted (named by the
-        # tester, else the rows in which the scan found panels: the Arena shape check says what
-        # that rests on). That needs the rows the controller drives (firmware that reports the
-        # setting). A position in a fitted row where the scan found no panel is not explained.
-        fitted = _fitted(ctx) if scanned else None
-        shape_known = bool(fitted)
-        beyond = {p for p in no_panel if p > fitted[0] * fitted[1]} if shape_known else set()
-        words = fitted[2] if fitted else ""
-        on_beyond = [p for p in bad_panels if p in beyond]
-        on_silent = [p for p in bad_panels if p in no_panel and p not in beyond]
-        on_answering = [p for p in bad_panels if p not in no_panel]
-        if on_answering or on_silent:
-            where = []
-            if on_answering:
-                where.append(f"Bad replies on panel: {_panels(on_answering)}.")
-            if on_silent:
-                if shape_known:
-                    why = f"These are in {words}, so a panel there has no power or a bad connector."
-                elif not rows_named:
-                    why = "An empty position and a panel without power look the same: say how many rows are fitted (--rows)."
+
+    # 1. Of this run: a fault of now.
+    whole = _bad_replies(ctx, rec, since, of_run=framed)  # after the script's own clear every count is of this run
+    # (the count of good replies can wrap to 0: not when the run itself saw good ones)
+    none_good = bool(rec["checked"]) and rec["match"] == 0 and (framed or new is None or not new["match"])
+    if framed:  # the script cleared the counters itself: every count of `rec` is of this run
+        if none_good:
+            # before any explanation: an arena on which no reply is good is not explained by empty positions
+            return Result("panel-replies", FAIL, f"{rec['checked']} replies checked {since}, and not one good.", details)
+        if whole and whole[0] == FAIL:
+            return Result("panel-replies", FAIL, whole[1], details)
+    if new is not None:
+        if new["checked"] and new["match"] == 0:
+            return Result("panel-replies", FAIL, f"{new['checked']} replies checked {new_since}, and not one good.", details)
+        judged = _bad_replies(ctx, new, new_since, of_run=True)
+        if judged and judged[0] == FAIL:
+            more = ""
+            if framed:
+                ctx.state["replies_cleared_said"] = True
+                more = f" The test frame after that: {rec['checked']} replies checked, {_bad_count(rec)} bad."
+            elif _bad_count(rec) > _bad_count(new):
+                older = "came before that reading, and the script cannot say whether before this run" if new.get("since_last_reading") else "are older than this run"
+                more = f" In all the counters hold {_bad_count(rec)} bad replies {SINCE_START_UP}: the others {older}."
+            return Result("panel-replies", FAIL, judged[1] + more, details)
+
+    # 2. From before this run: old. A person judges it; the script names the count and the panel.
+    if old is not None:
+        old_since = SINCE_START_UP + (", before the script cleared the counters" if framed else "")
+        judged = whole if old is rec else _bad_replies(ctx, old, old_since)
+        old_text = judged[1] if judged and judged[0] == FAIL else ""
+        if none_good if old is rec else (old["checked"] and old["match"] == 0 and not (new is not None and new["match"])):
+            old_text = (f"{old['checked']} replies checked {since if old is rec else old_since}, and not one good. " + old_text).strip()
+        if old_text:
+            if framed:
+                ctx.state["replies_cleared_said"] = True
+                frame = sum_text if not adds_up else f"{rec['checked']} replies checked {since}, no bad reply from a panel."
+                if no_start:
+                    text = f"{frame} Before the test frame the counters held a count of unknown age, which the script has cleared: {old_text} {no_start}"
                 else:
-                    why = "An empty position and a panel without power look the same, and this firmware does not say which rows it drives, so the script cannot tell which of these are meant to be empty."
-                where.append(f"Bad replies on positions where the scan found no panel: {_panels(on_silent)}. {why}")
-            if on_beyond:
-                where.append(f"Also on positions beyond {words}: {_panels(on_beyond)}.")
-            return Result("panel-replies", FAIL, head + " " + " ".join(where), details)
-        # One case is not a fault to repair: a position that is meant to be empty gives "missing"
-        # replies until the controller has scanned its panels (the dark frames at start-up go out
-        # before the scan). It is accepted only when the records leave nothing else open.
-        why_not = ""
-        if not adds_up:
-            why_not = sum_text
-        elif stored:
-            why_not = "The replies after a frame from panel memory are not named by panel."
-        elif not bad_panels:
-            why_not = "The controller names no panel."
-        elif rec["empty"] or rec["mismatch"]:
-            why_not = f"{rec['empty']} empty and {rec['mismatch']} wrong replies cannot come from a position with no panel, and the controller's counts per panel do not say which reply came from where."
-        elif any(n >= 0xFFFF for n in rec["bad_per_panel"]):
-            why_not = "A count per panel is at its limit (65535), so the counts cannot account for every bad reply."
-        elif sum(rec["bad_per_panel"]) != pixel_bad:
-            why_not = f"The counts per panel add up to {sum(rec['bad_per_panel'])}, not {pixel_bad}, so some bad replies are not accounted for."
-        elif ctx.state.get("inventory_changed"):
-            why_not = "The panels found changed during this run, so a position that is empty now may have held a panel."
-        if why_not:
-            seen = f" The counts per panel name only positions beyond {words} ({_panels(on_beyond)})." if on_beyond else ""
-            return Result("panel-replies", FAIL, head + seen + " " + why_not, details)
-        # Not a finding of its own: the positions are empty because the controller drives more
-        # rows than are fitted, and the Arena shape check carries that (and what it rests on).
-        return Result(
-            "panel-replies",
-            PASS,
-            f"No bad reply from a panel. {pixel_bad} missing replies {since} are all from positions beyond {words}, where the scan found no panel ({_panels(on_beyond)}). "
-            "The controller counts such replies until it has scanned its panels after a start. The counts per panel account for every one. See Arena shape.",
-            details,
-        )
-    if rec["checked"] == 0:
+                    text = f"{frame} The counters held an older count, which the script has cleared: {old_text}"
+                    if adds_up:
+                        text += " No bad reply from a panel came during this run: the count is old."
+            elif no_start:
+                text = old_text + " " + no_start
+                if new is not None and adds_up:
+                    text += f" No bad reply from a panel came {new_since} ({new['checked']} replies checked)."
+            elif not adds_up:
+                text = old_text + " " + sum_text + " So the script cannot say what came during this run."
+            elif new["checked"]:
+                text = old_text + f" No bad reply from a panel came during this run ({new['checked']} replies checked in {run_s:.0f} s): the count is old."
+            else:
+                text = old_text + " The count is old: it was there at the start of this run. No reply was checked during this run, so the run does not show whether the fault is still there."
+            if not framed:
+                text = (text + " " + _test_frame_hint(ctx)).strip()
+            return Result("panel-replies", CHECK, text, details)
+
+    # 3. No bad reply, or the one case that is not a fault (see _bad_replies).
+    if rec["checked"] == 0 and not whole and adds_up and not no_start and new is not None and new["checked"]:
+        # the 32-bit count of checked replies wrapped to exactly 0 during the run
+        return Result("panel-replies", PASS, f"{new['checked']} replies checked {new_since}, none bad.", details)
+    if rec["checked"] == 0 and not whole:
         if not adds_up:
             return Result("panel-replies", CHECK, sum_text, details)
+        if no_start:
+            return Result("panel-replies", CHECK, "No reply has been checked since start-up or the last clear, so there is none to judge. " + no_start, details)
         return Result(
             "panel-replies",
             NOT_RUN,
             ("No reply has been checked since start-up or the last clear, so there is none to judge. " + _test_frame_hint(ctx)).strip(),
             details,
         )
+    if no_start:
+        # Without the first reading nothing shows that these counters were not cleared during the run.
+        return Result("panel-replies", CHECK, (whole[1] if whole else sum_text if not adds_up else f"{rec['checked']} replies checked {since}, none bad.") + " " + no_start, details)
+    if whole:
+        return Result("panel-replies", PASS, whole[1], details)
     if not adds_up:
         # the firmware counts the replies of positions it knows to be empty among the checked ones
         return Result("panel-replies", CHECK, sum_text, details)
@@ -2754,29 +3152,61 @@ def _reply_test_frame(ctx: Context) -> str | None:
     TEST_FRAME_S. Returns None when the frame was shown, '' when it was not (the counters are
     then judged as they are), or what went wrong."""
     rec = ctx.read(records.decode_panel_reply_summary, m.get_panel_reply_stats(), "panel reply counters, before the test frame")
-    if rec is None or not rec["check_on"]:
+    if rec is None:
+        ctx.state["replies_frame_skipped"] = "The controller refused the reading of the counters before it."
+        return ""  # the caller reads again
+    _, lost = _replies_of_run(ctx, rec)  # before anything else, and whatever the state of the check
+    if not lost and not rec["check_on"]:
         return ""  # the caller reads again and says why
+    unfit = "" if lost else _reading_problem(ctx, rec)
+    if unfit:
+        return unfit + " The script cleared nothing and showed no test frame."
+    if lost:
+        # Somebody else uses this controller, or it restarted (a fault of the run: see
+        # Context.fault). Nothing is cleared and no light is shown.
+        return f"{lost} The script cleared nothing and showed no test frame. The counters now hold {rec['checked']} checked replies, {_bad_count(rec)} of them bad."
     fault_at_entry = ctx.state.get("link_failed")
     start = _guard_start(ctx)
     if ctx.state.get("link_failed") and not fault_at_entry:
         return f"The run was stopped before the test frame was shown ({ctx.state['link_failed']}). The script changed nothing."
     if ctx.state.get("no_more_display"):
         return ctx.state["no_more_display"]  # a restart, seen by the up-time just read: nothing is cleared or shown
-    if _supply_not_ready(ctx, start):
+    not_ready = _supply_not_ready(ctx, start)
+    if not_ready:
+        ctx.state["replies_frame_skipped"] = not_ready
         return ""
     problem = None
     clear, frame = m.set_panel_reply_check(True, clear=True), m.all_on(TEST_FRAME_RANGE)  # both before the counters are cleared
+    # What the clear takes away: Panel reply errors still judges it. "done": None while it is
+    # not known whether the clear took effect, False when it did not, True when it did.
+    before_clear = ctx.state["replies_before_clear"] = {"rec": rec, "done": None}
+    asked = False
     try:
         r = ctx.ask(clear, "clear the panel reply counters")
+        asked = True
         cleared = records.decode_panel_reply_summary(r)  # the reply to the clear is the summary after it
+        ctx.state["replies_clear_at"] = time.monotonic()
+        # The answer must say what was asked for: the check on, the same positions, every count 0.
+        # One that does not (or does not decode) leaves it open whether the counters were cleared.
+        fits = cleared is not None and cleared["check_on"] and cleared["panels"] == rec["panels"] and len(cleared["bad_per_panel"]) == len(rec["bad_per_panel"])
+        empty = cleared is not None and not any(cleared[k] for k in (*REPLY_COUNTS, "unchecked")) and not any(cleared["bad_per_panel"])
+        before_clear["done"] = False if not r["ok"] else (True if fits and empty else None)
         if not r["ok"]:
             problem = f"The controller refused to clear the reply counters ({_refused(r)})."
         elif cleared is None:
             ctx.fault("clear of the panel reply counters: the reply does not decode")  # as Context.read does
             problem = "The controller took the clear of the reply counters, and its reply does not decode."
+        elif not fits:
+            # before the counts: whatever they are, this is not the controller state the script set
+            ctx.fault("the answer to the clear of the panel reply counters is not for what was asked: the check is off, or the positions changed")
+            problem = "The controller took the clear of the reply counters, and its answer does not fit what the script asked for: the reply check is off, or the counters are for another number of positions. No test frame was shown."
         elif cleared["checked"]:
             # counters that were not cleared would be judged as the replies of the test frame
-            problem = f"The controller took the clear of the reply counters, and its counters still read {cleared['checked']} checked replies."
+            ctx.fault("the panel reply counters still count right after the script's clear: frames are being sent, so the arena is in use")
+            problem = f"The controller took the clear of the reply counters, and its counters still read {cleared['checked']} checked replies. No test frame was shown."
+        elif not empty:
+            ctx.fault("the panel reply counters still hold counts right after the script's clear: frames are being sent, so the arena is in use")
+            problem = f"The controller took the clear of the reply counters, and its counters still hold counts ({_bad_count(cleared)} bad replies, {cleared['unchecked']} replies not judged). No test frame was shown."
         else:
             r = _show(ctx, frame, f"test frame: all-on at range {TEST_FRAME_RANGE}")
             if r["ok"]:
@@ -2784,6 +3214,8 @@ def _reply_test_frame(ctx: Context) -> str | None:
             else:
                 problem = f"The controller refused the test frame, all-on at range {TEST_FRAME_RANGE} ({_refused(r)})."
     except BaseException as e:  # as _shown: the display is ended, and the supply is still judged
+        if isinstance(e, NotSent) and not asked:
+            before_clear["done"] = False  # the clear never left this computer
         _end_display(ctx)
         if isinstance(e, Exception):
             _guard_unwound(ctx, start)
