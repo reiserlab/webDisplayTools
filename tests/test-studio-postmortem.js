@@ -88,6 +88,7 @@ const u32 = (v) => [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 
 function healthFrame(fields) {
     const f = Object.assign(
         {
+            flags: 0x03, // SD mounted, pattern open; 0x04 = a display is running
             prevBreadcrumb: 0,
             prevSlowOp: 1,
             prevSlowUs: 1300000,
@@ -96,7 +97,7 @@ function healthFrame(fields) {
         },
         fields || {}
     );
-    const p = [1, 0x03].concat(
+    const p = [1, f.flags].concat(
         u32(1000),
         u32(500),
         u32(4000),
@@ -119,6 +120,53 @@ function healthFrame(fields) {
         u32(4200)
     );
     return ok(0xca, p);
+}
+
+// The rejections of the REAL ArenaLink (js/arena-link.js) for a request that is refused
+// on a link that is not connected, one still queued when the port is closed, and one that
+// was written and is in flight when the port is closed.
+async function realLinkErrors() {
+    const ArenaLink = require('../js/arena-link.js');
+    const waiters = [];
+    const reader = {
+        read: () => new Promise((resolve) => waiters.push(resolve)),
+        cancel: async () => waiters.splice(0).forEach((w) => w({ value: undefined, done: true })),
+        releaseLock() {}
+    };
+    const port = {
+        open: async () => {},
+        close: async () => {},
+        readable: { getReader: () => reader },
+        writable: { getWriter: () => ({ write: async () => {}, releaseLock() {} }) }
+    };
+    Object.defineProperty(global, 'navigator', {
+        configurable: true,
+        writable: true,
+        value: {
+            serial: {
+                requestPort: async () => port,
+                getPorts: async () => [port],
+                addEventListener() {},
+                removeEventListener() {}
+            }
+        }
+    });
+    const link = new ArenaLink({});
+    const caught = (p) =>
+        p.then(
+            () => null,
+            (e) => e
+        );
+    const out = {};
+    out['refused: not connected'] = await caught(link.send([1, 0x01]));
+    await link.connect();
+    const inflight = caught(link.send([1, 0xc2], { timeoutMs: 1000 }));
+    const queued = caught(link.send([1, 0x01]));
+    await new Promise((r) => setTimeout(r, 5));
+    await link.close();
+    out['in flight when the port closed'] = await inflight;
+    out['queued when the port closed'] = await queued;
+    return out;
 }
 
 // Healthy controller: every reply fast and ok.
@@ -293,6 +341,424 @@ function hostSlowModel(opts) {
         check('end row', [end.phase, end.outcome], ['end', 'recovered']);
         const rr = t.rows.find((r) => r.name === 'reconnect');
         checkBool('reconnect row carries resetCause + breadcrumb', rr && rr.resetCause === 0x800);
+    }
+
+    console.log(
+        '\n=== reset-continue: reconnect() resolves when the controller has started up ==='
+    );
+    // With the session's boot gate on, reconnect() resolves only when the controller has
+    // started up, and rejects when it never answered or never reported ready. The
+    // post-mortem needs no wait of its own: it reads how the gate ended, for its record.
+    const withGate = (t, ms, result) => {
+        const reopen = t.session.reconnect;
+        t.session.reconnect = async function (o) {
+            const port = await reopen.call(this, o);
+            t.tick(ms); // the boot wait, inside reconnect()
+            this.bootGateResult = result;
+            return port;
+        };
+    };
+    {
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        withGate(t, 6000, { outcome: 'ready', elapsedMs: 6000, waited: true });
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check('outcome recovered', res.outcome, 'recovered');
+        check('the wait is in the record', res.reset.bootWait, { outcome: 'ready', ms: 6000 });
+        checkBool(
+            'the reconnect time includes it',
+            res.reset.reconnectDt >= 6000,
+            res.reset.reconnectDt
+        );
+        checkBool('post-reset summary not degraded', res.reset.postSummary.degraded === false);
+        checkBool(
+            'no post-reset probe time includes the wait',
+            res.reset.post.every((r) => !(r.dt >= 6000))
+        );
+        check('one reconnect() call, no other wait', t.session.reconnectCalls, 1);
+    }
+    {
+        // A controller that was ready at once (or firmware without the flag): nothing to record.
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        withGate(t, 0, { outcome: 'ready', elapsedMs: 40, waited: false });
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check('ready at once: outcome recovered', res.outcome, 'recovered');
+        check('ready at once: no boot wait in the record', res.reset.bootWait, undefined);
+    }
+
+    console.log('\n=== reconnect() rejects during the boot wait → the recovery ends there ===');
+    for (const [label, code, message] of [
+        [
+            'the controller never answered',
+            'ARENA_NO_REPLY',
+            'The controller did not answer for 29 s. Check power and USB, then connect again.'
+        ],
+        [
+            'the controller never reported ready',
+            'ARENA_NOT_READY',
+            'The controller did not report ready within 25 s (last answer: panel scan pending), ' +
+                'so the connection was closed. Power-cycle the arena and connect again.'
+        ],
+        [
+            'the operator disconnected',
+            'ARENA_CONNECT_CANCELLED',
+            'Connecting was cancelled: disconnected while the controller was starting up.'
+        ]
+    ]) {
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        let sentAtReject = null;
+        t.session.reconnect = async function () {
+            this.reconnectCalls++;
+            this.connected = false; // the session closed the port before it rejected
+            sentAtReject = t.sent.length;
+            const e = new Error(message);
+            e.code = code;
+            throw e;
+        };
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check(label + ': outcome reset-failed', res.outcome, 'reset-failed');
+        check(label + ': nothing was sent afterwards', t.sent.length, sentAtReject);
+        check(
+            label + ': recorded as not reconnected, with the reason and its code',
+            [res.reset.reconnected, res.reset.reconnectError, res.reset.reconnectCode],
+            [false, message, code]
+        );
+        checkBool(
+            label + ': no identity or health claim',
+            res.reset.identityOk === undefined &&
+                res.reset.health === undefined &&
+                res.reset.postSummary === undefined
+        );
+        const row = t.rows.find((r) => r.name === 'reconnect');
+        checkBool(label + ': the log row says so', !!row && row.reconnected === false);
+    }
+
+    console.log('\n=== the controller never reported ready after a reset of its own ===');
+    {
+        // The self-reset path: the session's boot gate ran into its time limit, so
+        // reconnect() rejected (ARENA_NOT_READY) and the port is closed again. Not recovered,
+        // nothing more is sent, and no "not ready" state is recorded: there is none.
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        t.session.connected = false;
+        let sentAtReject = null;
+        t.session.reconnect = async function () {
+            this.reconnectCalls++;
+            this.connected = false;
+            t.tick(25000);
+            sentAtReject = t.sent.length;
+            throw Object.assign(new Error('The controller did not report ready within 25 s'), {
+                code: 'ARENA_NOT_READY'
+            });
+        };
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+        );
+        const res = await pm.run({ policy: 'halt' });
+        check('self-reset, never ready: outcome', res.outcome, 'self-reset-failed');
+        check('self-reset, never ready: recovered false', res.recovered, false);
+        check(
+            'self-reset, never ready: not reconnected, with the code',
+            [res.reset.reconnected, res.reset.reconnectCode],
+            [false, 'ARENA_NOT_READY']
+        );
+        check('self-reset, never ready: nothing was sent afterwards', t.sent.length, sentAtReject);
+        checkBool(
+            'self-reset, never ready: no "not ready" record, no boot wait, no probes',
+            !('bootNotReady' in res.reset) &&
+                res.reset.bootWait === undefined &&
+                res.reset.postSummary === undefined
+        );
+    }
+    {
+        // Firmware without the flag is no veto.
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        withGate(t, 800, { outcome: 'not_needed', elapsedMs: 800, waited: true });
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check('gate ended "not_needed": recovered', res.outcome, 'recovered');
+        check('gate ended "not_needed": no display claim', res.reset.displayActive, undefined);
+    }
+
+    console.log('\n=== a display still running at the reconnect: the controller did not reset ===');
+    {
+        // After SYSTEM_RESET the reconnect's gate ends "display_active": a display is
+        // running, so the controller did not reset. The probes afterwards are healthy,
+        // and the outcome is still not "recovered" (the soak does not continue).
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        withGate(t, 800, { outcome: 'display_active', elapsedMs: 800, waited: true });
+        const said = [];
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, {
+                log: (msg) => said.push(msg),
+                opts: { probeWindowMs: 1000, probeEveryMs: 500 }
+            })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check('display active after the reset: outcome', res.outcome, 'reset-failed');
+        check('display active after the reset: recorded', res.reset.displayActive, true);
+        checkBool(
+            'display active after the reset: the probes ran and were healthy (only this vetoes)',
+            res.reset.identityOk === true &&
+                res.reset.postSummary.answered > 0 &&
+                res.reset.postSummary.degraded === false &&
+                res.reset.postSummary.failedRequired === 0
+        );
+        const row = t.rows.find((r) => r.name === 'reconnect');
+        checkBool('display active after the reset: in the durable record', row.displayActive);
+        checkBool(
+            'display active after the reset: the log says so, never "recovered"',
+            said.some((x) => x === '⚠ a display is still running: the controller did not reset') &&
+                said.some((x) =>
+                    /a display is still running: the controller did not reset — halting/.test(x)
+                ) &&
+                !said.some((x) => /controller recovered|did NOT recover/.test(x))
+        );
+    }
+    {
+        // A read error while a display runs: the link dropped, the post-mortem takes the
+        // self-reset path, and the reconnect finds the ORIGINAL display still running.
+        // That controller did not reset itself.
+        const t = makeSession(healthyModel());
+        t.session.connected = false; // the link dropped (a serial read error)
+        withGate(t, 400, { outcome: 'display_active', elapsedMs: 400, waited: true });
+        const said = [];
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, {
+                log: (msg) => said.push(msg),
+                opts: { probeWindowMs: 1000, probeEveryMs: 500 }
+            })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check(
+            'read error, the display still runs: outcome',
+            [res.outcome, res.recovered, res.selfReset],
+            ['self-reset-failed', false, true]
+        );
+        check('read error, the display still runs: recorded', res.reset.displayActive, true);
+        check(
+            'read error, the display still runs: no SYSTEM_RESET was sent',
+            t.sent.some((x) => x.cmd === 0x01),
+            false
+        );
+        checkBool(
+            'read error, the display still runs: the log says so, never "came back"',
+            said.some((x) =>
+                /a display is still running: the controller did not reset — halting/.test(x)
+            ) && !said.some((x) => /came back/.test(x))
+        );
+    }
+    {
+        // The gate did not ask: with the boot scan and the fingerprint sweep done it
+        // answers 'ready' without a health request (and 'not_needed' on firmware without
+        // the boot feature). The post-mortem's OWN health replies of this reconnect say
+        // that a display runs. A controller that has reset runs none: no recovery.
+        // Each reading vetoes on its own: [first, second] = which one reports a display.
+        const cases = [
+            [true, true],
+            [true, false],
+            [false, true]
+        ];
+        for (const gate of ['ready', 'not_needed']) {
+            for (const dropped of [false, true]) {
+                for (const [first, second] of cases) {
+                    // Reset sent: a wedged controller that answers again after the reset.
+                    // Link dropped: a healthy one. Its health replies after that are
+                    // counted: the first is 'post-reset-first', the second 'post-reset'.
+                    const m = dropped ? healthyModel() : wedgedModel({ slowMs: 200 });
+                    const reply = m.reply;
+                    let nth = 0;
+                    m.reply = (cmd) => {
+                        if (cmd !== 0xca || !(dropped || !m.wedged)) return reply(cmd);
+                        nth++;
+                        const active = nth === 1 ? first : second;
+                        return { frame: healthFrame({ flags: active ? 0x07 : 0x03 }), dt: 2 };
+                    };
+                    const t = makeSession(m);
+                    if (dropped) t.session.connected = false; // a serial read error
+                    withGate(t, 40, { outcome: gate, elapsedMs: 40, waited: false });
+                    const said = [];
+                    const pm = PM.createPostmortem(
+                        Object.assign({}, t.deps, {
+                            log: (msg) => said.push(msg),
+                            opts: { probeWindowMs: 1000, probeEveryMs: 500 }
+                        })
+                    );
+                    const res = await pm.run({ policy: 'reset-continue' });
+                    const named = [];
+                    if (first) named.push('post-reset-first');
+                    if (second) named.push('post-reset');
+                    const tag =
+                        'gate ' +
+                        gate +
+                        (dropped ? ', link dropped' : ', reset sent') +
+                        ', display in ' +
+                        named.join(' + ') +
+                        ': ';
+                    check(
+                        tag + 'not a recovery',
+                        [res.outcome, !!res.recovered],
+                        [dropped ? 'self-reset-failed' : 'reset-failed', false]
+                    );
+                    check(tag + 'recorded', res.reset.displayActive, true);
+                    check(tag + 'the reading is named', res.reset.displayActiveHealth, named);
+                    const row = t.rows.find((r) => r.name === 'reconnect');
+                    check(
+                        tag + 'in the durable record',
+                        [row.displayActive, row.displayActiveHealth],
+                        [true, named]
+                    );
+                    checkBool(
+                        tag + 'the log says so once, never "recovered" or "came back"',
+                        said.filter(
+                            (x) =>
+                                x === '⚠ a display is still running: the controller did not reset'
+                        ).length === 1 &&
+                            !said.some((x) => /controller recovered|came back/.test(x))
+                    );
+                }
+            }
+        }
+    }
+    {
+        // Only the gate of THIS reconnect counts: a result left from the connection before
+        // (a reconnect() that found the link still up runs no new gate) says nothing.
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        t.session.bootGateResult = { outcome: 'display_active', elapsedMs: 300, waited: true };
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check(
+            'an old "display_active" result, no new gate: not taken as a running display',
+            [res.outcome, res.reset.displayActive],
+            ['recovered', undefined]
+        );
+    }
+
+    console.log('\n=== the reconnect names its controller (expectMac) ===');
+    {
+        // The session's boot gate checks the unit before the session is connected: the
+        // post-mortem passes the MAC of the connection it is recovering.
+        const cases = [
+            [
+                'given by the page',
+                { policy: 'reset-continue', expectMac: 'AA:BB:CC:DD:EE:FF' },
+                'AA:BB:CC:DD:EE:FF'
+            ],
+            ['read at the confirmation probe', { policy: 'reset-continue' }, '04:E9:E5:12:91:C0']
+        ];
+        for (const [label, args, expected] of cases) {
+            const t = makeSession(wedgedModel({ slowMs: 200 }));
+            const calls = [];
+            const reopen = t.session.reconnect;
+            t.session.reconnect = async function (o) {
+                calls.push(o);
+                return reopen.call(this, o);
+            };
+            const pm = PM.createPostmortem(
+                Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+            );
+            await pm.run(args);
+            check(
+                'expected MAC ' + label + ': passed to reconnect()',
+                calls.map((o) => o.expectMac),
+                [expected]
+            );
+        }
+        {
+            // The self-reset path, with the MAC the page knows.
+            const t = makeSession(healthyModel());
+            t.session.connected = false;
+            const calls = [];
+            const reopen = t.session.reconnect;
+            t.session.reconnect = async function (o) {
+                calls.push(o);
+                return reopen.call(this, o);
+            };
+            const pm = PM.createPostmortem(Object.assign({}, t.deps));
+            await pm.run({ policy: 'halt', expectMac: '04:E9:E5:12:91:C0' });
+            check(
+                'self-reset path: the MAC is passed to reconnect()',
+                calls.map((o) => o.expectMac),
+                ['04:E9:E5:12:91:C0']
+            );
+        }
+        {
+            // No MAC is known (the page has none, the controller never answered 0xC2):
+            // nothing is expected, as for a manual connect.
+            const t = makeSession(healthyModel());
+            t.session.connected = false;
+            const calls = [];
+            const reopen = t.session.reconnect;
+            t.session.reconnect = async function (o) {
+                calls.push(o);
+                return reopen.call(this, o);
+            };
+            const pm = PM.createPostmortem(Object.assign({}, t.deps));
+            await pm.run({ policy: 'halt' });
+            check(
+                'no MAC known: none is passed',
+                calls.map((o) => o.expectMac),
+                [undefined]
+            );
+        }
+        for (const policy of ['reset-continue', 'halt']) {
+            // The gate refused: another unit answered. Not reconnected, the mismatch is in
+            // the record, and nothing is sent to that controller.
+            const selfReset = policy === 'halt';
+            const t = makeSession(selfReset ? healthyModel() : wedgedModel({ slowMs: 200 }));
+            if (selfReset) t.session.connected = false;
+            const message =
+                'This is not the controller that was connected (MAC 04:E9:E5:1E:88:EC, ' +
+                'expected 04:E9:E5:12:91:C0), so the connection was closed.';
+            let sentAtReject = null;
+            t.session.reconnect = async function () {
+                this.reconnectCalls++;
+                this.connected = false; // the session closed the port before it rejected
+                sentAtReject = t.sent.length;
+                throw Object.assign(new Error(message), { code: 'ARENA_WRONG_CONTROLLER' });
+            };
+            const said = [];
+            const pm = PM.createPostmortem(
+                Object.assign({}, t.deps, {
+                    log: (msg) => said.push(msg),
+                    opts: { probeWindowMs: 1000, probeEveryMs: 500 }
+                })
+            );
+            const res = await pm.run({ policy, expectMac: '04:E9:E5:12:91:C0' });
+            const label = 'another controller (' + (selfReset ? 'self-reset' : 'reset') + ')';
+            check(
+                label + ': outcome',
+                res.outcome,
+                selfReset ? 'self-reset-failed' : 'reset-failed'
+            );
+            check(
+                label + ': not reconnected, the mismatch recorded',
+                [
+                    res.reset.reconnected,
+                    res.reset.reconnectCode,
+                    res.reset.identityOk,
+                    res.reset.identityError
+                ],
+                [false, 'ARENA_WRONG_CONTROLLER', false, message]
+            );
+            check(label + ': nothing was sent afterwards', t.sent.length, sentAtReject);
+            const row = t.rows.find((r) => r.name === 'reconnect');
+            checkBool(
+                label + ': in the durable record, and in the log',
+                !!row && row.identityOk === false && said.some((x) => x === '⚠ ' + message)
+            );
+        }
     }
 
     console.log('\n=== reset-continue but the controller stays wedged → reset-failed ===');
@@ -553,6 +1019,137 @@ function hostSlowModel(opts) {
             h && /capability/.test(h.skipped)
         );
         checkBool('0xCA never sent', !t.sent.some((s) => s.cmd === 0xca));
+    }
+
+    console.log('\n=== a refused or unsent SYSTEM_RESET is never "recovered" ===');
+    {
+        // The controller answers SYSTEM_RESET with an error status: it was not reset. The
+        // probes afterwards are healthy (the stall cleared by itself), and the outcome is
+        // still not "recovered".
+        const m = wedgedModel({ slowMs: 200 });
+        m.reply = ((base) => (cmd) =>
+            cmd === 0x01 ? { frame: Uint8Array.from([2, 0x01, 0x01]), dt: 2 } : base(cmd))(m.reply);
+        const t = makeSession(m);
+        const said = [];
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, {
+                log: (msg) => said.push(msg),
+                opts: { probeWindowMs: 1000, probeEveryMs: 500 }
+            })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check('refused reset: outcome', res.outcome, 'reset-failed');
+        const endRow = t.rows[t.rows.length - 1];
+        check('refused reset: end row', [endRow.phase, endRow.outcome], ['end', 'reset-failed']);
+        check(
+            'refused reset: recorded with its status',
+            [res.reset.resetRefused, res.reset.resetStatus, res.reset.resetAck],
+            [true, 1, false]
+        );
+        checkBool(
+            'refused reset: the probes afterwards were healthy (so only the refusal vetoes)',
+            res.reset.identityOk === true &&
+                res.reset.postSummary.answered > 0 &&
+                res.reset.postSummary.degraded === false &&
+                res.reset.postSummary.timeouts === 0
+        );
+        const row = t.rows.find((r) => r.name === 'system_reset');
+        checkBool('refused reset: in the durable record', !!row && row.resetRefused === true);
+        checkBool(
+            'refused reset: the log says it was not reset, never "recovered"',
+            said.some((x) => /refused by the controller \(status 1\)/.test(x)) &&
+                said.some((x) => /was NOT reset \(SYSTEM_RESET refused\)/.test(x)) &&
+                !said.some((x) => /controller recovered/.test(x))
+        );
+    }
+    for (const code of ['ARENA_STARTING_UP', 'ARENA_OUTPUT_INHIBITED', 'ARENA_NOT_SENT']) {
+        // The session refuses the request (or the link never wrote it), so no reset goes
+        // out at all.
+        const t = makeSession(wedgedModel({ slowMs: 200 }));
+        const send = t.session.send.bind(t.session);
+        let resets = 0;
+        t.session.send = async (bytes, o) => {
+            if (bytes[1] === 0x01) {
+                resets++;
+                throw Object.assign(new Error('refused by the session'), { code });
+            }
+            return send(bytes, o);
+        };
+        const said = [];
+        const pm = PM.createPostmortem(
+            Object.assign({}, t.deps, {
+                log: (msg) => said.push(msg),
+                opts: { probeWindowMs: 1000, probeEveryMs: 500 }
+            })
+        );
+        const res = await pm.run({ policy: 'reset-continue' });
+        check(code + ': outcome', res.outcome, 'reset-failed');
+        check(
+            code + ': recorded as not sent',
+            [res.reset.resetUnsent, res.reset.resetAck, resets],
+            [true, false, 1]
+        );
+        checkBool(code + ': not recorded as refused by the controller', !res.reset.resetRefused);
+        checkBool(
+            code + ': the probes afterwards were healthy',
+            res.reset.identityOk === true && res.reset.postSummary.failedRequired === 0
+        );
+        checkBool(
+            code + ': the log says it was not sent, never "recovered"',
+            said.some((x) => /SYSTEM_RESET not sent \(refused by the session\)/.test(x)) &&
+                said.some((x) => /was NOT reset \(SYSTEM_RESET not sent\)/.test(x)) &&
+                !said.some((x) => /controller recovered/.test(x))
+        );
+    }
+    {
+        // The REAL link's rejections. A reset that was written and lost its
+        // acknowledgement (the controller reset before it could answer: a timeout, or the
+        // port went away with the request in flight) is judged by the probes. A reset the
+        // link never wrote (not connected, still queued when the connection ended) is not
+        // a reset: never "recovered".
+        const linkErrors = await realLinkErrors();
+        for (const [how, sent] of [
+            ['timeout', true],
+            ['in flight when the port closed', true],
+            ['refused: not connected', false],
+            ['queued when the port closed', false]
+        ]) {
+            const m = wedgedModel({ slowMs: 200 });
+            const t = makeSession(m);
+            if (how === 'timeout') {
+                m.reply = ((base) => (cmd) => (cmd === 0x01 ? 'timeout' : base(cmd)))(m.reply);
+            } else {
+                const send = t.session.send.bind(t.session);
+                t.session.send = async (bytes, o) => {
+                    if (bytes[1] === 0x01) throw linkErrors[how];
+                    return send(bytes, o);
+                };
+            }
+            const pm = PM.createPostmortem(
+                Object.assign({}, t.deps, { opts: { probeWindowMs: 1000, probeEveryMs: 500 } })
+            );
+            const res = await pm.run({ policy: 'reset-continue' });
+            if (sent) {
+                check('no ack (' + how + '): still recovered', res.outcome, 'recovered');
+                checkBool(
+                    'no ack (' + how + '): neither refused nor unsent',
+                    !res.reset.resetRefused &&
+                        !res.reset.resetUnsent &&
+                        res.reset.resetAck === false
+                );
+            } else {
+                check('never sent (' + how + '): not recovered', res.outcome, 'reset-failed');
+                check(
+                    'never sent (' + how + '): recorded as not sent',
+                    [res.reset.resetUnsent, !!res.reset.resetRefused, res.reset.resetAck],
+                    [true, false, false]
+                );
+                checkBool(
+                    'never sent (' + how + '): the probes afterwards were healthy',
+                    res.reset.identityOk === true && res.reset.postSummary.failedRequired === 0
+                );
+            }
+        }
     }
 
     console.log('\n=== Summary ===');
