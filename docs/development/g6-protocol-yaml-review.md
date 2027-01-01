@@ -1,7 +1,7 @@
 # G6 protocol YAML: what changes, and how it is built
 
-**Status: proposal, 2027-01-01. Waiting for Michael's approval. Nothing here is built.** His answers to
-the eleven questions in section 1 are decided. The rest follows from them and from the plan
+**Status: approved by Michael, 2027-01-01. Nothing here is built yet.** His answers to the twelve
+questions are in section 1. The rest follows from them and from the plan
 (LAB-220, stage 6 builds it).
 
 Code was read at `31b5650` (the start of `g6-studio`). "Arena Studio" is the frozen page; "G6 Studio"
@@ -22,6 +22,7 @@ is the new one. They read the same protocol format, `version: 3`.
 | 9 | Sample protocols | The originals are rewritten; no separate G6 copies |
 | 10 | Do refusals stop a save? | No. They stop runs only, so that work in progress can be saved |
 | 11 | 2P imaging (400 frames per second) on a rig whose file sets a lower limit (Bergamo: 300) | Runs, with a warning at every run that names both numbers, until 400 has been measured there |
+| 12 | Nobody picked the rig, and one of the possible rigs is a 2P rig | A protocol without a mode is refused until the user picks the rig, once per browser |
 
 **The LED (8).** The driver (BuckPuck) is inverted: 0 V is full light, 5 V is dark. Every run ends with
 Stop, and Stop sets 0 V, so the LED would stay at full power after each run and after an abort. Refusing
@@ -103,9 +104,9 @@ leave `custom` on its own: the mode picker does.
 "2P rig" means that the session's rig **or** the rig the protocol names is marked as one. The session's
 rig alone is not enough: when nobody picks a rig, the page takes the first one with the right rows and
 columns, and for a 2x10 that is a course rig, not Bergamo. One case is
-left: nobody picked the rig at Bergamo, and the protocol names a course rig. **Proposal:** when nobody
+left: nobody picked the rig at Bergamo, and the protocol names a course rig. So when nobody
 picked a rig, and one of the rigs with these rows and columns is a 2P rig, a protocol without a mode is
-refused until the user picks the rig once. The page remembers the choice. When a rig file cannot be read,
+refused until the user picks the rig once (question 12). The page remembers the choice. When a rig file cannot be read,
 the page warns that it cannot tell.
 
 ### 3.2 `trialParams`
@@ -305,6 +306,8 @@ real runner to the simulated controller and compare the bytes sent:
 - Mode: read fails, unknown version, other settings: no trial is sent. Stop pressed between any two
   steps of the preparation: no trial is sent.
 - After Stop, no Analog Out command is sent.
+- Rig not picked (question 12), for a recorded run and a test run: refused; then a course rig picked, a 2P
+  rig picked, and a 2P rig file that cannot be read.
 - Every command's reply is read. A refused `setPositionX`, `allOn` or `setAnalogOut` counts as an error of
   the run; today's runner ignores those replies.
 - Open, undo, Apply in the YAML tab, import and a failed import each keep a `range`.
@@ -409,6 +412,10 @@ one the user sees.
 
 ## 9. Found on the way, not part of this work
 
+- **To ask Michael at stage 6 (question 12):** "once per browser" does not cover a laptop that moves from a
+  course bench to Bergamo: the remembered course rig would let a protocol without a mode run in Standard.
+  Remembering the rig per controller (its MAC address is known) would close this. A link with `?rig=` counts
+  as a pick today; that needs an answer too.
 - Arena Studio's export dialog shows "[object Object]" for a bad `controller:` block:
   `collectBlockingErrors` adds objects for that case and text for all others
   (`js/protocol-yaml-v3.js:682`, `arena_studio.html:16502`). Read in the code, not tried. Arena Studio
