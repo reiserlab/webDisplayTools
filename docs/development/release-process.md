@@ -53,6 +53,7 @@ pixi run release                         # promote the validated candidate
 pixi run candidate -- --hotfix "why" 230 # safety/data-loss fix: skips the soak, not CI
 pixi run tiers -- rollback --to release-2026-10-02 [--revert release-2026-10-09]
 pixi run next-preview -- --next release/2026-10-02   # assemble both tiers into _site/ locally
+pixi run g6-publish                      # serve the tip of g6-studio at /g6/ (see "G6 side tier")
 ```
 
 `gh` comes with pixi (`pixi run gh auth login` once). Everything is Python + git, so it runs the
@@ -175,7 +176,59 @@ mixed cached assets are the ES-module-failure gotcha in CLAUDE.md). If the relea
 4. **The GitHub token is readable by Next code.** Accepted because candidates are maintainer-pinned
    SHAs; the escalation path is a separate origin (custom domain) if that ever changes.
 5. **Bridge changes stay backward-compatible** with Production Studio.
-6. **`next/` is a reserved top-level path** — the deploy fails if main ever contains it.
+6. **`next/` is a reserved top-level path** — the deploy fails if main ever contains it. So are
+   `g6/` (the G6 side tier, below) and `ros/`.
+
+## G6 side tier
+
+**What it is.** The G6 tools (G6 Studio and the pages it needs) are built on a long-lived branch,
+`g6-studio`, beside Arena Studio. Every deploy serves the whole tree of that branch's tip at
+`https://reiserlab.github.io/webDisplayTools/g6/…` (the page is `…/g6/g6_studio.html`). Each page
+there is stamped with channel `g6` and carries a mint **G6** banner with the branch and commit;
+`/g6/build.json` names the commit. It is not linked from the index.
+
+**It is not a tier.** It is never Production and never a release candidate. Nothing on it is
+validated by the release process, and it has no versions or release notes: its pages show the build
+stamp. Do not run routine experiments from `/g6/`.
+
+**It stays up.** The deploy resolves the `g6-studio` branch on every run: a push to `main`, a new
+candidate, a release and a rollback all keep `/g6/`. A problem there (no branch, a bad commit, a
+symlink, a tree over 300 MB, an error while it is assembled) means no `/g6/` in that deploy and a
+warning in the run summary, not a failed deploy. Production and Next are not changed by it.
+
+**Commands.**
+
+```bash
+pixi run g6-publish    # after a merge into g6-studio: serve its new tip at /g6/ (≈2 min)
+pixi run g6-preview    # local: assemble /g6/ from the commit you have checked out, into _site/
+```
+
+`g6-publish` starts the deploy workflow from `main`, because the `github-pages` environment allows
+`main` only: the branch cannot deploy itself. Until it is run, `/g6/` shows the tip as of the last
+deploy. The deploy is an ordinary one (Production = `main`, Next = the `next` branch), so it would
+end an emergency rollback. The command therefore refuses while another deploy is running or waiting,
+and when Production is not at the tip of `main` (`-- --force` overrides). By hand:
+`gh workflow run deploy-pages.yml --ref main -f g6=<commit>`; the commit must be on `g6-studio`.
+`-f g6=none` takes `/g6/` down until the next deploy only. To take it down for good, rename the
+branch, or change `auto` to `none` in both places in the workflow (the input's default, and the
+`G6_INPUT` line, which is what a push to `main` uses).
+
+**What gates a G6 change.** A pull request into `g6-studio` with the `test` check green (the check
+runs on every pull request, whatever its base, and includes Arena Studio's tests) and a Codex review
+of the diff. Not needed: a candidate, `/next/`, a validation note, release notes, version bumps.
+Changes to shared modules on the branch are additive only, so Arena Studio is not changed there.
+`main` is merged into `g6-studio` after each release, so the branch does not drift.
+
+**Same origin as Production.** The coexistence rules above apply to `/g6/` as they do to Next: G6
+Studio needs its own storage key prefix and its own window names, and `js/build-channel.js` on the
+branch must know the channel `g6`. (Without that, a page with a channel badge says LOCAL beside the
+G6 banner, and shares window names with Production.) The GitHub token is readable by G6
+code, as it is by Next code. `/g6/` serves only commits on the `g6-studio` branch, so who may push to
+that branch is part of the trust boundary.
+
+**When it joins the tiers.** When G6 Studio is fully featured, the branch goes to `main` as a
+candidate, is validated on a rig and released like any other change. From then on G6 Studio has
+versions and release notes, and `/g6/` becomes a redirect.
 
 ## Provenance
 
@@ -183,7 +236,8 @@ mixed cached assets are the ES-module-failure gotcha in CLAUDE.md). If the relea
   deploy through the release commit's `Release-Manifest:` trailer.
 - `release-<name>` tags — what Production served, and the rollback targets.
 - The `wdt-build` meta + `build.json` — which build a page is (`js/build-channel.js` reads the
-  meta; run logs record `run_metadata.channel` + `build`).
+  meta; run logs record `run_metadata.channel` + `build`). `/g6/build.json` names the commit of
+  `g6-studio` being served.
 
 ## Guardrails on GitHub
 

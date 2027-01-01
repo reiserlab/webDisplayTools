@@ -8,7 +8,8 @@ Covers: ET stamps (zoneinfo vs the built-in US rule), version bumps, footer read
 PR-body release notes, notes folding, PR ordering (stacks explicit, forks refused, WIP
 limit), CI rollup, validation-note matching, release naming, docs-only drift, the merge
 loop (clean + conflict), manifest trailer → stamp, meta/banner injection, the placeholder,
-the reserved next/ path, and the production-tree self-check.
+the reserved next/ path, the production-tree self-check, and the G6 side tier at /g6/
+(the g6-studio branch: there on every deploy, a push to main included; never blocks a deploy).
 
 Run: python tests/test-tiers-candidate.py
 """
@@ -17,6 +18,7 @@ import datetime as dt
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -366,6 +368,221 @@ with tempfile.TemporaryDirectory() as tmp:
     g(repo, 'commit', '-qm', 'reserved')
     bad = g(repo, 'rev-parse', 'HEAD')
     raises('reserved next/ in main refused', lambda: S.build_site(site, bad, 'none', cwd=repo), 'reserved')
+
+    # ── the G6 side tier: the g6-studio branch at /g6/ ───────────────────────
+    print('=== stamp: G6 side tier ===')
+
+    def g6_build(root_ref=None, next_spec='next', **kw):
+        return S.build_site(site, root_ref or main_sha, next_spec, cwd=repo, **kw)
+
+    def g6_json():
+        return json.loads((site / 'g6' / 'build.json').read_text(encoding='utf-8'))
+
+    def text(rel):
+        return (site / rel).read_text(encoding='utf-8')
+
+    res = g6_build()
+    check('no g6-studio branch → no /g6/, not an error', (res['g6']['sha'], res['g6']['note'], (site / 'g6').exists()),
+          (None, 'no g6-studio branch', False))
+    check('no g6-studio branch → Production and Next as before', (res['root_sha'], res['next_sha']), (main_sha, cand))
+
+    G6_PAGE = '<!doctype html>\n<html>\n<head>\n<title>G6</title>\n</head>\n<body>\n<p>g6 page</p>\n</body>\n</html>\n'
+    g(repo, 'checkout', '-q', '--detach', main_sha)
+    g(repo, 'checkout', '-qb', 'g6-studio')
+    write(repo, 'g6_studio.html', G6_PAGE)
+    write(repo, 'arena_studio.html', STUDIO.replace('line A', 'line G6'))
+    write(repo, 'js/g6/link.js', 'g6 link\n')
+    g(repo, 'add', '-A')
+    g(repo, 'commit', '-qm', 'g6 one')
+    g6_one = g(repo, 'rev-parse', 'HEAD')
+
+    res = g6_build()  # g6 left at its default, as on a push to main
+    check('default: /g6/ is the tip of g6-studio', res['g6']['sha'], g6_one)
+    gb = g6_json()
+    check('g6 build.json', (gb['channel'], gb['sha'], gb['branch'], gb['ref']), ('g6', g6_one, 'g6-studio', 'auto'))
+    gp = text('g6/g6_studio.html')
+    check('g6 page stamped channel g6', '&quot;channel&quot;:&quot;g6&quot;' in gp and g6_one in gp, True)
+    check('g6 page has the G6 banner', f'G6 · g6-studio · {g6_one[:7]}' in gp and 'wdt-next-banner' in gp, True)
+    check('g6 banner says it is not a release tier', 'not a release tier' in gp, True)
+    check('g6-only page links to the Production index', 'href="../"' in gp and 'href="../g6_studio.html"' not in gp, True)
+    check('g6 copy of a Production page links to that page', 'href="../arena_studio.html"' in text('g6/arena_studio.html'), True)
+    check('g6 nested page links to that page', 'href="../../flasher/index.html"' in text('g6/flasher/index.html'), True)
+    check('g6 serves the branch tree', ('line G6' in text('g6/arena_studio.html'), text('g6/js/g6/link.js')), (True, 'g6 link\n'))
+    check('Production untouched by the branch', ('line A' in text('arena_studio.html'), (site / 'g6_studio.html').exists(),
+                                                 'wdt-next-banner' in text('arena_studio.html')), (True, False, False))
+    check('Next untouched by the branch', T.read_footer(text('next/arena_studio.html'), 'studio')[0], 'v0.91')
+    check('Production verified with /g6/ present', S.verify_root(site, main_sha, cwd=repo), [])
+    check('summary names the G6 line', f'`/g6/` ← `{g6_one[:10]}`' in S._summary(res), True)
+    check('link helper: page on Production', S.prod_link_for(Path('arena_studio.html'), site)[0], '../arena_studio.html')
+    check('link helper: page not on Production', S.prod_link_for(Path('docs/new.html'), site)[0], '../../')
+
+    res = g6_build(next_spec='none')
+    check('Next placeholder has no stubs for G6 pages', ((site / 'next' / 'g6_studio.html').exists(),
+                                                        (site / 'next' / 'g6').exists(), res['g6']['sha']), (False, False, g6_one))
+
+    # "It stays up after a push to main": main moves, and the deploy is run the way the
+    # workflow runs it on a push (no inputs → next and g6 are both "auto").
+    print('=== stamp: /g6/ stays up after a push to main ===')
+    g(repo, 'checkout', '-q', 'main')
+    write(repo, 'js/a.js', 'one\nmain moved\n')
+    g(repo, 'commit', '-qam', 'a push to main')
+    main_two = g(repo, 'rev-parse', 'HEAD')
+    cli_env = dict(os.environ, PYTHONUTF8='1', PYTHONIOENCODING='utf-8')
+    cli_env.pop('GITHUB_STEP_SUMMARY', None)
+
+    def cli(*args):
+        return subprocess.run([sys.executable, str(TIERS / 'stamp.py'), 'build', '--out', str(site), *args],
+                              cwd=repo, capture_output=True, text=True, encoding='utf-8', env=cli_env)
+
+    run = cli('--root-ref', main_two, '--next', 'auto', '--ros', 'none', '--g6', 'auto')
+    check('push deploy: exit 0', run.returncode, 0)
+    check('push deploy: Production is the new main', json.loads(text('build.json'))['sha'], main_two)
+    check('push deploy: /g6/ is still the branch tip', (g6_json()['sha'], (site / 'g6' / 'g6_studio.html').exists()),
+          (g6_one, True))
+    check('push deploy: Next is still the candidate', json.loads(text('next/build.json'))['sha'], cand)
+    run = cli('--root-ref', main_two)
+    check('no --g6 at all: /g6/ is still there', (run.returncode, g6_json()['sha']), (0, g6_one))
+    wf = (HERE.parent / '.github' / 'workflows' / 'deploy-pages.yml').read_text(encoding='utf-8')
+    check('workflow: a push has no inputs, so g6 falls back to auto', "G6_INPUT: ${{ inputs.g6 || 'auto' }}" in wf, True)
+    check('workflow: the build gets --g6', '--g6="$G6_INPUT"' in wf, True)
+    g6_input = re.search(r"\n            g6:\n(?:                .*\n)+", wf)
+    check('workflow: the g6 input defaults to auto', bool(g6_input) and "default: 'auto'" in g6_input.group(0), True)
+    check('workflow: deploys on a push to main', re.search(r'on:\n    push:\n        branches: \[main\]', wf) is not None, True)
+
+    print('=== stamp: G6 refs and failures ===')
+    g(repo, 'checkout', '-q', 'g6-studio')
+    write(repo, 'g6_studio.html', G6_PAGE.replace('g6 page', 'g6 page two'))
+    g(repo, 'commit', '-qam', 'g6 two')
+    g6_two = g(repo, 'rev-parse', 'HEAD')
+    res = g6_build(main_two)
+    check('auto follows the branch to its new tip', (res['g6']['sha'], 'g6 page two' in text('g6/g6_studio.html')),
+          (g6_two, True))
+    res = g6_build(main_two, g6_spec=g6_one)
+    check('a named commit on the branch is served', (res['g6']['sha'], 'g6 page two' in text('g6/g6_studio.html')),
+          (g6_one, False))
+    res = g6_build(main_two, g6_spec='none')
+    check('none → no /g6/', (res['g6']['note'], (site / 'g6').exists()), ('not requested', False))
+    check('none → summary is silent about G6', '/g6/' in S._summary(res), False)
+    res = g6_build(main_two, g6_spec=stray)
+    check('a commit off the branch is refused, deploy goes on',
+          (res['g6']['sha'], 'not on the g6-studio branch' in res['g6']['note'], (site / 'g6').exists(),
+           res['root_sha'], res['next_sha']), (None, True, False, main_two, cand))
+    check('a skipped G6 tier is named in the summary', '`/g6/` ← none (skipped:' in S._summary(res), True)
+    check('… and Production still verifies', S.verify_root(site, main_two, cwd=repo), [])
+    res = g6_build(main_two, g6_spec=stray, allow_any_g6=True)
+    check('preview may serve any commit', res['g6']['sha'], stray)
+    res = g6_build(main_two, g6_spec='no-such-ref')
+    check('bad G6 ref → skipped, Production and Next still build',
+          (res['g6']['sha'], (site / 'g6').exists(), res['root_sha'], res['next_sha']), (None, False, main_two, cand))
+    real_stamp_tree = S.stamp_tree
+
+    def broken_stamp_tree(root, *a, **kw):
+        if Path(root).name == 'g6':
+            raise RuntimeError('boom')
+        return real_stamp_tree(root, *a, **kw)
+
+    S.stamp_tree = broken_stamp_tree
+    try:
+        res = g6_build(main_two)
+    finally:
+        S.stamp_tree = real_stamp_tree
+    check('any error inside the G6 tier is skipped, not raised',
+          (res['g6']['sha'], res['g6']['note'], (site / 'g6').exists(), res['root_sha'], res['next_sha']),
+          (None, 'skipped: boom', False, main_two, cand))
+    check('… and Production still verifies', S.verify_root(site, main_two, cwd=repo), [])
+    check('resolve_g6 auto', S.resolve_g6('auto', cwd=repo), (g6_two, 'tip of g6-studio (local)'))
+    check('resolve_g6 empty → auto', S.resolve_g6('', cwd=repo)[0], g6_two)
+    check('resolve_g6 none', S.resolve_g6('none', cwd=repo), (None, 'not requested'))
+    raises('resolve_g6 off-branch commit', lambda: S.resolve_g6(stray, cwd=repo), 'not on the g6-studio branch')
+
+    check('resolve_g6 by the branch name = auto', S.resolve_g6('g6-studio', cwd=repo)[0], g6_two)
+    run = cli('--root-ref', main_two, '--g6=-bad')
+    check('malformed input (leading dash) → skipped, exit 0',
+          (run.returncode, (site / 'g6').exists(), json.loads(text('build.json'))['sha']), (0, False, main_two))
+
+    # what would fail later, in the upload, is refused here (the link is made in the index, so
+    # this needs no symlink rights on Windows)
+    g(repo, 'checkout', '-q', 'g6-studio')
+    write(repo, 'target.txt', 'nowhere/at-all')
+    blob = g(repo, 'hash-object', '-w', 'target.txt')
+    (repo / 'target.txt').unlink()
+    g(repo, 'update-index', '--add', '--cacheinfo', f'120000,{blob},dangling')
+    g(repo, 'commit', '-qm', 'a dangling symlink')
+    linked = g(repo, 'rev-parse', 'HEAD')
+    g(repo, 'reset', '-q', '--hard', g6_two)
+    res = g6_build(main_two, g6_spec=linked, allow_any_g6=True)
+    check('a symlink in the tree → skipped, deploy goes on',
+          (res['g6']['sha'], (site / 'g6').exists(), res['root_sha'], res['next_sha']), (None, False, main_two, cand))
+    limit, S.G6_MAX_BYTES = S.G6_MAX_BYTES, 10
+    try:
+        res = g6_build(main_two)
+    finally:
+        S.G6_MAX_BYTES = limit
+    check('an oversized tree → skipped', (res['g6']['sha'], 'the limit is' in res['g6']['note'], (site / 'g6').exists()),
+          (None, True, False))
+    check('no build leftovers beside the site', [q.name for q in site.parent.glob('.g6-build-*')], [])
+
+    print('=== stamp: the branch, not a tag; origin first ===')
+    g(repo, 'update-ref', 'refs/remotes/origin/g6-studio', g6_one)
+    check("origin's branch wins over the local one", S.resolve_g6('auto', cwd=repo), (g6_one, 'tip of g6-studio (origin)'))
+    raises("a commit only on the local branch is refused", lambda: S.resolve_g6(g6_two, cwd=repo), 'not on the g6-studio')
+    g(repo, 'tag', 'g6-studio', stray)
+    g(repo, 'tag', 'origin/g6-studio', stray)
+    check('a tag with the same name does not shadow the branch', S.resolve_g6('auto', cwd=repo)[0], g6_one)
+    g(repo, 'update-ref', '-d', 'refs/remotes/origin/g6-studio')
+    g(repo, 'checkout', '-q', '--detach', main_two)
+    g(repo, 'update-ref', '-d', 'refs/heads/g6-studio')
+    check('a tag alone is not the branch', S.resolve_g6('auto', cwd=repo), (None, 'no g6-studio branch'))
+    raises('a tag alone does not admit its commit', lambda: S.resolve_g6(stray, cwd=repo), 'not on the g6-studio')
+    g(repo, 'tag', 'refs/remotes/origin/g6-studio', stray)
+    check('a tag named like the full ref is not the branch', S.resolve_g6('auto', cwd=repo), (None, 'no g6-studio branch'))
+    g(repo, 'tag', '-d', 'g6-studio', 'origin/g6-studio', 'refs/remotes/origin/g6-studio')
+
+    print('=== g6-publish ===')
+    done = [{'status': 'completed', 'url': 'u'}]
+    check('publish: clear', C.g6_publish_blockers(main_two, {'sha': main_two}, done), [])
+    check('publish: a waiting deploy blocks',
+          [b[:31] for b in C.g6_publish_blockers(main_two, {'sha': main_two}, [{'status': 'queued', 'url': 'u'}] + done)],
+          ['a deploy is running or waiting:'])
+    check('publish: a rollback blocks',
+          'emergency rollback' in ' '.join(C.g6_publish_blockers(main_two, {'sha': main_sha}, done)), True)
+    check('publish: an unreadable or malformed live build.json blocks',
+          [len(C.g6_publish_blockers(main_two, v, done)) for v in (None, {}, [1], {'sha': 7})], [1, 1, 1, 1])
+
+    # the command itself, against a local "origin", with gh and the live site replaced
+    origin = Path(tmp) / 'origin.git'
+    g(repo, 'clone', '-q', '--bare', str(repo), str(origin))
+    g(origin, 'update-ref', 'refs/heads/g6-studio', g6_two)
+    g(origin, 'update-ref', 'refs/heads/main', main_two)
+    g(repo, 'remote', 'add', 'origin', str(origin))
+    sent, real_run, real_gh, real_fetch = [], C.T.run, C.gh_json, C.fetch_json
+
+    def fake_run(args, **kw):
+        if args[0] == 'gh':
+            sent.append(list(args))
+            return ''
+        return real_run(args, **kw)
+
+    def publish(live_sha, force=False):
+        sent.clear()
+        C.fetch_json = lambda url: {'sha': live_sha}
+        return C.cmd_g6_publish(argparse.Namespace(force=force), repo), list(sent)
+
+    C.T.run, C.gh_json = fake_run, lambda *a, **kw: done
+    try:
+        want = ['gh', 'workflow', 'run', 'deploy-pages.yml', '--ref', 'main', '-f', f'g6={g6_two}']
+        check('publish: dispatches from main with the fetched tip', publish(main_two), (0, [want]))
+        check('publish: refused during a rollback, nothing sent', publish(main_sha), (3, []))
+        check('publish: --force sends it', publish(main_sha, force=True), (0, [want]))
+    finally:
+        C.T.run, C.gh_json, C.fetch_json = real_run, real_gh, real_fetch
+
+    g(repo, 'checkout', '-q', 'main')
+    write(repo, 'g6/index.html', '<html><head></head></html>\n')
+    g(repo, 'add', '-A')
+    g(repo, 'commit', '-qm', 'reserved g6')
+    raises('reserved g6/ in main refused', lambda: S.build_site(site, g(repo, 'rev-parse', 'HEAD'), 'none', cwd=repo),
+           'reserved')
 
 print('\n=== Summary ===')
 print(f'{total - failures} / {total} checks passed')
