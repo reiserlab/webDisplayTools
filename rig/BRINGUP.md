@@ -21,7 +21,7 @@ shows no frame, drives no output and changes no setting, calibration or file. Th
 your OK, each with its own question: the panel identity query (see "The panel identity query"),
 the display checks, which show light on the arena (see "The display checks"), and the checks of
 the test kit, which drive Analog Out and the Digital IO ports (see "The checks of the test
-kit"). 38 of 64 checks are built. It has run on one bench arena (a 10-10 v2 with 2 rows of
+kit"). 39 of 65 checks are built. It has run on one bench arena (a 10-10 v2 with 2 rows of
 panels) and against a simulated controller. The other checks are in the catalog as planned: they
 need an AD3, a light sensor, or a part of the firmware that is not there yet.
 
@@ -365,8 +365,9 @@ With `--save-record` the run's record also becomes the rig's record (`<rig>/hard
 That happens only when all of this is true:
 
 - No check failed.
-- Arena shape, Panels present and Panel reply errors are not CHECK. Those three say which panels
-  the arena has and whether the row setting fits them, and a person decides first.
+- Arena shape, Panels present and the two Panel reply errors checks are not CHECK. They say which
+  panels the arena has, whether they reply and whether the row setting fits them, and a person
+  decides first.
 - The link did not fail, and nothing showed that the arena was in use during the run.
 - The lost-tick counter was not full (255) before the metronome was measured.
 - The run read the controller's metronome rate, and it is 8000 ticks per second (the supported
@@ -414,9 +415,13 @@ so only when you allow it: type `y` at the question "May the script show light o
 give `--display`. Enter alone means no. A simulated run needs the same OK. Without it the five
 checks are NOT RUN, and "Panel reply errors" judges the counters as they are. In both cases
 the script reads the counters once at the start of the run, so it can tell a bad reply that
-came during the run (FAIL) from a count that was there before (CHECK). "During the run" is
-the time from that reading to the end of "Panel reply errors". The display checks that come
-after it are not covered: a bad reply during those shows as an old count in the next run.
+came during the run (FAIL) from a count that was there before (CHECK). "Panel reply errors"
+covers the time from that reading to its own end. The display checks come after it. At the
+end of the run "Panel reply errors, end of run" reads the counters once more: a bad reply
+that came with one of those displays is FAIL there. Without `--display` nothing is shown in
+that time: that check is NOT RUN when the counters did not change, and FAIL when they did
+(another program sent frames). Its PASS says that replies were checked and none was
+bad. It does not say that every display was checked: the counters give one total.
 
 | Check | What the arena shows | What proves it |
 |---|---|---|
@@ -585,6 +590,9 @@ stored change will ask first.
 | Panel reply errors names positions "beyond the ... rows" and passes | Positions that are meant to be empty give missing replies until the controller has scanned its panels after a start. They are counted and not judged. See Arena shape. |
 | Panel reply errors is CHECK: "the count is old" | The counters held bad replies before the run started, and none came during the run. The counters keep a fault until they are cleared or the controller restarts. Look at the panel that is named: its connector, its power. Run again with `--display`: the script then clears the counters and shows a test frame, so the old count is gone and a count in a later run is newer. If the count comes back, the panel or its connector has a fault that comes and goes. |
 | Panel reply errors is FAIL: "lower than at the start of this run" (or "than at an earlier reading") | Another program cleared the panel reply counters during the run, or the controller restarted. The script cleared nothing and showed no test frame, and on a real port the run ends there. Close every other program on the port, check the controller's power, run again. |
+| Panel reply errors, end of run is FAIL and names a panel | The panel gave bad replies during this run, in the time that the summary names. Look at that panel's connector and power, and run again. The counters do not say which display the bad replies came with. If "Panel reply errors" passed in the same run, its test frame was clean and the fault came with a later display. If it comes back, report it with the run folder. |
+| Panel reply errors, end of run is CHECK: "checked no reply in that time" | The controller accepted display commands and counted no reply. Another program may have switched the reply check or cleared the counters. Close every other program on the port and run again. |
+| Panel reply errors (or Panel reply errors, end of run) is FAIL: "the script has shown nothing in this run" | The controller counted panel replies, and it does that only while it sends frames. The script had sent none, so another program shows a display on this arena. On a real port the run ends there. Close that program, then run again. |
 | Panel reply errors is FAIL and names positions where the scan found no panel | The position is in a row with panels, or the counters do not account for every bad reply. For a position in a row with panels: check the panel's power and connector. Otherwise restart the controller, run again, and report it if it stays. |
 | Test patterns on the card is CHECK | A test pattern is missing on the SD card or has other content. Missing: load it with Arena Studio from `rig/bringup/patterns/10-10/card`. Other content: delete that file from the card in Arena Studio first, then load the test pattern. Run again. |
 | Test patterns on the card fails: "no SD card that it can read" | Put a card in the controller or seat it again, restart the controller, run again. |

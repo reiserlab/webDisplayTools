@@ -1648,7 +1648,7 @@ def _note_replies_start(ctx: Context) -> None:
     # "unfit": the reading does not fit itself. Its counts are then no base for a comparison,
     # but what it says about the switch of the check and the number of positions still is.
     unfit = _reading_problem(ctx, rec, arena=False)
-    ctx.state["replies_start"] = {"rec": rec, "at": time.monotonic(), "unfit": unfit}
+    ctx.state["replies_start"] = {"rec": rec, "at": time.monotonic(), "unfit": unfit, "trace": len(ctx.trace)}
     if unfit:
         ctx.state["replies_start_problem"] = "it does not fit: " + unfit
 
@@ -1710,11 +1710,13 @@ def _continues(ctx: Context, earlier: dict, rec: dict, when: str) -> tuple[dict 
     return None, f"The panel reply counters are lower than {when}: another program cleared them, or the controller restarted. What they held is lost, so the replies of this run cannot be judged."
 
 
-def _replies_of_run(ctx: Context, rec: dict) -> tuple[dict | None, str]:
+def _replies_of_run(ctx: Context, rec: dict, latest: bool = False) -> tuple[dict | None, str]:
     """(what the counters gained since the reading at the start of the run, ""), or (None, what
     is wrong) when `rec` does not continue that reading or the reading before it. That is a
     fault of the run (see Context.fault): somebody else uses the controller, or it restarted.
     (None, "") when there is no reading from the start to compare the counts with.
+    `latest`: give what the counters gained since the last reading instead, when there is one
+    (for the reading at the end of the run: what came before the last reading is judged).
 
     Every reading that passes here is kept as the last one, and the next must continue it: a
     reading with bad replies that the script took and did not judge (the test frame was not
@@ -1730,11 +1732,15 @@ def _replies_of_run(ctx: Context, rec: dict) -> tuple[dict | None, str]:
         since_last, lost = _continues(ctx, last, rec, "at an earlier reading of this run")
         if lost:
             return None, lost
-        if gained is None and since_last is not None:
-            # No reading from the start. What came since the last reading is of this run all the same.
-            gained = dict(since_last, since_last_reading=True)
+        if since_last is not None and (gained is None or latest):
+            # No reading from the start (or the caller asks for it). What came since the last
+            # reading is of this run all the same.
+            gained = dict(since_last, since_last_reading=True, seconds=time.monotonic() - last["at"], trace=last["trace"])
+    if gained is not None and "seconds" not in gained:
+        gained = dict(gained, seconds=time.monotonic() - start["at"], trace=start["trace"])
     if last is None or last["rec"] is not rec:
-        ctx.state["replies_last"] = {"rec": rec, "at": time.monotonic()}
+        # "unfit": as for the reading from the start (see _continues)
+        ctx.state["replies_last"] = {"rec": rec, "at": time.monotonic(), "trace": len(ctx.trace), "unfit": _reading_problem(ctx, rec, arena=False)}
     return gained, ""
 
 
@@ -1769,6 +1775,17 @@ def _adds_up(rec: dict) -> bool:
     return (rec["match"] + rec["absent"] + _bad_count(rec)) & 0xFFFFFFFF == rec["checked"] & 0xFFFFFFFF
 
 
+def _positions_problem(ctx: Context, rec: dict, arena: bool = True) -> str:
+    """"" when the record holds a count for every position it names, and (with `arena`) is
+    for as many positions as the panel inventory. Else what does not fit."""
+    if len(rec["bad_per_panel"]) < rec["panels"]:
+        return f"The reply counters name {rec['panels']} positions but hold counts for {len(rec['bad_per_panel'])}. The record does not fit itself."
+    inv = ctx.state.get("inventory")
+    if arena and inv and rec["panels"] != inv["panel_count"]:
+        return f"The reply counters are for {rec['panels']} positions and the panel inventory has {inv['panel_count']}. The two must agree."
+    return ""
+
+
 def _reading_problem(ctx: Context, rec: dict, arena: bool = True) -> str:
     """"" when a reading of the reply counters fits itself and the arena, else what does not.
     Every reading that a verdict rests on is held against this: the one from the start of the
@@ -1776,11 +1793,9 @@ def _reading_problem(ctx: Context, rec: dict, arena: bool = True) -> str:
     from the start: the inventory in the state is the latest one, and positions that changed
     since the start are a fault of the run that the comparison of the readings finds
     (_replies_of_run), not a reason to drop the reading."""
-    if len(rec["bad_per_panel"]) < rec["panels"]:
-        return f"The reply counters name {rec['panels']} positions but hold counts for {len(rec['bad_per_panel'])}. The record does not fit itself."
-    inv = ctx.state.get("inventory")
-    if arena and inv and rec["panels"] != inv["panel_count"]:
-        return f"The reply counters are for {rec['panels']} positions and the panel inventory has {inv['panel_count']}. The two must agree."
+    misfit = _positions_problem(ctx, rec, arena)
+    if misfit:
+        return misfit
     if not _adds_up(rec):
         return f"The counters do not add up: {rec['checked']} replies checked, {rec['match']} good, {rec['absent']} from empty positions, {_bad_count(rec)} bad."
     return ""
@@ -1891,8 +1906,9 @@ def check_panel_replies(ctx: Context) -> Result:
 
     Three readings say which is which: one early in the run (_note_replies_start), one before
     the script clears the counters for its test frame, and one at the end of this check. What
-    the check covers is the time between the first and the last of them: the display checks
-    that come after this check are not in it."""
+    the check covers is the time between the first and the last of them. The display checks
+    come after this check: what the counters gain in them is judged at the end of the run
+    (check_panel_replies_end)."""
     ctx.state.pop("replies_before_clear", None)
     ctx.state.pop("replies_cleared_said", None)
     ctx.state.pop("replies_frame_skipped", None)
@@ -1989,6 +2005,8 @@ def _panel_replies(ctx: Context) -> Result:
                 f"The counters hold {rec['checked']} checked replies after a test frame of {TEST_FRAME_S:.0f} s. The controller cannot check that many in that time, so these are not the counters that the script cleared.",
                 details,
             )
+        # The reading that the check at the end of the run continues (check_panel_replies_end).
+        ctx.state["replies_after_frame"] = {"rec": rec, "at": time.monotonic(), "trace": len(ctx.trace), "unfit": _reading_problem(ctx, rec, arena=False)}
         new_since = "during this run, before the test frame"
         new, _ = _replies_of_run(ctx, before_clear)  # the test frame was shown only because this reading continues the first
         old = before_clear
@@ -1998,12 +2016,22 @@ def _panel_replies(ctx: Context) -> Result:
             return Result("panel-replies", FAIL, f"{lost} The counters now hold {rec['checked']} checked replies, {_bad_count(rec)} of them bad.", details)
         if new is not None and new.get("since_last_reading"):
             new_since = "during this run, after the script's reading before the test frame"
-        if not rec["check_on"]:
-            return Result("panel-replies", CHECK, "The reply check is switched off on this controller.", details)
         old = rec
     if new is not None:
         details.append((f"Replies checked {new_since}", str(new["checked"])))
         details.append((f"Bad replies {new_since}", str(_bad_count(new))))
+    if not framed and adds_up and new is not None and _adds_up(new):
+        # Whose frames were these? Before any verdict about the panels (see _foreign_frames).
+        # (With the test frame, _reply_test_frame asked this before it cleared the counters.)
+        foreign = _foreign_frames(ctx, new, new_since)
+        if foreign:
+            bad = _bad_replies(ctx, new, new_since, of_run=True)
+            return Result("panel-replies", FAIL, ((bad[1] + " ") if bad and bad[0] == FAIL else "") + foreign, details)
+    if not framed and not rec["check_on"]:
+        grew = _grew_while_off(ctx, new, new_since)
+        if grew:
+            return Result("panel-replies", FAIL, grew, details)
+        return Result("panel-replies", CHECK, "The reply check is switched off on this controller.", details)
 
     if framed:
         details.insert(0, ("Test frame", f"all-on at range {TEST_FRAME_RANGE} for {TEST_FRAME_S:.0f} s, after the counters were cleared"))
@@ -2018,11 +2046,9 @@ def _panel_replies(ctx: Context) -> Result:
                 f"{rec['panels']} positions at {mode.get('refresh_hz')} frames per second give about {expected:.0f}. Frames were not sent, or their replies were not checked.",
                 details,
             )
-    inv = ctx.state.get("inventory")
-    if len(rec["bad_per_panel"]) < rec["panels"]:
-        return Result("panel-replies", FAIL, f"The reply counters name {rec['panels']} positions but hold counts for {len(rec['bad_per_panel'])}. The record does not fit itself.", details)
-    if inv and rec["panels"] != inv["panel_count"]:
-        return Result("panel-replies", FAIL, f"The reply counters are for {rec['panels']} positions and the panel inventory has {inv['panel_count']}. The two must agree.", details)
+    misfit = _positions_problem(ctx, rec)
+    if misfit:
+        return Result("panel-replies", FAIL, misfit, details)
 
     # 1. Of this run: a fault of now.
     whole = _bad_replies(ctx, rec, since, of_run=framed)  # after the script's own clear every count is of this run
@@ -2064,7 +2090,7 @@ def _panel_replies(ctx: Context) -> Result:
                 else:
                     text = f"{frame} The counters held an older count, which the script has cleared: {old_text}"
                     if adds_up:
-                        text += " No bad reply from a panel came during this run: the count is old."
+                        text += " No bad reply from a panel came in this run up to the end of the test frame: the count is old."
             elif no_start:
                 text = old_text + " " + no_start
                 if new is not None and adds_up:
@@ -2072,9 +2098,9 @@ def _panel_replies(ctx: Context) -> Result:
             elif not adds_up:
                 text = old_text + " " + sum_text + " So the script cannot say what came during this run."
             elif new["checked"]:
-                text = old_text + f" No bad reply from a panel came during this run ({new['checked']} replies checked in {run_s:.0f} s): the count is old."
+                text = old_text + f" No bad reply from a panel came in this run up to this check ({new['checked']} replies checked in {run_s:.0f} s): the count is old."
             else:
-                text = old_text + " The count is old: it was there at the start of this run. No reply was checked during this run, so the run does not show whether the fault is still there."
+                text = old_text + " The count is old: it was there at the start of this run. No reply was checked in this run up to this check, so it does not show whether the fault is still there."
             if not framed:
                 text = (text + " " + _test_frame_hint(ctx)).strip()
             return Result("panel-replies", CHECK, text, details)
@@ -2103,6 +2129,184 @@ def _panel_replies(ctx: Context) -> Result:
         # the firmware counts the replies of positions it knows to be empty among the checked ones
         return Result("panel-replies", CHECK, sum_text, details)
     return Result("panel-replies", PASS, f"{rec['checked']} replies checked {since}, none bad.", details)
+
+
+def _displays_accepted(trace: list[dict]) -> int:
+    """How many commands of a stretch of the trace started or changed a display and were
+    accepted by the controller. (display_commands counts what was sent: a command that the
+    controller refused, as Range limits sends on purpose, showed nothing.)"""
+    n = 0
+    for t in _commands_sent(trace, DISPLAY_OPCODES):
+        if "error" in t:
+            continue
+        try:
+            r = records.decode_response(bytes.fromhex(t.get("rx", "").split(" ...")[0]))
+        except ValueError:
+            continue
+        if r and r["ok"]:
+            n += 1
+    return n
+
+
+def _grew_while_off(ctx: Context, gained: dict | None, since: str) -> str:
+    """The controller counts no reply while its reply check is off. Counters that grew between
+    two readings that both say "off": the check was switched on and off again in between, by
+    another program. A fault of the run (see Context.fault). '' when they did not grow."""
+    if gained is None or not (gained["checked"] or gained["unchecked"]):
+        return ""
+    ctx.fault("the panel reply counters grew while the reply check reads off: another program is using this controller")
+    return (
+        f"The reply check is off at this reading and at the one before, and the counters grew {since}: {gained['checked']} replies checked, {gained['unchecked']} left unjudged. "
+        "The controller counts nothing while the check is off, so another program switched it on and off again in that time."
+    )
+
+
+ARENA_IN_USE_FRAMES = "the controller counted panel replies while the script had shown nothing: frames are being sent, so the arena is in use"
+
+
+def _foreign_frames(ctx: Context, gained: dict | None, since: str) -> str:
+    """The controller counts a panel reply (judged or not) only when it sends a frame. Replies
+    that were counted in a run in which the script has sent no command that makes the
+    controller send frames (FRAME_OPCODES) belong to frames of another program: the arena is in
+    use, a fault of the run (see Context.fault), whatever those replies were. Returns what to
+    say, or '' when there is nothing of that kind. Not asked for counts that do not add up.
+
+    Once the script has shown a display, a later stretch without a display command of its own
+    is not judged here: the last frames of a display that just ended may be counted in it."""
+    if gained is None or not (gained["checked"] or gained["unchecked"]) or _commands_sent(ctx.trace, FRAME_OPCODES):
+        return ""
+    ctx.fault(ARENA_IN_USE_FRAMES)
+    counted = f"{gained['checked']} replies" + (f" (and left {gained['unchecked']} more unjudged)" if gained["unchecked"] else "")
+    return f"The controller checked {counted} {since}, and the script has shown nothing in this run and sent no Stop. Frames were sent to the panels in that time: another program is using this arena."
+
+
+def check_panel_replies_end(ctx: Context) -> Result:
+    """Runs last but for the health check (RUN_LAST). Panel reply errors judged the counters
+    up to its own last reading, and the display checks come after it. This reads the counters
+    once more: what they gained since is of this run, so a bad reply in it is FAIL. The
+    reading must continue the one before it, as every reading of the run.
+
+    The reading it continues: the one after the test frame when the script cleared the
+    counters; the answer to that clear when Panel reply errors took no reading after it (or
+    one that does not fit itself); else the last reading of the chain that _replies_of_run
+    keeps (and the one from the start).
+
+    The counters give one total for that time. A PASS says that replies were checked and none
+    was bad. It does not say that every display of the run was checked."""
+    cid = "panel-replies-end"
+    rec = ctx.read(records.decode_panel_reply_summary, m.get_panel_reply_stats(), "panel reply counters, at the end of the run")
+    if rec is None:
+        return Result(cid, FAIL, "The controller refused the reading of the reply counters at the end of the run, or its record does not decode. The replies of the checks after Panel reply errors are not judged.")
+    all_bad = _bad_count(rec)
+    held = f"The counters now hold {rec['checked']} checked replies {SINCE_START_UP}, {all_bad} of them bad."
+    details = [
+        ("Reply check", "on" if rec["check_on"] else "off"),
+        (f"In all, {SINCE_START_UP}: replies checked", str(rec["checked"])),
+        (f"In all, {SINCE_START_UP}: bad replies", str(all_bad)),
+    ]
+    clear = ctx.state.get("replies_clear")
+    after_frame = ctx.state.get("replies_after_frame")
+    gained, lost, since = None, "", ""
+    if clear is not None and clear["done"] is not False:
+        # The script sent a clear, so the readings before it are not continued.
+        base = None
+        if after_frame is not None:
+            since = "after the test frame of Panel reply errors"
+            gained, lost = _continues(ctx, after_frame, rec, "after the test frame")  # a reading that does not fit itself: (None, ""), see there
+            base = after_frame
+        if gained is None and not lost and clear["done"]:
+            # No reading after the test frame that counts can be compared with. The answer to
+            # the script's clear is one: all 0. (A test frame that was shown is in the time since.)
+            since = "after the script cleared the counters in Panel reply errors"
+            base = {"rec": clear["cleared"], "at": clear["at"], "trace": clear["trace"]}
+            gained, lost = _continues(ctx, base, rec, "right after the script's clear")
+        if base is None:
+            return Result(
+                cid,
+                CHECK,
+                "The script sent a clear of the counters in Panel reply errors and does not know whether it took effect, so this reading has no earlier one to continue. "
+                f"{held} The script cannot say which of them came after Panel reply errors.",
+                details,
+            )
+        if gained is not None:
+            gained = dict(gained, seconds=time.monotonic() - base["at"], trace=base["trace"])
+    else:
+        gained, lost = _replies_of_run(ctx, rec, latest=True)
+        if gained is not None:
+            since = "after the last reading of the counters in Panel reply errors" if gained.get("since_last_reading") else "after the reading at the start of this run"
+    if lost:
+        return Result(cid, FAIL, f"{lost} {held}", details)
+    misfit = _positions_problem(ctx, rec)
+    if misfit:
+        return Result(cid, FAIL, misfit, details)
+    if not rec["check_on"]:
+        # It was off at the reading before, too (a change is a fault of the run, above).
+        grew = _grew_while_off(ctx, gained, since)
+        if grew:
+            return Result(cid, FAIL, grew, details)
+        return Result(cid, NOT_RUN, "The reply check is switched off on this controller, so it checked no reply. See Panel reply errors.", details)
+    if gained is None:
+        why = ctx.state.get("replies_start_problem")
+        return Result(
+            cid,
+            CHECK,
+            "There is no earlier reading of the counters in this run that this one can be compared with" + (f" (the reading at the start: {why})" if why else "") + f". {held} The script cannot say which of them came during the run.",
+            details,
+        )
+    since_s = f"{since} ({gained['seconds']:.0f} s)"
+    stretch = ctx.trace[gained["trace"] :]
+    shown, asked = _displays_accepted(stretch), display_commands(stretch)
+    stored = gained["psram_empty"] + gained["psram_none"] + gained["psram_mismatch"]
+    details[1:1] = [
+        (f"Replies checked {since_s}", str(gained["checked"])),
+        ("Good", str(gained["match"])),
+        ("Empty", str(gained["empty"])),
+        ("Missing", str(gained["none"])),
+        ("Wrong", str(gained["mismatch"])),
+        ("Bad after a frame from panel memory (PSRAM)", str(stored)),
+        ("From positions known to be empty", str(gained["absent"])),
+        ("Not judged", str(gained["unchecked"])),
+        ("Display commands that the controller accepted in that time", f"{shown} of {asked} sent"),
+    ]
+    sums_ok = _adds_up(rec) and _adds_up(gained)
+    judged = _bad_replies(ctx, gained, since_s, of_run=True)
+    bad_text = judged[1] if judged and judged[0] == FAIL else ""
+    # 1. Whose frames were these? Before any verdict about the panels, and whatever the replies were.
+    foreign = _foreign_frames(ctx, gained, since_s) if sums_ok else ""
+    if foreign:
+        return Result(cid, FAIL, (bad_text + " " + foreign).strip(), details)
+    # 2. A bad reply in that time is of this run.
+    if bad_text:
+        more = f" In all the counters hold {all_bad} bad replies {SINCE_START_UP}." if all_bad > _bad_count(gained) else ""
+        return Result(cid, FAIL, f"{bad_text} They came during this run.{more}", details)
+    # 3. Counts that do not add up are no base for the verdicts below.
+    if not sums_ok:
+        odd = rec if not _adds_up(rec) else gained
+        what = "The counters do not add up" if odd is rec else f"What the counters gained {since} does not add up (the reading before this one does not fit this one)"
+        return Result(
+            cid,
+            CHECK,
+            f"{what}: {odd['checked']} replies checked, {odd['match']} good, {odd['absent']} from empty positions, {_bad_count(odd)} bad. So the script cannot say what came {since}.",
+            details,
+        )
+    # 4. Replies that were counted while the controller accepted no display command of the
+    # script: the last frames of a display that just ended, the dark frames of a Stop, or
+    # somebody else's. Not a PASS.
+    if (gained["checked"] or gained["unchecked"]) and not shown:
+        return Result(
+            cid,
+            CHECK,
+            f"The controller checked {gained['checked']} replies {since_s} (and left {gained['unchecked']} unjudged), and it accepted no display command of the script in that time ({asked} sent). The script cannot say whose frames these were.",
+            details,
+        )
+    if gained["checked"] and gained["match"] == 0:
+        return Result(cid, FAIL, f"{gained['checked']} replies checked {since_s}, and not one good.", details)
+    if gained["checked"] == 0:
+        if shown:
+            return Result(cid, CHECK, f"The controller accepted {shown} display commands of the script {since_s} and checked no reply in that time. Frames were not sent, or their replies were not checked.", details)
+        hint = "No check showed a display in that time." if ctx.answers.get("display") else "With --display the display checks run in that time, and this check judges their replies."
+        return Result(cid, NOT_RUN, f"No reply was checked {since_s}, so there is none to judge. {hint}", details)
+    return Result(cid, PASS, f"{gained['checked']} replies checked {since_s}, none bad.", details)
 
 
 def check_panel_temperature(ctx: Context) -> Result:
@@ -2191,16 +2395,22 @@ DISPLAY_NOTE = (
 )
 
 
+# The commands that start or change a display: all-on, a streamed frame, a trial. And the
+# commands after which the controller sends frames to the panels: those, and the two that end
+# a display (Stop and all-off send dark frames).
+DISPLAY_OPCODES = ("ff", "32", "08")
+FRAME_OPCODES = DISPLAY_OPCODES + ("30", "00")
+
+
+def _commands_sent(trace: list[dict], opcodes: tuple) -> list[dict]:
+    """The requests of a stretch of the trace with one of these opcodes that were written."""
+    return [t for t in trace if t.get("sent") is not False and t.get("tx", "").split()[:1] in ([o] for o in opcodes)]
+
+
 def display_commands(trace: list[dict]) -> int:
     """How many commands of a run started or changed a display (all-on, a streamed frame, a
     trial). The report says what was shown, not only what was allowed."""
-    n = 0
-    for t in trace:
-        if t.get("sent") is False:
-            continue  # the link wrote nothing for this request
-        if t.get("tx", "").split()[:1] in (["ff"], ["32"], ["08"]):  # the opcode: all-on, a streamed frame, a trial
-            n += 1
-    return n
+    return len(_commands_sent(trace, DISPLAY_OPCODES))
 NO_SUPPLY = "The supply current could not be read (this board or firmware has no reading, or too few of its samples were fresh)."
 DISPLAY_LEFT_ON = (
     "The script could not confirm that its own display stopped. THE ARENA MAY STILL SHOW LIGHT. "
@@ -3155,12 +3365,18 @@ def _reply_test_frame(ctx: Context) -> str | None:
     if rec is None:
         ctx.state["replies_frame_skipped"] = "The controller refused the reading of the counters before it."
         return ""  # the caller reads again
-    _, lost = _replies_of_run(ctx, rec)  # before anything else, and whatever the state of the check
+    gained, lost = _replies_of_run(ctx, rec)  # before anything else, and whatever the state of the check
     if not lost and not rec["check_on"]:
         return ""  # the caller reads again and says why
     unfit = "" if lost else _reading_problem(ctx, rec)
     if unfit:
         return unfit + " The script cleared nothing and showed no test frame."
+    if not lost and (gained is None or _adds_up(gained)):
+        # Replies that were counted before the script showed anything: somebody else's frames.
+        foreign = _foreign_frames(ctx, gained, "during this run, before the test frame")
+        if foreign:
+            bad = _bad_replies(ctx, gained, "during this run, before the test frame", of_run=True)
+            return ((bad[1] + " ") if bad and bad[0] == FAIL else "") + foreign + " The script cleared nothing and showed no test frame."
     if lost:
         # Somebody else uses this controller, or it restarted (a fault of the run: see
         # Context.fault). Nothing is cleared and no light is shown.
@@ -3180,12 +3396,14 @@ def _reply_test_frame(ctx: Context) -> str | None:
     # What the clear takes away: Panel reply errors still judges it. "done": None while it is
     # not known whether the clear took effect, False when it did not, True when it did.
     before_clear = ctx.state["replies_before_clear"] = {"rec": rec, "done": None}
+    ctx.state["replies_clear"] = before_clear  # for the rest of the run (check_panel_replies_end)
     asked = False
     try:
         r = ctx.ask(clear, "clear the panel reply counters")
         asked = True
         cleared = records.decode_panel_reply_summary(r)  # the reply to the clear is the summary after it
         ctx.state["replies_clear_at"] = time.monotonic()
+        before_clear.update(cleared=cleared, at=ctx.state["replies_clear_at"], trace=len(ctx.trace))
         # The answer must say what was asked for: the check on, the same positions, every count 0.
         # One that does not (or does not decode) leaves it open whether the counters were cleared.
         fits = cleared is not None and cleared["check_on"] and cleared["panels"] == rec["panels"] and len(cleared["bad_per_panel"]) == len(rec["bad_per_panel"])
@@ -5919,6 +6137,7 @@ CHECKS = {
     "panel-identity": check_panel_identity,
     "panels-same": check_panels_same,
     "panel-replies": check_panel_replies,
+    "panel-replies-end": check_panel_replies_end,
     "panel-temperature": check_panel_temperature,
     "metronome-rest": check_metronome_rest,
     "power-input": check_power_input,
@@ -5950,9 +6169,10 @@ CHECKS = {
 }
 
 
-# Checks that run after all the others, wherever the catalog lists them: the health check
-# looks at every up-time the run read.
-RUN_LAST = ("health",)
+# Checks that run after all the others, in this order, wherever the catalog lists them: the
+# last reading of the panel reply counters judges the replies of every display the run
+# showed, and the health check looks at every up-time the run read.
+RUN_LAST = ("panel-replies-end", "health")
 
 
 def missing_features(ctx: Context, check: dict) -> list[str]:
@@ -5963,7 +6183,7 @@ def run_checks(ctx: Context, cat: dict, on_result=None) -> dict[str, Result]:
     """Run every built check of the catalog in its order. hardware-record is left to the caller."""
     results: dict[str, Result] = {}
     ctx.state["catalog"] = cat
-    order = [c for c in cat["checks"] if c["id"] not in RUN_LAST] + [c for c in cat["checks"] if c["id"] in RUN_LAST]
+    order = [c for c in cat["checks"] if c["id"] not in RUN_LAST] + [c for cid in RUN_LAST for c in cat["checks"] if c["id"] == cid]
     for check in order:
         cid = check["id"]
         if not check["built"] or cid == "hardware-record":

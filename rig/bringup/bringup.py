@@ -322,10 +322,10 @@ def why_not_promote(results: dict, state: dict, existing: str | None, run_utc: s
     failed = [r.id for r in results.values() if r.status == checks.FAIL]
     if failed:
         return "a check of this run failed"
-    # A CHECK is for a person to judge. For the three checks that say which panels the arena has
-    # and whether the row setting fits them, that judgment comes before the run may become the
-    # rig's record.
-    look = [r.id for r in results.values() if r.status == checks.CHECK and r.id in ("active-rows", "panels-present", "panel-replies")]
+    # A CHECK is for a person to judge. For the checks that say which panels the arena has,
+    # whether they reply and whether the row setting fits them, that judgment comes before
+    # the run may become the rig's record.
+    look = [r.id for r in results.values() if r.status == checks.CHECK and r.id in ("active-rows", "panels-present", "panel-replies", "panel-replies-end")]
     if look:
         return "a check about the panels needs a person's look first (" + ", ".join(look) + "): the record is for an arena whose panels all answer and reply, with a row setting that fits them"
     if state.get("link_failed"):

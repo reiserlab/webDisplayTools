@@ -1463,7 +1463,7 @@ def sim_runs() -> None:
         st = statuses(run_dir) if run_dir else {}
         want = {
             "connect": "pass", "firmware": "pass", "features": "pass", "board": "pass", "mode-after-boot": "pass",
-            "panels-present": "pass", "panel-identity": "pass", "panels-same": "check", "panel-replies": "not_run",
+            "panels-present": "pass", "panel-identity": "pass", "panels-same": "check", "panel-replies": "not_run", "panel-replies-end": "not_run",
             "panel-temperature": "pass", "metronome-rest": "pass", "power-input": "pass", "controller-load": "pass",
             "hardware-record": "pass", "active-rows": "pass", "sd-demo-patterns": "pass", "qwiic": "pass",
             "panel-map": "not_run", "all-on-off": "not_run", "colors-gray": "not_run", "range": "not_run", "play-pattern": "not_run",
@@ -2972,10 +2972,17 @@ def review_cases() -> None:
         put32(28, 40)(p)
         p[69 + 2 * 20 : 71 + 2 * 20] = (2).to_bytes(2, "little")
 
+    res, _, ctx = run_bench(none_good_mixed, old=True)
+    check(
+        "42 checked and not one good, from before the run: named before any explanation by empty positions, not a PASS (CHECK), and the run is no record",
+        res["panel-replies"].status == "check" and "not one good" in res["panel-replies"].summary and "panel-replies" in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        f"{failed(res)} {res['panel-replies'].summary}",
+    )
     res, _, ctx = run_bench(none_good_mixed)
     check(
-        "42 checked and not one good fails before any explanation by empty positions; it is the only failed check, and the run is no record",
-        failed(res) == ["panel-replies"] and "not one good" in res["panel-replies"].summary and bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET) == "a check of this run failed",
+        "the same 42 replies counted during a run in which the script showed nothing: FAIL, somebody else's frames, and the run is no record",
+        failed(res) == ["panel-replies"] and "The controller checked 42 replies during this run" in res["panel-replies"].summary and "another program is using this arena" in res["panel-replies"].summary
+        and bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET) == "a check of this run failed",
         f"{failed(res)} {res['panel-replies'].summary}",
     )
     real_replies = checks.CHECKS["panel-replies"]
@@ -3017,13 +3024,17 @@ def review_cases() -> None:
     s_ = res["panel-replies"].summary
     check(
         "a count of bad replies that was there at the start of the run is CHECK: the count and the panel are named, no check fails, and the run is no record",
-        res["panel-replies"].status == "check" and "2 bad replies since start-up or the last clear. Bad replies on panel: 7." in s_ and "The count is old" in s_ and "No reply was checked during this run" in s_
+        res["panel-replies"].status == "check" and "2 bad replies since start-up or the last clear. Bad replies on panel: 7." in s_ and "The count is old" in s_ and "No reply was checked in this run up to this check" in s_
         and "With --display" in s_ and failed(res) == [] and "(panel-replies)" in bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET),
         f"{failed(res)} {s_}",
     )
     sent_ = [f[0] for f in link.sent]
     before_first = sent_[: sent_.index(0xD4)]
-    check("the counters are read once early in the run, before the panels are scanned (0xD0), and once by the check", 0xD0 not in before_first and sent_.count(0xD4) == 2, str(sent_[:12]))
+    check(
+        "the counters are read once early in the run, before the panels are scanned (0xD0), once by the check, and once at the end of the run",
+        0xD0 not in before_first and sent_.count(0xD4) == 3 and res["panel-replies-end"].status == "not_run" and "panel: 7" not in res["panel-replies-end"].summary,
+        f"{sent_[:12]} {res['panel-replies-end'].summary}",
+    )
     res, link, _ = run_patched(cat, sim_options={"uniform": True, "features": 0x1FFFFF & ~(1 << 3)})
     check("a build without the reply check is never asked for the counters", 0xD4 not in [f[0] for f in link.sent] and res["panel-replies"].status == "not_run", res["panel-replies"].summary)
 
@@ -3073,15 +3084,15 @@ def review_cases() -> None:
     res, _, _ = run_bench(then(bench_1231, gains(120, 120)), old=True)
     s_ = res["panel-replies"].summary
     check(
-        "the same with 120 good replies during the run: CHECK, and the summary says how many replies the run checked",
-        res["panel-replies"].status == "check" and "No bad reply from a panel came during this run (120 replies checked in" in s_ and "the count is old" in s_ and ("Bad replies during this run", "0") in [(k.split(" (")[0], v) for k, v in res["panel-replies"].details],
+        "the same with 120 good replies during the run, in which the script showed nothing: FAIL, they are of somebody else's frames (replies are counted only while frames are sent)",
+        res["panel-replies"].status == "fail" and "The controller checked 120 replies during this run" in s_ and "another program is using this arena" in s_ and ("Bad replies during this run", "0") in [(k.split(" (")[0], v) for k, v in res["panel-replies"].details],
         s_,
     )
     res, _, _ = run_bench(then(bench_1231, gains(121, 120, 1, panel=16)), old=True)
     s_ = res["panel-replies"].summary
     check(
-        "the same with one more bad reply on panel 16 during the run: FAIL, for that one reply, and the old count is told apart",
-        res["panel-replies"].status == "fail" and s_.startswith("1 bad replies during this run") and "Bad replies on panel: 16." in s_ and "In all the counters hold 1422796 bad replies" in s_ and "older than this run" in s_ and "21" not in s_.split("In all")[0],
+        "the same with one more bad reply on panel 16 during the run: FAIL, that one reply is named apart from the old count, and the frames are somebody else's",
+        res["panel-replies"].status == "fail" and s_.startswith("1 bad replies during this run") and "Bad replies on panel: 16." in s_ and "another program is using this arena" in s_ and "21" not in s_.split("The controller checked")[0],
         s_,
     )
     res, _, _ = run_bench(then(bench_1231, gains(103, 100, 3)), old=True)
@@ -3162,8 +3173,8 @@ def review_cases() -> None:
     res, _, _ = run_patched(cat, patches={0xD4: wraps()})
     s_ = res["panel-replies"].summary
     check(
-        "32-bit counters that wrap during the run are not taken for a clear: the 2 old bad replies stay old (CHECK), and 40 good replies are counted for the run",
-        res["panel-replies"].status == "check" and "Bad replies on panel: 7." in s_ and "(40 replies checked in" in s_ and "the count is old" in s_,
+        "32-bit counters that wrap during the run are not taken for a clear: 40 replies are counted for the run (and are somebody else's frames: FAIL), and the 2 old bad replies are not called new",
+        res["panel-replies"].status == "fail" and "The controller checked 40 replies during this run" in s_ and "another program is using this arena" in s_ and "lower than" not in s_ and "panel: 7" not in s_,
         s_,
     )
 
@@ -3226,11 +3237,12 @@ def review_cases() -> None:
         and ("Before the script cleared the counters: bad replies", "2") in res["panel-replies"].details and [f[0] for f in link.sent if f[0] in (0xD4, 0xD5, 0xFF, 0x30)] == [0xD4, 0xD4, 0xD5, 0xFF, 0x30, 0xD4],
         f"{s_} {res['panel-replies'].details}",
     )
-    res, _, _ = display_run(["panel-replies"], patches={0xD4: reading(2, bad_on([7]))})
+    res, link, _ = display_run(["panel-replies"], patches={0xD4: reading(2, bad_on([7]))})
     s_ = res["panel-replies"].summary
     check(
-        "with the test frame: bad replies that came during the run, before the script cleared the counters, are FAIL though the test frame is clean",
-        res["panel-replies"].status == "fail" and "2 bad replies during this run, before the test frame. Bad replies on panel: 7." in s_ and "The test frame after that" in s_ and "0 bad" in s_,
+        "with --display: bad replies that came during the run, before the script showed anything, are FAIL and somebody else's frames: nothing is cleared and no test frame is shown",
+        res["panel-replies"].status == "fail" and "2 bad replies during this run, before the test frame. Bad replies on panel: 7." in s_ and "another program is using this arena" in s_
+        and "cleared nothing and showed no test frame" in s_ and not {0xD5, 0xFF} & {f[0] for f in link.sent},
         s_,
     )
     res, _, _ = display_run(["panel-replies"], patches={0xD4: reading(3, bad_on([7]))})
@@ -3511,7 +3523,8 @@ def review_cases() -> None:
 
         return patch
 
-    res, link, ctx = display_run(["panel-replies"], patches={0x9B: supply_not_good, 0xD4: seen_then_gone()}, simulated=False)
+    # (no reading from the start: the controller refused it. With one, the 2 bad replies would be seen as new at the second reading.)
+    res, link, ctx = display_run(["panel-replies"], patches={0x9B: supply_not_good, 0xD4: seen_then_gone()}, raw={0xD4: once(refuse("Busy (test)"))}, simulated=False)
     check(
         "bad replies that the script read before a test frame it could not show, and that are gone at the next reading: not a PASS, a fault of the run "
         "(every reading must continue the one before it)",
@@ -3574,8 +3587,8 @@ def review_cases() -> None:
 
     res, _, _ = run_patched(cat, patches={0xD4: good_count_wraps()})
     check(
-        "the count of good replies wraps to 0 during the run, which saw 10 good ones: not 'not one good'",
-        res["panel-replies"].status == "pass" and "not one good" not in res["panel-replies"].summary,
+        "the count of good replies wraps to 0 during the run, which saw 10 good ones: not 'not one good' (FAIL for the frames, which are somebody else's)",
+        res["panel-replies"].status == "fail" and "not one good" not in res["panel-replies"].summary and "The controller checked 10 replies during this run" in res["panel-replies"].summary,
         res["panel-replies"].summary,
     )
 
@@ -3648,8 +3661,9 @@ def review_cases() -> None:
 
     res, _, _ = display_run(["panel-replies"], patches={0xD4: good_count_wraps_before_the_frame()})
     check(
-        "with the test frame: the count of good replies wraps to 0 before the clear, in a run that saw 10 good ones: not 'not one good'",
-        res["panel-replies"].status == "pass" and "not one good" not in res["panel-replies"].summary,
+        "with --display: the count of good replies wraps to 0 before the clear, in a run that saw 10 good ones: not 'not one good' (FAIL for the frames, which are somebody else's; nothing cleared)",
+        res["panel-replies"].status == "fail" and "not one good" not in res["panel-replies"].summary and "The controller checked 10 replies during this run, before the test frame" in res["panel-replies"].summary
+        and "cleared nothing" in res["panel-replies"].summary,
         res["panel-replies"].summary,
     )
 
@@ -3723,8 +3737,8 @@ def review_cases() -> None:
 
     res, _, _ = run_patched(cat, patches={0xD4: wraps_to_zero()})
     check(
-        "counters that wrap to exactly 0 during the run: the 16 good replies of the run are judged (PASS), not 'no reply has been checked'",
-        res["panel-replies"].status == "pass" and "16 replies checked during this run" in res["panel-replies"].summary,
+        "counters that wrap to exactly 0 during the run: the 16 replies of the run are counted (and are somebody else's frames: FAIL), not 'no reply has been checked'",
+        res["panel-replies"].status == "fail" and "The controller checked 16 replies during this run" in res["panel-replies"].summary and "No reply has been checked" not in res["panel-replies"].summary,
         res["panel-replies"].summary,
     )
 
@@ -3916,6 +3930,349 @@ def review_cases() -> None:
         "a scan that is not valid after the identity sweep: Panel identity fails, and the tile does not show that scan's count as 'all answer'",
         res["panel-identity"].status == "fail" and "0 of 20" in html_ and "changed during the run" in html_ and not re.search(r'Panels found</div><div class="v">0 of 20</div>.{0,200}all answer', html_, re.S),
         res["panel-identity"].summary,
+    )
+
+    # ── the last reading of the reply counters, at the end of the run (panel-replies-end) ──
+    END = "panel-replies-end"
+
+    def from_reading_(n: int, fn):  # the change is there from the n-th reading of the counters on
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) >= n:
+                fn(p)
+
+        return patch
+
+    def zeroed(p: bytearray) -> None:  # as after a clear by another program
+        for at in range(4, 44, 4):
+            put32_(p, at, 0)
+        p[69:] = bytes(len(p) - 69)
+
+    # With --display the counters are read 4 times: at the start, before the test frame, after it, at the end.
+    res, link, ctx = display_run(["panel-replies", "all-on-off", "health", END])
+    s_ = res[END].summary
+    last_d4 = max(i for i, f in enumerate(link.sent) if f[0] == 0xD4)
+    check(
+        "the last reading runs after every other check but Controller health, and after the last display command",
+        list(res)[-2:] == [END, "health"] and last_d4 > max(i for i, f in enumerate(link.sent) if f[0] == 0xFF) and sum(1 for f in link.sent if f[0] == 0xD4) == 4,
+        f"{list(res)[-3:]}",
+    )
+    check(
+        "a clean run with display checks: the replies after the test frame are counted and pass",
+        res[END].status == "pass" and "after the test frame of Panel reply errors" in s_ and "none bad" in s_ and res["panel-replies"].status == "pass" and dict(res[END].details)["Display commands that the controller accepted in that time"].split()[0] != "0",
+        s_,
+    )
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END], patches={0xD4: from_reading_(4, bad_on([7]))})
+    s_ = res[END].summary
+    check(
+        "2 bad replies on panel 7 that come after the test frame: Panel reply errors passes, the last reading fails and names the panel, and the run is no record",
+        res["panel-replies"].status == "pass" and res[END].status == "fail" and "Bad replies on panel: 7." in s_ and "Counts: panel 7: 2." in s_ and "after the test frame of Panel reply errors" in s_
+        and "They came during this run." in s_ and bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET) == "a check of this run failed",
+        s_,
+    )
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END, "health"], patches={0xD4: from_reading_(4, zeroed)}, simulated=False)
+    s_ = res[END].summary
+    check(
+        "on a real port: counters that are lower at the end than after the test frame were cleared by another program: FAIL, a fault of the run, and nothing more is sent",
+        res[END].status == "fail" and "lower than after the test frame" in s_ and bool(ctx.state.get("link_failed")) and res["health"].status == "not_run" and link.sent[-1][0] == 0xD4,
+        f"{s_} / {res['health'].summary}",
+    )
+
+    def check_off_at_the_end(p: bytearray) -> None:
+        p[1] &= ~0x01
+
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD4: from_reading_(4, check_off_at_the_end)}, simulated=False)
+    s_ = res[END].summary
+    check(
+        "the reply check is off at the end, and the script had switched it on: FAIL, a fault of the run",
+        res[END].status == "fail" and "The panel reply check is off. After the test frame it was on" in s_ and bool(ctx.state.get("link_failed")),
+        s_,
+    )
+
+    def frozen_after_the_frame():  # the counters stand still after the test frame, while the script shows displays
+        seen, kept = [], []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 3:
+                kept.append(bytes(p))
+            elif len(seen) > 3:
+                p[:] = kept[0]
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END], patches={0xD4: frozen_after_the_frame()})
+    s_ = res[END].summary
+    check(
+        "displays were shown after the test frame and the controller checked no reply: CHECK, and the run is no record",
+        res[END].status == "check" and "checked no reply in that time" in s_ and "(panel-replies-end)" in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        s_,
+    )
+
+    def sums_wrong_at_the_end(p: bytearray) -> None:
+        put32_(p, 4, int.from_bytes(p[4:8], "little") + 60)  # 60 checked replies that no counter accounts for
+
+    res, _, _ = display_run(["panel-replies", "all-on-off", END], patches={0xD4: from_reading_(4, sums_wrong_at_the_end)})
+    check(
+        "counters that do not add up at the end: CHECK, not PASS",
+        res[END].status == "check" and "The counters do not add up" in res[END].summary and "cannot say what came after the test frame" in res[END].summary,
+        res[END].summary,
+    )
+
+    res, _, ctx = display_run(["panel-replies", "all-on-off", END], raw={0xD4: nth_raw(4, refuse("Busy (test)"))})
+    check(
+        "the controller refuses the last reading: FAIL, and the text does not claim a record that does not decode only",
+        res[END].status == "fail" and "refused the reading of the reply counters at the end of the run" in res[END].summary,
+        res[END].summary,
+    )
+
+    # Without --display the counters are read 3 times: at the start, in Panel reply errors, at the end.
+    res, link, ctx = display_run(["panel-replies", END], answers={**DISPLAY_ANSWERS, "display": False})
+    check(
+        "without --display nothing is shown after Panel reply errors: the last reading is NOT RUN, says why, and sends no clear",
+        res[END].status == "not_run" and "With --display the display checks run in that time" in res[END].summary and 0xD5 not in [f[0] for f in link.sent] and sum(1 for f in link.sent if f[0] == 0xD4) == 3
+        and "panel-replies-end" not in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        res[END].summary,
+    )
+
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD4: bad_on([7])}, answers={**DISPLAY_ANSWERS, "display": False})
+    check(
+        "an old count on panel 7 and nothing new: Panel reply errors is CHECK for it, and the last reading does not report it a second time",
+        res["panel-replies"].status == "check" and "The count is old" in res["panel-replies"].summary and res[END].status == "not_run" and "panel: 7" not in res[END].summary
+        and ("In all, since start-up or the last clear: bad replies", "2") in res[END].details,
+        f"{res['panel-replies'].summary} / {res[END].summary}",
+    )
+
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD4: from_reading_(3, bad_on([7]))}, answers={**DISPLAY_ANSWERS, "display": False})
+    s_ = res[END].summary
+    check(
+        "without --display: 2 bad replies on panel 7 that come after Panel reply errors read the counters: the last reading fails",
+        res["panel-replies"].status == "not_run" and res[END].status == "fail" and "Bad replies on panel: 7." in s_ and "after the last reading of the counters in Panel reply errors" in s_,
+        s_,
+    )
+
+    def old_count_gone_at_the_end():  # 2 bad replies on panel 7 at the first two readings, none at the last
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) <= 2:
+                bad_on([7])(p)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies", END, "health"], patches={0xD4: old_count_gone_at_the_end()}, answers={**DISPLAY_ANSWERS, "display": False}, simulated=False)
+    s_ = res[END].summary
+    check(
+        "on a real port, without --display: counters that are lower at the end than before: FAIL, a fault of the run",
+        res[END].status == "fail" and "lower than at the start of this run" in s_ and bool(ctx.state.get("link_failed")) and res["health"].status == "not_run",
+        s_,
+    )
+
+    # The empty positions of the bench (rows 3 and 4): a missing reply from one of them after the controller's scan is not excused.
+    res, _, ctx = run_patched(cat, sim_options=bench, patches={0x1E: pairs_of_40, 0xD4: from_reading_(3, bad_on([25]))}, answers=two_rows)
+    s_ = res[END].summary
+    check(
+        "missing replies from an empty position that come after Panel reply errors: FAIL, the exemption for empty positions does not hold at the end of the run",
+        res[END].status == "fail" and "Once it has scanned its panels" in s_ and res["panel-replies"].status != "fail",
+        f"{res['panel-replies'].status}: {s_}",
+    )
+
+    # ── the cases the review of the last reading found ──
+    def sixty_good(p: bytearray) -> None:
+        put32_(p, 4, int.from_bytes(p[4:8], "little") + 60)
+        put32_(p, 8, int.from_bytes(p[8:12], "little") + 60)
+
+    no_light = {**DISPLAY_ANSWERS, "display": False}
+    res, link, ctx = display_run(["panel-replies", END, "health"], patches={0xD4: from_reading_(3, sixty_good)}, answers=no_light, simulated=False)
+    s_ = res[END].summary
+    check(
+        "on a real port, without --display: 60 good replies that were checked while the script showed nothing are somebody else's frames: FAIL, the arena is in use, and the run is no record",
+        res[END].status == "fail" and "the script has shown nothing in this run and sent no Stop" in s_ and "another program is using this arena" in s_ and "frames are being sent" in (ctx.state.get("link_failed") or "")
+        and res["health"].status == "not_run" and link.sent[-1][0] == 0xD4 and bool(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        s_,
+    )
+
+    res, link, ctx = display_run(["panel-replies", END, "health"], patches={0xD4: from_reading_(3, bad_on([7]))}, answers=no_light, simulated=False)
+    s_ = res[END].summary
+    check(
+        "on a real port, without --display: the same with 2 bad replies among them: the panel is named AND the arena is in use, so nothing more is sent (whatever the replies were)",
+        res[END].status == "fail" and "Bad replies on panel: 7." in s_ and "another program is using this arena" in s_ and "frames are being sent" in (ctx.state.get("link_failed") or "")
+        and res["health"].status == "not_run" and link.sent[-1][0] == 0xD4,
+        s_,
+    )
+
+    res, link, ctx = display_run(["panel-replies", END, "health"], patches={0xD4: from_reading_(2, sixty_good)}, answers=no_light, simulated=False)
+    s_ = res["panel-replies"].summary
+    check(
+        "on a real port, without --display: 60 good replies between the start and Panel reply errors, and none after: Panel reply errors fails for somebody else's frames, the run ends, and it is no record",
+        res["panel-replies"].status == "fail" and "The controller checked 60 replies during this run" in s_ and "another program is using this arena" in s_ and "frames are being sent" in (ctx.state.get("link_failed") or "")
+        and res[END].status == "not_run" and res["health"].status == "not_run" and bool(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        f"{s_} / {res[END].summary}",
+    )
+
+    def twenty_unjudged(p: bytearray) -> None:
+        put32_(p, 40, int.from_bytes(p[40:44], "little") + 20)
+
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD4: from_reading_(3, twenty_unjudged)}, answers=no_light, simulated=False)
+    s_ = res[END].summary
+    check(
+        "on a real port, without --display: 20 replies that the controller counted and did not judge are frames too: FAIL, the arena is in use",
+        res[END].status == "fail" and "left 20 more unjudged" in s_ and "another program is using this arena" in s_ and bool(ctx.state.get("link_failed")),
+        s_,
+    )
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END], patches={0x9B: supply_not_good, 0xD4: from_reading_(4, sixty_good)}, simulated=False)
+    s_ = res[END].summary
+    check(
+        "on a real port, with --display and a supply that is not good (so the script showed nothing): 60 good replies at the end are somebody else's frames, whatever was allowed",
+        not {0xFF, 0x32, 0x08, 0x30, 0x00} & {f[0] for f in link.sent} and res[END].status == "fail" and "another program is using this arena" in s_ and bool(ctx.state.get("link_failed")),
+        f"{res['panel-replies'].summary} / {s_}",
+    )
+
+    def forty_from_empty_positions(p: bytearray) -> None:  # 40 replies, all from positions known to be empty: checked, and not one good
+        put32_(p, 4, 40)
+        put32_(p, 8, 0)
+        put32_(p, 36, 40)
+
+    def only_those_after_the_frame():
+        seen, kept = [], []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) == 3:
+                kept.append(bytes(p))
+            elif len(seen) > 3:
+                p[:] = kept[0]
+                put32_(p, 4, int.from_bytes(p[4:8], "little") + 40)
+                put32_(p, 36, int.from_bytes(p[36:40], "little") + 40)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END], patches={0xD4: only_those_after_the_frame()})
+    check(
+        "the script's own displays after the test frame, and 40 replies that are all from empty positions: checked and not one good, FAIL",
+        res[END].status == "fail" and "40 replies checked after the test frame of Panel reply errors" in res[END].summary and "not one good" in res[END].summary,
+        res[END].summary,
+    )
+
+    def check_off(p: bytearray) -> None:
+        p[1] &= ~0x01
+
+    def off_and_growing(n: int, grow):  # the reply check reads off at every reading; from the n-th on the counters hold more
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            check_off(p)
+            if len(seen) >= n:
+                grow(p)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies", END, "health"], patches={0xD4: off_and_growing(3, sixty_good)}, answers=no_light, simulated=False)
+    s_ = res[END].summary
+    check(
+        "on a real port: the reply check reads off at both readings and the counters grew by 60 in between: FAIL, a fault of the run (it counts nothing while it is off), not NOT RUN",
+        res["panel-replies"].status == "check" and res[END].status == "fail" and "The reply check is off at this reading and at the one before" in s_ and "60 replies checked" in s_
+        and bool(ctx.state.get("link_failed")) and res["health"].status == "not_run",
+        s_,
+    )
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END], patches={0xD4: off_and_growing(2, twenty_unjudged)}, simulated=False)
+    s_ = res["panel-replies"].summary
+    check(
+        "on a real port, with --display: the check reads off and 20 unjudged replies were counted before Panel reply errors: FAIL there, the run ends, and no light is shown",
+        res["panel-replies"].status == "fail" and ("another program" in s_) and bool(ctx.state.get("link_failed")) and not {0xD5, 0xFF} & {f[0] for f in link.sent} and res["all-on-off"].status == "not_run",
+        s_,
+    )
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD4: check_off}, answers=no_light)
+    check(
+        "the reply check reads off and nothing grew: as before, CHECK in Panel reply errors and NOT RUN at the end",
+        res["panel-replies"].status == "check" and "switched off" in res["panel-replies"].summary and res[END].status == "not_run" and "switched off" in res[END].summary and not ctx.state.get("link_failed"),
+        f"{res['panel-replies'].summary} / {res[END].summary}",
+    )
+
+    def old_on_7_then_new_on_9():  # 2 bad replies on panel 7 before the run; 2 on panel 9 after the test frame
+        seen = []
+
+        def patch(p: bytearray) -> None:
+            seen.append(1)
+            if len(seen) <= 2:
+                bad_on([7])(p)
+            elif len(seen) >= 4:
+                bad_on([9])(p)
+
+        return patch
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END], patches={0xD4: old_on_7_then_new_on_9()})
+    s_ = res["panel-replies"].summary
+    check(
+        "an old count on panel 7 and a new one on panel 9 after the test frame: Panel reply errors speaks only for the time up to its test frame, and the last reading fails for panel 9",
+        res["panel-replies"].status == "check" and "up to the end of the test frame" in s_ and "during this run: the count is old" not in s_ and res[END].status == "fail" and "Bad replies on panel: 9." in res[END].summary,
+        f"{s_} / {res[END].summary}",
+    )
+
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD4: from_reading_(4, sixty_good)})
+    s_ = res[END].summary
+    check(
+        "with --display and no display command after the test frame: 60 good replies are not a PASS: CHECK, and the run is no record",
+        res[END].status == "check" and "accepted no display command of the script in that time (0 sent)" in s_ and not ctx.state.get("link_failed") and "(panel-replies-end)" in str(bringup.why_not_promote(res, ctx.state, None, NO_RECORD_YET)),
+        s_,
+    )
+
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD4: from_reading_(4, sums_wrong_at_the_end)})
+    check(
+        "60 checked replies at the end that no counter accounts for, and no good one: CHECK for the sums, not FAIL 'not one good'",
+        res[END].status == "check" and "The counters do not add up" in res[END].summary and "not one good" not in res[END].summary,
+        res[END].summary,
+    )
+
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END, "health"], patches={0xD4: reading(3, sums_wrong_at_the_end)}, simulated=False)
+    s_ = res[END].summary
+    check(
+        "the reading after the test frame does not add up, and the last one does: no impossible count and no false 'set back'; the last reading is judged from the script's clear on",
+        res["panel-replies"].status == "check" and res[END].status == "pass" and "after the script cleared the counters in Panel reply errors" in s_
+        and not ctx.state.get("link_failed") and res["health"].status == "pass"
+        and int(dict(res[END].details)["Good"]) <= int(s_.split()[0]),
+        f"{res['panel-replies'].summary} / {s_}",
+    )
+
+    res, link, ctx = display_run(["panel-replies", END, "health"], patches={0xD4: reading(2, sums_wrong_at_the_end)}, answers=no_light, simulated=False)
+    s_ = res[END].summary
+    check(
+        "without --display: the reading of Panel reply errors does not add up, and the last one does: compared with the reading from the start, no false 'set back'",
+        res[END].status == "not_run" and "after the reading at the start of this run" in s_ and not ctx.state.get("link_failed") and res["health"].status == "pass",
+        f"{res['panel-replies'].summary} / {s_}",
+    )
+
+    res, link, ctx = display_run(["panel-replies", "range-refused", END])
+    accepted, _, sent_n = dict(res[END].details)["Display commands that the controller accepted in that time"].partition(" of ")
+    check(
+        "a display command that the controller refused (Range limits sends two on purpose) is not counted as a display that was shown",
+        res["range-refused"].status == "pass" and int(accepted) < int(sent_n.split()[0]) and int(accepted) >= 1 and res[END].status == "pass",
+        f"{accepted} of {sent_n}: {res[END].summary}",
+    )
+
+    # The script's clear took effect and Panel reply errors took no reading after it: the last reading continues the answer to the clear.
+    res, link, ctx = display_run(["panel-replies", "all-on-off", END], raw={0xFF: once(refuse("Busy (test)"))})
+    s_ = res[END].summary
+    check(
+        "the test frame is refused after the clear: the last reading counts from the script's clear on",
+        res["panel-replies"].status == "fail" and "refused the test frame" in res["panel-replies"].summary and res[END].status == "pass" and "after the script cleared the counters in Panel reply errors" in s_
+        and int(s_.split()[0]) > 0,
+        f"{res['panel-replies'].summary} / {s_}",
+    )
+
+    res, link, ctx = display_run(["panel-replies", END], patches={0xD5: ack_check_off})
+    s_ = res[END].summary
+    check(
+        "the answer to the script's clear does not fit what was asked: it is not known whether the counters were cleared, so the last reading is CHECK and compares nothing",
+        res[END].status == "check" and "does not know whether it took effect" in s_ and "lower than" not in s_,
+        f"{res['panel-replies'].summary} / {s_}",
     )
 
 
@@ -4772,8 +5129,18 @@ def review_cases_card() -> None:
         p[4:8] = (42).to_bytes(4, "little")
         p[28:32] = (42).to_bytes(4, "little")  # all 42 missing while a stored pattern played
 
+    res, _, _ = run_patched(cat, patches={0xD4: replies_none_good})
+    check(
+        "42 replies checked, none good (missing after PSRAM frames), from before the run: named, and not a PASS (CHECK)",
+        res["panel-replies"].status == "check" and "not one good" in res["panel-replies"].summary and "42 bad replies after a frame from panel memory" in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
     res, _, _ = run_patched(cat, patches={0xD4: during_run(replies_none_good)})
-    check("42 replies checked, none good (missing after PSRAM frames) fails", res["panel-replies"].status == "fail" and "not one good" in res["panel-replies"].summary, res["panel-replies"].summary)
+    check(
+        "the same 42 replies counted during a run in which the script showed nothing: FAIL, the PSRAM count is named and the frames are somebody else's",
+        res["panel-replies"].status == "fail" and "42 bad replies after a frame from panel memory" in res["panel-replies"].summary and "another program is using this arena" in res["panel-replies"].summary,
+        res["panel-replies"].summary,
+    )
 
     def replies(checked: int, match: int, absent: int = 0):
         def fn(p: bytearray) -> None:
@@ -9604,8 +9971,13 @@ def hardware_record() -> None:
         check("a record that does not say which run wrote it is not replaced", refused(re.sub(r'^run_utc: .*\n', '', first, flags=re.M), "which run wrote it") and refused(re.sub(r'^run: .*\n', '', first, flags=re.M), "which run wrote it"))
         check("a record whose run time is not in the one layout is not replaced", refused(re.sub(r'^run_utc: .*$', 'run_utc: "0000"', first, flags=re.M), "which run wrote it"))
         check("a record with two controller ids is not replaced", refused(first.replace("controller:\n", 'controller:\n  id: "04:E9:E5:00:00:09"\n', 1), "not a hardware record"))
-        _, _, ctx_ok = run_patched(cat)  # a complete reading of the same controller
+        res_ok, _, ctx_ok = run_patched(cat)  # a complete reading of the same controller
         older = "2026-01-01T00:00:00.000000Z"
+        check(
+            "a whole run without --display: the last reading of the reply counters is NOT RUN, and that does not keep the run from becoming the record",
+            res_ok["panel-replies-end"].status == "not_run" and bringup.why_not_promote(res_ok, ctx_ok.state, first, "2099-01-01T00:00:00.000000Z") == "",
+            f"{res_ok['panel-replies-end'].summary} / {bringup.why_not_promote(res_ok, ctx_ok.state, first, '2099-01-01T00:00:00.000000Z')}",
+        )
         check(
             "the order of two runs is their start in UTC, not the folder name",
             "later run" in bringup.why_not_promote({}, ctx_ok.state, first, older) and bringup.why_not_promote({}, ctx_ok.state, first, "2099-01-01T00:00:00.000000Z") == "",
