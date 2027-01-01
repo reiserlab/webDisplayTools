@@ -107,6 +107,54 @@ console.log('=== availability: firmware bit, board build, rig declaration ===');
     );
 }
 
+console.log('\n=== rigDirection: the confirmed direction against the rig file ===');
+{
+    const inRig = rigWith([
+        { port: 3, role: 'in' },
+        { port: 4, role: 'in' }
+    ]);
+    const outRig = rigWith([
+        { port: 3, role: 'out_programmable' },
+        { port: 4, role: 'out_programmable' }
+    ]);
+    const d = (mode, rig) => {
+        const r = D.rigDirection(mode ? { mode } : null, rig);
+        return [r.text, r.differs];
+    };
+    check('matches the rig: not amber', d('inputs', inRig), ['now: Inputs', false]);
+    check('outputs by hand on an inputs rig: amber, names the rig', d('outputs', inRig), [
+        'now: Outputs (rig: Inputs)',
+        true
+    ]);
+    check('inputs on an outputs rig: amber', d('inputs', outRig), [
+        'now: Inputs (rig: Outputs)',
+        true
+    ]);
+    check('rig does not list the ports: never amber', d('outputs', rigWith([])), [
+        'now: Outputs',
+        false
+    ]);
+    check('rig lists them as off: never amber', d('outputs', rigWith([{ port: 3, role: 'off' }])), [
+        'now: Outputs',
+        false
+    ]);
+    check('no rig file: never amber', d('outputs', null), ['now: Outputs', false]);
+    check('nothing read from the controller: no text', d(null, inRig), ['', false]);
+    checkBool(
+        'the hover text names Apply rig I/O when they differ',
+        /Apply rig I\/O/.test(D.rigDirection({ mode: 'outputs' }, inRig).title)
+    );
+    const page = require('fs').readFileSync(
+        require('path').join(__dirname, '..', 'arena_studio.html'),
+        'utf8'
+    );
+    checkBool(
+        'the page draws it from the last confirmed status and the session rig',
+        /const dir = D34\.rigDirection\(st, d34\.rigIo\), el = \$\('cDio34NowDir'\);/.test(page) &&
+            /el\.classList\.toggle\('differs', dir\.differs\)/.test(page)
+    );
+}
+
 console.log('\n=== planFromRig: what to send at connect ===');
 {
     check('rig without the ports → nothing', D.planFromRig(rigWith([])), null);
@@ -433,5 +481,341 @@ console.log('\n=== Studio page wiring ===');
     );
 }
 
-console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
-process.exit(failures > 0 ? 1 : 0);
+// ── PWM on Digital IO 3/4 ──
+{
+    const eq = (name, got, expected) =>
+        checkBool(name, JSON.stringify(got) === JSON.stringify(expected), JSON.stringify(got));
+    const studio = fs.readFileSync(path.join(__dirname, '..', 'arena_studio.html'), 'utf8');
+    eq(
+        'gate: the feature',
+        [D.pwmSupported(['dio34_pwm']), D.pwmSupported(['panel_tail']), D.pwmSupported(null)],
+        [true, false, false]
+    );
+    eq(
+        'percent → thousandths',
+        ['0', '25', '12.34', 100, '100.1', '-1', 'x', ''].map(D.pctToDuty),
+        [0, 250, 123, 1000, null, null, null, 0]
+    );
+    eq('thousandths → percent', [0, 250, 1000].map(D.dutyToPct), [0, 25, 100]);
+    eq('Hz → microseconds', [1000, '50', 1, 10000, 3, 0.5, 10100, 0, 'x'].map(D.hzToPeriodUs), [
+        1000,
+        20000,
+        1000000,
+        100,
+        333333,
+        null,
+        null,
+        null,
+        null
+    ]);
+    eq('frequency text', [1000, 20000, 100, 1000000, 333333].map(D.formatHz), [
+        '1 kHz',
+        '50 Hz',
+        '10 kHz',
+        '1 Hz',
+        '3 Hz'
+    ]);
+    const st = { duty3: 250, duty4: 1000, periodUs: 1000 };
+    eq(
+        'port text',
+        [
+            D.pwmPortText(st, 3),
+            D.pwmPortText(st, 4),
+            D.pwmPortText({ duty3: 0, duty4: 0, periodUs: 1000 }, 3),
+            D.pwmPortText(null, 3)
+        ],
+        ['PWM 25.0 % at 1 kHz', 'HIGH', 'LOW', '']
+    );
+    eq(
+        'switching',
+        [D.pwmActive(st, 3), D.pwmActive(st, 4), D.pwmActive(null, 3)],
+        [true, false, false]
+    );
+    eq(
+        'only switching ports are set to 0 % on Disconnect',
+        [
+            D.pwmPortsToStop(st),
+            D.pwmPortsToStop({ duty3: 0, duty4: 1000, periodUs: 1000 }),
+            D.pwmPortsToStop({ duty3: 1, duty4: 999, periodUs: 1000 }),
+            D.pwmPortsToStop(null)
+        ],
+        [[3], [], [3, 4], []]
+    );
+    eq(
+        'a switching state survives a closed gate, so Disconnect can still stop it',
+        [
+            D.pwmKeepOnGateLoss(st) === st,
+            D.pwmKeepOnGateLoss({ duty3: 0, duty4: 1000, periodUs: 1000 }),
+            D.pwmKeepOnGateLoss(null)
+        ],
+        [true, null, null]
+    );
+    checkBool(
+        'the page keeps that state when the gate closes',
+        studio.includes(
+            'd34.pwm = D34 && D34.pwmKeepOnGateLoss ? D34.pwmKeepOnGateLoss(d34.pwm) : null;'
+        ) && !studio.includes('if (!d34PwmHas()) { d34.pwm = null; return null; }')
+    );
+    checkBool(
+        'a 1 µs on time is called out',
+        D.pwmCaution(1, 1000).includes('on time is under 3 µs')
+    );
+    checkBool(
+        'a 1 µs off time is called out',
+        D.pwmCaution(999, 1000).includes('off time is under 3 µs')
+    );
+    checkBool(
+        'coarse steps at 10 kHz are called out',
+        D.pwmCaution(500, 100) === 'At 10 kHz one step is 1 % of the period.'
+    );
+    eq(
+        'no caution for an ordinary duty, LOW or HIGH',
+        [D.pwmCaution(250, 1000), D.pwmCaution(0, 100), D.pwmCaution(1000, 100)],
+        ['', '', '']
+    );
+
+    const has = studio.slice(
+        studio.indexOf('function d34PwmHas()'),
+        studio.indexOf('function d34PwmAccept(pw)')
+    );
+    checkBool(
+        'PWM is shown only with the feature, the ports present and the pair as outputs',
+        has.includes('D34.pwmSupported(Studio.features)') &&
+            has.includes("d34.avail.state === 'ready'") &&
+            has.includes('d34.pwm.present') &&
+            has.includes("d34.status.mode === 'outputs'")
+    );
+    checkBool(
+        'the read is quiet and sits behind the gate',
+        /async function d34PwmRead\(opts\) \{\s*if \(!d34PwmHas\(\)\) \{[\s\S]{0,420}return null;\s*\}/.test(
+            studio
+        ) &&
+            studio.includes(
+                'Wire.encodeGetDio34Pwm(), Object.assign({ timeoutMs: 2000, silent: true }, opts || {})'
+            )
+    );
+    checkBool(
+        'every PWM request goes through one function that checks the gate and reads the reply',
+        (studio.match(/Wire\.encodeSetDio34Pwm(Duty|Period)\(/g) || []).length === 4 &&
+            /async function d34PwmSet\(bytes, label\) \{\s*if \(!d34PwmShown\(\)\) return false;/.test(
+                studio
+            ) &&
+            studio.includes('const pw = resp ? Wire.decodeDio34Pwm(resp) : null;')
+    );
+    checkBool(
+        'Disconnect sets a switching output to 0 % before the link closes',
+        /Studio\.dio34\.stopPwm\(\); \} catch[\s\S]{0,400}Studio\.session\.disconnect\(\)/.test(
+            studio
+        ) && studio.includes('for (const port of D34.pwmPortsToStop(d34.pwm)) {')
+    );
+    checkBool(
+        'a closing page tries too',
+        studio.includes("window.addEventListener('pagehide', () => { d34StopPwm(); });")
+    );
+    checkBool(
+        'the state is forgotten with the connection',
+        /d34\.pendingRig = null;\s*d34\.pwm = null;/.test(studio)
+    );
+    checkBool(
+        'a LOW / HIGH button is lit from the duty while PWM is known',
+        studio.includes("classList.toggle('on', pw ? duty >= D34.PWM.DUTY_MAX : !!level);") &&
+            studio.includes("classList.toggle('on', pw ? duty <= 0 : !level);")
+    );
+    checkBool(
+        'the page says what happens when the Studio goes away, from the controller state',
+        studio.includes("$('cDio34PwmWarn').textContent = D34.pwmHoldText(pw);")
+    );
+    eq(
+        'hold text: timeout on, off, and a build without one',
+        [
+            D.pwmHoldText({ timeoutS: 30 }).startsWith(
+                'The controller sets a PWM duty to 0 % when it gets no command for 30 s'
+            ),
+            D.pwmHoldText({ timeoutS: 0 }).startsWith(
+                'The controller timeout is off. A PWM output keeps running'
+            ),
+            D.pwmHoldText({ timeoutS: null }).startsWith('A PWM output keeps running')
+        ],
+        [true, true, true]
+    );
+    eq(
+        'a drop by the timeout is said in words',
+        [
+            D.pwmTimeoutText({ timedOut: true, timeoutS: 30 }),
+            D.pwmTimeoutText({ timedOut: false, timeoutS: 30 }),
+            D.pwmTimeoutText(null)
+        ],
+        [
+            'The controller set the PWM outputs to 0 %: it got no command for 30 s. Set the duty again to restart.',
+            '',
+            ''
+        ]
+    );
+    eq(
+        'keep-alive only while a duty is set and the controller has a timeout',
+        [
+            D.pwmNeedsKeepAlive({ timeoutS: 30, duty3: 250, duty4: 0 }),
+            D.pwmNeedsKeepAlive({ timeoutS: 30, duty3: 0, duty4: 1000 }),
+            D.pwmNeedsKeepAlive({ timeoutS: 30, duty3: 0, duty4: 0 }),
+            D.pwmNeedsKeepAlive({ timeoutS: 0, duty3: 250, duty4: 0 }),
+            D.pwmNeedsKeepAlive({ timeoutS: null, duty3: 250, duty4: 0 }),
+            D.pwmNeedsKeepAlive(null)
+        ],
+        [true, true, false, false, false, false]
+    );
+    eq(
+        'keep-alive interval: a third of the timeout, 0.5 to 5 s',
+        [10, 30, 255, 2, 1].map((timeoutS) => D.pwmKeepAliveMs({ timeoutS })),
+        [3333, 5000, 5000, 666, 500]
+    );
+    const ka = studio.slice(
+        studio.indexOf('async function d34PwmKeepAlive()'),
+        studio.indexOf('(function d34KaLoop()')
+    );
+    const kaMake = studio.slice(
+        studio.indexOf('const d34Ka = '),
+        studio.indexOf('async function d34PwmKeepAlive()')
+    );
+    checkBool(
+        'the page keep-alive is the tested ticker: quiet read on the background lane, yields to a post-mortem and a replay',
+        kaMake.includes('D34.createPwmKeepAlive({') &&
+            kaMake.includes('D34.pwmNeedsKeepAlive(d34.pwm)') &&
+            kaMake.includes('D34.pwmKeepAliveMs(d34.pwm)') &&
+            kaMake.includes('d34PwmRead({ background: true })') &&
+            kaMake.includes('Studio._activePostmortem || session.outputInhibited') &&
+            ka.includes('d34Ka.tick()')
+    );
+    checkBool(
+        'the keep-alive runs on the Worker-backed timer',
+        studio.includes('const D34_KEEPALIVE_TICK_MS = 500;') &&
+            studio.includes('window.ArenaRunnerG6.sleepTimer()')
+    );
+    const readFn = studio.slice(
+        studio.indexOf('async function d34PwmRead(opts)'),
+        studio.indexOf('// One PWM request.')
+    );
+    checkBool(
+        'a failed PWM read keeps the last state (only firmware without PWM clears it)',
+        (readFn.match(/d34\.pwm = null/g) || []).length === 1 &&
+            readFn.includes('D34.pwmKeepOnGateLoss(d34.pwm) : null;') &&
+            readFn.includes('else d34.pwm = null;') &&
+            readFn.includes('if (gen === d34.gen && d34.pwm) d34.pwmReadFailed = true;')
+    );
+    checkBool(
+        'a drop is logged once, where every PWM reply is accepted',
+        studio.includes('if (pw && pw.timedOut && !(was && was.timedOut)) clog(')
+    );
+    for (const id of ['cDio34Duty3', 'cDio34Duty4', 'cDio34Hz'])
+        checkBool(
+            'help and tooltip for #' + id,
+            studio.includes("'#" + id + "':") &&
+                new RegExp('id="' + id + '"[^>]*title="').test(studio)
+        );
+    for (const cmd of ['cd34pwm3', 'cd34pwm4', 'cd34pwmhz', 'cd34pwmoff'])
+        checkBool(
+            'button, handler and help for ' + cmd,
+            studio.includes('data-cmd="' + cmd + '" title="') &&
+                studio.includes(cmd + ': () =>') &&
+                (cmd === 'cd34pwmoff' ? studio.includes('\'[data-cmd="cd34pwmoff"]\':') : true)
+        );
+}
+
+// The keep-alive ticker, against a clock and a read the test controls.
+async function keepAliveTests() {
+    console.log('\n=== PWM keep-alive (behavior) ===');
+    const mk = (over) => {
+        const c = { t: 0, reads: 0, needed: true, blocked: false, result: true, gate: null };
+        c.ka = D.createPwmKeepAlive(
+            Object.assign(
+                {
+                    now: () => c.t,
+                    needed: () => c.needed,
+                    blocked: () => c.blocked,
+                    intervalMs: () => 3333,
+                    read: async () => {
+                        c.reads++;
+                        if (c.gate) await c.gate;
+                        if (c.result === 'throw') throw new Error('timeout');
+                        return c.result;
+                    }
+                },
+                over || {}
+            )
+        );
+        return c;
+    };
+    let c = mk();
+    check('first tick reads at once', [await c.ka.tick(), c.reads], ['read', 1]);
+    c.t = 3000;
+    check('not again before the interval', [await c.ka.tick(), c.reads], ['wait', 1]);
+    c.t = 3400;
+    check('again after the interval', [await c.ka.tick(), c.reads], ['read', 2]);
+    c.needed = false;
+    c.t = 99999;
+    check('no duty set: nothing is read', [await c.ka.tick(), c.reads], ['idle', 2]);
+    c.needed = true;
+    c.blocked = true;
+    check(
+        'a post-mortem or replay owns the link: nothing is read',
+        [await c.ka.tick(), c.reads],
+        ['blocked', 2]
+    );
+
+    // A failed read does not end the keep-alive: it retries soon, and keeps retrying.
+    c = mk();
+    c.result = false;
+    check('a failed read is reported', [await c.ka.tick(), c.ka.failures], ['failed', 1]);
+    c.t = 500;
+    check('no retry storm', await c.ka.tick(), 'wait');
+    c.t = D.PWM_KEEPALIVE_RETRY_MS;
+    c.result = 'throw';
+    check(
+        'retried after 1 s, not after the full interval',
+        [await c.ka.tick(), c.reads, c.ka.failures],
+        ['failed', 2, 2]
+    );
+    c.t = 2 * D.PWM_KEEPALIVE_RETRY_MS;
+    c.result = true;
+    check(
+        'still retrying; a good read clears the failure',
+        [await c.ka.tick(), c.reads, c.ka.failures],
+        ['read', 3, 0]
+    );
+    check(
+        'three tries fit inside the 10 s host timeout after one lost reply',
+        2 * D.PWM_KEEPALIVE_RETRY_MS + D.pwmKeepAliveMs({ timeoutS: 10 }) < 10000,
+        true
+    );
+
+    // The lock: a tick that did not take it must not release it.
+    c = mk();
+    let release;
+    c.gate = new Promise((r) => (release = r));
+    const first = c.ka.tick();
+    await Promise.resolve();
+    check('a second tick during a read is turned away', [await c.ka.tick(), c.reads], ['busy', 1]);
+    c.t = 99999;
+    check(
+        '… and did not release the lock: a third is turned away too',
+        [await c.ka.tick(), c.reads, c.ka.busy],
+        ['busy', 1, true]
+    );
+    release();
+    check('the first read completes', [await first, c.ka.busy], ['read', false]);
+
+    check(
+        'unconfirmed note only after a failure',
+        [D.pwmUnconfirmedText(0), /last one read/.test(D.pwmUnconfirmedText(1))],
+        ['', true]
+    );
+    check(
+        'the hold text does not promise that 100 % as a duty stays',
+        /100 % set as a duty is dropped/.test(D.pwmHoldText({ timeoutS: 10 })),
+        true
+    );
+}
+
+keepAliveTests().then(() => {
+    console.log(`\n=== Summary ===\n${totalChecks - failures} / ${totalChecks} checks passed`);
+    process.exit(failures > 0 ? 1 : 0);
+});

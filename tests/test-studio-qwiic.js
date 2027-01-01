@@ -489,7 +489,14 @@ const item = (addr, kind, extra) =>
             'connect-time setup runs AFTER the controller reads and is not awaited (never delays the SD listing)',
             /init from controller: [\s\S]{0,700}if \(Studio\.qwiicSetup\) Studio\.qwiicSetup\(\)\.catch\(/.test(
                 html
-            ) && !/await Studio\.qwiicSetup\(\)/.test(html)
+            ) &&
+                // (a session rig change applied later does await it: applyRigToController)
+                !/await Studio\.qwiicSetup\(\)/.test(
+                    html.slice(
+                        html.indexOf('async function initFromControllerInner('),
+                        html.indexOf('function downloadBlob(')
+                    )
+                )
         );
         ok(
             'live sends + Qwiic pause during an ISP batch and a post-mortem',
@@ -523,7 +530,7 @@ const item = (addr, kind, extra) =>
             /Studio\.qwiicReset\(\); \/\/ never carry/.test(html)
         );
         ok(
-            'rig change re-checks without rescanning',
+            'rig change re-checks the last scan at once (a pick by hand while connected then rescans)',
             /Studio\.qwiicRecheck\(\); \/\/ re-compare/.test(html)
         );
         ok(
