@@ -39,7 +39,7 @@ results file is the result — do not fix the PC's compiler setup mid-session.
 ```bash
 pixi run -e lyrical check-typed        # 8 typed messages import + serialize
 pixi run -e lyrical test-gateway       # 5 checks
-pixi run -e lyrical test               # the arena harness: whole graph, simulators, emulator, crash phase (≈ 60–90 s; 63 checks on the Mac)
+pixi run -e lyrical test               # the arena harness: whole graph, simulators, emulator, crash phase (≈ 60–90 s; 66 checks on the Mac)
 ```
 
 Record the counts. A failure in `test` is worth a second run before calling it (the harness has
