@@ -2686,7 +2686,14 @@ def _guard_start(ctx: Context) -> tuple:
     the up-time cannot be read: then nothing is shown."""
     ctx.state.pop("stop_problem", None)  # of an earlier check
     ctx.state["shows_in_check"] = 0  # see _show
-    up, power = _uptime_ms(ctx), _power_now(ctx, "before the display")
+    fault_before = ctx.state.get("link_failed")
+    up = _uptime_ms(ctx)
+    if ctx.state.get("link_failed") and not fault_before:
+        # The health record just stopped the run (a display of another program). Nothing more
+        # is asked: the caller says that the run was stopped and that the script changed
+        # nothing. A request now would be held back, and the check would end with those words.
+        return up, None
+    power = _power_now(ctx, "before the display")
     _power_between(ctx, power, "since the reading before it (after the display before, or at a step of it)")
     return up, power
 
