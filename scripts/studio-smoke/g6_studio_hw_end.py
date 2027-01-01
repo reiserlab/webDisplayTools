@@ -137,8 +137,8 @@ async def leave_dark(bridge, fl, res=None):
         # ever changed it (setting the mode it found a second time changes nothing).
         if (now is not None and now['selected'] != before) or (now is None and fl.get('mode_touched')):
             todo.append(('the mode the pass found (%d)' % before, bytes([0x02, 0x1D, before])))
-    for port, code in sorted(fl.get('roles', {}).items()):
-        todo.append(('the role of Digital IO %d the pass found (code %d)' % (port, code), bytes([0x03, 0xAC, port, code])))
+    # Digital IO 1 / 2 and 3 / 4 are put back further down, after the PWM, in an order
+    # that follows the hardware: what takes an output away first, what makes one last.
     confirmed = res['stopped'] is True
 
     async def put(what, frame, accepted=None, wait=None, tries=None, rests=None):
@@ -164,11 +164,6 @@ async def leave_dark(bridge, fl, res=None):
     for what, frame in todo:
         await put(what, frame)
     roles = fl.get('roles')
-    if roles:
-        # Not only "accepted": what the controller says the roles are now. (The pass has
-        # read the roles before, so the build has this command.)
-        ok, rec, seen = await bridge.direct(GET_ROLES, 'script reads the roles of Digital IO 1 / 2 (0xAD)', tries=2)
-        res['roles'] = {'found': dict(roles), 'now': {1: rec[0], 2: rec[2]} if ok and len(rec) == 4 else None, 'seen': rec.hex(' ') or seen}
 
     # The PWM of Digital IO 3 / 4, before their direction: the controller takes a duty
     # and a period only while the ports are outputs. Read first; set only what differs.
@@ -196,9 +191,27 @@ async def leave_dark(bridge, fl, res=None):
             # ports become inputs (after that the controller takes none): setting the
             # period it already has changes nothing, and Stop has ended every duty.
             await put('the PWM period the pass found (%d us), set without the record' % pwm, bytes([0x05, 0x92]) + pwm.to_bytes(4, 'little'))
+    # Digital IO 1 / 2 (roles) and 3 / 4 (direction), after the PWM. A request that takes
+    # an output away goes before one that makes a port an output: the output rule holds
+    # back a port that would become an output while the other side of a possible cable
+    # still is one, and nothing asks a second time. (With the roles first, a pass that
+    # was ended while 3 / 4 were outputs and Digital IO 1 was set to off for it
+    # (--d34-free) left Digital IO 1 off: its role was held back, then 3 / 4 became
+    # inputs, and the role was not asked again. Review of 2027-01-01.)
     d34 = fl.get('d34')
+    ports = [('the role of Digital IO %d the pass found (code %d)' % (port, code), bytes([0x03, 0xAC, port, code]))
+             for port, code in sorted((roles or {}).items())]
     if d34 and d34[0] is not None:
-        await put('the direction and edge recording of Digital IO 3 / 4 the pass found', bytes([0x03, 0xAE, d34[0], d34[1] or 0]))
+        ports.append(('the direction and edge recording of Digital IO 3 / 4 the pass found', bytes([0x03, 0xAE, d34[0], d34[1] or 0])))
+    ports.sort(key=lambda item: Guard.output_side(item[1]) is not None)  # stable: those that make no output first
+    for what, frame in ports:
+        await put(what, frame)
+    if roles:
+        # Not only "accepted": what the controller says the roles are now. (The pass has
+        # read the roles before, so the build has this command.)
+        ok, rec, seen = await bridge.direct(GET_ROLES, 'script reads the roles of Digital IO 1 / 2 (0xAD)', tries=2)
+        res['roles'] = {'found': dict(roles), 'now': {1: rec[0], 2: rec[2]} if ok and len(rec) == 4 else None, 'seen': rec.hex(' ') or seen}
+    if d34 and d34[0] is not None:
         # Not only "accepted": what the controller says the ports are now.
         ok, rec, seen = await bridge.direct(GET_D34, 'script reads the direction of Digital IO 3 / 4 (0xAF)', tries=2)
         res['d34'] = {'found': (d34[0], d34[1] or 0), 'now': (rec[1], rec[2]) if ok and len(rec) >= 7 and rec[0] & 0x01 else None, 'seen': rec.hex(' ') or seen}

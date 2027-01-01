@@ -863,6 +863,21 @@ async def run(args):
         await wait_for(p, "!document.getElementById('stLink').classList.contains('warn')", 3)
         chip = await text('#stLink')
         rep.check(chip.startswith('link clean'), 'a click starts the counts from now', chip)
+        tip = await p.js("document.getElementById('stLink').title")
+        rep.check('replies dropped: 0 since the counts were started here' in tip and ': 0 since Connect' not in tip,
+                  'and the hover text says what the counts are counted from, not "since Connect"', tip)
+        # the controller's counts go back: it restarted. Every count is then taken from 0,
+        # and a fault count that comes back up to the old base is still shown.
+        await p.js('window.G6SimLinkCounters.repliesDropped += 2; true')
+        await wait_for(p, "document.getElementById('stLink').textContent.includes('2 replies dropped')", 5)
+        await p.js('Object.keys(window.G6SimLinkCounters).forEach((k) => { window.G6SimLinkCounters[k] = 0; }); true')
+        ok = await wait_for(p, "window.G6Studio.st.linkFrom === 'restart'", 5)
+        rep.check(ok and 'so it has restarted' in await p.js(LOG), 'counts that went back: the page says that the controller restarted')
+        await p.js('window.G6SimLinkCounters.repliesDropped += 3; true')
+        ok = await wait_for(p, "document.getElementById('stLink').textContent.includes('3 replies dropped')", 5)
+        tip = await p.js("document.getElementById('stLink').title")
+        rep.check(ok and 'replies dropped: 3 since the controller restarted' in tip,
+                  'and the counts are shown from that restart: 3 dropped replies, not 0', (await text('#stLink'), tip))
         rep.check(not errors(), 'no console errors', errors())
 
         print('\n== a controller that has not checked which panels answer ==')
@@ -885,7 +900,33 @@ async def run(args):
             rep.check(await p.js(f'{SIM}.log.filter((c) => c === 0xd0).length') == d0 + 1
                       and await p.js("document.querySelectorAll('#panelGrid .pcell.absent').length === 1"),
                       'with one scan request; the absent panel is marked')
+            # The check of which panels answer takes no check sums of the panel firmware:
+            # the firmware line has nothing to compare, and that is not a difference.
+            FWL = "[...document.querySelectorAll('#panelLines > *')].find(e => e.textContent.startsWith('Panel firmware'))"
+            line = await p.js(FWL + '.textContent')
+            rep.check(line.startswith('Panel firmware: not read.') and 'takes them when it starts' in line
+                      and await p.js(FWL + ".className === ''"),
+                      'the firmware line says that the controller has no check sums, and is not marked as a difference', line)
+            rep.check('has not checked which panels answer' not in await p.js("document.getElementById('stPanels').title"),
+                      'the hover text of the chip no longer says "not scanned"')
             rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
+        # every panel answers and agrees in what was read: neither "the same" nor a warning
+        await p.goto(f'{base}/g6_studio.html?sim=1&scan=0&absent=none&uniform=1', settle=1.5)
+        await click(p, '#btnConnect')
+        await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+        await click(p, '#btnReadPanels')
+        ok = await wait_for(p, 'window.G6Studio.st.panels.length === 20 && !window.G6Studio.st.busy', 30)
+        verdict = await text('#panelVerdict')
+        rep.check(ok and verdict == 'No difference found in what was read. Not read on every panel: Panel firmware.'
+                  and await p.js("document.getElementById('panelVerdict').className") == 'verdict',
+                  'a comparison that is not complete is not reported as a difference', verdict)
+        said = await p.js(LOG)
+        rep.check('No difference found in what was read.' in said and 'The controller has no check sums of the panel firmware' in said
+                  and 'Not the same on every panel' not in said, 'the log says the same, and why')
+        tip = await p.js("document.getElementById('stPanels').title")
+        rep.check(await text('#stPanels') == '20 panels' and '\n' not in tip,
+                  'with every panel found the chip says "20 panels" and its hover text has no warning left', tip)
+        rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
         await p.goto(f'{base}/g6_studio.html?sim=1&bit11=0', settle=1.5)
         await click(p, '#btnConnect')
         await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
@@ -893,6 +934,31 @@ async def run(args):
         await wait_for(p, 'window.G6Studio.st.panels.length === 20 && !window.G6Studio.st.busy', 30)
         rep.check(await p.js(f'!{SIM}.log.includes(0xd0)'),
                   'a list that is checked, on firmware without the identity read: no scan request')
+
+        print('\n== a card without a panel firmware image ==')
+        FW_LINE = "[...document.querySelectorAll('#panelLines > *')].find(e => e.textContent.startsWith('Panel firmware'))"
+        for bits, verdict, level in (('', 'Not the same on every panel.', 'warn'),
+                                     ('&uniform=1', 'No difference found. Panel firmware was compared on the first 64 KB only.', '')):
+            await p.goto(f'{base}/g6_studio.html?sim=1&image=0{bits}', settle=1.5)
+            await click(p, '#btnConnect')
+            await wait_for(p, 'window.G6Studio.session.connected && window.G6Studio.st.patterns.length === 4')
+            await click(p, '#btnReadPanels')
+            ok = await wait_for(p, 'window.G6Studio.st.panels.length === 20 && !window.G6Studio.st.busy', 30)
+            line = await p.js(FW_LINE + '.textContent')
+            what = 'panels that differ in their tables' if not bits else 'panels that agree in everything read'
+            rep.check(ok and line.startswith('Panel firmware: no difference found in the first 64 KB (9DF5BF79).')
+                      and 'compared only the first 64 KB' in line and 'the same on every panel' not in line,
+                      f'{what}: the firmware line says what was compared, not "the same on every panel"', line)
+            rep.check(await p.js(FW_LINE + ".className === ''"), 'the line is neither marked as the same nor as a difference')
+            rep.check(await text('#panelVerdict') == verdict
+                      and await p.js("document.getElementById('panelVerdict').className") == ('verdict ' + level).strip(),
+                      f'the verdict: {verdict}', await text('#panelVerdict'))
+            rep.check('Panel firmware: no difference found in the first 64 KB' in await p.js(LOG), 'the log has the line too')
+            await p.js("document.querySelectorAll('#panelGrid .pcell')[12].click(); true")  # bottom row, third cell: panel 3
+            det = await text('#panelDetail')
+            rep.check('Panel 3' in det and 'firmware 9DF5BF79 (check sum of the first 64 KB only)' in det,
+                      'the panel detail says what its sum covers', det)
+            rep.check(not errors() and await p.js(f'{SIM}.unknown === 0'), 'no console errors, no unknown command', errors())
 
         print('\n== Stop while Run is still reading the patterns ==')
         await p.goto(f'{base}/g6_studio.html?sim=1', settle=1.5)

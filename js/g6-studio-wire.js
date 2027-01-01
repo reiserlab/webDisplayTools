@@ -544,13 +544,12 @@
 
     // ───────────────────────── panel presence (bit 0) ─────────────────────────
 
-    // [02 D0 00]: the controller checks again which panels answer, then replies with the
-    // first page of its panel list (0xD1 form). Display stopped; the controller turns its
-    // outputs off first. For firmware without the identity read (bit 11), whose
-    // [02 D0 02] does the same check before it reads the panels.
-    function encodeRescanPresence() {
-        return Uint8Array.from([0x02, OPCODES.PANEL_INVENTORY_SCAN, 0x00]);
-    }
+    // The check of which panels answer, [02 D0 00], is the shared encoder's
+    // Wire.encodePanelInventoryScan(0): the controller checks again which panels answer,
+    // then replies with the first page of its panel list (0xD1 form). Display stopped; the
+    // controller turns its outputs off first. The page asks it of firmware without the
+    // identity read (bit 11), whose [02 D0 02] does the same check before it reads the
+    // panels. Neither takes check sums of the panel firmware (only action 1 does).
 
     // ───────────────────────── panel identity (bit 11) ─────────────────────────
 
@@ -990,7 +989,6 @@
         POWER_INPUT_BYTES,
         encodeGetLinkCounters,
         decodeLinkCounters,
-        encodeRescanPresence,
         encodeStartIdentitySweep,
         encodeGetPanelIdentity,
         decodeIdentitySummary,

@@ -148,7 +148,7 @@ class FakeController {
         this.ops = []; // opcode of every request written, in order
         this.counts = {};
         this.backlog = [];
-        this.blockedUntil = 0;
+        this.blockTimer = null; // set while blocked: the timer that ends the block
         this.onRequest = null; // (op, n) hook, e.g. to block at a chosen request
     }
     releaseLock() {}
@@ -161,12 +161,20 @@ class FakeController {
         if (this.onRequest) this.onRequest(op, n);
         setTimeout(() => this._service(), 1);
     }
+    // Blocked from now until this call's timer fires (a later block() replaces it). The
+    // timer alone ends the block and serves the backlog. It is not checked against a
+    // Date.now() mark as well: Node's timers and Date.now() do not read the same clock, and
+    // when the one timer ran a moment before such a mark, nothing served the backlog
+    // afterwards (on the Linux CI runner a blocked request was at times never answered).
     block(ms) {
-        this.blockedUntil = Date.now() + ms;
-        setTimeout(() => this._service(), ms + 1);
+        clearTimeout(this.blockTimer);
+        this.blockTimer = setTimeout(() => {
+            this.blockTimer = null;
+            this._service();
+        }, ms);
     }
     _service() {
-        if (Date.now() < this.blockedUntil) return;
+        if (this.blockTimer) return;
         while (this.backlog.length) {
             const req = this.backlog.shift();
             const reply = this.answer(req.bytes, req.n);

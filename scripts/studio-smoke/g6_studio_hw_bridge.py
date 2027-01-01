@@ -824,9 +824,25 @@ class Bridge:
                                         % (self.own_used.get(op, 0), self.OWN_NUMBERS - self.own_used.get(op, 0)))
                     self.trace.line('!!', self.stops_spent)
                     self.violation.set()
+                # This Stop is written (nothing below asks `blocked`). Nothing else of the
+                # page is, from this moment: not the rest of its message, not a request
+                # that waits for the lock. (Set by `violation` alone, an All-on in the
+                # same message as this Stop still went out. Review of 2027-01-01.)
+                self.blocked = True
             else:
                 self._lose_order('Stop has been sent %d times in this pass, each with a request number of its own, and none is left: this one has a number '
                                  'that earlier requests have had' % self.own_used[op])
+        if not own and req_no is not None and any(t.req_no == req_no for t in self.asked):
+            # The ordinary numbers have come round to a request that is still open: the
+            # controller answered none of the last ORDINARY_MAX ordinary requests. A reply
+            # with this number would go to the OLD request (the oldest open one with that
+            # number), and every reply after it to the wrong one too, with no reply sent
+            # twice or out of order. So the replies count as out of step from here. Stop is
+            # written all the same; anything else is not.
+            self._lose_order('the last %d ordinary requests have no reply, and the next request number (%d) is the one of a request that is '
+                             'still open: a reply with it could not be told from the answer to that one' % (self.ORDINARY_MAX, req_no))
+            if op != 0x30:
+                raise HeldBack('no request number is free: the controller answered none of the last %d requests' % self.ORDINARY_MAX)
         if req_no is None:
             raise HeldBack('%d requests with the command 0x%02X had a request number of their own in this pass (the bridge\'s reads of the other side, the '
                            'script\'s requests, Stop and trials of the page): none is left' % (self.own_used[op], op))

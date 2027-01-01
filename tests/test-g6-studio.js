@@ -781,7 +781,7 @@ console.log('\n=== core: panels (rows 19 to 21) ===');
         std.groups.map((g) => g.panels),
         [[1, 2, 3], [4]]
     );
-    checkBool('and says so in words', /Panels 1-3: .*; Panels 4: /.test(Core.compareText(std)));
+    checkBool('and says so in words', /Panels 1-3: .*; Panel 4: /.test(Core.compareText(std)));
     check('the trigger edge agrees', m.lines.find((l) => l.key === 'edge').same, true);
     const partial = Core.comparePanels([
         { panel: 1, present: true, fwCrc: 1, identity: null },
@@ -789,6 +789,157 @@ console.log('\n=== core: panels (rows 19 to 21) ===');
     ]);
     check('a panel that was not read is never "all the same"', partial.allSame, false);
     check('nothing present is never "all the same"', Core.comparePanels([]).allSame, false);
+
+    // No panel firmware image on the card: the controller's sums cover the first 64 KB only.
+    // The bench gave ONE sum (9DF5BF79) for panels that ran two images, and the page said
+    // "the same on every panel".
+    check(
+        'a list with the "prefix" flag: the sums cover the start of the firmware',
+        [
+            Core.firmwareStartBytes({ flags: 0x13, fpLen: 65536 }),
+            Core.firmwareStartBytes({ flags: 0x0b, fpLen: 81920 }),
+            Core.firmwareStartBytes({ flags: 0x13, fpLen: 0 }),
+            Core.firmwareStartBytes(null)
+        ],
+        [65536, null, 0, null]
+    );
+    check(
+        'in words',
+        [Core.startText(65536), Core.startText(500), Core.startText(0)],
+        ['the first 64 KB', 'the first 500 bytes', 'the start']
+    );
+    const startOnly = uniform.map((r) =>
+        Object.assign({}, r, { fwCrc: 0x9df5bf79, fwStartBytes: 65536 })
+    );
+    const so = Core.comparePanels(startOnly);
+    const soFw = so.lines.find((l) => l.key === 'firmware');
+    check(
+        'equal sums over the start only are not "all the same"; nothing differs either',
+        [so.allSame, so.noDifference, soFw.same, soFw.startOnly, soFw.startBytes],
+        [false, true, true, true, 65536]
+    );
+    check(
+        'the firmware line says what was compared, and not "the same"',
+        Core.compareText(soFw),
+        'Panel firmware: no difference found in the first 64 KB (9DF5BF79). The card has no ' +
+            "panel firmware image, so the controller compared only the first 64 KB of each panel's firmware."
+    );
+    check(
+        'the other lines keep their sentence',
+        so.lines
+            .filter((l) => l.key !== 'firmware')
+            .every((l) => !l.startOnly && / the same on every panel /.test(Core.compareText(l))),
+        true
+    );
+    check('the verdict is neither "the same" nor a warning', Core.compareVerdict(so), {
+        text: 'No difference found. Panel firmware was compared on the first 64 KB only.',
+        level: ''
+    });
+    check(
+        'the verdicts of the two other cases are the old ones',
+        [Core.compareVerdict(u), Core.compareVerdict(m)],
+        [
+            { text: 'The same on every panel.', level: 'ok' },
+            { text: 'Not the same on every panel.', level: 'warn' }
+        ]
+    );
+    check(
+        'with an image on the card no line is "start only"',
+        [u.noDifference, u.lines.some((l) => l.startOnly), Core.compareText(u.lines[0])],
+        [true, false, 'Panel firmware: the same on every panel (00000ABC).']
+    );
+    const soDiff = Core.comparePanels(
+        startOnly.concat([
+            {
+                panel: 4,
+                present: true,
+                fwCrc: 0x11112222,
+                fwStartBytes: 65536,
+                identity: ident(v05, '5790')
+            }
+        ])
+    );
+    check(
+        'different sums over the start do show different firmware; the line says what the sums are of',
+        [soDiff.noDifference, Core.compareVerdict(soDiff).level, Core.compareText(soDiff.lines[0])],
+        [
+            false,
+            'warn',
+            'Panel firmware: 2 different. Panels 1-3: 9DF5BF79; Panel 4: 11112222. The card has no ' +
+                "panel firmware image, so the controller compared only the first 64 KB of each panel's firmware."
+        ]
+    );
+    const soPart = Core.comparePanels([
+        { panel: 1, present: true, fwCrc: 7, fwStartBytes: 0, identity: null },
+        { panel: 2, present: true, identity: null }
+    ]);
+    check(
+        'a list that does not say how much it covers, read on one of two panels',
+        Core.compareText(soPart.lines[0]),
+        'Panel firmware: no difference found in the start of the 1 panel read (00000007). The card has no ' +
+            "panel firmware image, so the controller compared only the start of each panel's firmware."
+    );
+    // A comparison that is not complete is not a difference (review of 2027-01-01): the
+    // verdict has three outcomes.
+    const noSum = Core.comparePanels(
+        uniform.map((p, i) => (i === 0 ? Object.assign({}, p, { fwCrc: 0 }) : p))
+    );
+    check(
+        'one panel without a check sum, the rest the same: nothing differs, and it is not "the same"',
+        [noSum.allSame, noSum.noDifference, Core.compareVerdict(noSum)],
+        [
+            false,
+            false,
+            {
+                text: 'No difference found in what was read. Not read on every panel: Panel firmware.',
+                level: ''
+            }
+        ]
+    );
+    check(
+        'its firmware line says on how many panels it was read',
+        Core.compareText(noSum.lines[0]),
+        'Panel firmware: the same on the 2 panels read (00000ABC).'
+    );
+    const bare = Core.comparePanels([
+        { panel: 1, present: true, fwCrc: 0, identity: null },
+        { panel: 2, present: true, fwCrc: 0, identity: null },
+        { panel: 3, present: false }
+    ]);
+    check(
+        'panels that answer and were not read: no warning, every line named',
+        Core.compareVerdict(bare),
+        {
+            text:
+                'No difference found in what was read. Not read on every panel: Panel firmware, ' +
+                'standard window table, triggered table, trigger edge, configuration checksum.',
+            level: ''
+        }
+    );
+    check(
+        'a difference that was found stays a warning when another line was not read',
+        Core.compareVerdict(
+            Core.comparePanels(
+                mixed.map((p, i) => (i === 0 ? Object.assign({}, p, { fwCrc: 0 }) : p))
+            )
+        ),
+        { text: 'Not the same on every panel.', level: 'warn' }
+    );
+    check('no panel present: nothing to compare', Core.compareVerdict(Core.comparePanels([])), {
+        text: 'No panel to compare.',
+        level: ''
+    });
+    check(
+        'a list with presence and no check sums says why; a list with sums, one in progress, one not scanned and no list say nothing',
+        [0x01, 0x0b, 0x13, 0x05, 0x00]
+            .map((flags) => Core.sumsMissingText({ flags }) !== '')
+            .concat([Core.sumsMissingText(null) !== '']),
+        [true, false, false, false, false, false]
+    );
+    checkBool(
+        'the sentence names when the controller takes the sums',
+        /takes them when it\s+starts/.test(Core.sumsMissingText({ flags: 0x01 }))
+    );
     check(
         'revert plan groups neighbors with the same table',
         Core.revertPlan([
@@ -2906,6 +3057,42 @@ console.log('\n=== simulated controller: panel list of 40 in two parts ===');
     check('a list of 20 panels is one part', [small.panelCount, small.n], [20, 20]);
 }
 
+// ───────────────────────── no panel firmware image on the card ─────────────────────────
+console.log('\n=== a card without a panel firmware image ===');
+{
+    const ctl = Sim.createController({ rows: 2, cols: 10, absent: [8], noImage: true });
+    const inv = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
+    check(
+        'the list: presence and sums valid, "prefix", no reference',
+        [inv.flags, inv.flagNames, inv.refCrc32, inv.fpLen],
+        [0x13, ['PRESENCE_VALID', 'FP_VALID', 'FP_PREFIX'], 0, 65536]
+    );
+    check(
+        'every present panel is "fw_no_reference" with one sum, the absent one has none',
+        [
+            inv.entries.filter((e) => e.statusName === 'fw_no_reference' && e.crc32 === 0x9df5bf79)
+                .length,
+            inv.entries[7].statusName,
+            inv.entries[7].crc32
+        ],
+        [19, 'absent', 0]
+    );
+    check('the page: the sums cover 64 KB', Core.firmwareStartBytes(inv), 65536);
+    check('the panels count as before', Core.panelCountText(inv), '19 of 20 panels');
+    const withImage = Wire.decodePanelInventory(
+        Sim.createController({ rows: 2, cols: 10 }).handle(Wire.encodeGetPanelInventory())
+    );
+    check(
+        'with an image (the default): "match" for one half, "differs" for the other, whole image',
+        [
+            withImage.entries.map((e) => e.status).join(''),
+            withImage.flags & 0x10,
+            Core.firmwareStartBytes(withImage)
+        ],
+        ['33333333334444444444', 0, null]
+    );
+}
+
 // ───────────────────────── panels not scanned ─────────────────────────
 console.log('\n=== a controller that has not checked which panels answer ===');
 {
@@ -2929,8 +3116,13 @@ console.log('\n=== a controller that has not checked which panels answer ===');
         /has not checked which panels answer/.test(Core.NOT_SCANNED_TEXT) &&
             /Read panels/.test(Core.NOT_SCANNED_TEXT)
     );
-    check('the presence check is [02 D0 00]', Array.from(GW.encodeRescanPresence()), [2, 0xd0, 0]);
-    const reply = Wire.decodePanelInventory(ctl.handle(GW.encodeRescanPresence()));
+    check(
+        'the presence check is [02 D0 00], from the shared encoder',
+        Array.from(Wire.encodePanelInventoryScan(0)),
+        [2, 0xd0, 0]
+    );
+    check('the page wire module has no second encoder for it', GW.encodeRescanPresence, undefined);
+    const reply = Wire.decodePanelInventory(ctl.handle(Wire.encodePanelInventoryScan(0)));
     check('its reply is the list, checked', Core.panelsScanned(reply), true);
     check('19 of 20 answer after it', Core.panelCountText(reply), '19 of 20 panels');
     const later = Wire.decodePanelInventory(ctl.handle(Wire.encodeGetPanelInventory()));
@@ -2952,6 +3144,48 @@ console.log('\n=== a controller that has not checked which panels answer ===');
         false
     );
     check('a list from a controller that ran its check: scanned', Core.panelsScanned(later), true);
+    // The check of which panels answer takes no check sums of the panel firmware (firmware
+    // PanelInventory: scanPresence() against startFingerprints()). The simulated controller
+    // gave the panels sums at once, which hid an incomplete comparison.
+    check(
+        'after the presence check the list has presence and no check sums',
+        [
+            later.flags,
+            later.entries.filter((e) => e.status === 2 && e.crc32 === 0).length,
+            later.entries.filter((e) => e.status === 1).length,
+            later.refCrc32,
+            later.fpLen
+        ],
+        [0x01, 19, 1, 0, 0]
+    );
+    const laterRecs = later.entries.map((e) => ({
+        panel: e.panel,
+        present: e.status >= 2,
+        fwCrc: e.crc32,
+        fwStartBytes: Core.firmwareStartBytes(later),
+        identity: null
+    }));
+    check(
+        'the page compares nothing there and does not call it a difference',
+        [
+            Core.comparePanels(laterRecs).lines[0].read,
+            Core.compareVerdict(Core.comparePanels(laterRecs)).level,
+            Core.sumsMissingText(later) !== ''
+        ],
+        [0, '', true]
+    );
+    const twoList = Wire.decodePanelInventory(two.handle(Wire.encodeGetPanelInventory()));
+    check(
+        'the identity read (action 2) takes no check sums either',
+        [twoList.flags, twoList.entries.every((e) => e.status === 2 && e.crc32 === 0)],
+        [0x01, true]
+    );
+    const summed = Wire.decodePanelInventory(ctl.handle(Wire.encodePanelInventoryScan(1)));
+    check(
+        'a scan with check sums (action 1) gives them',
+        [summed.flags & 0x02, summed.entries.filter((e) => e.status >= 3 && e.crc32 !== 0).length],
+        [0x02, 19]
+    );
     check('no list: nothing to say', Core.panelsScanned(null), true);
 }
 
@@ -3005,6 +3239,82 @@ console.log('\n=== link counters (0x9C) ===');
     // A controller that restarted counts from 0 again: no negative numbers.
     const after = Core.linkSince(now, base);
     check('counts below the base start at 0', after.badFrames >= 0 && after.run >= 0, true);
+    // ... and every count does, not only the one that fell (review of 2027-01-01): with a
+    // base of 2 dropped replies, the counts 0, 1, 2, 3 after a restart read 0, 1, 0, 1.
+    const zero = {
+        run: 0,
+        replies: 0,
+        badFrames: 0,
+        unfinished: 0,
+        refused: 0,
+        bytesDropped: 0,
+        repliesDropped: 0
+    };
+    const b2 = Object.assign({}, zero, { run: 500, replies: 500, repliesDropped: 2 });
+    let lb = b2;
+    let prev = b2;
+    const seen = [];
+    const flags = [];
+    [0, 1, 2, 3].forEach((n, i) => {
+        const s = Object.assign({}, zero, { run: 3 + i, replies: 3 + i, repliesDropped: n });
+        const rb = Core.linkRebase(lb, prev, s);
+        lb = rb.base;
+        prev = s;
+        flags.push(rb.restarted);
+        seen.push(Core.linkSince(lb, s).repliesDropped);
+    });
+    check(
+        'after a restart the dropped replies read 0, 1, 2, 3: a fault does not go back to clean',
+        seen,
+        [0, 1, 2, 3]
+    );
+    check('the restart is seen once', flags, [true, false, false, false]);
+    check(
+        'one sample held against the old base: every count from 0, not only the one that fell',
+        Core.linkSince(b2, Object.assign({}, zero, { run: 4, replies: 4, repliesDropped: 2 }))
+            .repliesDropped,
+        2
+    );
+    check(
+        'a sample below the one before it is a restart, even above the base',
+        Core.linkRebase(
+            zero,
+            Object.assign({}, zero, { run: 40 }),
+            Object.assign({}, zero, { run: 2 })
+        ).restarted,
+        true
+    );
+    check(
+        'counts that only rise keep their base; the first sample is the base; no sample changes nothing',
+        [
+            Core.linkRebase(b2, b2, Object.assign({}, b2, { run: 501 })).base === b2,
+            Core.linkRebase(null, null, b2).base === b2,
+            Core.linkRebase(b2, b2, null).base === b2,
+            Core.linkRebase(b2, b2, null).restarted
+        ],
+        [true, true, true, false]
+    );
+    check(
+        'what the counts are counted from, in words',
+        [
+            Core.linkFromText('connect'),
+            Core.linkFromText('click'),
+            Core.linkFromText('restart'),
+            Core.linkFromText()
+        ],
+        [
+            'since Connect',
+            'since the counts were started here',
+            'since the controller restarted',
+            'since Connect'
+        ]
+    );
+    checkBool(
+        'the detail says so after a click',
+        /replies dropped: 2 since the counts were started here, 2 since the restart/.test(
+            Core.linkDetail(d, now, 'click')
+        )
+    );
     check(
         'a reply of another version is not read',
         GW.decodeLinkCounters(Uint8Array.from([2 + 29, 0, 0x9c, 3, ...new Array(28).fill(0)])),
@@ -3067,8 +3377,24 @@ console.log('\n=== page: the link chip and the order of Read panels ===');
     checkBool(
         'the first read of a connection is the base, and a disconnect forgets both',
         html.includes(
-            'if (st.g.linkCounters) st.link = st.linkBase = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));'
-        ) && html.includes('st.link = st.linkBase = null;')
+            'if (st.g.linkCounters) st.link = st.linkBase = st.linkLast = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));'
+        ) && html.includes('st.link = st.linkBase = st.linkLast = null;')
+    );
+    checkBool(
+        'the poller moves the base for good when the counts went back, and shows a failed read as not read',
+        inOrder(poller, [
+            'const lc = GW.decodeLinkCounters(await poll(GW.encodeGetLinkCounters()));',
+            'const rb = Core.linkRebase(st.linkBase, st.link || st.linkLast, lc);',
+            'st.linkBase = rb.base;',
+            "st.linkFrom = 'restart';",
+            'st.link = lc;'
+        ])
+    );
+    checkBool(
+        'a click says what the counts are counted from afterwards',
+        html.includes("st.linkFrom = 'click';") &&
+            html.includes('Core.linkDetail(ld, st.link, st.linkFrom)') &&
+            html.includes("Core.linkFromText(st.linkFrom) + '.'")
     );
     const read = html.slice(
         html.indexOf("on('btnReadPanels'"),
@@ -3083,7 +3409,7 @@ console.log('\n=== page: the link chip and the order of Read panels ===');
             '} else if (st.g.inventory) {',
             'st.inv = await readInventory();',
             'if (st.inv && !Core.panelsScanned(st.inv)) {',
-            'GW.encodeRescanPresence()',
+            'Wire.encodePanelInventoryScan(0)',
             'if (st.g.inventory) st.inv = await readInventory();',
             'const recs = [];'
         ])
@@ -3091,7 +3417,7 @@ console.log('\n=== page: the link chip and the order of Read panels ===');
     check(
         'the presence check is asked for in one place, the identity read in one',
         [
-            html.split('GW.encodeRescanPresence()').length - 1,
+            html.split('Wire.encodePanelInventoryScan(0)').length - 1,
             html.split('GW.encodeStartIdentitySweep()').length - 1
         ],
         [1, 1]

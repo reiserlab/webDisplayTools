@@ -68,6 +68,10 @@
      * @param {number[]} [opts.absent]  panel numbers (1-based) with no panel
      * @param {boolean} [opts.uniform]  every panel has the same firmware and tables
      *                                  (default: a mixed arena, as on the bench)
+     * @param {boolean} [opts.noImage]  the card has no panel firmware image: the panel list
+     *                                  has check sums over the first 64 KB only (flag 0x10),
+     *                                  the same on every panel, and no "match" / "differs"
+     *                                  (as on the bench until 2026-12-31 23:04)
      * @param {number} [opts.calFlags=0]  flags byte of the calibration record (0xA7)
      * @param {number} [opts.allOnRange=2]  the all-on range after a start (0 on firmware
      *                                  before 2026-12-30)
@@ -178,6 +182,13 @@
             // of the number of panel rows). The list then has flags 0 and every entry
             // "unknown". A rescan (0xD0, any action) sets it.
             presenceValid: o.scanned !== false,
+            // The check sums of the panel firmware are a second thing (firmware
+            // PanelInventory: scanPresence() against startFingerprints()). The controller
+            // takes them in its scan after a start, and after that only on action 1 of
+            // 0xD0. A list that was not scanned and is then asked with action 0 or 2 knows
+            // which panels answer and has no check sum: every panel that answers is
+            // "present" with sum 0, and the flag "sums valid" is clear.
+            sumsValid: o.scanned !== false,
             calFlags: o.calFlags || 0,
             unknown: 0, // requests with an opcode this controller does not know
             log: []
@@ -325,9 +336,25 @@
                 for (let k = 0; k < n; k++) blank.push(0, ...le32(0));
                 return blank;
             }
-            const out = [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
+            if (!st.sumsValid) {
+                const bare = [1, nPanels, 0x01, from, n, ...le32(0), ...le32(0)];
+                bare.push(...le32(Math.floor(now() - t0)), 1);
+                for (const p of panels.slice(from, from + n))
+                    bare.push(p.present ? 2 : 1, ...le32(0));
+                return bare;
+            }
+            // No image on the card: flags "presence valid", "sums valid" and "prefix" (no
+            // "reference present"), reference sum 0, 64 KB covered, every panel "no
+            // reference" with the sum of a start that both images share.
+            const out = o.noImage
+                ? [1, nPanels, 0x13, from, n, ...le32(0), ...le32(65536)]
+                : [1, nPanels, 0x0b, from, n, ...le32(0x0b0b0005), ...le32(81920)];
             out.push(...le32(Math.floor(now() - t0)), 1);
             for (const p of panels.slice(from, from + n)) {
+                if (o.noImage) {
+                    out.push(p.present ? 5 : 1, ...le32(p.present ? 0x9df5bf79 : 0));
+                    continue;
+                }
                 const status = !p.present ? 1 : p.fwCrc === 0x0b0b0005 ? 3 : 4;
                 out.push(status, ...le32(p.present ? p.fwCrc : 0));
             }
@@ -753,6 +780,9 @@
                             'action must be 0 presence, 1 presence+fingerprint, 2 presence+identity'
                         );
                     st.presenceValid = true;
+                    // Only action 1 takes the check sums (here at once; the controller
+                    // takes them over the next seconds, flag "in progress").
+                    if (b[2] === 1) st.sumsValid = true;
                     if (b[2] === 2) {
                         st.sweepId = (st.sweepId + 1) & 0xff;
                         st.sweepDone = false;
