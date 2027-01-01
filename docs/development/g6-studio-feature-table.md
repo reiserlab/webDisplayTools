@@ -1,5 +1,28 @@
 # G6 Studio: feature table (2026-12-21)
 
+**2027-01-01: this prototype page is now `g6_bench.html`, a bench tool, and runs on the new stack in `js/g6/`**
+(stage 1 of the G6 Studio plan). What follows is its history, with the file names of the time:
+
+| In the text below | Now |
+|---|---|
+| `g6_studio.html` | `g6_bench.html` |
+| `js/g6-studio-frame.js`, `js/g6-studio-wire.js` (and `js/arena-wire-g6.js` under it) | `js/g6/frame.js`, `js/g6/wire.js` |
+| `js/g6-studio-link.js` and its generator | `js/g6/link.js`, written by hand |
+| `js/arena-session.js`, `js/arena-runner-g6.js` | `js/g6/session.js`, `js/g6/runner.js` |
+| `js/g6-studio-core.js` | `js/g6/checks.js` |
+| The hand-written simulator | The controller firmware built for the browser: `sim/README.md` |
+| `g6_studio_smoke.py`, `g6_studio_hw*.py` | `g6_bench_smoke.py`, `g6_bench_hw*.py` |
+| `tests/test-g6-studio*` | `tests/test-g6-{frame,wire,link,link-recovery,session,runner,checks,stop,bench}.js`, `tests/test-g6-bench-*.py` |
+
+What changed for somebody who uses the page: firmware before the command frame, or without a feature that the
+supported controllers have, is no longer handled (no grayed-out controls for it). With it went the playback of a
+larger pattern from the browser, which was there for controllers without feature bit 17: the controller plays such
+a pattern itself and leaves out the rows it does not drive. A run refuses a protocol with a duty; it names a range.
+Also new: the trials of a block with `randomize: true` run in a random order (the prototype ran them in the order of
+the file); the `range` of an `allOn` in a protocol is used (it was dropped); every press of STOP counts, also while the
+page still works on the one before; nothing can be shown before the page has read the mode and the range; a run whose
+last Stop was not confirmed is not called finished without errors.
+
 **2026-12-31: a second branch (`claude/g6-studio-frame-86bf13`) moves the page, its simulated controller and its hardware pass to the
 command frame (wire format version 2). It is checked without hardware only; see "The command frame". What follows
 describes the page in today's wire form (`4eb357f`).**
@@ -168,7 +191,7 @@ action 0 only; `0xD0` with action 2 only.
 ## Built and checked (2026-12-21)
 
 Files: `g6_studio.html`; `js/g6-studio-wire.js` (the encoders and decoders the contract adds),
-`js/g6-studio-core.js` (the page's logic, no DOM), `js/g6-studio-sim.js` (a simulated 2 x 10 controller,
+`js/g6-studio-core.js` (the page's logic, no DOM), the hand-written simulator (deleted 2027-01-01) (a simulated 2 x 10 controller,
 loaded only with `?sim=1`, which replaces `navigator.serial` with a fake port). No shared module was changed.
 
 | Check | Result |
@@ -269,7 +292,7 @@ Not checked:
 ## Firmware changes of 2026-12-30
 
 From the planning session's message of 2026-12-30 (firmware `ff16816`, on the bench board, not pushed).
-"Simulated" means: checked against `js/g6-studio-sim.js` only, never on a controller.
+"Simulated" means: checked against the hand-written simulator (deleted 2027-01-01) only, never on a controller.
 
 | # | Firmware change | Page |
 |---|---|---|
@@ -1284,7 +1307,7 @@ browser checks failed on the firmware-built simulator.
 
 What changed:
 
-- `js/g6-studio-sim.js`: the simulated controller refuses `0x8C` while a display runs, with the
+- the hand-written simulator (deleted 2027-01-01): the simulated controller refuses `0x8C` while a display runs, with the
   firmware's status and text, and counts the refusals.
 - `g6_studio.html`: while the page knows that a display is on (its own frame or pattern, or
   "running" in the mode record), a selected pattern shows its record (frames, levels, size, range)
@@ -1425,7 +1448,7 @@ command's; every other frame is dropped.
 |---|---|---|
 | The frame: build, escape, read, limits (8125 / 255 / 4110), retired commands (`84`, `8A`, `85`, `E0`) | `js/g6-studio-frame.js`, `g6_studio_hw_frame.py` | The spec's vector file is a test in both languages (`tests/fixtures/g6-command-frame-vectors-v2.json`, pinned by its SHA-256): 24 frames, 19 sequences for a controller's reader, 6 byte streams for a host's reader, each also a byte at a time. The two builders are compared request by request |
 | The link: request numbers 1 to 255 from a random start, one command at a time, a reply with another number or opcode dropped and counted. The bytes received go to one reader that keeps the unfinished frame (no receive buffer; 1 MiB of markers in front of a reply is read in well under a second). Old input is forgotten at the open: the open is done when 20 ms brought no byte, at the latest after 2 s. Until then the link is not connected, nothing is sent, a second Connect waits for the first, and half an old reply is dropped with the rest | `js/g6-studio-link.js` (generated) | `tests/test-g6-studio-link.js` |
-| The simulated controller: reads frames by the three rules, answers with the request's number, refuses the retired commands, a command of more than 255 bytes, a block read whose body is not 8 bytes and one that starts past the end of the file, does not run a command with number 0, counts as `9C` says, gives at most 4096 bytes for a block read with a 16-bit length | `js/g6-studio-frame.js` (`byteStream`), `js/g6-studio-sim.js` | `tests/test-g6-studio-frame.js`, `tests/test-g6-studio.js`, the browser smoke |
+| The simulated controller: reads frames by the three rules, answers with the request's number, refuses the retired commands, a command of more than 255 bytes, a block read whose body is not 8 bytes and one that starts past the end of the file, does not run a command with number 0, counts as `9C` says, gives at most 4096 bytes for a block read with a 16-bit length | `js/g6-studio-frame.js` (`byteStream`), the hand-written simulator (deleted 2027-01-01) | `tests/test-g6-studio-frame.js`, `tests/test-g6-studio.js`, the browser smoke |
 | Structured replies: the frame file gives every reply as its fields (status, opcode, payload of any length up to the reply limit), and a request sent with `{ structured: true }` gets them. Without it a request gets the reply form as before, and a reply above 253 payload bytes is rejected | `js/g6-studio-frame.js` (`replyFromFrame`), `js/g6-studio-link.js` (generated) | `tests/test-g6-studio-link.js` (a 492-byte payload, the 16-bit length on the wire, a refusal with its text, a long reply with another number or opcode) |
 | G6 Studio's own block reader (`GW.readFileBlocks`): a file in blocks of `GW.BLOCK_BYTES` = 480 (the most a request may ask for is `GW.BLOCK_BYTES_LIMIT` = 4096; the reply limit of the reader stays 4110), each reply checked for its index, its offset and the card's generation. A size limit that is checked on the first block, before any memory is taken; a question before every request and after every reply whether the read is still wanted; a time limit a request | `js/g6-studio-wire.js` | `tests/test-g6-studio.js` (whole files at 480 and 4096 against the simulated controller through the frame file both ways; the limit, the cancel, a wrong index, a wrong offset, a changed card, a short block, a refusal, no reply) |
 | The page: a pattern preview is read with that reader on every computer, and only when the controller's feature list has the block read (bit 13). It is limited to 1 MiB, and a click on another pattern ends the read of the first at its next block. A notice when the controller does not answer in this form, and nothing else is sent then | `g6_studio.html`, `js/g6-studio-core.js` | `tests/test-g6-studio.js`, browser smoke |
@@ -2113,7 +2136,7 @@ of 20), and two places wait for the pattern's preview. The hardware pass script 
 the old kind and is not changed. On the page itself a notice that ends moves the controls under the
 pointer; that belongs to the look of the page and is open.
 
-**The simulated controller's start roles.** `js/g6-studio-sim.js` started Digital IO 1 and 2 as
+**The simulated controller's start roles.** the hand-written simulator (deleted 2027-01-01) started Digital IO 1 and 2 as
 trigger inputs. The firmware starts Digital IO 1 as an output that drives low and Digital IO 2 as the
 trigger input (`CommandProcessor::begin()`; the board answers `ad 00 02 00 01 01` after a start; found
 by the bring-up session). The simulated controller now starts so. `dioRoles` starts it otherwise,

@@ -1,8 +1,8 @@
-"""G6 Studio hardware pass: the serial device and the bridge to the page.
+"""G6 bench page hardware pass: the serial device and the bridge to the page.
 
 The serial device (or the simulated controller as a process), the wire trace, and the
 `Bridge` that carries the page's `navigator.serial` over a localhost WebSocket, with the
-guard between the page and the device. The pass is `g6_studio_hw.py`.
+guard between the page and the device. The pass is `g6_bench_hw.py`.
 """
 import asyncio
 import collections
@@ -16,8 +16,8 @@ import time
 
 import websockets
 
-import g6_studio_hw_frame as wire
-from g6_studio_hw_guard import STOP, Frames, HeldBack
+import g6_bench_hw_frame as wire
+from g6_bench_hw_guard import STOP, Frames, HeldBack
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
@@ -27,21 +27,24 @@ SIM_JS = r"""
 const path = require('path');
 const root = process.argv[1];
 const PatEncoder = require(path.join(root, 'js/pat-encoder.js'));
-const Sim = require(path.join(root, 'js/g6-studio-sim.js'));
+const Firmware = require(path.join(root, 'sim/arena-sim-page.js'));
+const createArenaSim = require(path.join(root, 'sim/arena-sim-wasm.js'));
+const Card = require(path.join(root, 'sim/card.js'));
 // As the bench arena of 2026-12-30: the controller drives 4 rows, 2 are fitted, Analog Out
 // is on a tee to both analog inputs, Digital IO 1 is cabled to 3 and 2 to 4.
 const absent = [];
 for (let n = 21; n <= 40; n++) absent.push(n);
-// Digital IO 1 and 2 are trigger inputs, as the bench controller was found on 2026-12-30 and
-// since 2027-01-01 02:06 (a program had left Digital IO 1 an input). G6_SIM_DIO1_OUT=1: the
-// roles after a start of the firmware (Digital IO 1 an output driving low), as the bench
-// controller was found on 2026-12-31; for a test of the pass's --d34-free.
-const dioRoles = process.env.G6_SIM_DIO1_OUT === '1' ? [2, 1] : [1, 1];
-const ctl = Sim.createController({ rows: 4, cols: 10, patterns: Sim.defaultPatterns(PatEncoder, 4, 10), absent, tee: true, dioLoop: true, dioRoles });
-// The wire form is the simulated controller's business (js/g6-studio-frame.js), not this script's.
-const stream = Sim.byteStream(ctl);
-process.stdin.on('data', (chunk) => {
-    for (const out of stream.feed(chunk)) if (out.bytes.length) process.stdout.write(Buffer.from(out.bytes));
+const ctl = Firmware.createController({ rows: 4, patterns: Card.patterns(PatEncoder, 4, 10), absent, tee: true, dioLoop: true }, createArenaSim);
+ctl.ready.then(() => {
+    // Digital IO 1 and 2 are trigger inputs, as the bench controller was found on 2026-12-30 and
+    // since 2027-01-01 02:06 (a program had left Digital IO 1 an input). G6_SIM_DIO1_OUT=1: the
+    // roles after a start of the firmware (Digital IO 1 an output driving low), as the bench
+    // controller was found on 2026-12-31; for a test of the pass's --d34-free.
+    const roles = process.env.G6_SIM_DIO1_OUT === '1' ? [2, 1] : [1, 1];
+    roles.forEach((role, k) => ctl.handle(Uint8Array.of(3, 0xac, k + 1, role)));
+    ctl.onData = (bytes) => process.stdout.write(Buffer.from(bytes));
+    process.stdin.on('data', (chunk) => ctl.write(new Uint8Array(chunk)));
+    setInterval(ctl.run, 2);
 });
 process.stdin.on('end', () => process.exit(0));
 """
@@ -50,9 +53,6 @@ process.stdin.on('end', () => process.exit(0));
 SHIM_JS = r"""
 (() => {
     const URL_ = %s;
-    // Pattern files in blocks (0x8C), on every host: the bridge reads the controller's
-    // replies as frames, and a raw file stream (0x84) is not frames.
-    try { window.localStorage.setItem('arena.blockReads', 'on'); } catch (_) {}
     let ws = null, reader = null, open = false;
     const listeners = {};
     const port = {
@@ -384,7 +384,7 @@ class SerialDevice:
 
 
 class SimDevice:
-    """js/g6-studio-sim.js in a Node process, as a byte stream."""
+    """The controller firmware built for the computer (sim/README.md), in a Node process, as a byte stream."""
 
     def __init__(self):
         self.proc = None
@@ -452,7 +452,7 @@ class Asked:
 OUTPUT_RULE = 'request-number' if wire.HAS_REQUEST_NUMBER else 'order'
 # Points of that rule a review left open, a sentence each. While there is one, a pass
 # makes no digital port an output on a real controller with nobody at the arena
-# (`outputs_without_person` in g6_studio_hw.py).
+# (`outputs_without_person` in g6_bench_hw.py).
 # Taken out on 2026-12-31: "no pass has run against a controller that speaks the command
 # frame". A plain pass ran at 14:15 on the new-frame build 5f83de0 (run 11 of the feature
 # table: 105 passed, 0 failed, every reply matched by number and opcode).

@@ -1,13 +1,13 @@
-"""G6 Studio hardware pass: how a command and a reply are written on the wire.
+"""G6 bench page hardware pass: how a command and a reply are written on the wire.
 
-THE one place in the hardware pass that knows it; the twin of js/g6-studio-frame.js (read
+THE one place in the hardware pass that knows it; the twin of js/g6/frame.js (read
 its header: decision of 2026-12-31, command frame for the new boards, choice 8).
 
 THE WIRE FORM IS "G6 controller link: wire format, version 2" (firmware session,
 2026-12-31, command-frame-spec-v2-2026-12-31.md; Michael's decision of 12:03: the marker
 is escaped inside a frame). Its test vectors
 (tests/fixtures/g6-command-frame-vectors-v2.json) are a test of this file and of the
-JavaScript twin: tests/test-g6-studio-hw-bridge.py.
+JavaScript twin: tests/test-g6-bench-hw-bridge.py.
 
 The fields of a frame, before escaping:
 
@@ -205,7 +205,7 @@ def _fields(command):
         # Not a whole old form, but it starts like one: an old form cut short or damaged (an
         # upload of 124 bytes less its last byte fits "a length byte 0x85 and 133 bytes that
         # follow"), or an ordinary command with 131, 133 or 224 bytes after its length byte.
-        # The bytes do not say which, and no command of G6 Studio has such a length.
+        # The bytes do not say which, and no command of the bench page has such a length.
         raise ValueError('a command that starts with 0x%02X: the old form of that command cut short, or a command with %d bytes '
                          'after its length byte, which the bytes do not tell apart. It is not sent on this wire form' % (c[0], c[0]))
     if is_stream(c):
