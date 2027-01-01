@@ -91,6 +91,27 @@ class MuxDevice {
     }
 }
 
+/** MCP9601: a register pointer that persists between transfers. */
+class McpDevice {
+    constructor(regs) {
+        this.regs = Object.assign({ 0x20: [0x41, 0x12] }, regs);
+        this.ptr = 0;
+        this.writes = [];
+    }
+    write(w) {
+        if (!w.length) return;
+        this.ptr = w[0];
+        if (w.length > 1) {
+            this.regs[this.ptr] = w.slice(1);
+            this.writes.push(w);
+        }
+    }
+    read(n) {
+        const r = this.regs[this.ptr] || [];
+        return Array.from({ length: n }, (_, i) => r[i] || 0);
+    }
+}
+
 function createSim(devices, opts) {
     const o = opts || {};
     const log = [];
@@ -496,12 +517,139 @@ const noSleep = () => Promise.resolve();
         ok('AS7343 not saturated', !r.sat);
     }
 
+    console.log('\n=== MCP9601 thermocouple amplifier ===');
+    {
+        const M = Q.MCP9601;
+        ok('MCP9601 0x0190 → 25 °C', M.toCelsius([0x01, 0x90]) === 25);
+        ok('MCP9601 0xFFF0 → -1 °C', M.toCelsius([0xff, 0xf0]) === -1);
+        ok('MCP9601 0x0001 → 0.0625 °C', M.toCelsius([0x00, 0x01]) === 0.0625);
+        const dev = new McpDevice({ 0x00: [0x02, 0x58], 0x02: [0x01, 0x70], 0x04: [0x40] });
+        const sim = createSim({ 0x67: dev });
+        const bus = Q.createBus(sim.send, { sleep: noSleep });
+        ok(
+            'kindForAddress 0x67 / 0x61',
+            Q.kindForAddress(0x67) === 'mcp9601' && Q.kindForAddress(0x61) === 'mcp9601'
+        );
+        ok(
+            '0x60 is never an MCP9601 (AO DAC)',
+            Q.kindForAddress(0x60) === null && /must NOT/.test(Q.describe(0x60))
+        );
+        const idr = await Q.identifyDevice(bus, Q.located(0x67), 'mcp9601');
+        ok(
+            'identify MCP9601',
+            idr.ok && /MCP9601/.test(idr.detail) && idr.info.fault_detect,
+            idr.detail
+        );
+        const s = idr.driver;
+        const applied = await Q.KINDS.mcp9601.setup(s, { type: 'T', filter: 2 });
+        ok('setup returns the applied config', applied.type === 'T' && applied.filter === 2);
+        ok(
+            'setup writes sensor config (type T, filter 2) and device config 0',
+            dev.writes.length === 2 &&
+                dev.writes[0].join() === '5,34' &&
+                dev.writes[1].join() === '6,0',
+            JSON.stringify(dev.writes)
+        );
+        let bad = null;
+        try {
+            await s.configure({ type: 'X' });
+        } catch (e) {
+            bad = e;
+        }
+        ok('configure refuses an unknown type', bad instanceof RangeError);
+        bad = null;
+        const before = dev.writes.length;
+        try {
+            await s.configure({ type: 'toString' });
+        } catch (e) {
+            bad = e;
+        }
+        ok(
+            'configure refuses an inherited property name and writes nothing',
+            bad instanceof RangeError && dev.writes.length === before
+        );
+        bad = null;
+        try {
+            await s.configure({ filter: 8 });
+        } catch (e) {
+            bad = e;
+        }
+        ok('configure refuses filter 8', bad instanceof RangeError);
+        let r = await Q.KINDS.mcp9601.read(bus, Q.located(0x67), s);
+        ok('read 37.5 °C, board 23 °C, no fault', r.temp_c === 37.5 && r.cold_c === 23 && !r.fault);
+        dev.regs[0x04] = [0x50];
+        r = await Q.KINDS.mcp9601.read(bus, Q.located(0x67), s);
+        ok(
+            'open circuit → no temperature',
+            r.open && r.fault && r.temp_c === null && r.hot_reg_c === 37.5
+        );
+        let v = Q.KINDS.mcp9601.values(r);
+        ok(
+            'open circuit logs temp null, fault 1',
+            v.temp_c === null && v.fault === 1 && v.cold_c === 23
+        );
+        dev.regs[0x04] = [0x20];
+        r = await Q.KINDS.mcp9601.read(bus, Q.located(0x67), s);
+        ok('short circuit → no temperature', r.short && !r.open && r.temp_c === null);
+        // two-leg read gives the same answer
+        dev.regs[0x04] = [0x00];
+        s.twoLeg = true;
+        const mark = sim.log.length;
+        r = await Q.KINDS.mcp9601.read(bus, Q.located(0x67), s);
+        ok('two-leg read', r.temp_c === 37.5 && !r.fault);
+        ok(
+            'two-leg read = pointer write, then a separate read, per register',
+            sim.log.length - mark === 6,
+            sim.log.slice(mark).join(' | ')
+        );
+        // MCP9600: bit 5 is not a short
+        const old = new McpDevice({
+            0x20: [0x40, 0x10],
+            0x00: [0x01, 0x90],
+            0x02: [0x01, 0x90],
+            0x04: [0x20]
+        });
+        const bus2 = Q.createBus(createSim({ 0x67: old }).send, { sleep: noSleep });
+        const id2 = await Q.identifyDevice(bus2, Q.located(0x67), 'mcp9601');
+        ok(
+            'MCP9600 accepted, no fault detection',
+            id2.ok && /MCP9600/.test(id2.detail) && !id2.info.fault_detect
+        );
+        r = await Q.KINDS.mcp9601.read(bus2, Q.located(0x67), id2.driver);
+        ok(
+            'MCP9600: short is unknown (null), not "no"',
+            r.short === null && r.temp_c === 25 && !r.fault
+        );
+        const id3 = await Q.identifyDevice(
+            Q.createBus(createSim({ 0x67: new McpDevice({ 0x20: [0x99, 0] }) }).send, {
+                sleep: noSleep
+            }),
+            Q.located(0x67),
+            'mcp9601'
+        );
+        ok('unknown device ID → not ok', !id3.ok);
+        const SQf = require('../js/studio-qwiic.js').formatField;
+        ok(
+            'fault readout text',
+            SQf({ key: 'open', fmt: 'fault' }, { open: true }) === 'YES' &&
+                SQf({ key: 'open', fmt: 'fault' }, { open: false }) === 'no'
+        );
+        ok(
+            'unknown short detection shows a dash',
+            SQf({ key: 'short', fmt: 'fault' }, { short: null }) === '—'
+        );
+        ok(
+            'no temperature shows a dash',
+            SQf({ key: 'temp_c', unit: '°C' }, { temp_c: null }) === '—'
+        );
+    }
+
     console.log('\n=== KINDS registry ===');
     {
         const kinds = Object.keys(Q.KINDS);
         ok(
             'kinds',
-            kinds.join(',') === 'sht4x,lsm6dsox,tsl2591,veml7700,as7343,pca9685',
+            kinds.join(',') === 'sht4x,mcp9601,lsm6dsox,tsl2591,veml7700,as7343,pca9685',
             kinds.join(',')
         );
         ok(

@@ -7306,7 +7306,7 @@ function studioMarkerCurrent(stored, current) {
                 continue;
             }
             el.textContent = SQ.formatField(f, r);
-            el.classList.toggle('qw-err-t', (f.fmt === 'flag' && !!r[f.key]) || (f.fmt === 'okfail' && !r[f.key]));
+            el.classList.toggle('qw-err-t', ((f.fmt === 'flag' || f.fmt === 'fault') && !!r[f.key]) || (f.fmt === 'okfail' && !r[f.key]));
         }
     }
     async function qwEnsureConfigured(item) {
