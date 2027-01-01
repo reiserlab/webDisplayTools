@@ -110,14 +110,58 @@ async def set_value(p, sel, value, event='change'):
     await asyncio.sleep(0.25)
 
 
+# Where an element is on the page (its corner and size), for "did the page move it".
+AT = ("(()=>{ const e = document.querySelector(%s); if (!e) return ''; const r = e.getBoundingClientRect();"
+      " return [Math.round(r.left + window.scrollX), Math.round(r.top + window.scrollY), Math.round(r.width), Math.round(r.height)].join(' '); })()")
+# Note what the next click reaches: the element itself (or something inside it), another
+# element, or nothing. The listener is on the document and in the capture phase, so it
+# sees the click before any handler of the page.
+ARM = ("(()=>{ const sel = %s; window.__clickGot = null; if (window.__clickSeen) document.removeEventListener('click', window.__clickSeen, true);"
+       " window.__clickSeen = (e) => { const el = document.querySelector(sel); const t = e.target;"
+       " window.__clickGot = el && (t === el || el.contains(t)) ? 'hit' : (t && (t.id ? '#' + t.id : t.tagName.toLowerCase())) || 'nothing'; };"
+       " document.addEventListener('click', window.__clickSeen, true); return true; })()")
+GOT = ("(()=>{ document.removeEventListener('click', window.__clickSeen, true); const e = document.querySelector(%s);"
+       " return (window.__clickGot || 'nothing') + '|' + (e && e.disabled ? 'off' : 'on'); })()")
+CLICKS_AGAIN = []
+
+
 async def click(p, sel):
-    """A real click; the element is scrolled into view first."""
-    await p.js("document.querySelector(%s).scrollIntoView({block:'center'}); true" % json.dumps(sel))
-    await asyncio.sleep(0.05)
-    await p.click(sel)
+    """A real click; the element is scrolled into view first.
+
+    The click is sent to where the element is at that moment. The page moves its rows when
+    a note or a pattern's preview arrives, and a click that is sent in that moment reaches
+    another element or nothing, without any error: one browser run in about fifty lost the
+    "Set" of Analog Out that way (2027-01-01). So the script notes what the click reached.
+    When that is not the element, and the element is not switched off (a click on a button
+    that is off reaches nothing, and that is what such a check wants), the script waits
+    until the element stands still and clicks again, and says so in its output.
+    """
+    q = json.dumps(sel)
+    for attempt in (1, 2, 3):
+        await p.js("document.querySelector(%s).scrollIntoView({block:'center'}); true" % q)
+        await asyncio.sleep(0.05)
+        was = await p.js(AT % q)
+        await p.js(ARM % q)
+        await p.click(sel)
+        got, state = (await p.js(GOT % q)).split('|')
+        if got == 'hit' or state == 'off' or attempt == 3:
+            if got != 'hit' and state != 'off':
+                print('  note  three clicks on %s did not reach it (the last one reached %s)' % (sel, got))
+            return
+        now = await p.js(AT % q)
+        CLICKS_AGAIN.append(sel)
+        print('  note  the click on %s reached %s: the element was at [%s] and is at [%s]; clicking again'
+              % (sel, got, was, now))
+        for _ in range(20):
+            await asyncio.sleep(0.1)
+            then = await p.js(AT % q)
+            if then == now:
+                break
+            now = then
 
 
 SIM = 'window.G6SimController.state'
+PAT_1_READ = 'window.G6Studio.st.patBytes && window.G6Studio.st.patBytes.index === 1 && !!window.G6Studio.st.pat'
 TEXT = "document.querySelector(%s).textContent"
 LOG = "document.getElementById('log').textContent"
 
@@ -343,8 +387,10 @@ async def run(args):
         rep.check('Only panel rows 1 to 2 of 4 reach the arena' in await p.js(LOG), 'and the warning is in the log')
         await click(p, '#btnAllOff')
         await set_value(p, '#patList', 1)
-        await wait_for(p, "document.getElementById('patWarn').hidden", 5)
-        rep.check(await p.js("document.getElementById('patWarn').hidden"), 'a pattern of the right size has no warning')
+        # Wait for the pattern's preview, not for the warning to go: the warning is gone
+        # since the display started, and the page moves its rows when the preview arrives.
+        ok = await wait_for(p, PAT_1_READ, 8)
+        rep.check(ok and await p.js("document.getElementById('patWarn').hidden"), 'a pattern of the right size has no warning')
 
         print('\n== outputs and Stop (rows 6, 13 to 16) ==')
         await set_value(p, '#aoMv', 2500, 'input')
@@ -791,8 +837,10 @@ async def run(args):
         await set_value(p, '#patRate', 20, 'input')
         await click(p, '#btnAllOff')
         await set_value(p, '#patList', 1)
-        await wait_for(p, "document.getElementById('patWarn').hidden", 5)
-        rep.check(await p.js("document.getElementById('patWarn').hidden"), 'a pattern of the right size has no warning')
+        # Wait for the pattern's preview, not for the warning to go: the warning is gone
+        # since the display started, and the page moves its rows when the preview arrives.
+        ok = await wait_for(p, PAT_1_READ, 8)
+        rep.check(ok and await p.js("document.getElementById('patWarn').hidden"), 'a pattern of the right size has no warning')
         tall = PROTOCOL.replace('pattern: "grating_20px"', 'pattern: "tall_4x10"').replace('pattern_ID: 1', 'pattern_ID: 4')
         await p.js('window.G6Studio.openProtocol(%s, "tall.yaml"); true' % json.dumps(tall))
         await wait_for(p, "document.getElementById('protoLines').textContent.includes('another size')", 5)
@@ -1048,6 +1096,9 @@ async def run(args):
         if server:
             server.shutdown()
         shutil.rmtree(profile, ignore_errors=True)
+    if CLICKS_AGAIN:
+        print('\n%d click(s) were sent again because the page had moved the element: %s'
+              % (len(CLICKS_AGAIN), ', '.join(CLICKS_AGAIN)))
     print(f'\n=== Summary ===\n{rep.n - len(rep.failures)} / {rep.n} checks passed · screenshots in {out}')
     return 1 if rep.failures else 0
 
