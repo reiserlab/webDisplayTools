@@ -1,16 +1,16 @@
-"""G6 Studio hardware pass: what goes on the wire, and what may.
+"""G6 bench page hardware pass: what goes on the wire, and what may.
 
 The requests the script sends itself (in the command form), the readers of the
 controller's records and the allow list between the page and the controller (`Guard`).
-How a command and a reply are written on the wire is in `g6_studio_hw_frame.py`, and
+How a command and a reply are written on the wire is in `g6_bench_hw_frame.py`, and
 nowhere else: `Frames` here is its reply reader under the name the pass has always used.
-No device, no browser and no file is touched here. The pass is `g6_studio_hw.py`; its
+No device, no browser and no file is touched here. The pass is `g6_bench_hw.py`; its
 header says what the guard is for.
 """
 import collections
 import time
 
-import g6_studio_hw_frame as wire
+import g6_bench_hw_frame as wire
 
 Frames = wire.Replies  # the controller's byte stream as replies (status, opcode, payload)
 
@@ -97,7 +97,10 @@ class Guard:
     READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,),
              0x93: (1,), 0xA1: (1,), 0xAD: (1,), 0xA7: (1,), 0xCA: (1,), 0x80: (1,), 0x82: (3,), 0x97: (6,),
              0xD4: (1,), 0x88: (3,), 0x8C: (8, 9), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,),
-             0x9C: (1,)}
+             0x9C: (1,),
+             # Not a read: the session sends it once at Connect, to end an upload that an
+             # earlier page left open. It stores nothing and changes no display or output.
+             0x8D: (1,)}
     # A block read (0x8C) has two lengths in the command form: 8 when the block is at most
     # 255 bytes (the length narrowed to one byte), 9 with the 16-bit length of the wire
     # (the page's own reader asks for 480 bytes a block).
@@ -188,6 +191,7 @@ class Guard:
         self.closed = None  # the reason the guard closed, once it has
         self.buf = bytearray()
         self.reads = 0
+        self.cancels = 0    # 0x8D: an upload left open is ended
         self.writes = 0     # forwarded requests that are not reads
         self.raw = False    # a raw stream was asked for
         self._raw_was = []  # `raw` before each read that `sent` counted (for `unsent`)
@@ -801,8 +805,11 @@ class Guard:
             self._trial_off()
         if tag[0] == 'pattern':
             self.trials.append(bool(tag[2]) if len(tag) > 2 else False)
-        if tag[0] == 'read':
+        if tag == ('read', 0x8D):
+            self.cancels += 1  # no read: told apart in the report
+        elif tag[0] == 'read':
             self.reads += 1
+        if tag[0] == 'read':
             if tag[1] in self.open:
                 self.open[tag[1]] += 1
             self._raw_was.append(self.raw)  # for `unsent`
@@ -822,7 +829,10 @@ class Guard:
         at the write): it is not one the bridge wrote. (A read is taken out of the
         counts too: before, a read that was not written stayed in "reads on the wire".)"""
         if tag[0] == 'read':
-            self.reads -= 1
+            if tag[1] == 0x8D:
+                self.cancels -= 1
+            else:
+                self.reads -= 1
             if tag[1] in self.open:
                 self.open[tag[1]] = max(0, self.open[tag[1]] - 1)
             if self._raw_was:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""The serial bridge of the G6 Studio hardware pass, without hardware and without a browser.
+"""The serial bridge of the G6 bench page hardware pass, without hardware and without a browser.
 
-scripts/studio-smoke/g6_studio_hw.py runs unattended against a real arena. What makes that
+scripts/studio-smoke/g6_bench_hw.py runs unattended against a real arena. What makes that
 safe is in its bridge and in the end of the pass, and this file runs that code with a fake
 device:
 
@@ -37,12 +37,12 @@ import types
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-script = root / 'scripts' / 'studio-smoke' / 'g6_studio_hw.py'
-spec = importlib.util.spec_from_file_location('g6_studio_hw', script)
+script = root / 'scripts' / 'studio-smoke' / 'g6_bench_hw.py'
+spec = importlib.util.spec_from_file_location('g6_bench_hw', script)
 hw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hw)
 
-import g6_studio_hw_frame as wire  # noqa: E402  (on sys.path once the pass is loaded)
+import g6_bench_hw_frame as wire  # noqa: E402  (on sys.path once the pass is loaded)
 
 passed = failed = 0
 T_START = time.monotonic()
@@ -63,15 +63,27 @@ def check(ok, what, detail=''):
 NODE_JS = r"""
 const path = require('path');
 const root = process.argv[1];
-const Wire = require(path.join(root, 'js/arena-wire-g6.js'));
-const GW = require(path.join(root, 'js/g6-studio-wire.js'));
-const Core = require(path.join(root, 'js/g6-studio-core.js'));
+const G6 = require(path.join(root, 'js/g6/wire.js'));
+const Core = require(path.join(root, 'js/g6/checks.js'));
+const Frame = require(path.join(root, 'js/g6/frame.js'));
+// A request in the command form of g6_bench_hw_frame.py. `typed`: the page's own command behind it.
+const typed = new Map();
+const form = (c) => {
+    const b = c.opcode === 0x32 ? [0x32, c.body.length & 255, c.body.length >> 8, ...c.body]
+        : c.opcode === 0x83 ? [0x83, ...c.body] : [1 + c.body.length, c.opcode, ...c.body];
+    typed.set(Buffer.from(b).toString('hex'), c);
+    return Uint8Array.from(b);
+};
+const inForm = (module) => new Proxy(module, { get: (m, name) => (/^encode/.test(name) ? (...a) => form(m[name](...a)) : m[name]) });
+const Wire = inForm(G6);
+// Commands the page has no encoder for, and never sends: as the lab's other pages write them.
+const Other = require(path.join(root, 'js/arena-wire-g6.js'));
 const PatEncoder = require(path.join(root, 'js/pat-encoder.js'));
 const hex = (u8) => Buffer.from(u8).toString('hex');
 // The first set of arguments an encoder takes; null when it takes none of them.
 const build = (f, ...sets) => { for (const a of sets.length ? sets : [[]]) { try { return hex(f(...a)); } catch (_) {} } return null; };
 const out = { allOn: [], trial: [], frame16: [], frame2: [] };
-// A test frame, as showFrame() in g6_studio.html sends it.
+// A test frame, as showFrame() in g6_bench.html sends it.
 const frame = (rows, cols, gs, range) => {
     const panels = rows * cols;
     const buf = PatEncoder.encode({
@@ -84,42 +96,42 @@ const frame = (rows, cols, gs, range) => {
     return hex(Wire.encodeStreamFrame(payload, { panels }));
 };
 for (let r = 0; r <= 6; r++) {
-    out.allOn.push(hex(GW.encodeAllOnRange(r)));
+    out.allOn.push(hex(Wire.encodeAllOn(r)));
     // Play, as the page sends it: the range is named in the request.
-    out.trial.push(hex(Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 20, duty: GW.trialRangeParam(r) })));
+    out.trial.push(hex(Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 20, range: r })));
     out.frame16.push(frame(4, 10, 16, r));
     out.frame2.push(frame(2, 10, 2, r));
 }
-out.trialHold = hex(Wire.encodeTrialParams({ mode: 3, patternId: 1, frameRate: 0, duty: GW.trialRangeParam(3) }));
-out.trialMode4 = build(Wire.encodeTrialParams, [{ mode: 4, patternId: 1, frameRate: 0, gain: 10, duty: GW.trialRangeParam(3) }]);
-out.trialStored = hex(Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 20, duty: GW.trialRangeParam(null) }));
+out.trialHold = hex(Wire.encodeTrialParams({ mode: 3, patternId: 1, frameRate: 0, range: 3 }));
+out.trialMode4 = build(Wire.encodeTrialParams, [{ mode: 4, patternId: 1, frameRate: 0, gain: 10, range: 3 }]);
+out.trialStored = hex(Wire.encodeTrialParams({ mode: 2, patternId: 1, frameRate: 20, range: null }));
 // Every read the page and its session make.
 out.reads = {
     'controller info': Wire.encodeGetControllerInfo(), 'panel inventory': Wire.encodeGetPanelInventory(),
     'panel inventory, second part': Wire.encodeGetPanelInventory(32),
     'firmware version': Wire.encodeGetFirmwareVersion(), 'active rows': Wire.encodeGetActiveRows(),
-    'mode record': GW.encodeGetOperatingMode(), 'frame counters': GW.encodeGetMetronome(), 'power input': GW.encodeGetPowerInput(),
+    'mode record': Wire.encodeGetOperatingMode(), 'frame counters': Wire.encodeGetMetronome(), 'power input': Wire.encodeGetPowerInput(),
     'Digital IO 3 / 4': Wire.encodeGetDio34(), 'PWM': Wire.encodeGetDio34Pwm(), 'Analog Out': Wire.encodeGetAoVoltage(),
     'Digital IO roles': Wire.encodeGetDioRole(), 'Analog In calibration': Wire.encodeGetAnalogCal(), 'health': Wire.encodeGetHealth(),
     'file count': Wire.encodeGetFileCount(), 'pattern file name': Wire.encodeGetPatternFilename(1),
-    'analog samples': GW.encodeGetAnalogSamples(0xffffffff, 26), 'panel reply counts': Wire.encodeGetPanelReplyStats(),
-    'pattern info': Wire.encodeGetPatternInfo(1), 'pattern block': Wire.encodeGetPatternBlock(1, 0, 184),
-    'frame position': Wire.encodeGetFramePosition(),
-    'identity read, state': GW.encodeGetPanelIdentity(), 'identity of a panel': GW.encodeGetPanelIdentity(1),
-    'panel tail': Wire.encodeGetPanelTail(), 'panel windows': GW.encodeGetPanelWindows(1), 'Analog In': Wire.encodeGetAnalogIn()
+    'analog samples': Wire.encodeGetAnalogSamples(0xffffffff, 26), 'panel reply counts': Wire.encodeGetPanelReplyStats(),
+    'pattern info': Wire.encodeGetPatternInfo(1), 'pattern block': Wire.encodeBlockRead(1, 0, 184),
+    'frame position': Wire.encodeGetFramePosition(), 'end of an upload left open': Wire.encodeUploadCancel(),
+    'identity read, state': Wire.encodeGetPanelIdentity(), 'identity of a panel': Wire.encodeGetPanelIdentity(1),
+    'panel tail': Wire.encodeGetPanelTail(), 'panel windows': Wire.encodeGetPanelWindows(1), 'Analog In': Wire.encodeGetAnalogIn()
 };
 for (const k of Object.keys(out.reads)) out.reads[k] = hex(out.reads[k]);
 // Changes every armed pass makes.
 out.changes = {
     'Stop': hex(Wire.encodeStop()), 'All off': hex(Wire.encodeAllOff()), 'all on at range 3': out.allOn[3],
     'a pattern at range 3': out.trial[3], 'a held pattern at range 3': out.trialHold, 'a streamed frame at range 3': out.frame16[3],
-    'mode 2P imaging': hex(GW.encodeSetOperatingMode(1)), 'mode Standard': hex(GW.encodeSetOperatingMode(0)),
-    'the panel identity read': hex(GW.encodeStartIdentitySweep()),
+    'mode 2P imaging': hex(Wire.encodeSetOperatingMode(1)), 'mode Standard': hex(Wire.encodeSetOperatingMode(0)),
+    'the panel identity read': hex(Wire.encodeStartIdentitySweep()),
     'a check of which panels answer': hex(Wire.encodePanelInventoryScan(0))
 };
 // Allowed only at a moment the pass has made for it.
 out.framePos = hex(Wire.encodeSetFramePosition(3));
-out.trialTimed = hex(Wire.encodeTrialParams({ mode: 3, patternId: 1, frameRate: 0, duration: 2, duty: GW.trialRangeParam(3) }));
+out.trialTimed = hex(Wire.encodeTrialParams({ mode: 3, patternId: 1, frameRate: 0, duration: 2, range: 3 }));
 out.qwScan = hex(Wire.encodeGetI2cScan());
 out.qwXfer = hex(Wire.encodeI2cTransfer(0x39, [0x80, 1], 2));
 out.roleIn = [1, 2].map((p) => hex(Wire.encodeSetDioRole(p, 'in_trigger')));
@@ -130,25 +142,25 @@ out.role = [1, 2].map((p) => hex(Wire.encodeSetDioRole(p, 'out_programmable')));
 out.level = [1, 2, 3, 4].map((p) => hex(Wire.encodeSetDigitalOut(p, 1)));
 out.d34 = hex(Wire.encodeSetDio34('outputs'));
 out.pwm = [hex(Wire.encodeSetDio34PwmDuty(3, 500)), hex(Wire.encodeSetDio34Pwm(3, 500, 1000))];
-out.windows = hex(GW.encodeApplyPanelWindows(1, 1, 0, [0, 100, 200, 300]));
-out.windowsRange = hex(GW.encodeApplyPanelWindows(1, 3, 0, [0, 100, 200, 300]));
+out.windows = hex(Wire.encodeApplyPanelWindows(1, 1, 0, [0, 100, 200, 300]));
+out.windowsRange = hex(Wire.encodeApplyPanelWindows(1, 3, 0, [0, 100, 200, 300]));
 // Never: whatever the options of the pass.
 out.never = {
-    'all on that names no range': build(Wire.encodeAllOn),
-    'a pattern file as a raw stream': build(Wire.encodeGetPatternFile, [1]),
+    'all on that names no range': build(Other.encodeAllOn),
+    'a pattern file as a raw stream': build(Other.encodeGetPatternFile, [1]),
     'a controller reset': build(Wire.encodeSystemReset),
     'erase the SD card': build(Wire.encodePurgeMemory),
     'delete a pattern file': build(Wire.encodeDeletePatternFile, [1]),
-    'write a pattern file': build(Wire.encodeSetPatternFile, [1, new Uint8Array(300)]),
+    'write a pattern file': build(Other.encodeSetPatternFile, [1, new Uint8Array(300)]),
     'name a pattern file': build(Wire.encodeSetPatternFilename, [1, 'a.pat'], ['a.pat'], [1]),
-    'a panel firmware file': build(Wire.encodeSetFirmwareFile, [new Uint8Array(300)]),
+    'a panel firmware file': build(Other.encodeSetFirmwareFile, [new Uint8Array(300)]),
     'program a panel': build(Wire.encodeG6ProgramPanel, [1]),
     'verify a panel': build(Wire.encodeG6VerifyPanel, [1]),
     'stored active rows': build(Wire.encodeSetActiveRows, [2, 4], [2, 2], [2]),
-    'the refresh rate': build(Wire.encodeSetRefreshRate, [400]),
-    'the panel display mode': build(Wire.encodeSetPanelDisplayMode, [1], [0]),
-    'the SPI clock': build(Wire.encodeSetSpiClock, [10], [4], [1]),
-    'reset the frame count': build(Wire.encodeResetFramesSent),
+    'the refresh rate': build(Other.encodeSetRefreshRate, [400]),
+    'the panel display mode': build(Other.encodeSetPanelDisplayMode, [1], [0]),
+    'the SPI clock': build(Other.encodeSetSpiClock, [10], [4], [1]),
+    'reset the frame count': build(Other.encodeResetFramesSent),
     'SD diagnostics': build(Wire.encodeSetSdDiag, [1], [0], [true]),
     'telemetry': build(Wire.encodeSetTelemetry, [1, 100], [1], [0]),
     'the Analog Out mode': build(Wire.encodeSetAoMode, [0], [1], ['dc'], ['off']),
@@ -157,26 +169,25 @@ out.never = {
     'a calibration commit': build(Wire.encodeAnalogCalCommit, [1, 1700000000], [0, 1700000000], [1, 1700000000, 1]),
     'a calibration discard': build(Wire.encodeAnalogCalDiscard, [1], [0]),
     'a calibration clear': build(Wire.encodeAnalogCalClear, [1], [0]),
-    'the analog sampler': build(Wire.encodeSetAnalogInConfig, [3, 100], [[1, 2], 100], [1, 100]),
+    'the analog sampler': build(Other.encodeSetAnalogInConfig, [3, 100], [[1, 2], 100], [1, 100]),
     'a panel scan (action 1)': build(Wire.encodePanelInventoryScan, [1]),
-    'clear the frame-timing counts': build(GW.encodeClearMetronome),
+    'clear the frame-timing counts': build(Wire.encodeClearMetronome),
     'a pattern in mode 4': out.trialMode4,
     'a pattern at the range stored in its file': out.trialStored,
-    'the SD archive': build(Wire.encodeGetSdArchive),
+    'the SD archive': build(Other.encodeGetSdArchive),
     'a telemetry block': build(Wire.encodeGetTelemetryBlock, [0xffffffff, 178, 0], [0, 100, 0], [0]),
     'the crash report': build(Wire.encodeGetCrashReport),
     'a stopped panel read': build(Wire.encodeGetPanelDiag, [1]),
     'the PWM period': build(Wire.encodeSetDio34PwmPeriod, [1000], [3, 1000]),
-    'the PWM timeout': build(Wire.encodeSetDio34PwmTimeout, [10], [3, 10])
+    'the PWM timeout': build(Other.encodeSetDio34PwmTimeout, [10], [3, 10])
 };
-// Each of them as the page's link writes it (js/g6-studio-frame.js, request number 9);
-// null for a command that file refuses to write.
-const Frame = require(path.join(root, 'js/g6-studio-frame.js'));
+// Each of them as the page's link writes it (js/g6/frame.js, request number 9); only the page's own.
 const twin = {};
 (function walk(v) {
     if (typeof v === 'string') {
         let w = null;
-        try { w = hex(Frame.commandToWire(Buffer.from(v, 'hex'), 9)); } catch (_) {}
+        const c = typed.get(v);
+        if (c) w = hex(Frame.commandFrame(c, 9));
         twin[v] = w;
     } else if (v && typeof v === 'object') Object.values(v).forEach(walk);
 })(out);
@@ -208,7 +219,7 @@ class FakeTrace:
 #
 # A request in these tests is a command in the command form ([n, opcode, arguments…]), and
 # what a fake controller answers is written in the reply form ([n, status, opcode,
-# payload…]): the layouts the pass passes around (scripts/studio-smoke/g6_studio_hw_frame.py).
+# payload…]): the layouts the pass passes around (scripts/studio-smoke/g6_bench_hw_frame.py).
 # On the wire, both are frames of wire format version 2 with a request number. The fakes
 # change one into the other at the two edges of the bridge, with the frame file's own
 # functions, so that a test reads as what was asked and what was answered, and the bridge
@@ -449,15 +460,15 @@ class FakeWS:
 
 
 def frame_tests():
-    """The wire form of the pass (g6_studio_hw_frame.py): wire format version 2, against
+    """The wire form of the pass (g6_bench_hw_frame.py): wire format version 2, against
     the test vectors of the firmware session, and the same form as the JavaScript twin."""
     import hashlib
     check(wire.FORM == 'frame-v2' and wire.VERSION == 2 and wire.HAS_REQUEST_NUMBER is True, 'the wire form is wire format version 2: frames with a request number, the marker escaped inside')
     check(hw.Frames is wire.Replies, 'the reply reader of the pass is the one of the frame file')
-    js = (root / 'js' / 'g6-studio-frame.js').read_text()
-    check("const FORM = '%s';" % wire.FORM in js and 'const HAS_REQUEST_NUMBER = true;' in js and 'const VERSION = %d;' % wire.VERSION in js
+    js = (root / 'js' / 'g6' / 'frame.js').read_text()
+    check("const FORM = '%s';" % wire.FORM in js and 'const VERSION = %d;' % wire.VERSION in js
           and 'const FEATURE_BIT = %d;' % wire.FEATURE_BIT in js and 'const ESCAPE = 0xf6;' in js and wire.ESCAPE == 0xF6,
-          'the JavaScript twin (js/g6-studio-frame.js) writes the same form')
+          'the JavaScript twin (js/g6/frame.js) writes the same form')
     check(all('const %s = %d;' % (name, getattr(wire, name)) in js for name in ('MAX_N_TO_CONTROLLER', 'MAX_N_COMMAND', 'MAX_N_REPLY')),
           'and has the same three length limits', [getattr(wire, n) for n in ('MAX_N_TO_CONTROLLER', 'MAX_N_COMMAND', 'MAX_N_REPLY')])
     check(wire.crc16(b'123456789') == 0x29B1, 'the check sum is CRC-16/CCITT-FALSE ("123456789" gives 0x29B1)')
@@ -872,7 +883,9 @@ def guard_tests(fr):
     g = hw.Guard(3)
     for frame in fr['reads'].values():
         fed(g, h(frame))
-    check(g.writes == 0 and g.reads == len(fr['reads']) and not g.refused, 'reads are counted as reads, not as changes', (g.reads, g.writes))
+    cancels = sum(1 for frame in fr['reads'].values() if h(frame)[1] == 0x8D)  # let through like a read, counted apart
+    check(g.writes == 0 and g.reads == len(fr['reads']) - cancels and g.cancels == cancels and not g.refused,
+          'reads are counted as reads, not as changes, and the end of an open upload as neither', (g.reads, g.cancels, g.writes))
 
     # ── armed: the changes of the pass go through, and are counted ──
     g = armed()
@@ -917,19 +930,19 @@ def guard_tests(fr):
             out = g.feed(framed(h(fr['never'][name]))[:5])
             check(len(out) == 1 and out[0][1] is not None, '%s is held back at the first five bytes of its frame, not after a wait for the rest' % name, out)
     # What the guard is given here is what the page's link writes: the JavaScript frame
-    # file and the Python one give the same bytes for every request of this list, and
-    # refuse the same ones.
-    differ = []
+    # file and the Python one give the same bytes for every request the page can build.
+    # (The name of a pattern file, 0x83, the pass never writes: its frame file refuses it.)
+    differ, refused = [], set()
     for cmd, on_wire in fr['twin'].items():
         try:
             mine = wire.command_to_wire(h(cmd), 9).hex()
         except ValueError:
             mine = None
-        if mine != on_wire:
+            refused.add(h(cmd)[0] if h(cmd)[0] in OPCODE_FIRST else h(cmd)[1])
+        if on_wire and mine != on_wire and h(cmd)[0] != 0x83:
             differ.append((cmd[:24], on_wire and on_wire[:24], mine and mine[:24]))
-    refused = sorted(set(h(c)[0] if h(c)[0] in OPCODE_FIRST else h(c)[1] for c, w in fr['twin'].items() if w is None))
-    check(len(fr['twin']) > 100 and not differ, 'every request of these tests is the same frame from js/g6-studio-frame.js and from g6_studio_hw_frame.py (%d requests)' % len(fr['twin']), differ[:3])
-    check(refused == [0x83, 0x84, 0x85, 0x8A, 0xE0], 'and both refuse to write the same ones: the raw downloads, and the uploads of the old form', ['0x%02X' % o for o in refused])
+    check(len(fr['twin']) > 100 and not differ, 'every request of the page is the same frame from js/g6/frame.js and from g6_bench_hw_frame.py (%d requests)' % len(fr['twin']), differ[:3])
+    check(sorted(refused) == [0x83, 0x84, 0x85, 0x8A, 0xE0], 'and the pass refuses to write the raw downloads, the uploads of the old form and a file name', ['0x%02X' % o for o in sorted(refused)])
 
     # ── outputs on the BNCs: only with their option ──
     check(fed(armed(), h(fr['ao'])) is not None and fed(armed(ao=True), h(fr['ao'])) is None, 'Analog Out goes through only with --ao / --tee')
@@ -1599,7 +1612,8 @@ def guard_tests(fr):
     READS = {0xC2: (1,), 0xD1: (1, 2), 0xCB: (1,), 0xD2: (1,), 0x1E: (1,), 0x95: (1,), 0x9B: (1,), 0xAF: (1,), 0x93: (1,),
              0xA1: (1,), 0xAD: (1,), 0xA7: (1,), 0xCA: (1,), 0x80: (1,), 0x82: (3,), 0x97: (6,), 0xD4: (1,), 0x88: (3,),
              0x8C: (8, 9), 0x72: (1,), 0xDE: (1, 2), 0xD8: (1,), 0xDC: (2,), 0xA4: (1,),
-             0x9C: (1,)}  # 0x9C: the link counters, no argument (wire format section 8)
+             0x9C: (1,),  # the link counters, no argument (wire format section 8)
+             0x8D: (1,)}  # no read: it ends an upload an earlier page left open, and stores nothing
     CHANGES = {0x30: (1,), 0x00: (1,), 0xFF: (2,), 0x08: (13,), 0x1D: (2,), 0x70: (3,), 0xD0: (2,)}
 
     def swept(g):
@@ -2494,7 +2508,7 @@ def cli_tests():
     check(not os.path.exists(nowhere), 'and no output folder was made')
     # Digital outputs on a real controller with nobody at the arena: only on the command
     # frame, with the request-number rule, and with no point of that rule left open.
-    bmod = sys.modules['g6_studio_hw_bridge']
+    bmod = sys.modules['g6_bench_hw_bridge']
     check(hw.outputs_without_person(open_points=()) is None and bmod.OUTPUT_RULE == 'request-number' and wire.FORM == 'frame-v2',
           'on the command frame, with the request-number rule and no open point, --dio and --d34 may run with nobody at the arena', hw.outputs_without_person(open_points=()))
     check(bmod.OUTPUT_RULE_OPEN == () and hw.outputs_without_person() is None,
@@ -2546,7 +2560,7 @@ def cli_tests():
 
     check(unbound('import a\ndef f():\n    import b\n    return b.x\ndef g():\n    return a.y + b.x + c\n', 't') == ['b', 'c'],
           'the name check works by scope: a name imported inside one function is not known in another')
-    for name in ('g6_studio_hw_frame.py', 'g6_studio_hw_guard.py', 'g6_studio_hw_bridge.py', 'g6_studio_hw_end.py', 'g6_studio_hw.py'):
+    for name in ('g6_bench_hw_frame.py', 'g6_bench_hw_guard.py', 'g6_bench_hw_bridge.py', 'g6_bench_hw_end.py', 'g6_bench_hw.py'):
         missing = unbound((script.parent / name).read_text(), name)
         check(not missing, 'every name %s reads from its module scope is defined or imported there' % name, missing)
 
@@ -3887,7 +3901,7 @@ async def main():
                     self.stale -= 1
                 self.dev.say(Arena(running=False)(hw.GET_MODE), no=other_no(self.dev.numbers[-1]))  # goes out first
             return back
-    hwb, hwg = sys.modules['g6_studio_hw_bridge'], sys.modules['g6_studio_hw_guard']
+    hwb, hwg = sys.modules['g6_bench_hw_bridge'], sys.modules['g6_bench_hw_guard']
     FL0 = {'mode_before': 0, 'mode_touched': False, 'roles': {}, 'd34': None}
     for stale in (None, 1):
         arena = TwoModes(stop_works=False)
@@ -5270,7 +5284,7 @@ async def model_long(loop, seed):
 
 
 def model_tests():
-    bmod, gmod = sys.modules['g6_studio_hw_bridge'], sys.modules['g6_studio_hw_guard']
+    bmod, gmod = sys.modules['g6_bench_hw_bridge'], sys.modules['g6_bench_hw_guard']
     loop = VirtualLoop()
     clock = types.SimpleNamespace(monotonic=loop.time)
     real = (bmod.time, gmod.time, hw.Bridge.GATE_QUIET, hw.Bridge.GATE_REPLY, hw.Bridge.GATE_SETTLE, hw.Bridge.WAIT, hw.Bridge._gate, hw.Bridge.PAGE_WAIT)

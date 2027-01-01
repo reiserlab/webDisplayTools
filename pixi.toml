@@ -44,6 +44,10 @@ test-tiers = "python tests/test-tiers-candidate.py"
 # Headless-Chrome smoke of arena_studio.html (layout, themes, contrast, console errors).
 # Needs a local Chrome/Edge, so it is NOT part of `test` / CI. Args pass through (--compare origin/main).
 studio-smoke = "python scripts/studio-smoke/studio_smoke.py"
+# Headless-Chrome smoke of g6_bench.html on the simulated controller; also in `test` (tests/test-g6-bench-smoke.py).
+g6-bench-smoke = "python scripts/studio-smoke/g6_bench_smoke.py"
+# Refresh the simulated controller in sim/ from a firmware checkout (sim/README.md); with --build FOLDER or Emscripten.
+refresh-sim = "python scripts/g6/refresh_sim.py"
 format = "prettier --write \"**/*.js\""
 format-check = "prettier --check \"**/*.js\""
 

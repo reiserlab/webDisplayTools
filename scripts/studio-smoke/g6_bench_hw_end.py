@@ -1,15 +1,15 @@
-"""G6 Studio hardware pass: its end.
+"""G6 bench page hardware pass: its end.
 
 The script's own Stop and what it puts back after it (`leave_dark`, `own_stop`), and
-the watchdog that ends a pass that hangs. The pass is `g6_studio_hw.py`.
+the watchdog that ends a pass that hangs. The pass is `g6_bench_hw.py`.
 """
 import asyncio
 import os
 import threading
 import time
 
-import g6_studio_hw_frame as wire
-from g6_studio_hw_guard import (GET_D34, GET_MODE, GET_PWM, GET_ROLES, STOP, Guard, panel_table_frame, read_mode_record,
+import g6_bench_hw_frame as wire
+from g6_bench_hw_guard import (GET_D34, GET_MODE, GET_PWM, GET_ROLES, STOP, Guard, panel_table_frame, read_mode_record,
                                 read_panel_table, read_pwm_record)
 
 

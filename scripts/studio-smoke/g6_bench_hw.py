@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""G6 Studio hardware pass: g6_studio.html in headless Chrome against a REAL controller.
+"""G6 bench page hardware pass: g6_bench.html in headless Chrome against a REAL controller.
 
-    pixi run python scripts/studio-smoke/g6_studio_hw.py --device /dev/cu.usbmodemXXXX --out DIR
-    pixi run python scripts/studio-smoke/g6_studio_hw.py --device sim --out DIR      # try the bridge
+    pixi run python scripts/studio-smoke/g6_bench_hw.py --device /dev/cu.usbmodemXXXX --out DIR
+    pixi run python scripts/studio-smoke/g6_bench_hw.py --device sim --out DIR      # try the bridge
 
 A headless browser cannot answer Chrome's serial-port chooser, so the page does not use
 Web Serial here. This script opens the serial device itself (exclusively), serves it on a
@@ -13,7 +13,7 @@ What this does NOT check: Chrome's own Web Serial path (on macOS the page reads 
 files in blocks because of it). That needs a person to pick the port in a real Chrome.
 
 The page, the bridge and this script speak wire format version 2 (the command frame:
-`g6_studio_hw_frame.py`). A controller on the older wire form does not answer them.
+`g6_bench_hw_frame.py`). A controller on the older wire form does not answer them.
 
 Safety (the pass is made to run with nobody at the arena. `--dio` and `--d34` on a real
 controller run without `--attended` only when `outputs_without_person` says so: the
@@ -45,7 +45,7 @@ feature list, read on the wire, says that it speaks the frame. Else they need
     write to whatever is on the bus. The session-only window-table test on panels is
     opt-in too: `--windows`. Nothing is stored on a panel, nothing is written to the
     SD card, nothing is flashed.
-  - A control that the firmware's feature bits switch off is skipped, never forced.
+  - A control that this board does not have is skipped, never forced.
     With `--strict` such a skip fails the pass (a missing measurement is not a pass).
   - The page is what the pass tests, so the pass does not trust it with the arena: the
     bridge reads every request of the page on the wire BEFORE it reaches the controller,
@@ -110,10 +110,10 @@ wire trace (`wire.log`: every byte to and from the controller, with times) and
 is there also when the script ends without its own end).
 
 The script is in five files: this one (the pass, its report, the command line),
-`g6_studio_hw_frame.py` (how a command and a reply are written on the wire),
-`g6_studio_hw_guard.py` (the allow list on the wire, the readers of the controller's
-records), `g6_studio_hw_bridge.py` (the serial device, the bridge to the page, the wire
-trace) and `g6_studio_hw_end.py` (the script's own Stop and what it puts back, the watchdog).
+`g6_bench_hw_frame.py` (how a command and a reply are written on the wire),
+`g6_bench_hw_guard.py` (the allow list on the wire, the readers of the controller's
+records), `g6_bench_hw_bridge.py` (the serial device, the bridge to the page, the wire
+trace) and `g6_bench_hw_end.py` (the script's own Stop and what it puts back, the watchdog).
 """
 import argparse
 import asyncio
@@ -133,17 +133,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cdp import find_chrome, open_page  # noqa: E402
 from static_server import serve  # noqa: E402
 # The parts of this script: what the pass uses itself.
-from g6_studio_hw_guard import RANGE_MAX, RANGE_MIN, Guard  # noqa: E402
-from g6_studio_hw_bridge import (OUTPUT_RULE, OUTPUT_RULE_OPEN, REPO, SHIM_JS, Bridge, SerialDevice, SimDevice, Trace, Writer,  # noqa: E402
+from g6_bench_hw_guard import RANGE_MAX, RANGE_MIN, Guard  # noqa: E402
+from g6_bench_hw_bridge import (OUTPUT_RULE, OUTPUT_RULE_OPEN, REPO, SHIM_JS, Bridge, SerialDevice, SimDevice, Trace, Writer,  # noqa: E402
                                  free_port)
-import g6_studio_hw_frame as wire  # noqa: E402
-from g6_studio_hw_end import Watchdog, own_stop  # noqa: E402
-# Names that tests/test-g6-studio-hw-bridge.py reads from this module (it loads the script
+import g6_bench_hw_frame as wire  # noqa: E402
+from g6_bench_hw_end import Watchdog, own_stop  # noqa: E402
+# Names that tests/test-g6-bench-hw-bridge.py reads from this module (it loads the script
 # by its path). Not an interface for other programs: the parts are internal to the pass.
-from g6_studio_hw_guard import (  # noqa: E402,F401
+from g6_bench_hw_guard import (  # noqa: E402,F401
     GET_D34, GET_MODE, GET_ROLES, STOP, Frames, HeldBack, panel_table_frame, read_mode_record, read_panel_table,
     read_pwm_record)
-from g6_studio_hw_end import leave_dark  # noqa: E402,F401
+from g6_bench_hw_end import leave_dark  # noqa: E402,F401
 
 IGNORE_ERR = ('favicon.ico', 'fonts.googleapis.com', 'fonts.gstatic.com')
 
@@ -366,7 +366,7 @@ async def run(args, flags=None):
     http_port = free_port()
     base = f'http://127.0.0.1:{http_port}'
     ws_server = await websockets.serve(bridge.handler, '127.0.0.1', ws_port, max_size=1 << 16, origins=[base])  # the largest request of the page is a streamed frame of a few kB
-    profile = tempfile.mkdtemp(prefix='g6-studio-hw-chrome-')
+    profile = tempfile.mkdtemp(prefix='g6-bench-hw-chrome-')
     # What the end of the pass must know, whatever happened before it.
     fl = {'server': None, 'browser': None, 'page': None, 'connected': False,
           'mode_before': None, 'mode_touched': False,
@@ -428,10 +428,10 @@ async def run(args, flags=None):
         # A mark in the page's log and the lines after it: counted lines, not characters on
         # the screen (the page shows the last 800 lines and drops older ones).
         async def log_len():
-            return await p.js('window.G6Studio.logMark()')
+            return await p.js('window.G6Bench.logMark()')
 
         async def log_since(n):
-            return await p.js('window.G6Studio.logSince(%d)' % n)
+            return await p.js('window.G6Bench.logSince(%d)' % n)
 
         def refused(since):
             low = since.lower()
@@ -441,7 +441,7 @@ async def run(args, flags=None):
             await p.js('window.scrollTo(0, 0); true')
             await p.shot(os.path.join(out, name))
 
-        ST = 'window.G6Studio.st'
+        ST = 'window.G6Bench.st'
 
         # ── measurements: what the bench shows without eyes ──
         async def supply(seconds=1.0, settle=0.7):
@@ -450,7 +450,7 @@ async def run(args, flags=None):
             await asyncio.sleep(settle)
             vals, rec, fs = [], None, 0
             for _ in range(max(3, int(seconds / 0.1))):
-                v = await p.js("(()=>{const G=window.G6Studio; if(!G.st.g||!G.st.g.power) return null; const s=G.supplyNow(); return s ? {ma:s.ma, fs:s.fromSamples, rec:G.st.power ? G.st.power.supplyMa : null} : null;})()")
+                v = await p.js("(()=>{const G=window.G6Bench; if(!G.st.g||!G.st.g.power) return null; const s=G.supplyNow(); return s ? {ma:s.ma, fs:s.fromSamples, rec:G.st.power ? G.st.power.supplyMa : null} : null;})()")
                 if v:
                     vals.append(v['ma'])
                     fs += 1 if v['fs'] else 0
@@ -458,7 +458,7 @@ async def run(args, flags=None):
                 await asyncio.sleep(0.1)
             if not vals:
                 return None
-            if fs < len(vals) and await p.js(f'!!({ST}.g && {ST}.g.modes)') and not fl.get('stale_said'):
+            if fs < len(vals) and await p.js(f'!!({ST}.g)') and not fl.get('stale_said'):
                 # With the 1 ms samples the page shows their mean. A value from the status
                 # record means that the samples have stopped: an old value would look steady.
                 fl['stale_said'] = True
@@ -474,7 +474,7 @@ async def run(args, flags=None):
             await asyncio.sleep(settle)
             a, bb, seqs = [], [], set()
             for _ in range(max(5, int(seconds / 0.05))):
-                v = await p.js("(()=>{const s=window.G6Studio.inputsNow(); return s ? {a:s.ai1Mv, b:s.ai2Mv, seq:s.seq} : null;})()")
+                v = await p.js("(()=>{const s=window.G6Bench.inputsNow(); return s ? {a:s.ai1Mv, b:s.ai2Mv, seq:s.seq} : null;})()")
                 if v:
                     a.append(v['a'])
                     bb.append(v['b'])
@@ -488,24 +488,24 @@ async def run(args, flags=None):
 
         async def replies():
             """The controller's panel reply counts, read through the page's session."""
-            return await p.js("""(async()=>{const G=window.G6Studio; if(!G.st.g||!G.st.g.replyCheck) return null;
-                const W=window.ArenaWireG6;
+            return await p.js("""(async()=>{const G=window.G6Bench; if(!G.st.g) return null;
+                const W=window.G6Wire;
                 const s=W.decodePanelReplySummary(await G.session.send(W.encodeGetPanelReplyStats(), {silent:true, quiet:true, background:true}));
                 return s ? {on:s.checkOn, checked:s.checked, match:s.match, none:s.none, empty:s.empty, mismatch:s.mismatch, absent:s.absent, bad:s.badPerPanel} : null;})()""")
 
         async def alive():
             """Uptime and the power counters: a restart of the controller shows here."""
-            return await p.js("""(()=>{const s=window.G6Studio.st; return {uptimeMs: s.health ? s.health.uptimeMs : null,
+            return await p.js("""(()=>{const s=window.G6Bench.st; return {uptimeMs: s.health ? s.health.uptimeMs : null,
                 resetCause: s.health ? s.health.resetCause : null, drops: s.power ? s.power.powerGoodDrops : null,
-                hardResets: s.power ? s.power.hardResets : null, conn: window.G6Studio.session.connectionCount, at: Date.now()};})()""")
+                hardResets: s.power ? s.power.hardResets : null, conn: window.G6Bench.session.connectionCount, at: Date.now()};})()""")
 
         FRESH = '{silent:true, quiet:true, background:true}'
 
         async def mode_rec():
             """The controller's mode record, read now through the page's session (the page's
             own copy is up to a second old). → None on firmware without it."""
-            return await p.js(f"""(async()=>{{const s={ST}; if(!s.g||!s.g.modes) return null; const GW=window.G6StudioWire;
-                try {{ const m=GW.decodeOperatingMode(await window.G6Studio.session.send(GW.encodeGetOperatingMode(), {FRESH}));
+            return await p.js(f"""(async()=>{{const s={ST}; if(!s.g) return null; const GW=window.G6Wire;
+                try {{ const m=GW.decodeOperatingMode(await window.G6Bench.session.send(GW.encodeGetOperatingMode(), {FRESH}));
                     return m ? {{selected:m.selected, custom:!!m.custom, running:!!m.running, allOnRange:m.allOnRange}} : null; }} catch(_) {{ return null; }}}})()""")
 
         async def running_is(want):
@@ -535,13 +535,13 @@ async def run(args, flags=None):
             page's session. What could not be read stays None, and None never allows a
             port to be driven. d34 'none' = the firmware record was read on this connection
             and says that this build has no Digital IO 3 / 4 (or the ports are not there)."""
-            return await p.js(f"""(async()=>{{const s={ST}; const W=window.ArenaWireG6; const send=(b)=>window.G6Studio.session.send(b, {FRESH});
-                const out={{roles:null, codes:null, d34:null, d34Code:null, edges:null, ao:null, hasRoles:!!(s.g&&s.g.ioExt), hasD34:!!(s.g&&s.g.dio34)}};
+            return await p.js(f"""(async()=>{{const s={ST}; const W=window.G6Wire; const send=(b)=>window.G6Bench.session.send(b, {FRESH});
+                const out={{roles:null, codes:null, d34:null, d34Code:null, edges:null, ao:null, hasRoles:!!s.g, hasD34:!!s.g}};
                 if(!s.g) return out;
-                try {{ if(s.g.ioExt) {{ const d=W.decodeDioRole(await send(W.encodeGetDioRole())); if(d) {{ out.roles=d.map(x=>x.role); out.codes=d.map(x=>x.roleCode); }}
-                    const a=W.decodeAoVoltage(await send(W.encodeGetAoVoltage())); if(typeof a==='number') out.ao=a; }} }} catch(_) {{}}
-                try {{ if(!s.g.dio34) {{ if(s.fw) out.d34='none'; }} else {{ const d=W.decodeDio34(await send(W.encodeGetDio34()));
-                    if(d) {{ out.d34 = d.present ? d.mode : 'none'; if(d.present) {{ out.d34Code=d.modeCode; out.edges=d.edges; }} }} }} }} catch(_) {{}}
+                try {{ const d=W.decodeDioRole(await send(W.encodeGetDioRole())); if(d) {{ out.roles=d.map(x=>x.role); out.codes=d.map(x=>x.roleCode); }}
+                    const a=W.decodeAoVoltage(await send(W.encodeGetAoVoltage())); if(typeof a==='number') out.ao=a; }} catch(_) {{}}
+                try {{ const d=W.decodeDio34(await send(W.encodeGetDio34()));
+                    if(d) {{ out.d34 = d.present ? d.mode : 'none'; if(d.present) {{ out.d34Code=d.modeCode; out.edges=d.edges; }} }} }} catch(_) {{}}
                 return out;}})()""")
 
         async def settled(op):
@@ -555,8 +555,8 @@ async def run(args, flags=None):
         async def pwm_fresh():
             """The PWM record of Digital IO 3 / 4, read now through the page's session. → None
             on firmware without it, on a board without the ports, and when the read fails."""
-            return await p.js(f"""(async()=>{{const s={ST}; const W=window.ArenaWireG6; if(!s.g||!s.g.pwm) return null;
-                try {{ const d=W.decodeDio34Pwm(await window.G6Studio.session.send(W.encodeGetDio34Pwm(), {FRESH}));
+            return await p.js(f"""(async()=>{{const s={ST}; const W=window.G6Wire; if(!s.g) return null;
+                try {{ const d=W.decodeDio34Pwm(await window.G6Bench.session.send(W.encodeGetDio34Pwm(), {FRESH}));
                     return d && d.present ? {{period:d.periodUs, duty3:d.duty3, duty4:d.duty4, outputs:!!d.outputs}} : null; }} catch(_) {{ return null; }}}})()""")
 
         async def win_fresh(panel):
@@ -564,8 +564,8 @@ async def run(args, flags=None):
             through the page's own guarded read (after one that fails the page stops the
             display or switches table requests off). The display must be stopped. → None
             when it could not be read."""
-            return await p.js(f"""(async()=>{{const GW=window.G6StudioWire; const s={ST}; if(!s.g||!s.g.windows) return null;
-                try {{ const w=await window.G6Studio.readPanelTable({int(panel)});
+            return await p.js(f"""(async()=>{{const GW=window.G6Wire; const s={ST}; if(!s.g) return null;
+                try {{ const w=await window.G6Bench.readPanelTable({int(panel)});
                     return w ? {{mode:w.activeMode, windows:Array.from(w.activeWindows)}} : null; }} catch(_) {{ return null; }}}})()""")
 
         async def pwm_wire():
@@ -585,22 +585,22 @@ async def run(args, flags=None):
         async def met():
             """The controller's frame counters, read now through the page's session (the page's
             own copy is up to a second old), as differences from the display's start."""
-            return await p.js(f"""(async()=>{{const s={ST}; if(!s.g||!s.g.modes) return null; const GW=window.G6StudioWire;
-                const now=GW.decodeMetronome(await window.G6Studio.session.send(GW.encodeGetMetronome(), {{silent:true, quiet:true, background:true}}));
-                if(!now) return null; const m=window.G6StudioCore.metronomeSince(s.metBase, now);
+            return await p.js(f"""(async()=>{{const s={ST}; if(!s.g) return null; const GW=window.G6Wire;
+                const now=GW.decodeMetronome(await window.G6Bench.session.send(GW.encodeGetMetronome(), {{silent:true, quiet:true, background:true}}));
+                if(!now) return null; const m=window.G6Checks.metronomeSince(s.metBase, now);
                 return {{frames:now.frames, late:m.late, skipped:m.skippedSlots+m.skippedFrames, lost:m.lostTicks, at:performance.now()}};}})()""")
 
         # ───────────── connect ─────────────
         rep.head('Connect and status line (rows 1 to 5)')
         await p.size(1440, 1100)
-        await p.goto(f'{base}/g6_studio.html', settle=1.5)
+        await p.goto(f'{base}/g6_bench.html', settle=1.5)
         await p.js('window.confirm = () => false; true')  # the page's one question (Digital IO 3 / 4 to outputs) is answered No unless --d34
         rep.check(not errors(), 'the page loads without console errors', errors())
         rep.check(await p.js('navigator.serial.bridged === true && !window.G6SimController'),
                   'the page uses the serial bridge, not the simulator')
         t0 = time.monotonic()
         await click('#btnConnect')
-        ok = await wait_for(p, 'window.G6Studio.session.connected', args.connect_timeout, 0.25)
+        ok = await wait_for(p, 'window.G6Bench.session.connected', args.connect_timeout, 0.25)
         obs['connect_s'] = round(time.monotonic() - t0, 2)
         if not rep.check(ok, 'Connect: the session reports ready (%.1f s)' % obs['connect_s'],
                          await text('#notice') or await log_tail()):
@@ -610,7 +610,7 @@ async def run(args, flags=None):
         if not await wait_for(p, f'{ST}.g && {ST}.patterns.length > 0', 20, 0.25):
             rep.note('pattern list', 'the page lists no pattern 20 s after Connect (an empty card, or a list that is still being read)')
         await asyncio.sleep(2.5)  # two status polls
-        st = await p.js("""(()=>{const s=window.G6Studio.st; return {info:s.info, fw:s.fw, g:s.g, mode:s.mode, power:s.power, rows:s.rows, dio:s.dio, d34:s.d34, ao:s.ao,
+        st = await p.js("""(()=>{const s=window.G6Bench.st; return {info:s.info, fw:s.fw, g:s.g, mode:s.mode, power:s.power, rows:s.rows, dio:s.dio, d34:s.d34, ao:s.ao,
             health:s.health && s.health.load ? s.health.load : null, patterns:s.patterns,
             inv: s.inv ? {count: s.inv.entries ? s.inv.entries.length : null, present: s.inv.entries.filter(e=>e.status>=2).map(e=>e.panel)} : null};})()""")
         obs['state_after_connect'] = st
@@ -618,7 +618,6 @@ async def run(args, flags=None):
         obs['status_line'] = status
         rep.note('status line', ' '.join(status.split()))
         rep.note('feature gates of this firmware', json.dumps(st['g']))
-        g = st['g'] or {}
         fw = st['fw'] or {}
         bits = (st['info'] or {}).get('featureBits')
         rep.note('feature list (0xC2)', '0x%08X' % bits if isinstance(bits, int) else 'not reported')
@@ -642,7 +641,7 @@ async def run(args, flags=None):
         rep.note('build', build_line[-1].strip() if build_line else 'the controller\'s reply does not say which build it is')
         if args.expect_build:
             # The decision is on the name itself (board id and feature bits), not on text.
-            named = await p.js(f"(()=>{{const s={ST}; return s.mode && s.info ? window.G6StudioWire.buildName(s.mode.boardId, s.info) : null;}})()")
+            named = await p.js(f"(()=>{{const s={ST}; return s.mode && s.info ? window.G6Wire.buildName(s.mode.boardId, s.info) : null;}})()")
             planned = rep.check(named == args.expect_build, 'the controller runs the build this pass was planned for (%s), by its board id and feature bits' % args.expect_build, named) and planned
             rep.check(bool(build_line) and args.expect_build in build_line[-1] and args.expect_build in (await title('#stBoard') or ''),
                       'the page names the build %s (log and the board\'s tooltip)' % args.expect_build, build_line or await title('#stBoard'))
@@ -659,18 +658,22 @@ async def run(args, flags=None):
         # The state the pass starts from must be known, from the controller itself: its mode
         # record, read now, says that no display is running. Without that record the pass
         # cannot know it, and it changes nothing (it ends here, having only read).
-        if not rep.check(bool(st['mode']) and bool(g.get('modes')), 'the controller gives its mode record (what runs, which mode)', board):
+        if not rep.check(bool(st['mode']), 'the controller gives its mode record (what runs, which mode)', board):
             raise RuntimeError('this firmware has no mode record: the pass cannot know that the display is stopped, so it changes nothing')
         mode0 = st['mode']
         fl['allon_found'] = fl['allon_now'] = mode0.get('allOnRange')
         await note_found_soon(out, fl)
-        show_ok = bool(g.get('range'))
+        # The limit on the light of this pass rests on brightness ranges: nothing is shown
+        # unless the controller itself says that it has them (feature bit 14, in the
+        # feature list this script read on the wire).
+        show_ok = rep.check(bool((guard.features or 0) >> 14 & 1), 'the controller says that it has brightness ranges (feature list read on the wire, bit 14)',
+                            '0x%08X' % guard.features if guard.features is not None else 'no feature list')
         if mode0.get('custom'):
             rep.check(False, 'the controller is in one of the two named modes', await text('#stMode'))
             raise RuntimeError('the controller is in a custom mode: this pass does not change it and shows nothing')
         if not rep.check(await running_is(False) is True, 'the display is stopped before the pass shows anything (the mode record, read now)', await text('#stMode')):
             raise RuntimeError('a display is running on the controller, or its mode record could not be read: the pass leaves it as it is')
-        rep.check(guard.writes == 0 and not guard.refused, 'until here the page has only read from the controller (%d reads on the wire)' % guard.reads,
+        rep.check(guard.writes == 0 and not guard.refused, 'until here the page has only read from the controller (%d reads on the wire) and ended an upload left open, if any (%d times 0x8D)' % (guard.reads, guard.cancels),
                   '%d requests that are not reads, held back: %s' % (guard.writes, guard.refused[:2]))
         # Outputs that are set already. A display drives a "frame start" output; with
         # Digital IO 1 / 2 cabled to 3 / 4, two outputs on one cable must not be there.
@@ -697,21 +700,13 @@ async def run(args, flags=None):
             raise RuntimeError('outputs on both sides of the digital ports: the pass changes nothing on this controller')
         # A PWM on Digital IO 3 / 4 is kept going by a program that talks to this controller,
         # and every Stop ends it. A controller found with one is in use: the pass leaves it.
-        # Whether this firmware has the PWM: the controller's own feature list as the script
-        # read it on the wire (bit 9), not only the page's reading of it.
-        pwm_wire_bit = None if guard.features is None else bool(guard.features >> 9 & 1)
-        has_pwm = bool(g.get('pwm')) or bool(pwm_wire_bit)
-        if pwm_wire_bit is not None:
-            rep.check(pwm_wire_bit == bool(g.get('pwm')), 'the page and the controller\'s feature list (read on the wire by the script) agree on the PWM of Digital IO 3 / 4',
-                      'page: %s, wire: %s' % (bool(g.get('pwm')), pwm_wire_bit))
-        if has_pwm:
-            pw = await pwm_wire()
-            if not rep.check(pw is not None, 'the controller says what the PWM of Digital IO 3 / 4 does (its record, read on the wire by the script)', guard.pwm_seen and guard.pwm_seen[1]):
-                raise RuntimeError('what the PWM of Digital IO 3 / 4 does is not known: the pass changes nothing on this controller')
-            if not rep.check(not (pw['duty3'] or pw['duty4']), 'no PWM runs on Digital IO 3 / 4',
-                             'Digital IO 3 at %.1f %%, 4 at %.1f %%' % (pw['duty3'] / 10, pw['duty4'] / 10)):
-                raise RuntimeError('a PWM runs on Digital IO 3 / 4: the Stop of this pass would end it, so the pass leaves the controller as it is')
-        gate = await p.js("(()=>{const r=window.G6Studio.session.bootGateResult; return r ? r.outcome : null;})()")
+        pw = await pwm_wire()
+        if not rep.check(pw is not None, 'the controller says what the PWM of Digital IO 3 / 4 does (its record, read on the wire by the script)', guard.pwm_seen and guard.pwm_seen[1]):
+            raise RuntimeError('what the PWM of Digital IO 3 / 4 does is not known: the pass changes nothing on this controller')
+        if not rep.check(not (pw['duty3'] or pw['duty4']), 'no PWM runs on Digital IO 3 / 4',
+                         'Digital IO 3 at %.1f %%, 4 at %.1f %%' % (pw['duty3'] / 10, pw['duty4'] / 10)):
+            raise RuntimeError('a PWM runs on Digital IO 3 / 4: the Stop of this pass would end it, so the pass leaves the controller as it is')
+        gate = await p.js("(()=>{const r=window.G6Bench.session.bootGateResult; return r ? r.outcome : null;})()")
         if not rep.check(gate != 'display_active', 'no display was running when the page connected (the session\'s start-up check)', gate):
             raise RuntimeError('a display was running at Connect: the pass leaves the controller as it is')
         # From here the pass changes things on the controller. The guard on the wire lets
@@ -771,7 +766,7 @@ async def run(args, flags=None):
         obs['supply_stopped'] = i0
         if i0:
             rep.note('supply current, display stopped', '%s (median of %d readings of the page; status record %s mA)' % (ma(i0), i0['n'], i0['record']))
-            rep.check(i0['from_samples'] == i0['n'] or not g.get('modes'), 'the page shows the mean of the 1 ms samples, not one reading', i0)
+            rep.check(i0['from_samples'] == i0['n'], 'the page shows the mean of the 1 ms samples, not one reading', i0)
             if i0['record'] is not None:
                 rep.check(abs(i0['ma'] - i0['record']) <= 100, 'the page\'s supply current agrees with the controller\'s own filtered reading (within 100 mA)',
                           '%s against %s mA' % (ma(i0), i0['record']))
@@ -823,7 +818,7 @@ async def run(args, flags=None):
             await asyncio.sleep(0.6)
             since = await log_since(n0)
             rep.check(not refused(since), what + ' is accepted', since)
-            if not rep.check('[02 FF %02X]' % rng in since.upper(), what + ' names range %d on the wire' % rng, since):
+            if not rep.check('[FF %02X]' % rng in since.upper(), what + ' names range %d on the wire' % rng, since):
                 raise RuntimeError('All on did not name the range of this pass on the wire: the pass ends here, with Stop')
             fl['allon_now'] = rng
             await running_says(True, what + ': the controller reports the display as running')
@@ -944,7 +939,7 @@ async def run(args, flags=None):
                 await asyncio.sleep(0.6)
                 since = await log_since(n0)
                 rep.check('Test frame' in since and not refused(since), 'test frame "%s" is accepted by the controller' % key, since)
-                share = await p.js("(()=>{const g=window.G6StudioCore.testFrame(%s, {rows:%d, cols:%d}); let s=0; for(const v of g) s+=v; return s/(g.length*15);})()"
+                share = await p.js("(()=>{const g=window.G6Checks.testFrame(%s, {rows:%d, cols:%d}); let s=0; for(const v of g) s+=v; return s/(g.length*15);})()"
                                    % (json.dumps(key), drive_rows or 2, cols or 10))
                 cur = await supply(1.0, 0.9)
                 frames[key] = {'share': share, 'supply': cur}
@@ -1008,19 +1003,22 @@ async def run(args, flags=None):
                 if has_preview:
                     pat = await p.js(f'({{frames: {ST}.pat.frames.length, rows: {ST}.pat.pixelRows || null, cols: {ST}.pat.pixelCols || null}})')
                     obs['pattern'] = {'name': pick['name'], 'index': pick['index'], **pat, 'read_s': round(dt, 2)}
-                    rep.note('pattern file read in blocks (0x8C), bytes a block and blocks', await p.js(f'JSON.stringify({ST}.patRead ? [{ST}.patRead.blockBytes, {ST}.patRead.blocks, {ST}.patRead.bytes] : null)'))
+                    rep.note('pattern file read in blocks (0x8C), bytes', await p.js(f'{ST}.patRead ? {ST}.patRead.bytes : null'))
                     lit = await p.js("(()=>{const c=document.getElementById('patCanvas'); const d=c.getContext('2d').getImageData(0,0,c.width,c.height).data; let n=0; for(let i=0;i<d.length;i+=4) if(d[i]+d[i+1]+d[i+2]>0) n++; return n;})()")
                     rep.check(lit and lit > 0, 'the preview draws lit pixels', lit)
                 else:
                     rep.note('no preview', 'the page does not read a file above 1 MiB')
                 # Power limit of a bench supply: on firmware without ranges the byte stored in
                 # the file reaches the panels, and range panel firmware reads 0 as full power.
-                pw = await p.js("""(()=>{const s=window.G6Studio.st; const q=s.patterns.find(x=>x.index===%d); const info=q&&q.info;
-                    if(!info) return null; if(!s.pat) return {stored: info.dutyCycle, lit: 1};
+                pw = await p.js("""(()=>{const s=window.G6Bench.st; const q=s.patterns.find(x=>x.index===%d); const info=q&&q.info;
+                    if(!info) return null; if(!s.pat) return {stored: info.storedByte, lit: 1};
                     let top=1, worst=0;
+                    // Only the rows the controller drives (the first ones): dark rows that it
+                    // leaves out must not make the pattern look dimmer.
+                    const sent=s.pat.pixelCols ? %d*20*s.pat.pixelCols : Infinity;
                     for(const fr of s.pat.frames) for(let i=0;i<fr.length;i++) if(fr[i]>top) top=fr[i];
-                    for(const fr of s.pat.frames){let sum=0; for(let i=0;i<fr.length;i++) sum+=fr[i]; worst=Math.max(worst,sum/(fr.length*top));}
-                    return {stored: info.dutyCycle, lit: worst};})()""" % pick['index'])
+                    for(const fr of s.pat.frames){let sum=0; const n=Math.min(fr.length,sent); for(let i=0;i<n;i++) sum+=fr[i]; worst=Math.max(worst,sum/(n*top));}
+                    return {stored: info.storedByte, lit: worst};})()""" % (pick['index'], drive_rows))
                 byte = args.range if show_ok else None
                 scale = 0.0 if byte is None else 0.5 ** byte
                 power = None if not (pw and show_ok) else pw['lit'] * scale
@@ -1122,9 +1120,8 @@ async def run(args, flags=None):
         rep.note('supply current', await text('#supVal'))
         note = await text('#aiNote')
         rep.note('Analog In note', note)
-        if g.get('modes'):
-            rep.check('1000 samples a second' in note, 'the 1 kHz record is in use', note)
-            rep.check('lost' not in note, 'no samples lost since connect (%.0f s)' % (time.monotonic() - t_conn), note)
+        rep.check('1000 samples a second' in note, 'the 1 kHz record is in use', note)
+        rep.check('lost' not in note, 'no samples lost since connect (%.0f s)' % (time.monotonic() - t_conn), note)
         n0 = await log_len()
         if not (args.qwiic or args.expect_qwiic):
             rep.skip('Qwiic scan', 'not asked for (--qwiic or --expect-qwiic NAME)', optional=True)
@@ -1138,7 +1135,7 @@ async def run(args, flags=None):
             if args.expect_qwiic:
                 # Not the text: the entry of the scan. A sensor is named by its address
                 # alone when it did not identify itself, and that is not "found".
-                found_qw = await p.js("window.G6Studio.st.qw.map(e=>({kind:e.item.kind||'', label:e.K?e.K.label:'', addr:e.item.dev.addr, identified:!!(e.item.ident&&e.item.ident.ok), live:!!e.live, read:!!e.reading, error:e.error||''}))")
+                found_qw = await p.js("window.G6Bench.st.qw.map(e=>({kind:e.item.kind||'', label:e.K?e.K.label:'', addr:e.item.dev.addr, identified:!!(e.item.ident&&e.item.ident.ok), live:!!e.live, read:!!e.reading, error:e.error||''}))")
                 obs['qwiic'] = found_qw
                 want = args.expect_qwiic.lower()
                 hit = [x for x in (found_qw or []) if want in (x['kind'] + ' ' + x['label']).lower()]
@@ -1309,13 +1306,13 @@ async def run(args, flags=None):
                                  f'Digital IO {n} was an output ("{role}") and is off for the Digital IO 3 / 4 check (--d34-free)', now['roles']):
                         freed.append((n, role, sel_before))
             io1 = await dio_fresh()
-            pwm0 = await pwm_wire() if has_pwm else None  # the record as the script read it on the wire, just now
+            pwm0 = await pwm_wire()  # the record as the script read it on the wire, just now
             roles = io1['roles']
             if not roles or any((not isinstance(r, str)) or r.startswith('out') or r.startswith('role') for r in roles):
                 rep.skip('Digital IO 3 and 4', 'Digital IO 1 and 2 are not known to be inputs or off (read now: %s): this pass does not drive 3 and 4 against them' % (roles,))
             elif io1['d34'] not in ('inputs', 'outputs'):
                 rep.skip('Digital IO 3 and 4', 'their direction could not be read, or this board has none (%s)' % io1['d34'])
-            elif has_pwm and pwm0 is None:
+            elif pwm0 is None:
                 rep.skip('Digital IO 3 and 4', 'their PWM record could not be read on the wire: what the ports do now is not known, so the pass does not drive them')
             elif pwm0 and (pwm0['duty3'] or pwm0['duty4']):
                 rep.skip('Digital IO 3 and 4', 'a PWM runs on them (Digital IO 3 at %.1f %%, 4 at %.1f %%), started since the pass began: this pass does not drive the ports'
@@ -1373,8 +1370,8 @@ async def run(args, flags=None):
                             # While 3 / 4 are still outputs (the controller takes no period otherwise):
                             # duty 0 on the port of the test and the period the pass found, in one request.
                             port = await p.js("Number(document.getElementById('pwmPort').value)")
-                            await p.js(f"""(async()=>{{const W=window.ArenaWireG6;
-                                try {{ await window.G6Studio.session.send(W.encodeSetDio34Pwm({int(port)}, 0, {int(pwm0['period'])}), {{silent:true, quiet:true}}); }} catch(_) {{}} return true;}})()""")
+                            await p.js(f"""(async()=>{{const W=window.G6Wire;
+                                try {{ await window.G6Bench.session.send(W.encodeSetDio34Pwm({int(port)}, 0, {int(pwm0['period'])}), {{silent:true, quiet:true}}); }} catch(_) {{}} return true;}})()""")
                             await asyncio.sleep(0.3)
                             now = await pwm_wire()  # as the script reads it on the wire, in a reply that comes now
                             back['pwm'] = rep.check(bool(now) and now['period'] == pwm0['period'] and not now['duty3'] and not now['duty4'],
@@ -1453,15 +1450,13 @@ async def run(args, flags=None):
             if present:
                 rep.check(sorted(x['panel'] for x in recs if x.get('present')) == sorted(present), 'Read panels finds the same panels as the list at Connect (%d)' % len(present),
                           [x['panel'] for x in recs if x.get('present')])
-            if g.get('identity'):
-                got_id = [x['panel'] for x in recs if x.get('present') and x.get('identity') and x['identity'].get('scan')]
-                rep.check(len(got_id) == sum(1 for x in recs if x.get('present')), 'every panel that is present gives its identity', '%d of %d' % (len(got_id), sum(1 for x in recs if x.get('present'))))
+            got_id = [x['panel'] for x in recs if x.get('present') and x.get('identity') and x['identity'].get('scan')]
+            rep.check(len(got_id) == sum(1 for x in recs if x.get('present')), 'every panel that is present gives its identity', '%d of %d' % (len(got_id), sum(1 for x in recs if x.get('present'))))
             temps = [x['tempC'] for x in recs if x.get('present') and x.get('tempC') is not None]
             if temps:
                 rep.note('panel temperatures', '%d panels, %.1f to %.1f C' % (len(temps), min(temps), max(temps)))
                 rep.check(all(5 <= t <= 70 for t in temps), 'the panel temperatures are plausible (5 to 70 C)', temps)
-            if g.get('replyCheck'):
-                rep.check(any('Panel replies:' in ln for ln in lines or []), 'the page shows a line for the panel reply counts', lines)
+            rep.check(any('Panel replies:' in ln for ln in lines or []), 'the page shows a line for the panel reply counts', lines)
             if cells:
                 # (A controller whose panel list names no panel as present leaves no cell to open:
                 # hardware run 13, where the scan at start had judged no position.)
@@ -1548,30 +1543,30 @@ async def run(args, flags=None):
             pname = a['name'].replace('.pat', '') if same == 1 else 'by_card_index_%d' % a['index']
             if same > 1:
                 rep.note('protocol addresses the pattern by its card index', '%d files on the card are named %s' % (same, base_name))
-            rng = ('\n        range: %d' % args.range) if g.get('range') else ''
+            rng = '\n        range: %d' % args.range
             cond = lambda nm, q, rate: (  # noqa: E731
                 '  - name: "%s"\n    commands:\n      - type: "controller"\n        command_name: "trialParams"\n'
                 '        pattern: "%s"\n        pattern_ID: %d\n        duration: 2\n        mode: 2\n        frame_index: 0\n'
                 '        frame_rate: %d\n        gain: 0%s\n      - type: "wait"\n        duration: 2\n'
                 % (nm, pname, q['index'], rate, rng))
-            proto = ('version: 3\nexperiment_info:\n  name: "G6 Studio hardware pass"\n  date_created: "2026-12-21"\n'
-                     '  author: "g6_studio_hw.py"\nrig: "./configs/rigs/cshl_g6_2x10.yaml"\nexperiment:\n  - name: "block"\n'
+            proto = ('version: 3\nexperiment_info:\n  name: "G6 bench page hardware pass"\n  date_created: "2026-12-21"\n'
+                     '  author: "g6_bench_hw.py"\nrig: "./configs/rigs/cshl_g6_2x10.yaml"\nexperiment:\n  - name: "block"\n'
                      '    trials: ["first", "second"]\n    repetitions: 1\nconditions:\n' + cond('first', a, 20) + cond('second', bpat, 10))
             with open(os.path.join(out, 'hw-protocol.yaml'), 'w') as f:
                 f.write(proto)
-            await p.js('window.G6Studio.openProtocol(%s, "hw-pass.yaml"); true' % json.dumps(proto))
+            await p.js('window.G6Bench.openProtocol(%s, "hw-pass.yaml"); true' % json.dumps(proto))
             await asyncio.sleep(0.5)
             lines = await text('#protoLines')
             rep.note('protocol check', ' '.join((lines or '').split()))
             n0 = await log_len()
             if await act('#btnRun', 'Run'):
-                ran = await wait_for(p, 'window.G6Studio.session.running', 5)
+                ran = await wait_for(p, 'window.G6Bench.session.running', 5)
                 rep.check(ran, 'the run starts', await text('#notice') or await text('#runNote'))
                 if ran:
                     cur = await supply(1.0, 0.8)
                     lit_check(cur, 'the first trial of the run', args.min_display_ma)
                     await shot('hw-06-run.jpg')
-                    done = await wait_for(p, "!window.G6Studio.session.running", 30, 0.25)
+                    done = await wait_for(p, "!window.G6Bench.session.running", 30, 0.25)
                     await asyncio.sleep(0.8)
                     note = await text('#runNote')
                     rep.check(done and note.startswith('Run finished'), 'the run finishes', note)
@@ -1646,8 +1641,7 @@ async def run(args, flags=None):
         rep.check(ok_end, what_end, '%s, found %s' % (left, found))
         # Analog Out: Stop sets it to 0 V, and this pass ends with Stop.
         ao0 = (st.get('ao'))
-        if g.get('ioExt'):
-            rep.check(io_end['ao'] is not None and abs(io_end['ao']) <= 5, 'after the final STOP Analog Out is at 0 V (read now)', io_end['ao'])
+        rep.check(io_end['ao'] is not None and abs(io_end['ao']) <= 5, 'after the final STOP Analog Out is at 0 V (read now)', io_end['ao'])
         if isinstance(ao0, (int, float)) and abs(ao0) > 5:
             rep.note('NOT PUT BACK: Analog Out', 'the pass found %d mV; Stop leaves it at 0 V' % ao0)
         # What reached the controller, read on the wire by the bridge (not by the page's log).
@@ -1664,7 +1658,7 @@ async def run(args, flags=None):
         await asyncio.sleep(1.2)
         rep.check('not connected' in (await text('#stConn') or ''), 'Disconnect: the page says so', await text('#stConn'))
         await click('#btnConnect')
-        ok = await wait_for(p, 'window.G6Studio.session.connected', args.connect_timeout, 0.25)
+        ok = await wait_for(p, 'window.G6Bench.session.connected', args.connect_timeout, 0.25)
         rep.check(ok, 'Connect works again without a reload', await text('#notice') or await log_tail())
         if ok:
             await click('#btnConnect')
@@ -1780,9 +1774,9 @@ async def run(args, flags=None):
             with open(os.path.join(out, 'observations.json'), 'w') as f:
                 json.dump(obs, f, indent=1, default=str)
             with open(os.path.join(out, 'report.md'), 'w') as f:
-                f.write(rep.markdown('G6 Studio hardware pass, ' + obs['started'],
-                                     'Device: `%s`. Page: `g6_studio.html` in headless Chrome through the serial bridge of '
-                                     '`scripts/studio-smoke/g6_studio_hw.py` (not Chrome\'s own Web Serial). %s' % (args.device, shown)) + NOT_COVERED)
+                f.write(rep.markdown('G6 bench page hardware pass, ' + obs['started'],
+                                     'Device: `%s`. Page: `g6_bench.html` in headless Chrome through the serial bridge of '
+                                     '`scripts/studio-smoke/g6_bench_hw.py` (not Chrome\'s own Web Serial). %s' % (args.device, shown)) + NOT_COVERED)
         except Exception as e:  # noqa: BLE001
             written = False
             rep.say('  FAIL  the report could not be written: %r' % (e,))
@@ -1879,7 +1873,10 @@ def main():
                 task.cancel()
 
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, on_signal)
+            try:
+                loop.add_signal_handler(sig, on_signal)
+            except NotImplementedError:  # Windows
+                signal.signal(sig, lambda *_: loop.call_soon_threadsafe(on_signal))
         return await run(args, flags)
 
     code = asyncio.run(amain())
