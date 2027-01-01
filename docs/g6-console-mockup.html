@@ -1,0 +1,637 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G6 Studio Console: mock-up for review</title>
+<!-- Static mock-up (LAB-220, stage 3 of docs/development/g6-studio-plan.md). No controller code, no
+     link, no simulator: every value is a sample and the buttons send nothing. The script at the end only
+     switches tools, the unlock, and the display states of the review row. -->
+<style>
+:root{
+  --bg:#171B1E; --panel:#20262B; --border:#343B40; --text:#E5E9ED; --dim:#AAB5BC;
+  --accent:#85B99A; --hover:#A4CEB3; --warn:#FF9800; --stop:#FF5252;
+  --on-accent:#06210F; --chip:#2B3A34; --inset:#171B1E;
+  --mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+  --head:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:12px/1.45 var(--mono);display:flex;flex-direction:column;min-width:320px}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+button:disabled,select:disabled,input:disabled{opacity:.45;cursor:not-allowed}
+:focus-visible{outline:2px solid var(--hover);outline-offset:1px}
+a{color:var(--accent)}
+.dim{color:var(--dim)} .warn{color:var(--warn)} .ok{color:var(--accent)}
+.grow{flex:1}
+.nowrap{white-space:nowrap}
+
+/* review row: not part of the page */
+.review{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;padding:5px 14px;background:#0E1113;border-bottom:1px dashed var(--dim);font-size:11px;color:var(--dim)}
+.review b{color:var(--text)}
+.review .grp{display:flex;flex-wrap:wrap;gap:4px;align-items:center}
+.review button{background:none;border:1px dashed var(--border);border-radius:4px;padding:2px 7px;color:var(--dim)}
+.review button[aria-pressed=true]{border:1px solid var(--text);color:var(--text)}
+
+/* buttons, fields */
+.btn{background:none;border:1px solid var(--border);border-radius:4px;padding:4px 10px;color:var(--text);white-space:nowrap}
+.btn:hover:not(:disabled){border-color:var(--hover);color:var(--hover)}
+.btn.main{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:700}
+.btn.main:hover:not(:disabled){background:var(--hover);border-color:var(--hover);color:var(--on-accent)}
+.btn.stop{background:var(--stop);border-color:var(--stop);color:#240000;font-weight:700}
+.btn.stop:hover{filter:brightness(1.12);color:#240000}
+.btn.adv{border-color:var(--warn);color:var(--warn)}
+input[type=number],input[type=text],select{background:var(--inset);border:1px solid var(--border);border-radius:4px;padding:4px 7px;min-width:0}
+input[type=number]{width:70px}
+input[type=checkbox],input[type=radio]{accent-color:var(--accent)}
+input[type=range]{accent-color:var(--accent);width:110px}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:5px;overflow:hidden;background:var(--inset)}
+.seg label,.seg button{position:relative;border:0;background:none;padding:4px 10px;cursor:pointer;color:var(--dim);white-space:nowrap}
+.seg label+label,.seg button+button{border-left:1px solid var(--border)}
+.seg label:hover,.seg button:hover{color:var(--hover)}
+.seg input{position:absolute;opacity:0;inset:0;width:100%;height:100%;margin:0;cursor:pointer}
+.seg label:has(input:checked),.seg button[aria-pressed=true]{background:var(--accent);color:var(--on-accent);font-weight:700}
+.seg label:has(input:focus-visible){outline:2px solid var(--hover);outline-offset:-2px}
+.seg label:has(input:disabled){opacity:.45}
+.field{display:inline-flex;align-items:center;gap:6px;white-space:nowrap;color:var(--dim)}
+.field>*{color:var(--text)} .field>.dim{color:var(--dim)}
+
+/* header (two rows, as in the Run and Edit design) */
+.top{display:flex;align-items:center;gap:16px;padding:0 16px;height:40px;border-bottom:1px solid var(--border)}
+.top h1{font:700 15px var(--head);margin:0;white-space:nowrap}
+.beta{font-size:10px;border:1px solid var(--border);border-radius:9px;padding:0 7px;color:var(--dim)}
+.top .lnk{color:var(--dim);background:none;border:0;padding:4px 0;white-space:nowrap}
+.top .lnk:hover{color:var(--hover)}
+.bar{display:flex;align-items:center;gap:12px;padding:0 16px;height:46px;border-bottom:1px solid var(--border)}
+.tabs{display:flex;align-self:stretch}
+.tabs button{background:none;border:0;border-bottom:3px solid transparent;padding:3px 18px 0;color:var(--dim);font:700 13px var(--head);letter-spacing:.3px}
+.tabs button[aria-current=page]{color:var(--accent);border-bottom-color:var(--accent)}
+.conn{display:flex;align-items:center;gap:7px;font-weight:700;white-space:nowrap}
+.dot{width:9px;height:9px;border-radius:50%;background:var(--accent);flex:none}
+.tag{border:1px solid var(--border);border-radius:20px;padding:2px 10px;color:var(--dim);font-size:11px;white-space:nowrap}
+
+/* Console strip */
+.strip{display:flex;flex-wrap:wrap;align-items:center;gap:7px 20px;padding:7px 16px;border-bottom:1px solid var(--border);background:var(--panel)}
+.strip .lbl{font:700 11px var(--head);letter-spacing:.5px;text-transform:uppercase;color:var(--dim)}
+.strip .set{display:flex;align-items:center;gap:8px}
+.strip .outs{display:flex;gap:8px;margin-left:auto}
+.strip .outs .stop{min-width:92px}
+.r56::after{content:""}
+body[data-mode="2p"] .r56::after{content:"*";color:var(--warn)}
+body[data-mode="2p"] .r56:has(input:checked)::after{color:inherit}
+.notice{height:24px;line-height:24px;padding:0 16px;border-bottom:1px solid var(--border);color:var(--dim);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:11px;flex:none}
+.notice.warn{color:var(--warn)}
+
+/* rail and stage */
+.work{flex:1;min-height:0;display:flex}
+.rail{width:172px;flex:none;border-right:1px solid var(--border);padding:10px 8px;overflow-y:auto;display:flex;flex-direction:column;gap:3px}
+.rail button{display:block;width:100%;text-align:left;background:none;border:1px solid transparent;border-left:3px solid transparent;border-radius:5px;padding:5px 9px;color:var(--text);font-weight:600}
+.rail button:hover{background:var(--panel);color:var(--hover)}
+.rail button[aria-pressed=true]{background:var(--panel);border-color:var(--border);border-left-color:var(--accent);color:var(--accent)}
+.rail .sub{display:block;line-height:1.35;font-size:10.5px;font-weight:400;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rail hr{width:100%;border:0;border-top:1px solid var(--border);margin:6px 0}
+.rail .advb[aria-pressed=true]{border-left-color:var(--warn);color:var(--warn)}
+.stage{flex:1;min-width:0;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.tool{background:var(--panel);border-radius:10px;padding:10px 14px 12px;max-width:1240px;width:100%;flex:none;container-type:inline-size}
+.tool:has(details[open]){position:relative;z-index:5}
+.tool.advt{border:1px solid var(--warn)}
+.th{display:flex;align-items:center;gap:12px;margin-bottom:9px}
+.th h2{font:700 12px var(--head);letter-spacing:.6px;text-transform:uppercase;margin:0}
+.x{background:none;border:0;color:var(--dim);padding:2px 6px}
+.x:hover{color:var(--hover)}
+.row{display:flex;flex-wrap:wrap;align-items:center;gap:7px 12px;margin:7px 0}
+.row>.k{width:96px;flex:none;color:var(--dim)}
+.box{background:var(--inset);border-radius:8px;padding:9px 12px}
+h3{font:700 11px var(--head);letter-spacing:.5px;text-transform:uppercase;color:var(--dim);margin:0 0 7px}
+.note{color:var(--dim);font-size:11px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+th{font-weight:400;color:var(--dim);text-align:left;font-size:11px}
+th,td{padding:4px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
+tr:last-child td{border-bottom:0}
+.num{text-align:right;font-variant-numeric:tabular-nums}
+.stage .empty{color:var(--dim);padding:30px;text-align:center}
+
+/* Patterns */
+.pat{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:14px}
+.list{max-height:128px;overflow:auto;background:var(--inset);border-radius:8px}
+.list tr.sel td{background:var(--chip)} .list tr.sel td:nth-child(2){color:var(--accent);font-weight:700}
+.list td button{background:none;border:0;color:var(--dim);padding:0 5px}
+.list td button:hover{color:var(--hover)}
+.list .del{color:var(--warn)}
+.view{width:100%;max-width:400px;display:block;border-radius:4px;background:#000;aspect-ratio:5/1}
+.menu{position:relative}
+.menu summary{list-style:none;cursor:pointer}
+.menu summary::-webkit-details-marker{display:none}
+.menu .pop{position:absolute;z-index:5;top:calc(100% + 4px);left:0;background:var(--panel);border:1px solid var(--dim);border-radius:6px;padding:8px;min-width:200px;box-shadow:0 8px 24px #0009}
+.menu .pop .btn{display:block;width:100%;text-align:left;border:0}
+.menu .pop h3{margin:5px 10px 3px}
+
+/* Play */
+.play{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1.15fr) minmax(0,.9fr);gap:12px}
+.play .box{min-height:132px;display:flex;flex-direction:column}
+.play .seg{align-self:flex-start;max-width:100%}
+.opts{display:flex;flex-direction:column;margin-bottom:7px}
+.opts label{display:flex;gap:8px;align-items:center;padding:2px 0;cursor:pointer}
+.opts label:has(input:checked){color:var(--accent);font-weight:700}
+.part{margin-top:9px}
+.s-card,.s-fig,.s-des,.a-open,.a-frame,.a-closed{display:none}
+.play:has(#srcCard:checked) .s-card,.play:has(#srcFig:checked) .s-fig,.play:has(#srcDes:checked) .s-des,
+.play:has(#asOpen:checked) .a-open,.play:has(#asFrame:checked) .a-frame,.play:has(#asClosed:checked) .a-closed{display:block}
+.play:has(#srcFig:checked) .as>*:not(.figonly,h3){display:none}
+.play:has(#srcFig:checked) .run .opts input{display:none}
+.play:has(#srcFig:checked) .run .opts label{color:var(--accent);font-weight:700}
+.figonly,.desonly,.play:has(#srcDes:checked) .cardonly{display:none}
+.play:has(#srcDes:checked) .desonly{display:inline}
+.play:has(#srcFig:checked) .figonly{display:block}
+.play:has(#srcFig:checked) .own{display:none}
+.play .go{display:flex;gap:8px;margin-top:auto}
+.play .go .btn{padding:6px 12px;flex:1;font-size:13px}
+.play .row{margin:4px 0}
+.picked{display:flex;align-items:center;gap:9px;min-width:0}
+.picked svg{width:92px;height:19px;flex:none;border-radius:2px}
+.picked b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* I/O */
+body:has(#d34in:checked) .d34o,body:has(#d34out:checked) .d34i{display:none}
+.lvl{display:inline-block;min-width:44px;text-align:center;border:1px solid var(--border);border-radius:4px;padding:1px 6px}
+.lvl.hi{background:var(--chip);border-color:var(--accent);color:var(--accent)}
+
+/* Analog In */
+.ai{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:14px}
+.meas{display:grid;grid-template-columns:86px 84px minmax(60px,1fr);gap:5px 10px;align-items:center}
+.meas b{font-size:14px;text-align:right;font-variant-numeric:tabular-nums}
+.meas .rng{grid-column:2/4;color:var(--dim);font-size:11px;margin-top:-4px}
+.bar2{height:8px;background:var(--inset);border-radius:4px;position:relative}
+.bar2::before{content:"";position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--dim)}
+.bar2 i{position:absolute;top:0;bottom:0;border-radius:4px}
+.chart{width:100%;height:118px;display:block;background:var(--inset);border-radius:8px}
+.m-known,.m-loop{display:none}
+.chk:has(#chkKnown:checked) .m-known,.chk:has(#chkLoop:checked) .m-loop{display:block}
+
+/* Panels */
+.grid{display:grid;grid-template-columns:repeat(10,minmax(46px,1fr));gap:4px;min-width:500px}
+.cell{background:var(--chip);border:1px solid #3F5A4C;border-radius:4px;padding:4px 6px;text-align:left}
+.cell small{color:var(--dim);display:block;font-size:10px}
+.cell.sel{outline:2px solid var(--accent)}
+.cell.hot{background:#3A2E1B;border-color:var(--warn)}
+.advbox{border:1px solid var(--warn);border-radius:8px;padding:9px 12px;margin-top:10px}
+.advbox h3{color:var(--warn)}
+.lockline{border:1px dashed var(--border);border-radius:8px;padding:6px 12px;margin-top:10px;color:var(--dim);display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
+body[data-adv=off] .advonly{display:none!important}
+body[data-adv=on] .lockonly{display:none!important}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:12px;margin-top:12px}
+
+/* log */
+.grip{height:5px;border-top:1px solid var(--border);cursor:row-resize;flex:none}
+.grip:hover{background:var(--accent)}
+.logh{display:flex;align-items:center;gap:8px;padding:0 16px 4px;flex:none}
+.logh h2{font:700 11px var(--head);letter-spacing:.5px;text-transform:uppercase;color:var(--dim);margin:0}
+.logh .btn{padding:1px 9px;font-size:11px}
+.log{height:84px;overflow:auto;padding:5px 16px;background:#101315;font-size:11px;line-height:1.5;color:var(--dim);flex:none}
+.log div{white-space:pre}
+.log .t{color:#7F8B93} .log .tx{color:var(--text)} .log .rx{color:var(--accent)}
+
+/* status row: what it drops, and in which order, is set by its own width */
+.statwrap{container-type:inline-size;border-top:1px solid var(--border);background:var(--panel);flex:none;position:relative}
+.stat{display:flex;align-items:stretch;min-height:28px;padding:0 6px;font-size:11.5px}
+.stat .s{display:flex;align-items:center;gap:7px;padding:3px 11px;border-right:1px solid var(--border);white-space:nowrap;min-width:0}
+.stat .l{font:700 10px var(--head);letter-spacing:.5px;text-transform:uppercase;color:var(--dim)}
+.stat .s.warn,.stat .s.warn .l{color:var(--warn)}
+.stat .more{margin-left:auto}
+.stat summary{list-style:none;cursor:pointer;padding:5px 10px;color:var(--dim);white-space:nowrap}
+.stat summary::-webkit-details-marker{display:none}
+.stat summary:hover{color:var(--hover)}
+.stat details[open] summary{color:var(--accent)}
+.load{width:52px;height:6px;border-radius:3px;background:var(--inset);display:inline-block;overflow:hidden}
+.load i{display:block;height:100%;width:14%;background:var(--accent)}
+.det{position:absolute;right:8px;bottom:calc(100% + 6px);width:min(580px,calc(100vw - 16px));background:var(--panel);border:1px solid var(--dim);border-radius:8px;padding:12px 14px;box-shadow:0 -8px 30px #000A;z-index:9;white-space:normal}
+.det dl{display:grid;grid-template-columns:110px minmax(0,1fr);gap:4px 12px;margin:0}
+.det dt{color:var(--dim)} .det dd{margin:0;overflow-wrap:anywhere}
+@container (max-width:1180px){.stat .hint{display:none}}
+@container (max-width:1060px){.stat .d1{display:none}}
+@container (max-width:860px){.stat .d2{display:none}}
+@container (max-width:700px){.stat .l{display:none}.stat .s{padding:3px 8px}}
+@container (max-width:590px){.stat .d3{display:none}}
+/* phone width: a clean link is left out. In the real page a link with faults must stay, in amber */
+@container (max-width:440px){.stat .d4{display:none}.stat .s{padding:3px 6px}.stat summary{padding:5px 6px}}
+.foot{display:flex;gap:14px;padding:2px 16px 3px;font-size:10.5px;color:var(--dim);border-top:1px solid var(--border);flex:none}
+
+/* narrower tools */
+@container (max-width:860px){
+  .play{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+  .play .run{grid-column:1/3;min-height:0}
+}
+@container (max-width:640px){
+  .pat,.ai,.play{grid-template-columns:minmax(0,1fr)}
+  .play .run{grid-column:auto} .play .box{min-height:0}
+  .row>.k{width:100%}
+}
+/* narrow window: the page scrolls, the strip and the status row stay */
+@media (max-width:820px){
+  html,body{height:auto} body{min-height:100vh}
+  .top{gap:12px;padding:0 10px} .top .opt{display:none}
+  .bar{flex-wrap:wrap;height:auto;padding:0 10px 7px;gap:7px 10px} .tabs{width:100%;height:38px}
+  .tabs button{flex:1;padding:3px 6px 0}
+  .strip{position:sticky;top:0;z-index:7;padding:7px 10px;gap:7px 12px}
+  .strip .outs{margin-left:0;width:100%} .strip .outs .btn{flex:1}
+  .notice{padding:4px 10px;height:auto;min-height:40px;line-height:1.45;white-space:normal}
+  .work{display:block}
+  .rail{width:auto;flex-direction:row;overflow-x:auto;border-right:0;border-bottom:1px solid var(--border);padding:7px 8px}
+  .rail button{width:auto;flex:none;border-left-width:1px;border-bottom-width:3px}
+  .rail button[aria-pressed=true]{border-left-color:var(--border);border-bottom-color:var(--accent)}
+  .rail .advb[aria-pressed=true]{border-left-color:var(--border);border-bottom-color:var(--warn)}
+  .rail .sub{display:none} .rail hr{width:1px;height:auto;margin:0 4px;border-top:0;border-left:1px solid var(--border)}
+  .stage{overflow:visible;padding:9px 8px} .tool{padding:9px 10px 11px}
+  .statwrap{position:sticky;bottom:0;z-index:8}
+}
+@media (max-width:480px){
+  .strip .set{width:100%} .strip .set .seg{flex:1} .strip .set .seg>*{flex:1;text-align:center;padding:5px 4px}
+  .strip .lbl{width:44px} .rcap{display:none}
+}
+</style>
+</head>
+<body data-adv="off" data-mode="std" data-power="contract">
+
+<div class="review" role="group" aria-label="Review switches, not part of the page">
+  <span><b>MOCK-UP.</b> Sample values; the buttons send nothing. This row is not part of the page:</span>
+  <span class="grp">power
+    <button data-set-power="contract" aria-pressed="true">5 V 5 A</button>
+    <button data-set-power="none" aria-pressed="false">no contract</button>
+    <button data-set-power="pdoff" aria-pressed="false">PD off</button>
+    <button data-set-power="noanswer" aria-pressed="false">no answer</button></span>
+  <span class="grp">mode
+    <button data-set-mode="std" aria-pressed="true">Standard</button>
+    <button data-set-mode="2p" aria-pressed="false">2P imaging</button>
+    <button data-set-mode="custom" aria-pressed="false">custom</button></span>
+</div>
+
+<header class="top">
+  <h1>G6 Studio</h1><span class="beta">beta</span>
+  <button class="lnk">Protocol ▾</button>
+  <span class="grow"></span>
+  <button class="lnk opt">Pattern Designer ↗</button>
+  <button class="lnk opt">Other tools ↗</button>
+  <button class="lnk">⚙ Settings ▾</button>
+  <button class="lnk" aria-label="Help">?</button>
+</header>
+<div class="bar">
+  <nav class="tabs" aria-label="View">
+    <button title="Not in this mock-up">RUN</button><button title="Not in this mock-up">EDIT</button><button aria-current="page">CONSOLE</button>
+  </nav>
+  <span class="grow"></span>
+  <span class="conn"><i class="dot"></i>connected</span>
+  <span class="tag" title="The rig file chosen in Settings">rig: bench 2×10 (360°)</span>
+  <button class="btn" id="unlock" aria-pressed="false" title="The one unlock: shows the controls that destroy data or change stored settings">🔒 Safe mode</button>
+  <button class="btn">Disconnect</button>
+</div>
+
+<div class="strip">
+  <div class="set"><span class="lbl">Mode</span>
+    <span class="seg" role="group" aria-label="Operating mode" title="Can be changed only while the display is stopped">
+      <button data-set-mode="std" aria-pressed="true">Standard</button><button data-set-mode="2p" aria-pressed="false">2P imaging</button></span></div>
+  <div class="set"><span class="lbl">Range</span>
+    <span class="seg" role="radiogroup" aria-label="Brightness range">
+      <label title="full"><input type="radio" name="rng" value="0" checked>0</label><label title="1/2"><input type="radio" name="rng" value="1">1</label><label title="1/4"><input type="radio" name="rng" value="2">2</label><label title="1/8"><input type="radio" name="rng" value="3">3</label><label title="1/16"><input type="radio" name="rng" value="4">4</label><label class="r56" title="1/32"><input type="radio" name="rng" value="5">5</label><label class="r56" title="1/64"><input type="radio" name="rng" value="6">6</label></span>
+    <span class="dim rcap" style="min-width:52px" data-range-text>full</span></div>
+  <div class="outs"><button class="btn" title="Every LED on, at the range shown here">All on</button><button class="btn" title="Display dark; the outputs stay as they are">All off</button><button class="btn stop" title="Display dark and every output off">■ STOP</button></div>
+</div>
+<div class="notice" id="notice" role="status"></div>
+
+<div class="work">
+  <nav class="rail" aria-label="Tools">
+    <button data-tool="patterns" aria-pressed="true">Patterns<span class="sub">card · 41 files</span></button>
+    <button data-tool="play" aria-pressed="true">Play<span class="sub">stopped</span></button>
+    <button data-tool="io" aria-pressed="false">I/O<span class="sub">AO 0 mV · DIO 1 low</span></button>
+    <button data-tool="ai" aria-pressed="false">Analog In<span class="sub">+0.012 V · −2.498 V</span></button>
+    <button data-tool="qwiic" aria-pressed="false">Qwiic<span class="sub">3 devices</span></button>
+    <button data-tool="panels" aria-pressed="false">Panels<span class="sub">20 of 20 · 31–38 °C</span></button>
+    <button data-tool="loop" aria-pressed="false">Closed loop<span class="sub">bridge off</span></button>
+    <hr>
+    <button class="advb" data-tool="adv" aria-pressed="false">Advanced<span class="sub" data-adv-text>🔒 locked</span></button>
+  </nav>
+
+  <main class="stage">
+    <p class="empty" id="empty" hidden>Choose a tool on the left.</p>
+
+    <!-- Patterns -->
+    <section class="tool" data-panel="patterns">
+      <div class="th"><h2>Patterns</h2><span class="dim">41 files on the card</span><span class="grow"></span><button class="x" data-close="patterns" aria-label="Close Patterns">✕</button></div>
+      <div class="pat">
+        <div>
+          <div class="row" style="margin-top:0">
+            <button class="btn">Refresh</button>
+            <details class="menu"><summary class="btn">Add ▾</summary><div class="pop">
+              <h3>One pattern</h3><button class="btn">Local file…</button><button class="btn">Library…</button><button class="btn">Course repo…</button>
+              <h3>A folder</h3><button class="btn">Local folder…</button><button class="btn">Library…</button><button class="btn">Course repo…</button></div></details>
+            <button class="btn">Download ZIP</button>
+          </div>
+          <div class="list"><table>
+            <tr><th class="num">#</th><th>name</th><th class="num">frames</th><th>gray</th><th></th></tr>
+            <tr><td class="num">1</td><td>all_on_2x10.pat</td><td class="num">1</td><td>GS2</td><td><button title="Download">↓</button><button class="del advonly" title="Delete this pattern (asks first)">×</button></td></tr>
+            <tr><td class="num">2</td><td>bar_dark_20px.pat</td><td class="num">200</td><td>GS16</td><td><button title="Download">↓</button><button class="del advonly" title="Delete this pattern (asks first)">×</button></td></tr>
+            <tr class="sel"><td class="num">3</td><td>grating_36deg.pat</td><td class="num">20</td><td>GS16</td><td><button title="Download">↓</button><button class="del advonly" title="Delete this pattern (asks first)">×</button></td></tr>
+            <tr><td class="num">4</td><td>grating_60deg.pat</td><td class="num">40</td><td>GS16</td><td><button title="Download">↓</button><button class="del advonly" title="Delete this pattern (asks first)">×</button></td></tr>
+            <tr><td class="num">5</td><td>looming_r_over_v_40.pat</td><td class="num">96</td><td>GS16</td><td><button title="Download">↓</button><button class="del advonly" title="Delete this pattern (asks first)">×</button></td></tr>
+            <tr><td class="num">6</td><td>starfield_old.pat <span class="warn">old file</span></td><td class="num">120</td><td>GS16</td><td><button title="Download">↓</button><button class="del advonly" title="Delete this pattern (asks first)">×</button></td></tr>
+            <tr><td class="num">7</td><td>checker_5px.pat</td><td class="num">10</td><td>GS2</td><td><button title="Download">↓</button><button class="del advonly" title="Delete this pattern (asks first)">×</button></td></tr>
+          </table></div>
+        </div>
+        <div>
+          <svg class="view" viewBox="0 0 200 40" preserveAspectRatio="none" role="img" aria-label="Preview of the selected pattern"><use href="#grating"/></svg>
+          <p style="margin:8px 0 2px"><b>grating_36deg.pat</b></p>
+          <p class="dim" style="margin:0">20 frames · GS16 · 2 × 10 panels (40 × 200 px)<br>stored range 2 (1/4) · 81 kB</p>
+          <p class="note" style="margin:6px 0 0">An old file stores a duty and no range; it is marked “old file”.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Play -->
+    <section class="tool" data-panel="play">
+      <div class="th"><h2>Play</h2><span class="dim">stopped · last: pattern 3, open loop, 10.0 s, finished</span><span class="grow"></span><button class="x" data-close="play" aria-label="Close Play">✕</button></div>
+      <div class="play">
+        <div class="box">
+          <h3>Source</h3>
+          <span class="seg" role="radiogroup" aria-label="Source"><label><input type="radio" name="src" id="srcCard" checked>Card</label><label><input type="radio" name="src" id="srcFig">Test figure</label><label><input type="radio" name="src" id="srcDes">From the Designer</label></span>
+          <div class="part s-card"><div class="picked"><svg viewBox="0 0 200 40" preserveAspectRatio="none" aria-hidden="true"><use href="#grating"/></svg><b>3 · grating_36deg</b></div>
+            <p class="note" style="margin:5px 0 0">The pattern selected in Patterns.</p></div>
+          <div class="part s-fig">
+            <div class="row"><button class="btn">Full-field</button><label class="field">level <input type="range" min="0" max="15" value="15" aria-label="Full-field level"> 15</label></div>
+            <div class="row"><button class="btn">Panel map</button><button class="btn">Orientation</button><button class="btn">Checker</button></div>
+            <div class="row"><span class="field">color bank <span class="seg" role="group"><button>A</button><button>B</button><button>C</button><button>D</button></span></span>
+              <span class="seg" role="radiogroup" aria-label="Grayscale"><label><input type="radio" name="gs" checked>GS16</label><label><input type="radio" name="gs">GS2</label></span></div>
+          </div>
+          <div class="part s-des"><div class="picked"><svg viewBox="0 0 200 40" preserveAspectRatio="none" aria-hidden="true"><use href="#grating"/></svg><b>grating_24deg_new</b></div>
+            <div class="row"><button class="btn">Add to card</button><span class="note">sent 14:02 · 30 frames, played from this computer</span></div></div>
+        </div>
+        <div class="box as">
+          <h3>Play as</h3>
+          <span class="seg" role="radiogroup" aria-label="Play as"><label><input type="radio" name="as" id="asOpen" checked>Open loop</label><label><input type="radio" name="as" id="asFrame">One frame</label><label><input type="radio" name="as" id="asClosed">Closed loop</label></span>
+          <div class="part a-open"><div class="row">
+            <label class="field">rate <input type="number" value="30"> <span class="dim">frames/s</span></label>
+            <label class="field">start frame <input type="number" value="0" style="width:56px"></label>
+            <label class="field">duration <input type="number" value="10" style="width:60px"> <span class="dim">s, 0 = until Stop</span></label></div></div>
+          <div class="part a-frame"><div class="row">
+            <button class="btn" aria-label="Previous frame">◀</button><label class="field">frame <input type="number" value="12" style="width:60px"> <span class="dim">of 0–<span class="cardonly">19</span><span class="desonly">29</span></span></label><button class="btn">Go</button><button class="btn" aria-label="Next frame">▶</button></div></div>
+          <div class="part a-closed"><div class="row">
+            <label class="field">gain <input type="number" value="10"> <span class="dim">= 1 frame/s per V</span></label>
+            <label class="field">start frame <input type="number" value="0" style="width:56px"></label></div>
+            <p class="note" style="margin:4px 0 0">Steered by the voltage on Analog In 1. Steering by the fly’s walking is in the Closed loop tool.</p></div>
+          <p class="figonly dim" style="margin:0">A test figure is one still frame. A click on a figure shows it at once; STOP turns it off.</p>
+        </div>
+        <div class="box run">
+          <h3>Range</h3>
+          <div class="opts">
+            <label class="own"><input type="radio" name="prng" checked>the pattern’s own: <span class="cardonly">2 (1/4)</span><span class="desonly">0 (full)</span></label>
+            <label><input type="radio" name="prng">the Console’s: <span data-range-long>0 (full)</span></label>
+          </div>
+          <div class="go"><button class="btn main own">▶ Start</button><button class="btn">■ Stop</button></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- I/O -->
+    <section class="tool" data-panel="io" hidden>
+      <div class="th"><h2>I/O</h2><span class="dim">live</span><span class="grow"></span><button class="btn" title="Send the roles and start levels of the rig file again">Apply rig I/O</button><button class="x" data-close="io" aria-label="Close I/O">✕</button></div>
+      <div class="box scroll"><table>
+        <tr><th>port</th><th>role</th><th>now</th><th>set</th><th>reply</th></tr>
+        <tr><td><b>Analog Out</b></td><td>programmable</td><td>0 mV</td><td><input type="number" value="2500" aria-label="Analog Out level"> mV <button class="btn">Set</button></td><td class="dim">ok</td></tr>
+        <tr><td><b>Digital IO 1</b></td><td>output</td><td><span class="lvl">LOW</span></td><td><span class="seg" role="group"><button aria-pressed="true">LOW</button><button>HIGH</button></span></td><td class="dim">ok</td></tr>
+        <tr><td><b>Digital IO 2</b></td><td>trigger input</td><td><span class="lvl hi">HIGH</span></td><td class="dim">input</td><td></td></tr>
+        <tr class="d34o"><td><b>Digital IO 3</b></td><td>output</td><td><span class="lvl hi">PWM</span> 25 %</td><td><span class="seg" role="group"><button>LOW</button><button>HIGH</button></span> &nbsp;PWM <input type="number" value="25" aria-label="Digital IO 3 PWM duty" style="width:58px"> % <button class="btn">Set</button></td><td class="dim">ok</td></tr>
+        <tr class="d34o"><td><b>Digital IO 4</b></td><td>output</td><td><span class="lvl">LOW</span></td><td><span class="seg" role="group"><button aria-pressed="true">LOW</button><button>HIGH</button></span> &nbsp;PWM <input type="number" value="0" aria-label="Digital IO 4 PWM duty" style="width:58px"> % <button class="btn">Set</button></td><td class="warn">refused: busy</td></tr>
+        <tr class="d34o"><td class="dim">3 and 4</td><td class="dim">PWM frequency</td><td>1000 Hz</td><td><input type="number" value="1000" aria-label="PWM frequency"> Hz <button class="btn">Set</button> <button class="btn">Both off</button></td><td class="dim">ok</td></tr>
+        <tr class="d34i"><td><b>Digital IO 3</b></td><td>input</td><td><span class="lvl hi">HIGH</span></td><td class="dim">input · rising edges logged: 1,204 <button class="btn">Clear</button></td><td></td></tr>
+        <tr class="d34i"><td><b>Digital IO 4</b></td><td>input</td><td><span class="lvl">LOW</span></td><td class="dim">input · edges not logged</td><td></td></tr>
+      </table></div>
+      <p class="note" style="margin:8px 0 0">Roles come from the rig file. They are changed in Advanced, Port roles.</p>
+    </section>
+
+    <!-- Analog In -->
+    <section class="tool" data-panel="ai" hidden>
+      <div class="th"><h2>Analog In</h2><span class="grow"></span><button class="x" data-close="ai" aria-label="Close Analog In">✕</button></div>
+      <div class="ai">
+        <div>
+          <div class="row" style="margin-top:0"><button class="btn main">Live: on</button><label class="field">rate <select><option>10 Hz</option><option>5 Hz</option><option>2 Hz</option></select></label><button class="btn" title="Restart the minimum and maximum">Reset</button></div>
+          <div class="meas">
+            <span>Analog In 1</span><b style="color:#7FC8FF">+0.012 V</b><span class="bar2"><i style="left:50%;width:1%;background:#7FC8FF"></i></span><span class="rng">min −0.004 · max +0.031</span>
+            <span>Analog In 2</span><b style="color:#F0B429">−2.498 V</b><span class="bar2"><i style="left:37.5%;width:12.5%;background:#F0B429"></i></span><span class="rng">min −2.511 · max −2.486</span>
+            <span>Supply</span><b>1.24 A</b><span class="dim">mean over 35 ms</span>
+          </div>
+        </div>
+        <div><svg class="chart" viewBox="0 0 480 118" preserveAspectRatio="none" role="img" aria-label="Last 30 seconds of both inputs">
+          <path d="M0 59H480M0 20H480M0 98H480" stroke="#343B40" fill="none"/>
+          <path d="M0 59 40 58 80 59 120 57 160 59 200 58 240 59 280 58 320 59 360 57 400 59 440 58 480 59" stroke="#7FC8FF" stroke-width="1.5" fill="none"/>
+          <path d="M0 59H110L112 73H250L252 66H300L302 73 360 74 420 73 480 73" stroke="#F0B429" stroke-width="1.5" fill="none"/></svg>
+          <span class="note">last 30 s · ±10 V · an input with nothing connected reads over range</span></div>
+      </div>
+      <div class="cards">
+        <div class="box"><h3>Calibration record (read-only)</h3>
+          <div>Analog In 1 · <span class="ok">calibrated on 2026-12-14</span></div>
+          <div>Analog In 2 · <span class="warn">no record: repeat the calibration</span></div>
+          <p class="note" style="margin:6px 0 0">Calibration is done in the bring-up, not on this page.</p></div>
+        <div class="box chk" style="grid-column:span 1"><h3>Check</h3>
+          <span class="seg" role="radiogroup" aria-label="Check method"><label><input type="radio" name="chk" id="chkKnown" checked>A known voltage</label><label><input type="radio" name="chk" id="chkLoop">Analog Out loopback</label></span>
+          <div class="m-known">
+            <div class="row"><label class="field">true voltage <input type="number" value="2.500" step="0.001"> <span class="dim">V</span></label><button class="btn">Check</button><button class="btn">Copy CSV</button></div>
+            <div class="scroll"><table><tr><th>input</th><th class="num">true</th><th class="num">read</th><th class="num">error</th></tr>
+              <tr><td>Analog In 1</td><td class="num">2.500 V</td><td class="num">2.503 V</td><td class="num ok">+3 mV</td></tr>
+              <tr><td>Analog In 2</td><td class="num">2.500 V</td><td class="num">2.561 V</td><td class="num warn">+61 mV</td></tr></table></div></div>
+          <div class="m-loop">
+            <div class="row"><label class="field">into <select><option>Analog In 1</option><option>Analog In 2</option></select></label><label class="field">step <select><option>1000 mV</option><option>500 mV</option><option>250 mV</option></select></label><button class="btn">Run sweep</button><button class="btn">Copy CSV</button></div>
+            <div class="scroll"><table><tr><th class="num">Analog Out</th><th class="num">read (mean of 3)</th><th class="num">error</th></tr>
+              <tr><td class="num">0 mV</td><td class="num">+2 mV</td><td class="num ok">+2 mV</td></tr><tr><td class="num">1000 mV</td><td class="num">1001 mV</td><td class="num ok">+1 mV</td></tr>
+              <tr><td class="num">2000 mV</td><td class="num">1998 mV</td><td class="num ok">−2 mV</td></tr><tr><td class="num">3000 mV</td><td class="num">2997 mV</td><td class="num ok">−3 mV</td></tr>
+              <tr><td class="num">4000 mV</td><td class="num">3996 mV</td><td class="num ok">−4 mV</td></tr><tr><td class="num">5000 mV</td><td class="num">4951 mV</td><td class="num warn">−49 mV</td></tr></table></div>
+            <p class="note" style="margin:6px 0 0">Needs a cable from Analog Out to the input. Analog Out is put back afterwards.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Qwiic -->
+    <section class="tool" data-panel="qwiic" hidden>
+      <div class="th"><h2>Qwiic</h2><span class="dim">3 devices, scanned 14:01</span><span class="grow"></span><button class="x" data-close="qwiic" aria-label="Close Qwiic">✕</button></div>
+      <div class="row"><span class="k">bus</span><button class="btn">Scan</button><button class="btn">Copy as rig YAML</button></div>
+      <div class="box scroll"><table><tr><th></th><th>address</th><th>device</th><th>reading</th></tr>
+        <tr><td><input type="radio" name="qw" aria-label="Pick 0x44" checked></td><td>0x44</td><td>SHT4x</td><td>24.6 °C · 41 % RH</td></tr>
+        <tr><td><input type="radio" name="qw" aria-label="Pick 0x6A"></td><td>0x6A</td><td>LSM6DSOX</td><td>0.01 · −0.02 · 1.00 g</td></tr>
+        <tr><td><input type="radio" name="qw" aria-label="Pick 0x40"></td><td>0x40</td><td>PCA9685 servo board</td><td class="dim">16 channels</td></tr></table></div>
+      <div class="row"><span class="k">selected</span><b>SHT4x at 0x44</b><button class="btn">Read</button><button class="btn">Live</button><label class="field">rate <select><option>1 Hz</option><option>2 Hz</option><option>0.5 Hz</option></select></label><button class="btn">Download CSV</button><label class="field">precision <select><option>high</option><option>medium</option><option>low</option></select></label></div>
+      <div class="row"><span class="k">bump</span><label class="field">threshold <input type="number" value="0.25" step="0.05"> <span class="dim">g</span></label><button class="btn">Arm</button><button class="btn">Check (clears)</button><span class="dim">not armed</span></div>
+      <div class="row"><span class="k">servo</span><select aria-label="Servo channel"><option>channel 0</option><option>channel 1</option></select><input type="range" min="1000" max="2000" value="1500" aria-label="Servo pulse"><label class="field"><input type="number" value="1500" aria-label="Servo pulse in microseconds"> <span class="dim">µs</span></label><label class="field"><input type="checkbox"> wide</label><button class="btn">Go</button><button class="btn">Center</button><button class="btn">Release</button><button class="btn">All off</button></div>
+      <p class="note" style="margin:4px 0 0">Test only: these readings are not written to run logs. List the devices in the rig file for that.</p>
+    </section>
+
+    <!-- Panels -->
+    <section class="tool" data-panel="panels" hidden>
+      <div class="th"><h2>Panels</h2><span class="dim">20 of 20 found · read 14:03</span><span class="grow"></span><button class="x" data-close="panels" aria-label="Close Panels">✕</button></div>
+      <div class="row" style="margin-top:0"><button class="btn">Read</button><button class="btn">Repeat: off</button><label class="field">color by <select><option>health</option><option>temperature</option></select></label><button class="btn">Count from now</button><button class="btn">Rescan</button></div>
+      <div class="scroll"><div class="grid"><button class="cell"><small>11</small>36.3°</button><button class="cell"><small>12</small>31.6°</button><button class="cell"><small>13</small>32.9°</button><button class="cell"><small>14</small>33.2°</button><button class="cell"><small>15</small>34.5°</button><button class="cell"><small>16</small>35.8°</button><button class="cell"><small>17</small>36.1°</button><button class="cell"><small>18</small>31.4°</button><button class="cell"><small>19</small>32.7°</button><button class="cell"><small>20</small>33.0°</button><button class="cell"><small>1</small>32.3°</button><button class="cell"><small>2</small>33.6°</button><button class="cell"><small>3</small>34.9°</button><button class="cell"><small>4</small>35.2°</button><button class="cell"><small>5</small>36.5°</button><button class="cell"><small>6</small>31.8°</button><button class="cell sel"><small>7</small>37.8°</button><button class="cell"><small>8</small>33.4°</button><button class="cell"><small>9</small>34.7°</button><button class="cell"><small>10</small>35.0°</button></div></div>
+      <div class="cards" style="margin-top:10px">
+        <div class="box"><h3>Panel 7</h3>v0.5 · 37.8 °C · no error<br>firmware 449b914 · 2026-12-21<br><span class="dim">frames 48,210 · bad 0 · missed 0</span></div>
+        <div class="box"><h3>Identity and window tables</h3><span class="ok">the same on every panel</span><br>firmware 449b914 (20) · table: built in<br><span class="dim">on-times 7.7 · 9.9 · 16.1 · 11.3 µs</span></div>
+      </div>
+      <div class="lockline lockonly"><span>🔒 Program… and the window-table test are advanced.</span><button class="btn" data-unlock>Unlock</button></div>
+      <div class="advbox advonly"><h3>Advanced · Program…</h3>
+        <div class="row"><span class="k">image</span><button class="btn">Choose image…</button><b>panel_g6_v0.9.0.bin</b><button class="btn">Info</button></div>
+        <div class="row"><span class="k">select</span><button class="btn">Differ from image</button><button class="btn">All</button><button class="btn">None</button><span class="dim">1 selected: panel 7 (or click the grid)</span></div>
+        <div class="row"><span class="k"></span><button class="btn adv">Program selected</button><label class="field"><input type="checkbox" checked> check each</label><button class="btn">Verify selected</button><button class="btn">Stop</button><button class="btn">Copy report</button></div></div>
+      <div class="advbox advonly"><h3>Advanced · Window-table test (this session only)</h3>
+        <div class="row"><label class="field">panels <input type="text" placeholder="all" style="width:80px"></label><label class="field">scan <select><option>Standard</option><option>Triggered</option></select></label>
+          <span class="field" style="flex-wrap:wrap">on-times <input type="number" value="7700" aria-label="On-time 1"><input type="number" value="9900" aria-label="On-time 2"><input type="number" value="16100" aria-label="On-time 3"><input type="number" value="11300" aria-label="On-time 4"><span class="dim">ns</span></span>
+          <button class="btn adv">Apply</button><button class="btn">Revert</button></div></div>
+    </section>
+
+    <!-- Closed loop -->
+    <section class="tool" data-panel="loop" hidden>
+      <div class="th"><h2>Closed loop</h2><span class="dim">the fly’s walking (FicTrac) steers the pattern</span><span class="grow"></span><button class="x" data-close="loop" aria-label="Close Closed loop">✕</button></div>
+      <div class="row"><span class="k">rig bridge</span><input type="text" value="ws://localhost:8765" aria-label="Bridge address" style="width:200px"><button class="btn">Connect</button><span class="dim">disconnected</span></div>
+      <div class="row"><span class="k">closed loop</span><label class="field"><input type="checkbox" disabled> activate</label><label class="field">FicTrac port <input type="number" value="60000"></label><label class="field">coupling <input type="number" value="1" step="0.05"></label><span class="seg" role="group" aria-label="Coupling presets"><button>−1</button><button>0.5</button><button aria-pressed="true">1</button><button>2</button></span><span class="dim">1.8°/frame</span></div>
+      <div class="row"><span class="k">log</span><label class="field"><input type="checkbox"> log Console session</label></div>
+      <p class="note" style="margin:4px 0 0">Works on the pattern shown with Play, “One frame”.</p>
+    </section>
+
+    <!-- Advanced -->
+    <section class="tool advt" data-panel="adv" hidden>
+      <div class="th"><h2 class="warn">Advanced</h2><span class="dim">controls that destroy data or change stored settings</span><span class="grow"></span><button class="x" data-close="adv" aria-label="Close Advanced">✕</button></div>
+      <div class="lockonly">
+        <div class="row" style="margin-top:0"><button class="btn adv" data-unlock>🔓 Unlock</button><span class="dim">Stays unlocked until you lock it again or reload the page.</span></div>
+        <p class="dim" style="margin:6px 0 0">Here: Port roles · Format the card · Save diagnostics · Reset controller<br>In Patterns: × deletes a pattern<br>In Panels: Program… · Window-table test</p>
+      </div>
+      <div class="advonly">
+        <div class="box"><h3>Port roles</h3>
+          <div class="scroll"><table>
+            <tr><th>port</th><th>role</th><th>rig file</th><th>edge log</th></tr>
+            <tr><td>Analog Out</td><td><select aria-label="Analog Out role"><option>programmable</option><option>frame number</option><option>leave as is</option></select></td><td class="dim">programmable</td><td></td></tr>
+            <tr><td>Digital IO 1</td><td><select aria-label="Digital IO 1 role"><option>output</option><option>frame-scan output</option><option>off</option><option>leave as is</option></select></td><td class="dim">output</td><td></td></tr>
+            <tr><td>Digital IO 2</td><td><select aria-label="Digital IO 2 role"><option>trigger input</option><option>output</option><option>frame-scan output</option><option>off</option><option>leave as is</option></select></td><td class="dim">trigger input</td><td></td></tr>
+            <tr><td>Digital IO 3 and 4</td><td><span class="seg" role="radiogroup" aria-label="Digital IO 3 and 4 direction"><label><input type="radio" name="d34" id="d34in">Inputs</label><label><input type="radio" name="d34" id="d34out" checked>Outputs</label></span></td><td class="dim">outputs</td>
+              <td><span class="d34o dim">inputs only</span><span class="d34i">3 <select aria-label="Digital IO 3 edges"><option>rising</option><option>falling</option><option>both</option><option>off</option></select> 4 <select aria-label="Digital IO 4 edges"><option>off</option><option>rising</option><option>falling</option><option>both</option></select></span></td></tr>
+          </table></div>
+          <p class="note" style="margin:6px 0 0">For this session. “Apply rig I/O” in I/O goes back to the rig file. Outputs asks first: unplug anything that drives ports 3 and 4.</p></div>
+        <div class="cards">
+          <div class="box"><h3>Card</h3><button class="btn adv">Format the card…</button><p class="note" style="margin:6px 0 0">Erases all 41 patterns and the panel firmware image. Asks first.</p></div>
+          <div class="box"><h3>Controller</h3><div class="row" style="margin-top:0"><button class="btn">Save diagnostics</button><button class="btn adv">Reset controller…</button></div><p class="note" style="margin:0">Diagnostics: health, last crash report, link and timing counters, in one file.</p></div>
+          <div class="box"><h3>In the other tools</h3><div class="row" style="margin-top:0"><button class="btn" data-goto="patterns">Delete a pattern → Patterns</button><button class="btn" data-goto="panels">Program…, window-table test → Panels</button></div></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="grip" title="Drag to resize the log"></div>
+<div class="logh"><h2>Log</h2><span class="grow"></span><button class="btn">Copy</button><button class="btn">Save…</button><button class="btn">Clear</button><button class="btn">Hide ▾</button></div>
+<div class="log" tabindex="0" aria-label="Log">
+<div><span class="t">14:01:07</span> connected · arena 10-10 v2 · firmware aa9d3ee · 20 of 20 panels</div>
+<div><span class="t">14:01:07</span> rig I/O applied: Analog Out programmable · Digital IO 1 output · 2 trigger input · 3 and 4 outputs</div>
+<div><span class="t">14:02:31</span> <span class="tx">Play: pattern 3, open loop, 30 frames/s, 10 s, range 2 (the pattern’s own)</span></div>
+<div><span class="t">14:02:41</span> <span class="rx">finished: 10.0 s</span></div>
+<div><span class="t">14:03:12</span> <span class="warn">Digital IO 4 PWM 0 %: refused by the controller (busy)</span></div>
+</div>
+
+<div class="statwrap">
+  <div class="stat" aria-label="Status">
+    <span class="s" id="stMode"><span class="l">Mode</span><span data-mode-text>Standard</span></span>
+    <span class="s d2"><span class="l">Board</span>10-10 v2<span class="dim d1">fw aa9d3ee</span></span>
+    <span class="s"><span class="l">Panels</span>20 of 20</span>
+    <span class="s" id="stPower"><span class="l">Power</span><span data-power-text>USB-C 5 V 5 A</span><span class="hint" data-power-hint></span></span>
+    <span class="s d3" title="Share of each second that the controller works. Peak 31 %."><span class="l">Load</span><span class="load d2"><i></i></span>14 %</span>
+    <span class="s d4" title="No lost or damaged messages since Connect"><span class="l">Link</span><span class="ok">clean</span><span class="dim d1">1,284 commands</span></span>
+    <details class="more"><summary>details ▴</summary><div class="det"><dl>
+      <dt>Mode</dt><dd data-mode-text>Standard</dd>
+      <dt>Board</dt><dd>arena 10-10 v2 · 10 columns × 2 rows, 2 driven</dd>
+      <dt>Firmware</dt><dd>aa9d3ee · 2026-12-31 · main</dd>
+      <dt>MAC</dt><dd>04:E9:E5:00:00:00</dd>
+      <dt>Panels</dt><dd>20 of 20 found</dd>
+      <dt>Power</dt><dd data-power-detail></dd>
+      <dt>Load</dt><dd>14 % now · peak 31 %</dd>
+      <dt>Link</dt><dd>1,284 commands · 0 timeouts · 0 damaged · 0 unexpected</dd></dl></div></details>
+  </div>
+</div>
+<footer class="foot"><span>G6 Studio Console, mock-up 1 for review</span><span class="grow"></span><span>2027-01-01 · <a href="https://github.com/reiserlab/webDisplayTools">GitHub</a></span></footer>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <linearGradient id="wave" x1="0" x2="20" y1="0" y2="0" gradientUnits="userSpaceOnUse" spreadMethod="repeat"><stop offset="0" stop-color="#031"/><stop offset=".5" stop-color="#3CFF8A"/><stop offset="1" stop-color="#031"/></linearGradient>
+  <g id="grating"><rect width="200" height="40" fill="url(#wave)"/><path d="M0 20H200M20 0V40M40 0V40M60 0V40M80 0V40M100 0V40M120 0V40M140 0V40M160 0V40M180 0V40" stroke="#000" stroke-width=".7"/></g>
+</defs></svg>
+
+<script>
+(() => {
+  const all = (s) => [...document.querySelectorAll(s)];
+  const body = document.body;
+  const text = (sel, t) => all(sel).forEach((e) => { e.textContent = t; });
+
+  // tools: as in Arena Studio, several can be open at once
+  function tool(name, open) {
+    all(`.rail [data-tool="${name}"]`).forEach((b) => b.setAttribute('aria-pressed', open));
+    const p = document.querySelector(`[data-panel="${name}"]`);
+    p.hidden = !open;
+    if (open) p.scrollIntoView({ block: 'nearest' });
+    document.getElementById('empty').hidden = all('.tool').some((t) => !t.hidden);
+  }
+  all('.rail [data-tool]').forEach((b) => b.addEventListener('click', () => tool(b.dataset.tool, b.getAttribute('aria-pressed') !== 'true')));
+  all('[data-close]').forEach((b) => b.addEventListener('click', () => tool(b.dataset.close, false)));
+  all('[data-goto]').forEach((b) => b.addEventListener('click', () => tool(b.dataset.goto, true)));
+
+  // the one unlock
+  const lock = document.getElementById('unlock');
+  function advanced(on) {
+    body.dataset.adv = on ? 'on' : 'off';
+    lock.setAttribute('aria-pressed', on);
+    lock.classList.toggle('adv', on);
+    lock.textContent = on ? '🔓 Advanced' : '🔒 Safe mode';
+    text('[data-adv-text]', on ? 'unlocked' : '🔒 locked');
+  }
+  lock.addEventListener('click', () => advanced(body.dataset.adv !== 'on'));
+  all('[data-unlock]').forEach((b) => b.addEventListener('click', () => advanced(true)));
+
+  // display states: mode, power, range
+  const MODE = {
+    std: ['Standard', ''],
+    '2p': ['2P imaging', '2P imaging: the panels wait for the microscope’s trigger on Digital IO 2. Ranges 5* and 6* are dimmer, but not exactly 1/32 and 1/64.'],
+    custom: ['custom', 'Mode is custom: choose Standard or 2P imaging. Recorded runs are refused until then.'],
+  };
+  const POWER = {
+    contract: ['USB-C 5 V 5 A', '', 'USB-C contract 5 V, 5 A · source on CC1 · 1.24 A now'],
+    none: ['USB-C: no contract', 'unplug the supply and plug it in again', 'Input voltage present, no contract · no source seen on CC1 or CC2 · 1.24 A now'],
+    pdoff: ['USB-C 5 V, PD off', '', 'PD is switched off in the controller · 1.24 A now'],
+    noanswer: ['USB-C: no answer', '', 'The PD chip does not answer · 1.24 A now'],
+  };
+  function show() {
+    const [mText, mNote] = MODE[body.dataset.mode];
+    const [pText, pHint, pDetail] = POWER[body.dataset.power];
+    const pWarn = body.dataset.power === 'none' || body.dataset.power === 'noanswer';
+    const custom = body.dataset.mode === 'custom';
+    text('[data-mode-text]', mText);
+    document.getElementById('stMode').classList.toggle('warn', custom);
+    text('[data-power-text]', pText);
+    text('[data-power-hint]', pHint && '· ' + pHint);
+    text('[data-power-detail]', pDetail + (pHint && ' · ' + pHint));
+    const sp = document.getElementById('stPower');
+    sp.classList.toggle('warn', pWarn);
+    sp.title = pDetail + (pHint && ' · ' + pHint);
+    const n = document.getElementById('notice');
+    n.textContent = [custom && mNote, pWarn && (pHint ? 'USB-C has no contract: ' + pHint + '.' : 'The USB-C power chip does not answer.'), !custom && mNote].filter(Boolean).join(' · ') || 'Ready.';
+    n.title = n.textContent;
+    n.classList.toggle('warn', pWarn || custom);
+    range();
+    all('[data-set-mode]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.setMode === body.dataset.mode));
+    all('[data-set-power]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.setPower === body.dataset.power));
+  }
+  all('[data-set-mode]').forEach((b) => b.addEventListener('click', () => { body.dataset.mode = b.dataset.setMode; show(); }));
+  all('[data-set-power]').forEach((b) => b.addEventListener('click', () => { body.dataset.power = b.dataset.setPower; show(); }));
+  // ranges 5 and 6 are not exactly 1/32 and 1/64 with triggered panels
+  function range() {
+    const v = Number(document.querySelector('input[name=rng]:checked').value);
+    const t = v === 0 ? 'full' : v > 4 && body.dataset.mode === '2p' ? '< 1/16*' : '1/' + 2 ** v;
+    text('[data-range-text]', t);
+    text('[data-range-long]', `${v} (${t})`);
+  }
+  all('input[name=rng]').forEach((r) => r.addEventListener('change', range));
+  show();
+})();
+</script>
+</body>
+</html>
