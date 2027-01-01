@@ -349,8 +349,8 @@ footer a { color: var(--dim); }
      else (wire format version 2: marker, request number, check sum; js/g6-studio-frame.js).
      The page does not load js/arena-link.js (decision of 2026-12-31). -->
 <script src="js/arena-wire-g6.js"></script>
-<script src="js/g6-studio-frame.js?v=20270101a"></script>
-<script src="js/g6-studio-link.js?v=20270101a"></script>
+<script src="js/g6-studio-frame.js?v=20270101b"></script>
+<script src="js/g6-studio-link.js?v=20270101b"></script>
 <script src="js/arena-runner-g6.js"></script>
 <script src="js/arena-session.js"></script>
 <script src="js/pat-encoder.js"></script>
@@ -363,12 +363,12 @@ footer a { color: var(--dim); }
 <!-- The page and its five own modules (frame and link above, these two, the simulated controller)
      are one set: change the ?v= token of all five whenever the page uses something new of them
      (a cached older module would stop the page). -->
-<script src="js/g6-studio-wire.js?v=20270101a"></script>
-<script src="js/g6-studio-core.js?v=20270101a"></script>
+<script src="js/g6-studio-wire.js?v=20270101b"></script>
+<script src="js/g6-studio-core.js?v=20270101b"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js?v=20270101a"><\/script>');
+    document.write('<script src="js/g6-studio-sim.js?v=20270101b"><\/script>');
 }
 </script>
 
@@ -2470,8 +2470,9 @@ function checkProtocol() {
     if (st.mode && st.mode.custom) plan.blockers.push('The controller is in custom settings. Select a mode first.');
     plan.stepList = steps;
     // A level on Digital IO 1 or 2 that the controller will refuse (the port is no output):
-    // said before the run, like a pattern of another size. The page does not set the role.
-    plan.warnings = plan.warnings.concat(Core.digitalOutWarnings(Core.digitalOutPorts(st.exp, steps), session.connected ? st.dio : null));
+    // the runner does not start such a run, and the page says why when the protocol is
+    // opened. The page does not set the role.
+    plan.blockers = plan.blockers.concat(Core.digitalOutBlockers(Core.digitalOutPorts(st.exp, steps), session.connected ? st.dio : null));
     add(plan.trials + ' trial' + (plan.trials === 1 ? '' : 's') + ', about ' + Core.formatSeconds(plan.seconds) + (session.connected ? ', ' + plan.patterns.length + ' pattern(s) found on the card' : '. Connect to check its patterns against the card'), 'same');
     plan.blockers.forEach((b) => add(b, 'diff'));
     plan.warnings.forEach((w) => add(w, 'diff'));

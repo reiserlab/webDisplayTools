@@ -1153,29 +1153,29 @@ console.log('\n=== core: protocol plan (rows 22 and 23) ===');
     ];
     check(
         'a port that is an output: nothing is said',
-        Core.digitalOutWarnings([1], roles('out_programmable', 'in_trigger')),
+        Core.digitalOutBlockers([1], roles('out_programmable', 'in_trigger')),
         []
     );
     check(
         'a port that is off: nothing is said (its first level makes it an output)',
-        Core.digitalOutWarnings([1, 2], roles('off', 'off')),
+        Core.digitalOutBlockers([1, 2], roles('off', 'off')),
         []
     );
-    const asInput = Core.digitalOutWarnings([1, 2], roles('in_trigger', 'out_programmable'));
+    const asInput = Core.digitalOutBlockers([1, 2], roles('in_trigger', 'out_programmable'));
     checkBool(
         'a port that is a trigger input is named, with what the controller does and what to do',
         asInput.length === 1 &&
-            /Digital IO 1 is an input now: the controller refuses the level, and the run goes on without it\. Set Digital IO 1 to Output before the run\./.test(
+            /Digital IO 1 is an input now: the controller refuses such a level, so the run is not started\. Set Digital IO 1 to Output first\./.test(
                 asInput[0]
             )
     );
     checkBool(
         'a port that is the frame-start output is named too',
         /Digital IO 2 is the frame-start output now/.test(
-            Core.digitalOutWarnings([2], roles('out_programmable', 'out_debug_framescan'))[0]
+            Core.digitalOutBlockers([2], roles('out_programmable', 'out_debug_framescan'))[0]
         )
     );
-    check('roles that were not read: nothing is said', Core.digitalOutWarnings([1], null), []);
+    check('roles that were not read: nothing is said', Core.digitalOutBlockers([1], null), []);
 }
 
 console.log('\n=== core: log (row 24) ===');

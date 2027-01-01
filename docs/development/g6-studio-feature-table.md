@@ -2091,9 +2091,9 @@ they are shown on fake devices only. The page ran in headless Chrome through the
 write report is the bridge's, not the one of Chrome's own Web Serial. `f674042` is not reviewed by
 Codex.
 
-### The smoke script's click, and the Digital IO roles (2027-01-01, 07:35 and 09:00)
+### The smoke script's click, and the Digital IO roles (2027-01-01, 07:35, 09:00 and 09:45)
 
-Two changes after run 16. Neither changes the link or what the page sends. Not reviewed by Codex.
+Three changes after run 16. None changes the link. The third one changes the shared runner (below).
 
 **The smoke script's click (`7c273c8`).** One browser run in about a hundred lost the **Set** of
 Analog Out: three checks failed, and the page logged no Analog Out command. The page shows an error in
@@ -2115,16 +2115,42 @@ controller is after a program that left Digital IO 1 an input (`G6_SIM_DIO1_OUT=
 after a start).
 
 **A level on a Digital IO port that is no output (row 22).** The controller refuses a level
-(`0xAA`) for Digital IO 1 or 2 when the port is a trigger input or the frame-start output. The
-runner (`js/arena-runner-g6.js`, shared with Arena Studio, not changed here) sets no role and does
-not look at the reply: on the simulated controller with Digital IO 1 as an input, a protocol with two
-levels got two refusals, and the run ended with 0 errors. The page now says so in the protocol's
-lines (when a protocol is opened and when a role changes) and in the log at **Run**: "The protocol
-sets a level on Digital IO 1, and Digital IO 1 is an input now: the controller refuses the level,
-and the run goes on without it. Set Digital IO 1 to Output before the run." It does not block the
-run and does not change the role by itself:
-the port may be cabled to a signal source. A port that is off gets no line (its first level makes
-it an output).
+(`0xAA`) for Digital IO 1 or 2 when the port is a trigger input or the frame-start output. Until
+2027-01-01 the runner set no role and did not look at the reply: on the simulated controller with
+Digital IO 1 as an input, a protocol with two levels got two refusals, and the run ended with 0
+errors. Michael's decision of 2027-01-01 (09:00): the runner refuses such a run, and a refused level
+is an error of the run. It does not set the role by itself: the port may be cabled to a signal source.
+
+**The runner (`js/arena-runner-g6.js`, a SHARED module: Arena Studio and the standalone designer use
+it too).** Two changes, both only for a protocol that sets a Digital IO level:
+
+- Before a run whose trial order sets a level on Digital IO 1 or 2, the runner asks the controller
+  for its capabilities (`0xC2`) and, when it has role commands (`io_ext`), for the roles (`0xAD`).
+  When a port is a trigger input or the frame-start output, `runSequence` throws
+  `ARENA_DIO_NOT_OUTPUT` with a text that names the port, before anything else is sent (no display
+  command, no STOP, no run event). A port that is off passes (its first level makes it an output).
+  A read that fails counts as "not read" and the run starts. A protocol without a level asks
+  nothing and starts in the same step as before.
+- A level the controller refuses during the run (`setDigitalOut`) is an error of the run
+  (`summary.errors`, an `error` event with the controller's text and reply, no `command` event). The
+  run goes on, as after a refused trial.
+- A Stop while the roles are read ends the run as a stopped run. A new run that is started in that
+  moment runs alone: the first one sends and reports nothing more.
+
+Arena Studio is not edited on this branch. It shows a run that the runner refuses as one line in its
+Console log ("run error: ...") and, for a recorded run, closes the run record as aborted. A clearer
+message there is a follow-up. Its copy of the runner has a cache token (`?v=`) that is not changed,
+so a browser that holds the old file keeps the old behavior until its cache is renewed.
+
+**The page.** It says so in the protocol's lines when a protocol is opened and when a role changes,
+and refuses **Run** itself: "The protocol sets a level on Digital IO 1, and Digital IO 1 is an input
+now: the controller refuses such a level, so the run is not started. Set Digital IO 1 to Output
+first." A port that is off gets no line.
+
+Checked (2027-01-01, simulated controller only, not on the board): runner test 631 / 631 (28 new
+checks), session test 113 / 113, page unit test 631 / 631, link 174 / 174, frame 349 / 349, browser
+smoke 255 / 255, bridge test 772 / 772, the two simulated passes 116 / 0 / 0 and 106 / 0 / 4, the
+whole suite 89 of 89 files.
 
 ### What G6 Studio does not have, of the operations in `command-frame-operations-2026-12-31.md`
 

@@ -1446,13 +1446,312 @@ async function main() {
             resolvePatternId: () => 1,
             sleep: () => Promise.resolve()
         });
+        // A protocol with a Digital IO level: the runner asks the controller first what
+        // it can do (0xC2; this fake reports no role commands, so the roles are not asked).
         // setDigitalOut(2,1) -> 03 aa 02 01 ; setAnalogOut(2500=0x09C4) -> 03 a0 c4 09 ;
         // then the final STOP.
-        checkBytes('1st send: setDigitalOut(2,HIGH)', link.sent[0], '03 aa 02 01');
-        checkBytes('2nd send: setAnalogOut(2500 mV)', link.sent[1], '03 a0 c4 09');
+        checkBytes('asked first: what the controller can do (0xC2)', link.sent[0], '01 c2');
+        checkBytes('then: setDigitalOut(2,HIGH)', link.sent[1], '03 aa 02 01');
+        checkBytes('then: setAnalogOut(2500 mV)', link.sent[2], '03 a0 c4 09');
+        check('and nothing else before the final STOP', link.sent.length, 4);
         checkBytes('final STOP sent', link.sent[link.sent.length - 1], '01 30');
         check('no errors for valid I/O commands', summary.errors, 0);
         check('no skips for valid I/O commands', summary.skipped, 0);
+    }
+
+    console.log('\n=== runSequence: a Digital IO level and the role of its port ===');
+    {
+        const ROLE = { off: 0, in_trigger: 1, out_programmable: 2, out_debug_framescan: 3 };
+        // A controller that reports its capabilities (0xC2) and its roles (0xAD), and
+        // refuses a level (0xAA) for a port that is no output, as the firmware does.
+        const ctl = (o) => {
+            o = o || {};
+            const roles = (o.roles || ['out_programmable', 'in_trigger']).map((r) => ROLE[r]);
+            const text = (t) => Array.from(t).map((c) => c.charCodeAt(0));
+            return makeFakeLink({
+                reply: (bytes) => {
+                    const cmd = bytes[1];
+                    if (cmd === 0xc2) {
+                        if (o.noInfo) throw new Error('fake timeout');
+                        return new Uint8Array([4, 0, 0xc2, 1, o.noRoles ? 0x01 : 0x21]);
+                    }
+                    if (cmd === 0xad) return new Uint8Array([6, 0, 0xad, roles[0], 0, roles[1], 0]);
+                    if (cmd === 0xaa) {
+                        const port = bytes[2];
+                        if (roles[port - 1] === ROLE.off) roles[port - 1] = ROLE.out_programmable;
+                        if (o.refuseLevel || roles[port - 1] !== ROLE.out_programmable) {
+                            const t = text('Digital IO ' + port + ' role is in_trigger');
+                            return new Uint8Array([2 + t.length, 1, 0xaa].concat(t));
+                        }
+                    }
+                    return new Uint8Array([2, 0, cmd]);
+                }
+            });
+        };
+        const level = (channel, state) => ({
+            type: 'controller',
+            command_name: 'setDigitalOut',
+            channel,
+            state
+        });
+        const seq = (commands) => ({
+            steps: [{ kind: 'ref', conditionName: 'io', label: 'io', seqIdx: 0, dur: 0 }],
+            conditionsByName: new Map([['io', { name: 'io', commands }]]),
+            resolvePatternId: () => 1,
+            sleep: () => Promise.resolve()
+        });
+        const hex = (link) =>
+            link.sent.map((b) => b.map((x) => x.toString(16).padStart(2, '0')).join(' '));
+
+        // The pure parts.
+        const two = seq([level(2, 1), level(1, 0), level(2, 0)]);
+        checkDeep(
+            'the ports a trial order sets a level on, in order',
+            Runner.sequenceDigitalOutPorts(two.steps, two.conditionsByName),
+            [1, 2]
+        );
+        checkDeep(
+            'a condition that is not in the trial order does not count',
+            Runner.sequenceDigitalOutPorts(
+                two.steps,
+                new Map([
+                    ['io', { name: 'io', commands: [{ type: 'wait', duration: 1 }] }],
+                    ['unused', { name: 'unused', commands: [level(1, 1)] }]
+                ])
+            ),
+            []
+        );
+        const r = (a, b) => [
+            { port: 1, role: a },
+            { port: 2, role: b }
+        ];
+        check(
+            'outputs: the run can start',
+            Runner.digitalOutRefusal([1, 2], r('out_programmable', 'out_programmable')),
+            ''
+        );
+        check(
+            'a port that is off: the run can start (its first level makes it an output)',
+            Runner.digitalOutRefusal([1], r('off', 'off')),
+            ''
+        );
+        check(
+            'roles that were not read: the run can start',
+            Runner.digitalOutRefusal([1], null),
+            ''
+        );
+        checkBool(
+            'a trigger input and the frame-start output are both named',
+            /Digital IO 1 is a trigger input, Digital IO 2 is the frame-start output/.test(
+                Runner.digitalOutRefusal([1, 2], r('in_trigger', 'out_debug_framescan'))
+            )
+        );
+        check(
+            'a port the protocol does not drive is not named',
+            Runner.digitalOutRefusal([1], r('out_programmable', 'in_trigger')),
+            ''
+        );
+
+        // The port is an output: the roles are asked, then the run goes as before.
+        {
+            const link = ctl();
+            const runner = new Runner.ArenaRunner(link, Wire);
+            const summary = await runner.runSequence(seq([level(1, 1), level(1, 0)]));
+            checkDeep('an output: 0xC2, 0xAD, the two levels, the final STOP', hex(link), [
+                '01 c2',
+                '01 ad',
+                '03 aa 01 01',
+                '03 aa 01 00',
+                '01 30'
+            ]);
+            check('and no error', summary.errors, 0);
+        }
+        // The port is a trigger input: the run does not start.
+        {
+            const link = ctl({ roles: ['in_trigger', 'in_trigger'] });
+            const runner = new Runner.ArenaRunner(link, Wire);
+            const events = [];
+            let err = null;
+            try {
+                await runner.runSequence(
+                    Object.assign(seq([level(1, 1)]), { onProgress: (e) => events.push(e.phase) })
+                );
+            } catch (e) {
+                err = e;
+            }
+            checkBool(
+                'a trigger input: the run is refused and the port is named',
+                err &&
+                    err.code === 'ARENA_DIO_NOT_OUTPUT' &&
+                    /not started.*Digital IO 1 is a trigger input/.test(err.message),
+                err && err.message
+            );
+            checkDeep(
+                'nothing but the two reads was sent: no level, no display command, no STOP',
+                hex(link),
+                ['01 c2', '01 ad']
+            );
+            check('no run event was reported', events.length, 0);
+            check('the runner is not active afterward', runner.active, false);
+            // The same runner starts a run that it can drive.
+            const again = await runner.runSequence(seq([{ type: 'wait', duration: 0 }]));
+            checkBool('and a later run on the same runner starts', again.completed === true);
+        }
+        // The frame-start output is refused too; a port that is off is not.
+        {
+            const link = ctl({ roles: ['out_programmable', 'out_debug_framescan'] });
+            let err = null;
+            try {
+                await new Runner.ArenaRunner(link, Wire).runSequence(seq([level(2, 1)]));
+            } catch (e) {
+                err = e;
+            }
+            checkBool(
+                'the frame-start output: the run is refused',
+                err && /Digital IO 2 is the frame-start output/.test(err.message)
+            );
+            const off = ctl({ roles: ['off', 'in_trigger'] });
+            const s2 = await new Runner.ArenaRunner(off, Wire).runSequence(seq([level(1, 1)]));
+            checkBool(
+                'a port that is off: the run starts and the level is taken',
+                s2.errors === 0 && hex(off).indexOf('03 aa 01 01') === 2
+            );
+        }
+        // Firmware without the role commands is not asked for roles; a protocol
+        // without a level asks nothing.
+        {
+            const old = ctl({
+                noRoles: true,
+                roles: ['in_trigger', 'in_trigger'],
+                refuseLevel: false
+            });
+            await new Runner.ArenaRunner(old, Wire).runSequence(seq([level(1, 1)]));
+            checkBool(
+                'firmware without the role commands: 0xAD is not sent',
+                hex(old).indexOf('01 ad') < 0 && hex(old)[0] === '01 c2'
+            );
+            const none = ctl({ roles: ['in_trigger', 'in_trigger'] });
+            await new Runner.ArenaRunner(none, Wire).runSequence(
+                seq([{ type: 'controller', command_name: 'setAnalogOut', mv: 1000 }])
+            );
+            checkDeep('a protocol without a level: nothing is asked', hex(none), [
+                '03 a0 e8 03',
+                '01 30'
+            ]);
+        }
+        // The capabilities cannot be read: the run starts, and a refused level is an
+        // error of its step, with the controller's text; the run goes on.
+        {
+            const link = ctl({ noInfo: true, roles: ['in_trigger', 'in_trigger'] });
+            const events = [];
+            const summary = await new Runner.ArenaRunner(link, Wire).runSequence(
+                Object.assign(
+                    seq([
+                        level(1, 1),
+                        { type: 'controller', command_name: 'setAnalogOut', mv: 1000 }
+                    ]),
+                    { onProgress: (e) => events.push(e) }
+                )
+            );
+            const errs = events.filter((e) => e.phase === 'error');
+            check('a refused level is an error of the run', summary.errors, 1);
+            checkBool(
+                "the error names the port and carries the controller's text and reply",
+                errs.length === 1 &&
+                    /refused the level on Digital IO 1 \(Digital IO 1 role is in_trigger\)/.test(
+                        errs[0].reason
+                    ) &&
+                    errs[0].response &&
+                    errs[0].response.status === 1 &&
+                    errs[0].op === 'setDigitalOut'
+            );
+            checkBool(
+                'no "command" event for the level that was refused',
+                !events.some((e) => e.phase === 'command' && e.op === 'setDigitalOut')
+            );
+            checkBool(
+                'and the run goes on: the next command is sent, the run completes',
+                summary.completed === true && hex(link).indexOf('03 a0 e8 03') > 0
+            );
+        }
+        // Stop while the roles are read. A link whose answer to the role request waits
+        // until the test lets it go.
+        const held = (o) => {
+            const inner = ctl(o);
+            const link = {
+                connected: true,
+                sent: inner.sent,
+                release: null,
+                async send(bytes) {
+                    const reply = await inner.send(bytes);
+                    if (bytes[1] === 0xad) await new Promise((res) => (link.release = res));
+                    return reply;
+                }
+            };
+            return link;
+        };
+        const until = async (fn) => {
+            for (let i = 0; i < 200 && !fn(); i++) await new Promise((res) => setImmediate(res));
+        };
+        {
+            // No other run: the run ends as a stopped run, with its last event.
+            const link = held({ roles: ['out_programmable', 'out_programmable'] });
+            const runner = new Runner.ArenaRunner(link, Wire);
+            const events = [];
+            const run = runner.runSequence(
+                Object.assign(seq([level(1, 1)]), { onProgress: (e) => events.push(e) })
+            );
+            await until(() => link.release);
+            await runner.stop();
+            link.release();
+            const summary = await run;
+            checkBool(
+                'Stop while the roles are read: the run ends stopped, no level is sent',
+                summary.aborted === true &&
+                    summary.completed === false &&
+                    !hex(link).some((h) => h.startsWith('03 aa')) &&
+                    runner.active === false
+            );
+            checkBool(
+                'and it ends with the last event of a stopped run',
+                events.length > 0 && events[events.length - 1].phase === 'aborted',
+                events.map((e) => e.phase).join(',')
+            );
+        }
+        {
+            // Another run was started meanwhile: the first one sends and reports nothing
+            // more, and the second one is not disturbed.
+            const link = held({ roles: ['out_programmable', 'out_programmable'] });
+            const runner = new Runner.ArenaRunner(link, Wire);
+            const first = [];
+            const second = [];
+            const run1 = runner.runSequence(
+                Object.assign(seq([level(1, 1)]), { onProgress: (e) => first.push(e) })
+            );
+            await until(() => link.release);
+            const release1 = link.release;
+            link.release = null;
+            await runner.stop();
+            const run2 = runner.runSequence(
+                Object.assign(seq([level(2, 1)]), { onProgress: (e) => second.push(e) })
+            );
+            await until(() => link.release);
+            release1();
+            const s1 = await run1;
+            checkBool(
+                'a run stopped while the roles were read, with a new run started: it reports nothing',
+                s1.aborted === true && first.length === 0 && runner.active === true
+            );
+            link.release();
+            const s2 = await run2;
+            checkBool(
+                'and the new run runs alone: its level is sent, the first one never',
+                s2.completed === true &&
+                    hex(link).indexOf('03 aa 02 01') > 0 &&
+                    hex(link).indexOf('03 aa 01 01') < 0 &&
+                    second.some((e) => e.phase === 'command' && e.op === 'setDigitalOut')
+            );
+        }
     }
 
     console.log('\n=== runSequence: optional trial-boundary condition resolution ===');

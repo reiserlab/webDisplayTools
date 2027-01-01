@@ -671,22 +671,40 @@ async def run(args):
         lines = await text('#protoLines')
         rep.check('004_tall_4x10.pat is 4 x 10 panels' in lines and 'rows 1 to 2 of 4 reach the arena' in lines,
                   'a protocol with a larger pattern: the rows that reach the arena are named before the run', lines)
-        # A level on a Digital IO port that is no output: the controller refuses it and the
-        # run goes on without it, so the page says so before the run. Digital IO 2 is the
+        # A level on a Digital IO port that is no output: the controller refuses it, so the
+        # page says so when the protocol is opened and refuses the run. Digital IO 2 is the
         # frame-start output here, Digital IO 1 an output.
         ttl = PROTOCOL.replace('        range: 3\n', '        range: 3\n      - type: "controller"\n        command_name: "setDigitalOut"\n'
                                '        channel: 2\n        state: 1\n      - type: "controller"\n        command_name: "setDigitalOut"\n'
                                '        channel: 1\n        state: 1\n')
         await p.js('window.G6Studio.openProtocol(%s, "ttl.yaml"); true' % json.dumps(ttl))
         lines = await text('#protoLines')
-        rep.check('Digital IO 2 is the frame-start output now: the controller refuses the level' in lines and 'Digital IO 1 is' not in lines,
+        rep.check('Digital IO 2 is the frame-start output now: the controller refuses such a level' in lines and 'Digital IO 1 is' not in lines,
                   'a protocol that sets a level on a port that is no output: the port is named before the run, the output port is not', lines)
+        n_aa = await p.js(f'{SIM}.log.filter((c) => c === 0xaa).length')
+        n_08 = await p.js(f'{SIM}.log.filter((c) => c === 0x08).length')
+        await click(p, '#btnRun')
+        await asyncio.sleep(0.6)
+        note = await text('#notice')
+        rep.check(await p.js('!window.G6Studio.session.running') and 'Run refused' in note and 'Digital IO 2' in note
+                  and await p.js(f'{SIM}.log.filter((c) => c === 0xaa).length') == n_aa
+                  and await p.js(f'{SIM}.log.filter((c) => c === 0x08).length') == n_08 and await p.js(f'!{SIM}.displayActive'),
+                  'Run is refused: the notice names the port, no level and no trial is sent', note)
         await set_value(p, '#d2Role', 'out_programmable')
-        gone = await wait_for(p, "!document.getElementById('protoLines').textContent.includes('refuses the level')", 5)
+        gone = await wait_for(p, "!document.getElementById('protoLines').textContent.includes('refuses such a level')", 5)
         rep.check(gone, 'with the port set to Output the line is gone', await text('#protoLines'))
+        await click(p, '#btnRun')
+        ran = await wait_for(p, 'window.G6Studio.session.running', 4)
+        got = await wait_for(p, f'{SIM}.dioLevel[1] === 1 && {SIM}.dioLevel[0] === 1', 4)
+        rep.check(ran and got and not errors(), 'and the run starts and drives both ports', [ran, got, errors()])
+        rep.check(await p.js(f'{SIM}.log.filter((c) => c === 0xad).length') > 0 and await p.js(f'{SIM}.unknown === 0'),
+                  'the runner read the roles before it (0xAD), and no unknown command was sent')
+        await click(p, '#btnStop')
+        await wait_for(p, '!window.G6Studio.session.running', 5)
+        await asyncio.sleep(0.5)
         await set_value(p, '#d2Role', 'out_debug_framescan')
-        back = await wait_for(p, "document.getElementById('protoLines').textContent.includes('refuses the level')", 5)
-        rep.check(back and await p.js(f'{SIM}.dioRole[1] === 3'), 'and it is back when the port is the frame-start output again', await text('#protoLines'))
+        back = await wait_for(p, "document.getElementById('protoLines').textContent.includes('refuses such a level')", 5)
+        rep.check(back and await p.js(f'{SIM}.dioRole[1] === 3'), 'and the line is back when the port is the frame-start output again', await text('#protoLines'))
         await p.js('window.G6Studio.openProtocol(%s, "smoke.yaml"); true' % json.dumps(PROTOCOL))
         await click(p, '#btnRun')
         ran = await wait_for(p, 'window.G6Studio.session.running', 3)
@@ -749,8 +767,12 @@ async def run(args):
         rep.check(await p.js(f'{SIM}.unknown === 0'), 'the page sent no command the controller does not know, in the whole pass',
                   await p.js(f'{SIM}.unknown'))
         c2_now = await p.js(f'{SIM}.log.filter((c) => c === 0xc2).length')
-        rep.check(c2_at_connect >= 1 and c2_now == c2_at_connect * connects[0],
-                  f'in the simulator the controller info (0xC2) is asked at Connect only ({c2_at_connect} times at each of {connects[0]} connects), never after it', (c2_at_connect, c2_now))
+        # The runner asks it once more before a run whose protocol sets a Digital IO level
+        # (it reads the roles of the ports only from a controller that has role commands):
+        # one such run so far, "ttl.yaml" above.
+        rep.check(c2_at_connect >= 1 and c2_now == c2_at_connect * connects[0] + 1,
+                  f'in the simulator the controller info (0xC2) is asked at Connect ({c2_at_connect} times at each of {connects[0]} connects) '
+                  'and once before the one run that sets a Digital IO level, never else', (c2_at_connect, c2_now))
 
         print('\n== disconnect ==')
         await click(p, '#btnConnect')

@@ -1417,13 +1417,13 @@
 
     // A level for Digital IO 1 or 2 needs the port to be an output. The controller refuses
     // a level for a port that is a trigger input or the frame-start output (a port that is
-    // off becomes an output with its first level). The runner sets no role and does not
-    // look at the reply, so such a run goes on without the level and reports no error.
-    // The page says so before the run; it does not change the role by itself (the port
-    // may be cabled to a signal source).
+    // off becomes an output with its first level), and the runner does not start a run
+    // that sets a level on such a port. The page says so when the protocol is opened and
+    // refuses the run itself; it does not change the role (the port may be cabled to a
+    // signal source).
     // `dio`: the role record of the controller (Wire.decodeDioRole), null = not read.
     const DIO_ROLE_NOW = { in_trigger: 'an input', out_debug_framescan: 'the frame-start output' };
-    function digitalOutWarnings(ports, dio) {
+    function digitalOutBlockers(ports, dio) {
         const out = [];
         for (const port of ports || []) {
             const d = dio && dio[port - 1];
@@ -1436,9 +1436,9 @@
                     port +
                     ' is ' +
                     now +
-                    ' now: the controller refuses the level, and the run goes on without it. Set Digital IO ' +
+                    ' now: the controller refuses such a level, so the run is not started. Set Digital IO ' +
                     port +
-                    ' to Output before the run.'
+                    ' to Output first.'
             );
         }
         return out;
@@ -1716,7 +1716,7 @@
         commandRange,
         protocolPlan,
         digitalOutPorts,
-        digitalOutWarnings,
+        digitalOutBlockers,
         formatSeconds,
         createLog,
         hexBytes
