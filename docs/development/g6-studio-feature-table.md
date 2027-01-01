@@ -1783,6 +1783,15 @@ reply, read first, then ask"): the page's link reads all the time and Chrome's s
 so a tab held in the background should not stop the port from being read; this is not shown. The
 "replies dropped" count on the page would show it.
 
+**Michael's hands-on session (2026-12-31, 19:08 to 19:16):** the page at `628d5f7`, served by this
+session, in his own Chrome with Web Serial on the bench controller (10-10 v2, firmware `9884f90`). His
+report, in the planning session's window at 19:16: "I ran the hands on test -- all works!!! I have
+issues with the UI, but this is not the session to fix it in!" This is the first use of Chrome's own
+serial path with wire format version 2, and the first run of the link chip and of `628d5f7` on the
+board. It is his report: no page log was saved, and this session did not read the state he left. The
+UI issues are not named yet and nothing of the look was changed for them. `ad154b5` (the link's rule
+for 254 unanswered commands) came after his session and has not run on the board.
+
 ### The request number after the firmware's answer (2026-12-31, 19:20)
 
 The doubt of 18:10 ("a request number of 8 bits cannot make a reply unique") is answered: no byte
