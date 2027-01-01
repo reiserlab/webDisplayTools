@@ -53,7 +53,7 @@ Create patterns mathematically using spherical coordinate transformations.
 ### Common Workflow
 1. Select a **Pattern Type** (Square Grating, Sine Grating, Starfield, Edge, or Off/On)
 2. Choose **Motion Type** to set how the pattern wraps (Rotation, Expansion, or Translation)
-3. Adjust **Spatial Frequency** and other parameters
+3. Adjust **Spatial Wavelength (λ)** and other parameters
 4. Set **Step Size** to control animation speed (shown as frame count in green)
 5. Click **GENERATE** to create the pattern
 6. Preview with playback controls, then **Save** or capture to clipboard
@@ -74,7 +74,7 @@ Create patterns mathematically using spherical coordinate transformations.
 |-----------|-------------|
 | **Motion Type** | `Rotation` (horizontal stripes), `Expansion` (concentric rings), `Translation` (linear motion) |
 | **Pole Az/El** | Position of pattern pole (-180 to +180°, -90 to +90°) |
-| **Spatial Frequency** | Wavelength in pixels or degrees (auto-converts) |
+| **Spatial Wavelength (λ)** | Length of one full cycle, in pixels or degrees (auto-converts) |
 | **Duty (%)** | On-fraction for gratings (1-99%) |
 | **Step Size** | Animation speed - pixels or degrees per frame |
 | **Mode** | `GS16` (16 levels) or `GS2` (binary) |
@@ -252,7 +252,7 @@ The bottom bar shows:
 
 ## Tips
 
-- **Automatic conversion**: Spatial frequency shows pixel↔degree conversion automatically
+- **Automatic conversion**: Spatial wavelength shows pixel↔degree conversion automatically
 - **Frame count preview**: Shown in green next to Step Size
 - **Keyboard navigation**: Use arrow keys for frame-by-frame when viewer is focused
 - **Lock your arena**: Prevents accidental configuration changes mid-session
