@@ -85,6 +85,9 @@
      * @param {boolean} [opts.tee]      Analog Out is on a tee to both analog inputs, which are
      *                                  not calibrated (as on the bench): both read
      *                                  150 mV + 1.046 x the output, Analog In 2 5 mV more
+     * @param {number[]} [opts.dioRoles=[2, 1]]  the role codes of Digital IO 1 and 2 at the
+     *                                  start (0 off, 1 trigger input, 2 output, 3 frame start).
+     *                                  The default is the firmware's after a start
      * @param {boolean} [opts.dioLoop]  Digital IO 1 is cabled to 3 and 2 to 4 (as on the
      *                                  bench): while 3 / 4 are inputs they read the level
      *                                  that 1 / 2 drive as a programmable output
@@ -146,7 +149,11 @@
             frameCount: 0,
             aoMv: 0,
             aoMode: 0,
-            dioRole: [1, 1], // in_trigger after boot
+            // After a start the firmware has Digital IO 1 as a programmable output that
+            // drives low and Digital IO 2 as the trigger input (CommandProcessor::begin();
+            // the board answers `ad 00 02 00 01 01`). `dioRoles` starts the model otherwise:
+            // a program that left Digital IO 1 an input leaves [1, 1] until the next start.
+            dioRole: Array.isArray(o.dioRoles) ? [o.dioRoles[0] & 3, o.dioRoles[1] & 3] : [2, 1],
             dioLevel: [0, 0],
             d34Mode: 0,
             d34Edges: 0,

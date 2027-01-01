@@ -1398,6 +1398,52 @@
         return undefined;
     }
 
+    // Digital IO 1 and 2: the ports on which the trials set a level (`setDigitalOut`, 0xAA),
+    // in the conditions that the trial order uses.
+    function digitalOutPorts(exp, steps) {
+        const used = new Set((steps || []).map((s) => s && s.conditionName).filter(Boolean));
+        const ports = new Set();
+        for (const cond of (exp && exp.conditions) || []) {
+            if (!used.has(cond.name)) continue;
+            for (const cmd of cond.commands || []) {
+                if (!cmd || cmd.type !== 'controller' || cmd.command_name !== 'setDigitalOut')
+                    continue;
+                const port = Number(cmd.channel);
+                if (port === 1 || port === 2) ports.add(port);
+            }
+        }
+        return Array.from(ports).sort();
+    }
+
+    // A level for Digital IO 1 or 2 needs the port to be an output. The controller refuses
+    // a level for a port that is a trigger input or the frame-start output (a port that is
+    // off becomes an output with its first level). The runner sets no role and does not
+    // look at the reply, so such a run goes on without the level and reports no error.
+    // The page says so before the run; it does not change the role by itself (the port
+    // may be cabled to a signal source).
+    // `dio`: the role record of the controller (Wire.decodeDioRole), null = not read.
+    const DIO_ROLE_NOW = { in_trigger: 'an input', out_debug_framescan: 'the frame-start output' };
+    function digitalOutWarnings(ports, dio) {
+        const out = [];
+        for (const port of ports || []) {
+            const d = dio && dio[port - 1];
+            const now = d && DIO_ROLE_NOW[d.role];
+            if (!now) continue;
+            out.push(
+                'The protocol sets a level on Digital IO ' +
+                    port +
+                    ', and Digital IO ' +
+                    port +
+                    ' is ' +
+                    now +
+                    ' now: the controller refuses the level, and the run goes on without it. Set Digital IO ' +
+                    port +
+                    ' to Output before the run.'
+            );
+        }
+        return out;
+    }
+
     /**
      * Row 22 and 23. Check a parsed protocol against the card and the controller, and
      * build what the runner needs.
@@ -1669,6 +1715,8 @@
         isTrialParams,
         commandRange,
         protocolPlan,
+        digitalOutPorts,
+        digitalOutWarnings,
         formatSeconds,
         createLog,
         hexBytes
