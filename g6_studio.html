@@ -6719,8 +6719,10 @@ Studio.patternDuplicates = function (name) {
     if (!m || !m.duplicates) return null;
     return m.duplicates[name] || m.duplicates[sdLogicalName(name)] || null;
 };
+// Objects by pattern name have no prototype: a file may be named `constructor`.
+const byName = () => Object.create(null);
 function manifestFromTxt(parsed, arenaConfig) {
-    const m = { arenaConfig: arenaConfig || null, set_id: parsed.pattern_set_id || null, patterns: {} };
+    const m = { arenaConfig: arenaConfig || null, set_id: parsed.pattern_set_id || null, patterns: byName() };
     for (const p of parsed.patterns) m.patterns[p.name] = { index: p.index, sd_name: p.sd_name, preview: null };
     return m;
 }
@@ -6767,8 +6769,8 @@ Studio.onSdListing = function (names) {
         source: 'sd',
         arenaConfig: (Studio.currentRig && Studio.currentRig.arenaConfig) || 'G6_2x10',
         set_id: 'SD card',
-        patterns: {},
-        duplicates: {} // logical name -> [{index, sd_name}, ...] when >1 file shares it
+        patterns: byName(),
+        duplicates: byName() // logical name -> [{index, sd_name}, ...] when >1 file shares it
     };
     names.forEach((nm, i) => {
         if (!nm) return; // the card gave no name for this file

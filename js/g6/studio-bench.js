@@ -1021,6 +1021,9 @@
         try {
             await quiesceDisplay();
         } catch (e) {
+            const why = 'Upload: nothing was written, the display was not stopped: ' + errText(e);
+            clog(why, 'err');
+            say(why, 'warn');
             return { done: 0, failed: list.length };
         }
         const rig = Studio.rigArena ? Studio.rigArena() : null;

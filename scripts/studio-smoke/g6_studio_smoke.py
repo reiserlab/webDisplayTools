@@ -612,6 +612,16 @@ async def races(c):
     log = await c.ended(was)
     rep.check(bool(log) and log['summary']['outcome'] == 'COMPLETED', 'the next one lists the card again, and runs', log and log['summary'])
 
+    print('\n== names on the card, an upload whose first reading fails ==')
+    got = await c.js("(()=>{ const was = Studio.bench.state.names; Studio.onSdListing(['001_constructor.pat', '002_toString.pat', '003_toString.pat', '004___proto__.pat']);"
+                     " const m = Studio.patternSet; const r = [m.patterns.constructor.index, m.duplicates.toString.length, Object.keys(m.patterns).length, Studio.patternDuplicates('valueOf')]; Studio.onSdListing(was); return r; })()")
+    rep.check(got == [1, 2, 3, None], 'a file may be named like a property of every object', got)
+    await c.js("window.before = (q) => { if (q.opcode === G6Wire.encodeGetOperatingMode().opcode) throw new Error('lost'); }; true")
+    up = await c.js("Studio.sdUploadFiles([{ name: 'x.pat', bytes: new Uint8Array(10) }])")
+    await c.js('window.before = null; true')
+    rep.check(up == {'done': 0, 'failed': 1} and 'nothing was written' in await c.js('Studio.bench.log.text()'), 'the log says why no file was uploaded', up)
+    await c.wait('!Studio.bench.state.modeBad')
+
     print('\n== the log of a run that is not closed ==')
     was = await c.run_id()
     await start('true')
