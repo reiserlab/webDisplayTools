@@ -2070,7 +2070,13 @@ const G6Runner = (function () {
          *                                        BiasPlugin; LAB-303 connectors)
          * @param {boolean}  [a.bridgeRequired]  the run's record lives on the bridge (a
          *                                        recorded run): losing the bridge stops it even
-         *                                        when no step acts through the bridge
+         *                                        when no step acts through the bridge. A
+         *                                        protocol's own FicTrac `disconnect` then ends
+         *                                        the closed loop and leaves the bridge connected
+         * @param {function} [a.beforeEnd]       async (summary) => void, after the last Stop and
+         *                                        before the terminal event: what the caller knows
+         *                                        of the run goes into the summary here, so every
+         *                                        listener gets the same one
          * @param {function} [a.onProgress]      progress/event callback (see phases below)
          * @param {function} [a.timing]          async (durationSec, sleep) ⇒ trial end
          *                                        (defaults to host-side; firmware #4 swap)
@@ -2460,11 +2466,13 @@ const G6Runner = (function () {
                 summary.stopAcked = false;
                 let failed = 'not connected';
                 let error;
+                let response; // the controller's refusal of the Stop
                 if (run.stopping) {
                     try {
                         const reply = await run.stopping;
                         summary.stopAcked = reply.ok;
                         failed = reply.ok ? '' : 'status ' + reply.status;
+                        if (!reply.ok) response = reply;
                     } catch (e) {
                         error = e;
                         failed = e.message;
@@ -2476,7 +2484,21 @@ const G6Runner = (function () {
                     // that reached its end has not, and its display can still be on.
                     if (failed && (this._link.connected || summary.completed)) {
                         summary.errors++;
-                        emit({ phase: 'error', error, reason: stopNotConfirmed(failed) });
+                        emit({
+                            phase: 'error',
+                            op: 'stopDisplay',
+                            error,
+                            response,
+                            reason: stopNotConfirmed(failed)
+                        });
+                    }
+                    if (terminal && typeof a.beforeEnd === 'function') {
+                        try {
+                            await a.beforeEnd(summary);
+                        } catch (e) {
+                            summary.errors++;
+                            emit({ phase: 'error', error: e, reason: e.message });
+                        }
                     }
                     if (terminal) emit(terminal);
                 }
@@ -2632,6 +2654,19 @@ const G6Runner = (function () {
                     emit({ phase: 'command', index, step, op: ir.op });
                     return;
                 case 'fictracDisconnect':
+                    if (this._bridge && this._bridgeRequired) {
+                        // The bridge writes the record of this run: it stays to its end.
+                        this._disarmClosedLoop();
+                        emit({
+                            phase: 'command',
+                            index,
+                            step,
+                            op: ir.op,
+                            message:
+                                'the closed loop is off; the bridge stays connected, because it writes the record of this run'
+                        });
+                        return;
+                    }
                     if (this._bridge) {
                         try {
                             this._bridge.disconnect();

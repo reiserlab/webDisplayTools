@@ -46,6 +46,15 @@
                   .join('')
             : '';
 
+    // The bytes of a request or a reply for the record. The G6 stack (js/g6/) hands over
+    // objects: a command is {opcode, body}, a reply {status, opcode, payload}.
+    const bytesOf = (m) => {
+        if (!m || m.length !== undefined || m.opcode === undefined) return m;
+        const head = m.status === undefined ? [m.opcode] : [m.status, m.opcode];
+        return head.concat(Array.from(m.body || m.payload || []));
+    };
+    const opcodeOf = (m) => (m && m.opcode !== undefined ? m.opcode : m[1]);
+
     /**
      * The probe set. `sd:true` marks commands that touch the card (the
      * hypothesis ladder separates SD-touching from RAM-only replies).
@@ -91,7 +100,10 @@
                 optional: true
             }
         ];
-        return list.filter((p) => typeof p.enc === 'function');
+        // The G6 stack has no frames_sent counter.
+        return list.filter(
+            (p) => p.name !== 'frames_sent' || typeof W.encodeGetFramesSent === 'function'
+        );
     }
 
     /**
@@ -102,6 +114,8 @@
      * @param {function} [deps.log]   (msg, kind) → Console/rawLog line
      * @param {function} [deps.now]   monotonic ms clock (default performance.now / Date.now)
      * @param {function} [deps.sleep] (ms) → Promise (default setTimeout)
+     * @param {string[]} [deps.capabilities]  what the controller can do, when its 0xC2 record
+     *                                does not name it (the G6 stack)
      * @param {object} [deps.opts]    overrides for DEFAULTS
      */
     function createPostmortem(deps) {
@@ -153,12 +167,18 @@
                 return { name: p.name, skipped: 'encoder: ' + (e && e.message) };
             }
             const t0 = now();
-            const out = { name: p.name, phase, cmd: bytes[1], req: hex(bytes), sd: !!p.sd };
+            const out = {
+                name: p.name,
+                phase,
+                cmd: opcodeOf(bytes),
+                req: hex(bytesOf(bytes)),
+                sd: !!p.sd
+            };
             if (p.optional) out.optional = true; // status≠0 is an expected answer, not a failure
             try {
                 const resp = await session.send(bytes, { timeoutMs: opts.probeTimeoutMs });
                 out.dt = Math.round(now() - t0);
-                out.resp = hex(resp);
+                out.resp = hex(bytesOf(resp));
                 const d = W.decodeResponse(resp);
                 out.status = d ? d.status : null;
                 out.ok = !!(d && d.ok);
@@ -243,23 +263,29 @@
         /** Confirmation: one 0xC2 with a generous timeout. Resolves {confirmed, result}. */
         async function confirm() {
             const t0 = now();
-            const out = { name: 'controller_info', phase: 'confirm', cmd: 0xc2, req: '01c2' };
+            const ask = W.encodeGetControllerInfo();
+            const out = {
+                name: 'controller_info',
+                phase: 'confirm',
+                cmd: 0xc2,
+                req: hex(bytesOf(ask))
+            };
             let confirmed = false;
             let caps = null;
             let mac = null;
             try {
-                const resp = await session.send(W.encodeGetControllerInfo(), {
+                const resp = await session.send(ask, {
                     timeoutMs: opts.confirmTimeoutMs
                 });
                 out.dt = Math.round(now() - t0);
-                out.resp = hex(resp);
+                out.resp = hex(bytesOf(resp));
                 const d = W.decodeResponse(resp);
                 out.status = d ? d.status : null;
                 out.ok = !!(d && d.ok);
                 const info = W.decodeControllerInfo(resp);
                 if (info) {
                     out.decoded = info;
-                    caps = info.capabilities || [];
+                    caps = info.capabilities || deps.capabilities || [];
                     mac = info.mac || null;
                 }
                 // A reply that took longer than the normal 0x70 timeout is still a

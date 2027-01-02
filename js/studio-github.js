@@ -428,7 +428,9 @@
      * GET /repos (default_branch + existence/auth check) → GET contents (blob
      * sha, 404 ⇒ create) → PUT. All-or-nothing per file; the caller notifies.
      * @param {Function} fetchImpl injected fetch
-     * @param {object} a {owner, repo, token, path, message, contentText?, contentBytes?}
+     * @param {object} a {owner, repo, token, path, message, contentText?, contentBytes?,
+     *   expectSha?: the sha of the file the user agreed to replace, null = there was none;
+     *   another file there now is not replaced (step 'changed')}
      * @returns {{ok:boolean, status:number, branch?:string, updated?:boolean,
      *            data?:object, step?:string, error?:string}}
      */
@@ -443,6 +445,14 @@
             return { ok: false, step: 'get', status: cur.status, error: _apiError(cur) };
         }
         const sha = cur.ok && cur.data && !Array.isArray(cur.data) ? cur.data.sha : undefined;
+        if (a.expectSha !== undefined && (sha || null) !== a.expectSha) {
+            return {
+                ok: false,
+                step: 'changed',
+                status: 409,
+                error: a.path + ' was changed in the repository meanwhile. Save again.'
+            };
+        }
         const put = await run(
             fetchImpl,
             reqPutContents(

@@ -123,7 +123,9 @@ console.log('\n=== reads look like a Map of the effective sources ===');
 
 console.log('\n=== Studio contract (arena_studio.html source) ===');
 {
-    const studio = fs.readFileSync(path.join(__dirname, '..', 'arena_studio.html'), 'utf8');
+    // tests/test-g6-studio-page.js runs this file with STUDIO_PAGE.
+    const PAGE = process.env.STUDIO_PAGE || 'arena_studio.html';
+    const studio = fs.readFileSync(path.join(__dirname, '..', PAGE), 'utf8');
     const tag = studio.indexOf('<script src="js/studio-preview-sources.js');
     const firstModule = studio.indexOf('<script type="module">');
     checkBool(

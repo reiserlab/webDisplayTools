@@ -18,7 +18,10 @@ const S = require('../js/studio-replay.js');
 const RR = require('../js/runlog-replay.js');
 
 const ROOT = path.join(__dirname, '..');
-const studioHtml = fs.readFileSync(path.join(ROOT, 'arena_studio.html'), 'utf8');
+// The same checks for G6 Studio: tests/test-g6-studio-page.js runs this file with STUDIO_PAGE.
+const PAGE = process.env.STUDIO_PAGE || 'arena_studio.html';
+const G6 = PAGE === 'g6_studio.html';
+const studioHtml = fs.readFileSync(path.join(ROOT, PAGE), 'utf8');
 const viewerJs = fs.readFileSync(path.join(ROOT, 'js', 'arena-replay-viewer.js'), 'utf8');
 const viewerHtml = fs.readFileSync(path.join(ROOT, 'arena_replay_viewer.html'), 'utf8');
 
@@ -668,7 +671,8 @@ checkBool('Help text for the replay entry point', studioHtml.includes("'#replayO
 // Versions are bumped at RELEASE time (scripts/tiers/candidate.py), not per feature PR,
 // so this checks the invariant instead of pinning a number: the footer's version is the
 // newest entry in the release notes (the release commit updates both together).
-{
+// G6 Studio has no release yet.
+if (!G6) {
     const notes = fs.readFileSync(
         path.join(ROOT, 'docs', 'development', 'arena-studio-release-notes.md'),
         'utf8'

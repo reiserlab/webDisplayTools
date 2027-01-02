@@ -12,7 +12,11 @@
 const fs = require('fs');
 const path = require('path');
 const G = require('../js/studio-github.js');
-const studioHtml = fs.readFileSync(path.join(__dirname, '..', 'arena_studio.html'), 'utf8');
+// The same checks for G6 Studio: tests/test-g6-studio-page.js runs this file with STUDIO_PAGE.
+const PAGE = process.env.STUDIO_PAGE || 'arena_studio.html';
+const G6 = PAGE === 'g6_studio.html';
+const KEY = G6 ? 'g6studio_gh_pat' : 'studio_gh_pat';
+const studioHtml = fs.readFileSync(path.join(__dirname, '..', PAGE), 'utf8');
 
 let totalChecks = 0;
 let failures = 0;
@@ -151,11 +155,11 @@ checkBool(
 checkBool(
     'repo access is verified before a token is stored',
     signInBody.indexOf('GH.reqGetRepo(cs.repo.owner, cs.repo.name, token)') <
-        signInBody.indexOf("sessionStorage.setItem('studio_gh_pat'")
+        signInBody.indexOf("sessionStorage.setItem('" + KEY + "'")
 );
 checkBool(
     'choosing session-only Sign in removes an older remembered token',
-    signInBody.includes("localStorage.removeItem('studio_gh_pat')")
+    signInBody.includes("localStorage.removeItem('" + KEY + "')")
 );
 checkBool(
     'a stale Sign in response cannot replace a newer auth state',
@@ -583,6 +587,26 @@ console.log('=== run (injected fetch) ===');
     check('update ok+updated', [dc.ok, dc.updated], [true, true]);
     check('update PUT carries sha', api.calls.find((c) => c.method === 'PUT').body.sha, 'OLDBLOB');
 
+    // expectSha: only the file that the user agreed to replace is replaced.
+    for (const [what, expectSha, ok] of [
+        ['the same file', 'OLDBLOB', true],
+        ['another file', 'OTHER', false],
+        ['a file where there was none', null, false]
+    ]) {
+        const n = api.calls.length;
+        dc = await G.directCommit(api.fetchImpl, {
+            owner: 'course',
+            repo: 'data',
+            token: TOKEN,
+            path: 'protocols/bench03/looming.yaml',
+            message: 'save',
+            contentText: 'version: 3\n',
+            expectSha
+        });
+        const puts = api.calls.slice(n).filter((c) => c.method === 'PUT').length;
+        check('expectSha, ' + what, [dc.ok, puts], [ok, ok ? 1 : 0]);
+    }
+
     // binary payload: contentBytes → b64Bytes in the PUT body.
     api = fakeApi([
         ['/repos/course/data/contents/', { method: 'PUT', status: 201, data: {} }],
@@ -925,9 +949,11 @@ console.log('=== run (injected fetch) ===');
         );
         checkBool(
             'fmLogLevel offers behavior_v2 as the default option',
-            /<option value="behavior_v2">behavior_v2 \(compact — default\)<\/option>/.test(
-                studioHtml
-            ),
+            G6 // no choice: the bridge that runs decides the record
+                ? studioHtml.includes("Studio.LOG_LEVEL = 'behavior_v2'")
+                : /<option value="behavior_v2">behavior_v2 \(compact — default\)<\/option>/.test(
+                      studioHtml
+                  ),
             'option'
         );
         checkBool(

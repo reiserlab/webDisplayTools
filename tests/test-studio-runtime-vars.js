@@ -16,7 +16,10 @@ const RV = require('../js/studio-runtime-vars.js');
 const RuntimeControls = require('../js/runtime-controls.js');
 const v3 = require('../js/protocol-yaml-v3.js');
 const ROOT = path.join(__dirname, '..');
-const studioHtml = fs.readFileSync(path.join(ROOT, 'arena_studio.html'), 'utf8');
+// The same checks for G6 Studio: tests/test-g6-studio-page.js runs this file with STUDIO_PAGE.
+const PAGE = process.env.STUDIO_PAGE || 'arena_studio.html';
+const G6 = PAGE === 'g6_studio.html';
+const studioHtml = fs.readFileSync(path.join(ROOT, PAGE), 'utf8');
 const optoYaml = fs.readFileSync(
     path.join(ROOT, 'protocols', 'opto_intensity_runtime_test.yaml'),
     'utf8'
@@ -419,8 +422,10 @@ for (const id of ['runVarsCard', 'runVarsBody', 'runVarsStatus'])
     checkBool('element #' + id, studioHtml.includes('id="' + id + '"'));
 checkBool(
     'panel sits in the Run view before the sequence card',
-    studioHtml.indexOf('id="runVarsCard"') > studioHtml.indexOf('id="runBridge"') &&
-        studioHtml.indexOf('id="runVarsCard"') < studioHtml.indexOf('class="card seqlist"')
+    G6 // in its sidebar
+        ? studioHtml.indexOf('id="runVarsCard"') > studioHtml.indexOf('id="runView"')
+        : studioHtml.indexOf('id="runVarsCard"') > studioHtml.indexOf('id="runBridge"') &&
+              studioHtml.indexOf('id="runVarsCard"') < studioHtml.indexOf('class="card seqlist"')
 );
 checkBool(
     'Classic installs prepareRuntimeControls',
@@ -444,7 +449,8 @@ checkBool(
 );
 checkBool(
     'requires gate on runOnce and runCondition',
-    (studioHtml.match(/refuseUnsupportedRequires\(/g) || []).length >= 3
+    // G6 Studio: one start for both (startRun), so one call beside the definition
+    (studioHtml.match(/refuseUnsupportedRequires\(/g) || []).length >= (G6 ? 2 : 3)
 );
 // v0.85: the retired closed-loop `gain` is refused through the same run gate, and the
 // rig-derived display pitch reaches the runner + bridge (Console coupling box, no gain box).
@@ -463,7 +469,7 @@ checkBool(
 );
 checkBool(
     'Console has the coupling box and no gain box',
-    studioHtml.includes('id="cFtCoupling"') && !studioHtml.includes('id="cFtGain"')
+    (G6 || studioHtml.includes('id="cFtCoupling"')) && !studioHtml.includes('id="cFtGain"')
 );
 checkBool(
     'unsupportedRequires imported in the module block',
@@ -475,11 +481,11 @@ checkBool(
 );
 checkBool(
     'help text for the card',
-    studioHtml.includes("'#runVarsCard':") && studioHtml.includes("'#runVarsApply':")
+    studioHtml.includes("'#runVarsCard':") && (G6 || studioHtml.includes("'#runVarsApply':"))
 );
 checkBool(
     'footer carries a version stamp',
-    /Arena Studio v\d+(?:\.\d+)* \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} ET/.test(studioHtml)
+    /(?:Arena|G6) Studio v\d+(?:\.\d+)* \| \d{4}-\d{2}-\d{2} \d{2}:\d{2} ET/.test(studioHtml)
 );
 const idx = JSON.parse(fs.readFileSync(path.join(ROOT, 'protocols', 'index.json'), 'utf8'));
 checkBool(

@@ -1,0 +1,149 @@
+/* G6 Studio: page frame, Console strip and log, status row, parts of the Run view that the
+   Arena Studio page does not have. The colors are the tokens of g6_studio.html (:root), so that
+   every rule here follows the three looks. */
+
+/* IBM Plex Mono and JetBrains Mono, from this repository (SIL Open Font License, texts beside
+   the files). Nothing is loaded from another site. */
+@font-face{font-family:'IBM Plex Mono';font-weight:400;font-display:swap;src:url(fonts/IBMPlexMono-Regular.ttf) format('truetype')}
+@font-face{font-family:'IBM Plex Mono';font-weight:600 700;font-display:swap;src:url(fonts/IBMPlexMono-Bold.ttf) format('truetype')}
+@font-face{font-family:'JetBrains Mono';font-weight:400;font-display:swap;src:url(fonts/JetBrainsMono-Regular.ttf) format('truetype')}
+@font-face{font-family:'JetBrains Mono';font-weight:600 700;font-display:swap;src:url(fonts/JetBrainsMono-Bold.ttf) format('truetype')}
+
+h1,h2,h3,h4{font-family:var(--head)}
+:focus-visible{outline:2px solid var(--focus);outline-offset:1px}
+select,input{font-family:var(--mono)}
+
+/* ── header: name and menus, tabs and connection, open protocol ── */
+.sim-banner{flex:none;padding:3px 12px;text-align:center;font-size:11px;color:var(--warn);border-bottom:1px solid var(--border)}
+.top{flex:none;display:flex;align-items:center;gap:16px;min-height:34px;padding:0 12px;border-bottom:1px solid var(--border)}
+.brand{font-size:15px;font-weight:700;margin:0;white-space:nowrap}
+.beta{font-size:10px;border:1px solid var(--border);border-radius:9px;padding:0 7px;color:var(--dim)}
+.lnk{color:var(--dim);background:none;border:0;padding:4px 0;font-size:12px;white-space:nowrap;text-decoration:none}
+.lnk:hover{color:var(--hover)}
+.bar{flex:none;display:flex;align-items:center;gap:12px;min-height:38px;padding:0 12px;border-bottom:1px solid var(--border)}
+.tabs{display:flex;align-self:stretch}
+.tabs button{background:none;border:0;border-bottom:3px solid transparent;padding:3px 18px 0;color:var(--dim);font:700 13px var(--head);letter-spacing:.3px}
+.tabs button:hover{color:var(--hover)}
+.tabs button.on{color:var(--accent);border-bottom-color:var(--accent)}
+.status{font-weight:700;white-space:nowrap}
+.filebar{flex:none;display:flex;align-items:center;gap:8px;min-height:30px;padding:2px 12px;background:var(--surface);border-bottom:1px solid var(--border);min-width:0}
+.filebar .filemenu .menu{left:auto;right:0}
+.run-inline .bar-i{width:70px;height:5px;border-radius:3px;background:var(--track);overflow:hidden}
+.run-inline .bar-i i{display:block;height:100%;width:0;background:currentColor;transition:width .3s}
+
+/* ── Run ── */
+.seqlist h3,.mp-card h4{font-size:12px;letter-spacing:.4px;color:var(--text)}
+.meta-panel{top:0}
+.run-hint{margin-top:7px;min-height:15px;font-size:11px;color:var(--dim)}
+.up-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px 9px;margin-top:9px;font-size:11px}
+.pat-warn p{margin:0 0 5px}
+.pat-warn p:last-child{margin-bottom:0}
+.pat-warn .rw-err{color:var(--danger-text);font-weight:700}
+/* While a run is on, its STOP is the first thing in the card. */
+.launch-card{display:flex;flex-direction:column}
+.launch-card .running-panel{order:-1;flex-wrap:wrap;gap:8px 12px;padding:8px 12px;margin-bottom:6px}
+.launch-card h4{order:-2}
+.launch-card .rp-lead{font-size:13px;flex:1 1 100%}
+.scope-ctrls .pill{padding:3px 8px;font-size:11px}
+body.running .up-row{display:none}
+.launch-card .btn-stop{flex:1 1 100%}
+.rb-rec{font-size:11px;color:var(--text)}
+.rb-rec:empty{display:none}
+
+/* ── Console: the strip above the tools, and the log ── */
+.con-strip{flex:none;display:flex;flex-wrap:wrap;align-items:center;gap:5px 16px;padding:5px 12px;border-bottom:1px solid var(--border);background:var(--surface)}
+.con-set{display:flex;align-items:center;gap:8px;min-width:0}
+.con-lbl{font:700 11px var(--head);letter-spacing:.5px;text-transform:uppercase;color:var(--dim)}
+.con-seg{display:inline-flex;border:1px solid var(--edge);border-radius:6px;overflow:hidden}
+.con-seg button{background:none;border:0;color:var(--text);padding:3px 9px;font-size:12px}
+.con-seg button+button{border-left:1px solid var(--border)}
+.con-seg button:hover:not(:disabled){color:var(--hover)}
+.con-seg button:is([aria-pressed=true],[aria-checked=true]){background:var(--seg-on-bg);color:var(--seg-on-fg);font-weight:700}
+#btnStopDock[inert]{opacity:.35}
+.con-seg button:disabled{color:var(--dim);cursor:not-allowed}
+.con-cap{font-size:11px;color:var(--dim);white-space:nowrap}
+/* Two lines at most, so that a notice never moves a control. */
+.con-notice{flex:1 1 0;min-width:0;height:28px;line-height:14px;font-size:11px;color:var(--dim);display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;align-content:center}
+.con-notice.warn{color:var(--warn)}
+.con-outs{display:flex;gap:8px;margin-left:auto}
+.con-outs .pill{padding:3px 10px}
+.con-stop{min-width:92px;background:var(--danger);border:0;border-radius:6px;color:var(--on-danger);font:700 12px var(--head);padding:3px 10px}
+.con-stop:hover{filter:brightness(1.1)}
+.con-log{flex:1;min-height:0;display:flex;flex-direction:column}
+.con-logh{flex:none;display:flex;align-items:center;gap:8px;padding:5px 12px}
+.con-logh h3{margin:0;font-size:11px;letter-spacing:.5px;text-transform:uppercase;color:var(--dim)}
+.con-logh .pill{padding:1px 9px;font-size:11px}
+.clog{flex:1;min-height:80px;overflow:auto;padding:4px 12px;background:var(--inset);font-size:11px;line-height:1.5;color:var(--dim)}
+.clog div{white-space:pre-wrap;overflow-wrap:anywhere}
+.clog .l-time{margin-right:8px;opacity:.8}
+.clog .l-tx{color:var(--text)}
+.clog .l-warn{color:var(--warn)}
+.clog .l-err{color:var(--danger-text)}
+.log-hidden .clog{display:none}
+
+/* ── status row: what it drops, and in which order, is set by its own width ── */
+.sr-wrap{flex:none;position:relative;z-index:50;container-type:inline-size;border-top:1px solid var(--border);background:var(--surface)}
+.sr-row{display:flex;align-items:stretch;min-height:25px;padding:0 6px;font-size:11.5px}
+.sr-row [hidden]{display:none}
+.sr-empty{padding:4px 11px;color:var(--dim)}
+.sr-item{position:relative;display:flex;align-items:center;gap:7px;min-width:0;padding:3px 11px;border-right:1px solid var(--border);white-space:nowrap;cursor:default}
+.sr-item:is(:hover,:focus){background:var(--border)}
+.sr-label{font:700 10px var(--head);letter-spacing:.5px;text-transform:uppercase;color:var(--dim)}
+.sr-hint{color:var(--dim)}
+.sr-hint:empty{display:none}
+.sr-is-warn,.sr-is-warn :is(.sr-label,.sr-text,.sr-hint){color:var(--warn)}
+.sr-is-old :is(.sr-text,.sr-hint){color:var(--dim);font-style:italic}
+.sr-card{display:none;position:absolute;left:0;bottom:calc(100% + 4px);z-index:9;width:290px;padding:9px 12px 10px;background:var(--surface);color:var(--text);border:1px solid var(--dim);border-radius:8px;box-shadow:0 -6px 24px color-mix(in srgb,var(--shadow-c) 65%,transparent);white-space:normal}
+.sr-card::after{content:"";position:absolute;left:0;right:0;top:100%;height:6px}
+.sr-item:is(:hover,:focus)>.sr-card{display:block}
+.sr-row:has(.sr-item:hover) .sr-item:focus:not(:hover)>.sr-card{display:none}
+.sr-wrap h3{margin:0 0 4px;font-size:10px;letter-spacing:.5px;text-transform:uppercase;color:var(--dim)}
+.sr-wrap *+h3{margin-top:8px}
+.sr-wrap p{margin:2px 0 0;color:var(--dim)}
+.sr-wrap dl{display:grid;grid-template-columns:78px minmax(0,1fr);gap:1px 8px;margin:0}
+.sr-wrap dt{color:var(--dim)}
+.sr-wrap dd{margin:0;color:var(--text);overflow-wrap:anywhere}
+.sr-graph{margin-top:8px}
+.sr-graph svg{display:block;width:100%;height:36px;background:var(--inset);border-radius:4px}
+.sr-graph polyline{fill:none;stroke:var(--accent);stroke-width:1.5;vector-effect:non-scaling-stroke}
+.sr-ends{display:flex;justify-content:space-between;color:var(--dim);font-size:10px}
+.sr-more{display:none;margin-left:auto}
+.sr-more summary{list-style:none;cursor:pointer;padding:3px 10px;color:var(--dim);white-space:nowrap}
+.sr-more summary::-webkit-details-marker{display:none}
+.sr-more summary:hover{color:var(--hover)}
+.sr-more[open] summary{color:var(--accent)}
+.sr-all{position:absolute;right:8px;bottom:calc(100% + 6px);z-index:9;width:min(580px,calc(100vw - 16px));max-height:70vh;overflow:auto;padding:12px 14px;background:var(--surface);border:1px solid var(--dim);border-radius:8px;box-shadow:0 -8px 30px color-mix(in srgb,var(--shadow-c) 65%,transparent)}
+.sr-full+.sr-full{margin-top:10px;padding-top:10px;border-top:1px solid var(--border)}
+.sr-full>b{display:block;margin-bottom:4px}
+.sr-full.sr-is-warn{color:inherit}
+.sr-full.sr-is-warn>b{color:var(--warn)}
+@container (max-width:1180px){.sr-power .sr-hint{display:none}}
+@container (max-width:1060px){:is(.sr-board,.sr-link) .sr-hint{display:none}}
+@container (max-width:860px){.sr-board{display:none}.sr-more{display:block}
+  .sr-item{position:static}.sr-card{left:8px;max-width:calc(100% - 16px)}}
+@container (max-width:700px){.sr-label{display:none}.sr-item{padding:3px 8px}}
+@container (max-width:590px){.sr-load{display:none}}
+/* A link with faults (sr-stays) is never left out. */
+@container (max-width:440px){.sr-link:not(.sr-stays){display:none}.sr-item{padding:3px 6px}.sr-more summary{padding:3px 6px}}
+
+/* ── ? Help: texts at the pointer, and a card with first steps in each tab ── */
+.help-btn{background:transparent;border:1px solid var(--border);color:var(--dim);border-radius:50%;
+  width:26px;height:26px;flex:0 0 auto;font-size:13px;font-weight:700;cursor:pointer;font-family:var(--head);line-height:1;padding:0}
+.help-btn:hover{border-color:var(--help);color:var(--text)}
+body.helpmode .help-btn{background:var(--help);border-color:var(--help);color:var(--help-fg)}
+#helpTip{position:fixed;z-index:3000;max-width:340px;background:var(--tip-bg);border:1px solid var(--help);color:var(--tip-fg);
+  border-radius:8px;padding:8px 11px;font-size:12px;line-height:1.5;pointer-events:none;display:none;
+  box-shadow:0 6px 18px color-mix(in srgb,var(--shadow-c) 50%,transparent);font-family:var(--mono)}
+.help-card{display:none;flex:0 0 auto;border:1px solid var(--help);background:color-mix(in srgb,var(--help) 9%,transparent);border-radius:10px;
+  padding:9px 34px 9px 13px;margin:0 0 8px;font-size:12.5px;line-height:1.6;color:var(--text);position:relative}
+body.helpmode .help-card{display:block}
+body.helpmode .help-card.dismissed{display:none}
+.help-card b{color:var(--help-strong)}
+.help-card .help-x{position:absolute;top:6px;right:8px;background:transparent;border:0;color:var(--dim);cursor:pointer;font-size:13px;line-height:1}
+.help-card .help-x:hover{color:var(--text)}
+
+/* ── narrow pages ── */
+@media (max-width:1240px){.con-notice{order:9;flex-basis:100%}.con-notice:empty{display:none}}
+@media (max-width:860px){.run-view{height:auto}.top{gap:10px}.top .opt{display:none}.bar{flex-wrap:wrap}.tabs{min-height:36px}}
+@media (max-width:480px){.con-set{width:100%}.tabs button{padding-inline:10px}}
+@media (max-width:600px){#ghQuickLinks{display:none}.seqrow .nm{min-width:0}.dock-h{flex-wrap:wrap}#scopeCtrls{margin-left:0}}

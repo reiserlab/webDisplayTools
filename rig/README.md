@@ -53,7 +53,8 @@ publish JSON on `/arena/run_request`, read `/arena/run_status` (any ROS node can
 also works on the gateway's WebSocket). `pixi run remote -- run protocol.yaml [--experiment] [--json]`,
 `-- stop`, `-- status` (`--ws` for the WebSocket), or `StudioRemote` in `nodes/studio_remote.py`
 (also from MATLAB). The Studio still executes the steps; the gateway relays requests and
-statuses (`nodes/remote_relay.py`). Gateway test: `pixi run test-remote`. Reference: [`docs/development/studio-remote-control.md`](../docs/development/studio-remote-control.md).
+statuses (`nodes/remote_relay.py`). Many runs in a row: `pixi run remote-loop -- protocol.yaml --runs 200`
+(`nodes/studio_loop.py`). Gateway test: `pixi run test-remote`. Reference: [`docs/development/studio-remote-control.md`](../docs/development/studio-remote-control.md).
 
 The ROS distribution is one switch (2026-11-05): `[feature.jazzy]` / `[feature.lyrical]` in
 `pixi.toml` carry the RoboStack channel, the mutex pin, the Python pin and the Zenoh config paths;

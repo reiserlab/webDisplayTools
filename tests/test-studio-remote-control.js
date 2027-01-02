@@ -562,7 +562,10 @@ console.log('\n=== decide: what an inbound run_request does ===');
 console.log('\n=== the page carries the same copy and wiring (static) ===');
 {
     const root = path.join(__dirname, '..');
-    const studio = fs.readFileSync(path.join(root, 'arena_studio.html'), 'utf8');
+    // tests/test-g6-studio-page.js runs this file with STUDIO_PAGE.
+    const PAGE = process.env.STUDIO_PAGE || 'arena_studio.html';
+    const G6 = PAGE === 'g6_studio.html';
+    const studio = fs.readFileSync(path.join(root, PAGE), 'utf8');
     check(
         'banner copy',
         RC.BANNER_TEXT,
@@ -698,16 +701,18 @@ console.log('\n=== the page carries the same copy and wiring (static) ===');
         'the URL write side mirrors remote mode; ?remote=1 requests it at load',
         studio.includes(
             'remote: !!(Studio.remote && (Studio.remote.on || Studio.remote.requested))'
-        ) && studio.includes('if (state.remote === true && Studio.remote) {')
+        ) && /if \(state\.remote === true && Studio\.remote\)/.test(studio)
     );
     checkBool(
         'soak refuses while remote control is on or requested',
-        studio.includes('Soak is not available in remote-control mode')
+        G6
+            ? !/fmSoak|Studio\.soak/.test(studio) // the soak is run from Python
+            : studio.includes('Soak is not available in remote-control mode')
     );
     checkBool(
         'the Run button and the remote experiment gate share ONE predicate (Studio.runExperimentGate)',
         studio.includes('Studio.runExperimentGate = () => runExperimentGate().gate;') &&
-            studio.includes('const verdict = runExperimentGate();') &&
+            studio.includes('const ' + (G6 ? 'v' : 'verdict') + ' = runExperimentGate();') &&
             studio.split('Meta.canRunExperiment(').length === 2
     );
     const gateAt = glue.indexOf('RC.experimentGate({');

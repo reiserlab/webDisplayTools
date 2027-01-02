@@ -268,6 +268,8 @@ studio-emulator = "python tests/studio_emulator.py"
 # Over ROS 2 by default (/arena/run_request → /arena/run_status); `--ws [URL]` uses the gateway's WebSocket.
 # Exit 0 only when the run ended `done`. Python API: nodes/studio_remote.py (StudioRemote), also for MATLAB.
 remote = "python nodes/studio_remote.py"
+# many runs in a row over remote control, until one is not clean: `pixi run remote-loop -- protocol.yaml --runs 20`
+remote-loop = "python nodes/studio_loop.py"
 # the gateway's relay against a real bridge node: fake Studio + controllers on both transports + the client (≈ 30 s; port 7447 free)
 test-remote = "python tests/test_remote_relay.py"
 # ── MCAP record + converter ──────────────────────────────────────────────────

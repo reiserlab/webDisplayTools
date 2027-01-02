@@ -164,7 +164,7 @@
                                       reply.status +
                                       ')'
                               ),
-                              { status: reply.status }
+                              { status: reply.status, reply }
                           );
                       }
                   })

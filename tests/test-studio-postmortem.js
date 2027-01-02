@@ -1152,6 +1152,85 @@ function hostSlowModel(opts) {
         }
     }
 
+    console.log('\n=== the G6 stack (js/g6/): requests and replies are objects ===');
+    {
+        const G6 = require('../js/g6/wire.js');
+        const asked = [];
+        const res = await PM.createPostmortem({
+            wire: G6,
+            session: {
+                send: async (cmd) => {
+                    asked.push(cmd.opcode);
+                    return {
+                        ok: true,
+                        status: 0,
+                        opcode: cmd.opcode,
+                        payload: Uint8Array.from([1, 2])
+                    };
+                }
+            },
+            log: function () {}
+        }).confirm();
+        check('asked for the controller info', asked, [0xc2]);
+        check(
+            'request and reply are in the record as bytes',
+            [res.result.req, res.result.resp],
+            ['c2', '00c20102']
+        );
+
+        // The whole self-reset path, answered by the firmware (the simulated controller).
+        const ctl = await require('./g6-sim-controller.js').controller();
+        const session = {
+            connected: false,
+            bridge: null,
+            reconnect: async () => {
+                session.connected = true;
+            },
+            send: async (cmd) => {
+                asked.push(cmd.opcode);
+                const args = Array.from(cmd.body || []);
+                const r = ctl.handle(Uint8Array.from([1 + args.length, cmd.opcode, ...args]));
+                return { status: r[1], ok: r[1] === 0, opcode: r[2], payload: r.slice(3) };
+            }
+        };
+        const info = G6.decodeControllerInfo(await session.send(G6.encodeGetControllerInfo()));
+        const examine = () => {
+            asked.length = 0;
+            session.connected = false;
+            return PM.createPostmortem({
+                wire: G6,
+                session,
+                capabilities: ['health'],
+                sleep: async () => {},
+                log: function () {}
+            }).run({ policy: 'halt', expectMac: info.mac });
+        };
+        let end = await examine();
+        check(
+            'the controller is identified',
+            [end.reset.identityOk, end.outcome],
+            [true, 'self-reset']
+        );
+        check(
+            'health and firmware are read, and no probe is left out',
+            [
+                !!end.reset.health.decoded,
+                end.reset.post.filter((p) => p.skipped).map((p) => p.name),
+                end.reset.post.some((p) => p.name === 'firmware_version' && p.decoded)
+            ],
+            [true, [], true]
+        );
+        check('no command that the firmware does not have', ctl.state.unknown, 0);
+        const on = G6.encodeAllOn(3);
+        await session.send(on);
+        end = await examine();
+        check(
+            'a display that still runs is seen: it did not reset',
+            [end.reset.displayActive, end.recovered],
+            [true, false]
+        );
+    }
+
     console.log('\n=== Summary ===');
     console.log(`${totalChecks - failures} / ${totalChecks} checks passed`);
     process.exit(failures === 0 ? 0 : 1);
