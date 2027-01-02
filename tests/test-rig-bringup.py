@@ -28,8 +28,8 @@ macOS and Linux; on Windows it does not (not tested there).
 What it pins:
   1. The catalog (checks.toml) is sound and covers what the plan asks for.
   2. the lab's Python interface (arena_interface) builds every request, and rig/bringup/records.py
-     reads every record, exactly as the JavaScript wire modules do
-     (tests/rig-bringup-wire-helper.js runs the real ones on the same bytes).
+     reads every record, exactly as the JavaScript wire module of the G6 pages does (js/g6/wire.js)
+     (tests/rig-bringup-wire-helper.js runs the real one on the same bytes).
   3. A whole run against the simulated controller: results, exit status, report, record.
   4. The verdict of each built check when the controller reports a fault, and the cases a
      review found (2026-12-21): no command to firmware that lacks it, a panel that comes and
@@ -158,26 +158,6 @@ class _Commands:
 cmd = _Commands()
 
 
-def page_form(command: bytes) -> bytes:
-    """A command as the page's encoders build it and its simulated controller takes it:
-    [count, opcode, arguments]; a streamed frame is [0x32, length (2 bytes), payload]. The
-    bring-up's own commands start with the opcode: the frame around them is the link's."""
-    if command[0] == 0x32:
-        return bytes([0x32]) + (len(command) - 1).to_bytes(2, "little") + command[1:]
-    return bytes([len(command)]) + command
-
-
-def from_page(reply: bytes) -> bytes:
-    """A reply of the page's form [count, status, echo, payload] as the link gives one:
-    [echo, status, payload]."""
-    return bytes([reply[2], reply[1]]) + reply[3:]
-
-
-def to_page(reply: bytes) -> bytes:
-    """The other way round, for the page's decoders."""
-    return bytes([len(reply), reply[1], reply[0]]) + reply[2:]
-
-
 BLOCK = records.PATTERN_BLOCK_MAX  # the most bytes of a file in one reply
 
 
@@ -197,7 +177,6 @@ def check(name: str, ok: bool, info: str = "") -> None:
 
 # A test that cannot run where the tests run is skipped, with the reason, and the run lists it.
 NO_SIGSTOP = "this computer cannot hold a process up and let it go on (no SIGSTOP: Windows)"
-NO_COPY = "the repository's copy of the firmware simulator (sim/) is not on this branch yet"
 skipped: list[tuple[str, str]] = []
 # What the tests run on a changed reply only. Every whole run prints this list, so a run with
 # no failure does not read as proof of these on the firmware (LAB-399).
@@ -267,10 +246,10 @@ def power_input_as_on_the_page(reply):
 
 
 def run_helper(node: str, sim_options: dict, steps: list[dict]) -> dict:
-    """The JavaScript wire modules on the same bytes (tests/rig-bringup-wire-helper.js). The
+    """The JavaScript wire module (js/g6/wire.js) on the same bytes (tests/rig-bringup-wire-helper.js). The
     helper holds no controller. A step with "command" is asked of the firmware simulator
     here ("waitMs": a wait before it), and the helper decodes that reply; a step with "raw"
-    is a reply as it is. Both in the page's form."""
+    is a reply as it is. Both as the link gives a reply: [opcode, status, payload]."""
     job, sim = [], None
     try:
         for step in steps:
@@ -279,7 +258,10 @@ def run_helper(node: str, sim_options: dict, steps: list[dict]) -> dict:
                 continue
             sim = sim or SimLink(sim_options)
             time.sleep(step.get("waitMs", 0) / 1000)
-            job.append({"raw": to_page(sim.request(step["command"])).hex(" "), "decoder": step.get("decoder"), "then": step.get("then")})
+            reply = sim.request(step["command"])
+            if reply[:1] != step["command"][:1]:  # as the script's own link and the page's link require
+                raise RuntimeError(f"the reply to 0x{step['command'][0]:02X} names another command: {reply[:2].hex(' ')}")
+            job.append({"raw": reply.hex(" "), "decoder": step.get("decoder"), "then": step.get("then")})
     finally:
         if sim:
             sim.close()
@@ -1035,40 +1017,40 @@ def catalog() -> None:
 @section(1, real_rate=True)
 def wire_and_records() -> None:
     # ── 2. the library's requests and records.py against the JavaScript wire ──
-    print("== arena_interface and records.py against js/arena-wire-g6.js and js/g6-studio-wire.js")
+    print("== arena_interface and records.py against js/g6/wire.js")
     steps = [
-        (cmd.get_controller_info(), "ArenaWireG6.decodeControllerInfo", records.decode_controller_info),
-        (cmd.get_firmware_version(), "ArenaWireG6.decodeFirmwareVersion", records.decode_firmware_version),
-        (cmd.get_panel_inventory(), "ArenaWireG6.decodePanelInventory", records.decode_panel_inventory),
-        (cmd.get_health(), "ArenaWireG6.decodeHealth", records.decode_health),
-        (cmd.get_panel_reply_stats(), "ArenaWireG6.decodePanelReplySummary", records.decode_panel_reply_summary),
-        (cmd.get_panel_tail(), "ArenaWireG6.decodePanelTailTable", records.decode_panel_tail_table),
-        (cmd.get_operating_mode(), "G6StudioWire.decodeOperatingMode", records.decode_operating_mode),
-        (cmd.get_metronome(), "G6StudioWire.decodeMetronome", records.decode_metronome),
-        (cmd.get_power_input(), "G6StudioWire.decodePowerInput", power_input_as_on_the_page),
-        (cmd.get_panel_identity(), "G6StudioWire.decodeIdentitySummary", records.decode_identity_summary),
-        (cmd.identity_sweep(), "ArenaWireG6.decodePanelInventory", records.decode_panel_inventory),
-        (cmd.get_panel_identity(), "G6StudioWire.decodeIdentitySummary", records.decode_identity_summary),
-        (cmd.get_panel_identity(1), "G6StudioWire.decodePanelIdentity", records.decode_panel_identity),
-        (cmd.get_panel_identity(8), "G6StudioWire.decodePanelIdentity", records.decode_panel_identity),
-        (cmd.get_panel_identity(20), "G6StudioWire.decodePanelIdentity", records.decode_panel_identity),
-        (cmd.get_analog_samples(count=5), "G6StudioWire.decodeAnalogSamples", records.decode_analog_samples),
-        (cmd.get_analog_samples(5100, 26), "G6StudioWire.decodeAnalogSamples", records.decode_analog_samples),
-        (cmd.get_frame_position(), "ArenaWireG6.decodeFramePosition", records.decode_frame_position),
+        (cmd.get_controller_info(), "G6Wire.decodeControllerInfo", records.decode_controller_info),
+        (cmd.get_firmware_version(), "G6Wire.decodeFirmwareVersion", records.decode_firmware_version),
+        (cmd.get_panel_inventory(), "G6Wire.decodePanelInventory", records.decode_panel_inventory),
+        (cmd.get_health(), "G6Wire.decodeHealth", records.decode_health),
+        (cmd.get_panel_reply_stats(), "G6Wire.decodePanelReplySummary", records.decode_panel_reply_summary),
+        (cmd.get_panel_tail(), "G6Wire.decodePanelTailTable", records.decode_panel_tail_table),
+        (cmd.get_operating_mode(), "G6Wire.decodeOperatingMode", records.decode_operating_mode),
+        (cmd.get_metronome(), "G6Wire.decodeMetronome", records.decode_metronome),
+        (cmd.get_power_input(), "G6Wire.decodePowerInput", power_input_as_on_the_page),
+        (cmd.get_panel_identity(), "G6Wire.decodeIdentitySummary", records.decode_identity_summary),
+        (cmd.identity_sweep(), "G6Wire.decodePanelInventory", records.decode_panel_inventory),
+        (cmd.get_panel_identity(), "G6Wire.decodeIdentitySummary", records.decode_identity_summary),
+        (cmd.get_panel_identity(1), "G6Wire.decodePanelIdentity", records.decode_panel_identity),
+        (cmd.get_panel_identity(8), "G6Wire.decodePanelIdentity", records.decode_panel_identity),
+        (cmd.get_panel_identity(20), "G6Wire.decodePanelIdentity", records.decode_panel_identity),
+        (cmd.get_analog_samples(count=5), "G6Wire.decodeAnalogSamples", records.decode_analog_samples),
+        (cmd.get_analog_samples(5100, 26), "G6Wire.decodeAnalogSamples", records.decode_analog_samples),
+        (cmd.get_frame_position(), "G6Wire.decodeFramePosition", records.decode_frame_position),
     ]
     job = [{"command": f, "decoder": d, "waitMs": 100} for f, d, _ in steps]
     helper = run_helper(node, {"absent": [8]}, job)
     for (frame, decoder, py_decode), reply in zip(steps, helper["replies"]):
-        py = py_decode(from_page(bytes.fromhex(reply["hex"])))
+        py = py_decode(bytes.fromhex(reply["hex"]))
         diffs: list[str] = []
         if py is None or reply["decoded"] is None:
             diffs.append(f"Python {'None' if py is None else 'record'}, JavaScript {'null' if reply['decoded'] is None else 'record'}")
         else:
             same(py, reply["decoded"], "reply", diffs)
         check(f"0x{frame[0]:02X} {decoder.split('.')[1]} decodes the same in Python", not diffs, "; ".join(diffs[:4]))
-        if decoder == "G6StudioWire.decodePowerInput":
+        if decoder == "G6Wire.decodePowerInput":
             on_page = {snake(k) for k in reply["decoded"] or {}}
-            whole = records.decode_power_input(from_page(bytes.fromhex(reply["hex"]))) or {}
+            whole = records.decode_power_input(bytes.fromhex(reply["hex"])) or {}
             check(
                 "the power input fields left out of that comparison are in the Python record and not on the page (when the page gets one, compare it there)",
                 all(k in whole and k not in on_page for k in POWER_INPUT_NOT_ON_THE_PAGE) and set(whole) - set(POWER_INPUT_NOT_ON_THE_PAGE) <= on_page,
@@ -1076,22 +1058,22 @@ def wire_and_records() -> None:
             )
     # The row setting, the card and the Qwiic jack.
     more = [
-        (cmd.get_active_rows(), "ArenaWireG6.decodeActiveRows"),
-        (cmd.get_file_count(), "ArenaWireG6.decodeFileCount"),
-        (cmd.get_pattern_filename(2), "ArenaWireG6.decodePatternFilename"),
-        (cmd.get_pattern_info(2), "ArenaWireG6.decodePatternInfo"),
-        (cmd.get_pattern_info(2), "G6StudioWire.decodePatternInfoFlags"),
-        (cmd.get_pattern_block(2, 16, 100), "ArenaWireG6.decodePatternBlock"),
-        (cmd.get_i2c_scan(), "ArenaWireG6.decodeI2cScan"),
-        (cmd.get_pattern_filename(99), "ArenaWireG6.decodePatternFilename"),
-        (cmd.get_pattern_info(99), "ArenaWireG6.decodePatternInfo"),
+        (cmd.get_active_rows(), "G6Wire.decodeActiveRows"),
+        (cmd.get_file_count(), "G6Wire.decodeFileCount"),
+        (cmd.get_pattern_filename(2), "G6Wire.decodePatternFilename"),
+        (cmd.get_pattern_info(2), "G6Wire.decodePatternInfo"),
+        (cmd.get_pattern_info(CARD_FILES), "G6Wire.decodePatternInfo"),  # the last file of the card
+        (cmd.get_pattern_block(2, 16, 100), "G6Wire.decodeBlock"),
+        (cmd.get_i2c_scan(), "G6Wire.decodeI2cScan"),
+        (cmd.get_pattern_filename(99), "G6Wire.decodePatternFilename"),
+        (cmd.get_pattern_info(99), "G6Wire.decodePatternInfo"),
     ]
     try:
         card_js, why = run_helper(node, {"rows": 2}, [{"command": f, "decoder": d} for f, d in more])["replies"], ""
     except RuntimeError as e:
         card_js, why = [], str(e)
     check("the wire helper decodes the replies to the card commands", bool(card_js), why[-300:])
-    rep_ = [(from_page(bytes.fromhex(r["hex"])), r["decoded"]) for r in card_js]
+    rep_ = [(bytes.fromhex(r["hex"]), r["decoded"]) for r in card_js]
     if rep_:
         diffs = []
         rows_py = records.decode_active_rows(rep_[0][0])
@@ -1101,13 +1083,19 @@ def wire_and_records() -> None:
         check("0x82 decodePatternFilename decodes the same in Python", records.decode_pattern_filename(rep_[2][0]) == rep_[2][1] and rep_[2][1], str(rep_[2][1]))
         info_py = records.decode_pattern_info(rep_[3][0])
         diffs = []
-        same({k: v for k, v in info_py.items() if k not in ("stored_byte", "old_file")}, rep_[3][1], "pattern info", diffs)
-        same({k: info_py[k] for k in ("stored_byte", "old_file")}, rep_[4][1], "pattern info flags", diffs)
-        check("0x88 decodePatternInfo and decodePatternInfoFlags decode the same in Python", not diffs and info_py["file_size"] > 116 and info_py["stored_byte"] == rep_[3][1]["dutyCycle"], "; ".join(diffs))
+        same(info_py, rep_[3][1], "pattern info", diffs)
+        check("0x88 decodePatternInfo decodes the same in Python, with the stored byte and the mark of an old file", not diffs and info_py["file_size"] > 116 and info_py["stored_byte"] == rep_[3][1]["storedByte"], "; ".join(diffs))
+        last_py, diffs = records.decode_pattern_info(rep_[4][0]), []
+        same(last_py, rep_[4][1], "pattern info", diffs)
+        check(
+            "0x88 of the last file of the card decodes the same too, and the two files differ in the mark of an old file (both states of the flag are read)",
+            not diffs and last_py is not None and {info_py["old_file"], last_py["old_file"]} == {True, False},
+            f"{diffs[:3]} file 2: {info_py['old_file']} {info_py['stored_byte']}, last: {last_py and (last_py['old_file'], last_py['stored_byte'])}",
+        )
         blk_py = records.decode_pattern_block(rep_[5][0])
         blk_js = rep_[5][1]
         check(
-            "0x8C decodePatternBlock decodes the same in Python: size, offset, generation, index and the bytes",
+            "0x8C decodeBlock decodes the same in Python: size, offset, generation, index and the bytes",
             blk_py is not None
             and (blk_py["file_size"], blk_py["offset"], blk_py["generation"], blk_py["index"], list(blk_py["data"])) == (blk_js["fileSize"], blk_js["offset"], blk_js["generation"], blk_js["index"], blk_js["data"])
             and (blk_py["offset"], blk_py["index"], len(blk_py["data"])) == (16, 2, 100)
@@ -1156,6 +1144,7 @@ def wire_and_records() -> None:
         "stop": m.stop_display(),
         "trial_play": m.trial_params(m.TrialMode.OPEN_LOOP, 8, frame_rate=20, duration=4.0),
         "trial_back": m.trial_params(m.TrialMode.OPEN_LOOP, 300, frame_rate=-100, initial_frame=7, gain=-3, duration=2.5),
+        "trial_range_2": m.trial_params(m.TrialMode.OPEN_LOOP, 8, frame_rate=20, duration=4.0, brightness_range=2),
         "frame_position": m.get_frame_position(),
         "analog_samples_latest": m.get_analog_samples(),
         "analog_samples_1": m.get_analog_samples(None, 1),
@@ -1163,7 +1152,6 @@ def wire_and_records() -> None:
         "stream_frame": m.stream_frame(bytes(i & 0xFF for i in range(4 + 20 * 203))),
         "set_operating_mode_0": m.set_operating_mode(0),
         "set_operating_mode_1": m.set_operating_mode(1),
-        "set_refresh_rate_200": m.set_refresh_rate(200),
         "set_ao_0": m.set_ao_voltage(0),
         "set_ao_5000": m.set_ao_voltage(5000),
         "get_ao": m.get_ao_voltage(),
@@ -1185,28 +1173,36 @@ def wire_and_records() -> None:
         "get_crash_report": m.get_crash_report(),
         "get_sd_info": m.get_sd_info(),
     }
-    # With the frame a block request names its length in 2 bytes (blocks of up to 4096 bytes);
-    # the page's encoder still writes 1 byte. Those two requests are compared up to the length.
-    def as_page(k, v) -> str:
-        page = page_form(v.command)
-        if int(v.opcode) == 0x8C:
-            page = bytes([page[0] - 2]) + page[1:-2]  # without the two bytes of the length, and the count with them
-        return page.hex(" ")
+    # A whole block: the library asks for the most the controller gives (4096 bytes), the page
+    # for what it reads at a time (480). Those two requests are compared up to the length.
+    # A trial with no range named: the library ends the command after the duration, the page
+    # adds the byte 0. Both mean the byte stored in the pattern (contract: TRIAL_PARAMS
+    # param 11). With a range named the two are the same bytes (trial_range_2).
+    def but_length(k: str, command: str) -> str:
+        return command[: -len("00 00")] if k == "pattern_block_whole" else command
 
-    def of_page(k) -> str:
-        if int(lib[k].opcode) != 0x8C:
-            return enc[k]
-        page = bytes.fromhex(enc[k])
-        return (bytes([page[0] - 1]) + page[1:-1]).hex(" ")  # without its one byte of length
+    def as_page(k: str, command: str) -> str:
+        return command + " 00" if k in ("trial_play", "trial_back") else but_length(k, command)
 
-    wrong = [k for k, v in lib.items() if as_page(k, v) != of_page(k)]
+    wrong = [k for k, v in lib.items() if as_page(k, v.command.hex(" ")) != but_length(k, enc.get(k, ""))]
     check(
-        "the length of a block request: the library asks for 100 and for 4096 bytes (a whole block) in 2 bytes, the page for 100 and for 184 in 1 byte",
+        "the trials of the bring-up last a whole number of 10 ms steps (half a step is rounded to the even step by the library and upward by the page: 5 ms is 'until stopped' in the library and one step on the page)",
+        all(float(100 * s).is_integer() for s in (checks.PLAY_S, checks.STOPPED_TRIAL_S)),
+        f"{checks.PLAY_S} {checks.STOPPED_TRIAL_S}",
+    )
+    check("a trial that names range 2 ends in the byte 3 in the library and on the page (0 = the stored byte, 1 to 7 = range 0 to 6)", lib["trial_range_2"].command[-1] == 3 == bytes.fromhex(enc["trial_range_2"])[-1], enc["trial_range_2"])
+    check(
+        "the length of a block request, in 2 bytes: the library asks for 100 and for 4096 bytes (the most in one reply), the page for 100 and for 480 (what it reads at a time)",
         [lib[k].command[-2:] for k in ("pattern_block", "pattern_block_whole")] == [(100).to_bytes(2, "little"), (4096).to_bytes(2, "little")]
-        and [bytes.fromhex(enc[k])[-1] for k in ("pattern_block", "pattern_block_whole")] == [100, 184],
+        and [bytes.fromhex(enc[k])[-2:] for k in ("pattern_block", "pattern_block_whole")] == [(100).to_bytes(2, "little"), (480).to_bytes(2, "little")],
         f"{lib['pattern_block_whole'].command.hex(' ')} / {enc['pattern_block_whole']}",
     )
-    check("every request the library builds (arena_interface.messages) is the same bytes as the JavaScript encoder (a block request: but for its length field of 2 bytes)", not wrong and set(lib) == set(enc), str(wrong) + str(set(lib) ^ set(enc)))
+    check("every request the library builds (arena_interface.messages) is the same bytes as the JavaScript encoder (a whole block: but for its length; a trial with no range: but for the page's last byte 0)", not wrong and set(lib) == set(enc), str(wrong) + str(set(lib) ^ set(enc)))
+    check(
+        "the refresh rate setter is the library's alone (js/g6/wire.js has none: the operating mode sets the rate): opcode 0x16 and the rate in 2 bytes",
+        m.set_refresh_rate(200).command == bytes([0x16, 200, 0]),
+        m.set_refresh_rate(200).command.hex(" "),
+    )
     echo = {k: (v.command[0], int(v.opcode)) for k, v in lib.items()}
     check("the library's opcode of each request is the first byte of its command (0x32 for a streamed frame)", all(a == b for a, b in echo.values()) and int(lib["stream_frame"].opcode) == 0x32, str({k: v for k, v in echo.items() if v[0] != v[1]}))
     # The records of the outputs and inputs, from a controller whose inputs were calibrated.
@@ -1218,19 +1214,19 @@ def wire_and_records() -> None:
             kit_link.request(f)
         time.sleep(0.1)  # the inputs are averages of 1 ms samples
         kit_steps = [
-            (cmd.get_ao_voltage(), "ArenaWireG6.decodeAoVoltage", records.decode_ao_voltage),
-            (cmd.get_analog_in(), "ArenaWireG6.decodeAnalogIn", records.decode_analog_in),
-            (cmd.get_analog_cal(), "ArenaWireG6.decodeAnalogCal", records.decode_analog_cal),
-            (cmd.get_dio_role(), "ArenaWireG6.decodeDioRole", records.decode_dio_role),
-            (cmd.get_dio34(), "ArenaWireG6.decodeDio34", records.decode_dio34),
-            (cmd.get_dio34_pwm(), "ArenaWireG6.decodeDio34Pwm", records.decode_dio34_pwm),
-            (cmd.get_crash_report(), "ArenaWireG6.decodeCrashReport", records.decode_crash_report),
-            (cmd.get_sd_info(), "ArenaWireG6.decodeSdInfo", records.decode_sd_info),
+            (cmd.get_ao_voltage(), "G6Wire.decodeAoVoltage", records.decode_ao_voltage),
+            (cmd.get_analog_in(), "G6Wire.decodeAnalogIn", records.decode_analog_in),
+            (cmd.get_analog_cal(), "G6Wire.decodeAnalogCal", records.decode_analog_cal),
+            (cmd.get_dio_role(), "G6Wire.decodeDioRole", records.decode_dio_role),
+            (cmd.get_dio34(), "G6Wire.decodeDio34", records.decode_dio34),
+            (cmd.get_dio34_pwm(), "G6Wire.decodeDio34Pwm", records.decode_dio34_pwm),
+            (cmd.get_crash_report(), "G6Wire.decodeCrashReport", records.decode_crash_report),
+            (cmd.get_sd_info(), "G6Wire.decodeSdInfo", records.decode_sd_info),
         ]
         kit_replies = [kit_link.request(f) for f, _d, _p in kit_steps]
     finally:
         kit_link.close()
-    kit_js = run_helper(node, {}, [{"raw": to_page(r).hex(" "), "decoder": d} for r, (_f, d, _p) in zip(kit_replies, kit_steps)])["replies"]
+    kit_js = run_helper(node, {}, [{"raw": r.hex(" "), "decoder": d} for r, (_f, d, _p) in zip(kit_replies, kit_steps)])["replies"]
     kit_py = {}
     for (frame, decoder, py_decode), raw_reply, reply in zip(kit_steps, kit_replies, kit_js):
         py, js = py_decode(raw_reply), reply["decoded"]
@@ -1242,7 +1238,7 @@ def wire_and_records() -> None:
             if py["mv"] != js:
                 diffs.append(f"{py['mv']} != {js}")
         else:
-            # Python only: ch2_repeat (the page's decoder gives the flags as a number; G6StudioWire.ai2CalRepeat reads the bit, see below). The page calls the capacity capacityGB.
+            # Python only: ch2_repeat (the page's decoder gives the flags as a number; G6Wire.ai2CalRepeat reads the bit, see below). The page calls the capacity capacityGB.
             same({k: v for k, v in py.items() if k not in ("ch2_repeat", "capacity_gb")} if isinstance(py, dict) else py, js, "reply", diffs)
             if isinstance(py, dict) and "capacity_gb" in py and py["capacity_gb"] != js["capacityGB"]:
                 diffs.append(f"capacity {py['capacity_gb']} != {js['capacityGB']}")
@@ -1275,13 +1271,13 @@ def wire_and_records() -> None:
         cal_flag and cal_flag["ch2_repeat"] and {k: v for k, v in cal_flag.items() if k != "ch2_repeat"} == {k: v for k, v in cal_py.items() if k != "ch2_repeat"},
         str(cal_flag),
     )
-    page_cal = run_helper(node, {}, [{"raw": to_page(raw).hex(" "), "decoder": "ArenaWireG6.decodeAnalogCal", "then": "G6StudioWire.ai2CalRepeat"} for raw in (cal_raw, cal_as_is)])["replies"]
+    page_cal = run_helper(node, {}, [{"raw": raw.hex(" "), "decoder": "G6Wire.decodeAnalogCal", "then": "G6Wire.ai2CalRepeat"} for raw in (cal_raw, cal_as_is)])["replies"]
     check(
         "the page decodes both records and reads the same flag from the same bytes: set on the changed record, not set on the firmware's",
         all(isinstance(r["decoded"], dict) for r in page_cal) and [r["then"] for r in page_cal] == [True, False],
         str([(type(r["decoded"]).__name__, r["then"]) for r in page_cal]),
     )
-    crash_js = run_helper(node, {}, [{"raw": to_page(crash_raw).hex(" "), "decoder": "ArenaWireG6.decodeCrashReport"}])["replies"][0]["decoded"]
+    crash_js = run_helper(node, {}, [{"raw": crash_raw.hex(" "), "decoder": "G6Wire.decodeCrashReport"}])["replies"][0]["decoded"]
     crash_diffs: list = []
     if crash_fault is None or crash_js is None:
         crash_diffs.append("a decoder gave nothing")
@@ -1321,22 +1317,22 @@ def wire_and_records() -> None:
     check("the mode table equals the page's", not diffs and len(records.MODES) == len(const["modes"]), "; ".join(diffs))
     check("mode record version and the custom value equal the page's", m.OPERATING_MODE_RECORD_VERSION == const["modeVersion"] and records.MODE_CUSTOM == const["modeCustom"])
     check(
-        "the row source names and the largest range equal the page's; the block size is the library's (4096 with the frame; the page still names 184)",
-        [source.name.lower() for source in m.RowsSource] == const["activeRowsSourceNames"] and records.PATTERN_BLOCK_MAX == m.PATTERN_BLOCK_MAX == 4096 and const["patternBlockMax"] == 184 and records.RANGE_MAX == const["rangeMax"],
-        f"{const['activeRowsSourceNames']} {const['patternBlockMax']} {const['rangeMax']}",
+        "the row source names, the largest range and the largest block (4096 bytes) equal the page's; the page reads 480 bytes at a time",
+        [source.name.lower() for source in m.RowsSource] == const["activeRowsSourceNames"] and records.PATTERN_BLOCK_MAX == m.PATTERN_BLOCK_MAX == const["blockBytesLimit"] == 4096 and const["blockBytes"] == 480 and records.RANGE_MAX == const["rangeMax"],
+        f"{const['activeRowsSourceNames']} {const['blockBytes']} {const['blockBytesLimit']} {const['rangeMax']}",
     )
     check(
         "the sample request limits and the playing mode equal the page's",
         (records.SAMPLES_MAX, int.from_bytes(cmd.get_analog_samples()[1:5], "little"), OPEN_LOOP) == (const["samplesMax"], const["samplesLatest"], const["modeOpenLoop"]),
         f"{const['samplesMax']} {const['samplesLatest']} {const['streamBlockBytes']} {const['modeOpenLoop']}",
     )
-    samples = records.decode_analog_samples(from_page(bytes.fromhex(helper["replies"][15]["hex"])))
+    samples = records.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"]))
     check(
         "0x97: 5 samples asked give 5, each with the supply current, and the record says the board measures it",
         samples is not None and samples["count"] == 5 and len(samples["samples"]) == 5 and samples["supply_present"] and all(x["supply_ma"] > 0 for x in samples["samples"]),
         str(samples)[:200],
     )
-    check("0x97: a reply cut inside a sample decodes to nothing", records.decode_analog_samples(from_page(bytes.fromhex(helper["replies"][15]["hex"]))[:-3]) is None)
+    check("0x97: a reply cut inside a sample decodes to nothing", records.decode_analog_samples(bytes.fromhex(helper["replies"][15]["hex"])[:-3]) is None)
     check("0xD5 (no JavaScript encoder), as the library builds it: [D5 flags], bit 0 the check, bit 1 the clear", [m.set_panel_reply_check(c, clear=k).command.hex(" ") for c, k in ((True, True), (True, False), (False, True))] == ["d5 03", "d5 01", "d5 02"])
     for bad_range in (-1, 7):
         try:
@@ -1363,18 +1359,16 @@ def wire_and_records() -> None:
     # Bit 20 has one name everywhere: the firmware's (constants.h: feature_bit_framed_link),
     # the library's (Feature.FRAMED_LINK), the page's and records.py's.
     check("the page names bit 20 (the command frame) as the firmware does", const["feature"].get("FRAMED_LINK") == records.FEATURE["framed_link"] == 20, str(const["feature"]))
-    js_feature = {k.lower(): v for k, v in const["feature"].items()}
+    # Four bits have a longer name on the page than in records.py.
+    page_name = {"qwiic_i2c": "qwiic", "panel_bank_windows": "panel_windows", "range_byte": "range", "modes_metronome": "modes"}
+    js_feature = {page_name.get(k.lower(), k.lower()): v for k, v in const["feature"].items()}
     check("no two names of the page fall on one name here, and the page uses no bit twice", len(js_feature) == len(const["feature"]) == len(set(const["feature"].values())), str(const["feature"]))
     off = {k: v for k, v in js_feature.items() if records.FEATURE.get(k) != v}
     check("the feature bits equal the page's", not off, str(off))
-    # The bits the page does not name, by number: from the firmware contract, section 1.
     check(
-        "the feature bits the page does not name are the contract's, and no bit is used twice",
-        {k: v for k, v in records.FEATURE.items() if k not in js_feature}
-        == {"ai_sampler": 2, "mode4_input": 4, "psram_range": 5, "panel_diag": 6, "ai_cal_short_span": 7, "boot_scan_flag": 12}
-        and sorted(records.FEATURE.values()) == list(range(21))
-        and set(records.FEATURE_TEXT) == set(records.FEATURE.values()),
-        str({k: v for k, v in records.FEATURE.items() if k not in js_feature}),
+        "the page names every feature bit that records.py names (21, bits 0 to 20), and no bit is used twice",
+        set(js_feature) == set(records.FEATURE) and sorted(records.FEATURE.values()) == list(range(21)) and set(records.FEATURE_TEXT) == set(records.FEATURE.values()),
+        str(set(js_feature) ^ set(records.FEATURE)),
     )
     check("panel display and USB-C state names equal the page's", records.PANEL_DISPLAY_NAMES == const["panelDisplayNames"] and records.PD_STATE_NAMES == const["pdStateNames"])
     # records.py holds names and limits of its own beside the library's: they must be the library's
@@ -1494,7 +1488,7 @@ def wire_and_records() -> None:
         records.decode_sd_info(sd_good) is not None and records.decode_sd_info(sd_good)["mounted"] and sd_good[2] == m.SD_INFO_VERSION and records.decode_sd_info(other_version) is None and "version 2" in records.reason(records.decode_sd_info, other_version),
         f"{records.decode_sd_info(sd_good)} / {records.reason(records.decode_sd_info, other_version)!r}",
     )
-    js_differs = run_helper(node, {}, [{"raw": to_page(dirty_text).hex(" "), "decoder": "ArenaWireG6.decodeFirmwareVersion"}, {"raw": to_page(odd_levels).hex(" "), "decoder": "ArenaWireG6.decodePatternInfo"}, {"raw": to_page(cut_to(crash_good, 44)).hex(" "), "decoder": "ArenaWireG6.decodeCrashReport"}])["replies"]
+    js_differs = run_helper(node, {}, [{"raw": dirty_text.hex(" "), "decoder": "G6Wire.decodeFirmwareVersion"}, {"raw": odd_levels.hex(" "), "decoder": "G6Wire.decodePatternInfo"}, {"raw": cut_to(crash_good, 44).hex(" "), "decoder": "G6Wire.decodeCrashReport"}])["replies"]
     check(
         "where the library is stricter than the JavaScript, the difference is the one records.py names: the page drops the bytes of a damaged commit, reads levels code 7 as a record, and reads a crash record of 44 bytes",
         js_differs[0]["decoded"]["sha"] == "abcd" and js_differs[1]["decoded"] is not None and js_differs[2]["decoded"] is not None,
@@ -1503,9 +1497,9 @@ def wire_and_records() -> None:
     # Two records for the decoders, made here from the empty one: a length and a fault number without a name; a named fault number with no length.
     odd_fault = crash_good[:2] + (11).to_bytes(4, "little") + (7).to_bytes(4, "little") + crash_good[10:]
     no_length = crash_good[:6] + (3).to_bytes(4, "little") + crash_good[10:]  # a fault number in a record that is not a crash record
-    altered = [(r, "ArenaWireG6.decodeControllerInfo", records.decode_controller_info) for r in lists]
-    altered += [(r, "ArenaWireG6.decodeCrashReport", records.decode_crash_report) for r in (odd_fault, no_length)]
-    js_altered = run_helper(node, {}, [{"raw": to_page(r).hex(" "), "decoder": d} for r, d, _ in altered])["replies"]
+    altered = [(r, "G6Wire.decodeControllerInfo", records.decode_controller_info) for r in lists]
+    altered += [(r, "G6Wire.decodeCrashReport", records.decode_crash_report) for r in (odd_fault, no_length)]
+    js_altered = run_helper(node, {}, [{"raw": r.hex(" "), "decoder": d} for r, d, _ in altered])["replies"]
     diffs = []
     for (r, d, py_decode), reply in zip(altered, js_altered):
         py = py_decode(r)
@@ -1803,12 +1797,9 @@ def the_server() -> None:
         rc, err = start("{}", env={"G6_ARENA_SIM_DIR": sim_dir.name}, cwd=sim_dir.parent)
         check("a simulator folder named relative to the working directory is found", rc == 0, err)
         own = "the repository's own copy: the server starts with no other folder named"
-        if (ROOT / "sim" / "arena-sim-wasm.js").exists():
-            no_other = {k: v for k, v in os.environ.items() if k != "G6_ARENA_SIM_DIR"}
-            done = subprocess.run(["node", server, "{}"], input=b"", capture_output=True, timeout=60, env=no_other)
-            check(own, done.returncode == 0, done.stderr.decode("utf-8", "replace"))
-        else:
-            skip(own, NO_COPY)
+        no_other = {k: v for k, v in os.environ.items() if k != "G6_ARENA_SIM_DIR"}
+        done = subprocess.run(["node", server, "{}"], input=b"", capture_output=True, timeout=60, env=no_other)
+        check(own, done.returncode == 0, done.stderr.decode("utf-8", "replace"))
         (tmp / "none").mkdir()
         rc, err = start("{}", env={"G6_ARENA_SIM_DIR": str(tmp / "none")})
         check("a folder without the simulator ends the server, and it says where it looked", rc == 2 and "is not there" in err and str(tmp / "none") in err, err)
@@ -2650,7 +2641,7 @@ def review_cases() -> None:
     )
     res, _, _ = run_patched(cat, sim_options={"uniform": True, "features": all_bits & ~(1 << 17)})
     check("firmware without bit 17 lists it as not present and still passes the feature check", res["features"].status == "pass" and any(r[0] == "17" and r[2] == "no" for r in res["features"].table["rows"]))
-    # Rows with no panel (rule of the page, js/g6-studio-core.js emptyRowsText): by position.
+    # Rows with no panel (rule of the page, js/g6/checks.js emptyRowsText): by position.
     # The bench controller of 2026-12-30: set to drive 4 rows, panels in rows 1 and 2.
     four = {"uniform": True, "rows": 4}
     res, _, _ = run_patched(cat, sim_options={**four, "absent": list(range(21, 41))})

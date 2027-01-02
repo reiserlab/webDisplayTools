@@ -725,16 +725,23 @@ For unusual setups and for faults the report does not explain, use a coding agen
 
 Rules:
 
-- There is one description of the wire: the JavaScript modules. The test runs the library's
-  command builders, `records.py` and the JavaScript on the same bytes: every request must be
-  the same bytes, and every field `records.py` gives must equal the page's. A difference is
+- There is one description of the wire: the JavaScript module of the G6 pages
+  (`js/g6/wire.js`). The test runs the library's command builders, `records.py` and the
+  JavaScript on the same bytes: every request must be the same bytes, and every field
+  `records.py` gives must equal the page's. A difference is
   fixed in the JavaScript or in the library (`arena_interface`), not by bytes of the
   bring-up's own. Where the library reads a reply more strictly than the page (a cut crash
   record, an older PWM or Analog Out record, a damaged commit text), the bring-up keeps the
-  library's rule; the head of `records.py` lists these, and the test asserts each one. Two exceptions. The list of feature bits is the firmware contract's: the
-  pages name only the bits they use. Five fields of the power input record are not on the
+  library's rule; the head of `records.py` lists these, and the test asserts each one. The exceptions, each asserted by the test. Five fields of the power input record are not on the
   page (`decode_power_input` names them): the test compares those with the bytes of two
-  records read on the bench.
+  records read on the bench. A trial that names no range ends after the duration in the
+  library; the page adds the byte 0 (both mean the byte stored in the pattern). The page reads
+  a file 480 bytes at a time, the library 4096 (the most in one reply). The page has no command
+  for the refresh rate (the operating mode sets it) and none that sets the check of the panel
+  replies; the library's are checked by their bytes. Of the Analog Out record the page gives
+  the level alone. The page gives the flags of the calibration record as a number and reads
+  "must be repeated" with a function of its own. A trial whose duration is not a whole number
+  of 10 ms steps is rounded differently by the two (the bring-up's trials are whole steps).
 - The bring-up uses the lab's Python interface, `arena_interface`
   (`github.com/reiserlab/arena-interface`), pinned to one commit in the root `pixi.toml`. A newer
   commit of the library is used only when that line names it: a run whose installed library

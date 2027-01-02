@@ -1030,7 +1030,7 @@ def _present(ctx: Context) -> list[int]:
 
 def _empty_rows(inv: dict, rows: int, cols: int) -> list[int]:
     """Rows (1-based) in which no panel answered while another row has one that did.
-    Port of emptyRows in js/g6-studio-core.js: by position, not by count."""
+    Port of emptyRows in js/g6/checks.js: by position, not by count."""
     if not rows or not cols or len(inv["entries"]) != rows * cols:
         return []
     by_panel = sorted(inv["entries"], key=lambda e: e["panel"])

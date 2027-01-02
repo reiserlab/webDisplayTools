@@ -4,7 +4,7 @@ Every record is decoded by the lab's Python interface to the controller
 (arena_interface.messages, pinned in the root pixi.toml). This module holds no record
 layout and looks at no byte of a payload. It turns what the library decodes into the
 dicts the checks, the report and bringup.json use (the field names of the web pages'
-JavaScript modules, in snake_case), and it holds the bring-up's own words and limits for those records: the texts of the
+JavaScript module js/g6/wire.js, in snake_case), and it holds the bring-up's own words and limits for those records: the texts of the
 feature bits, the table of the operating modes, the boards.
 
 The library reads a reply strictly: a record that is cut, of another version, or with a
@@ -39,7 +39,7 @@ decode_response) and returns a dict, or None for a reply that is refused or that
 library does not read (too short, another record version, a value it does not know).
 `reason(decoder, reply)` gives the library's words for a reply that does not decode.
 
-tests/test-rig-bringup.py runs these decoders and the JavaScript modules on the same bytes
+tests/test-rig-bringup.py runs these decoders and js/g6/wire.js on the same bytes
 and fails when a field differs. Five fields of the power input record are not on the page
 (see decode_power_input): the test compares those with the bytes of real records.
 
@@ -292,7 +292,7 @@ def decode_active_rows(p: bytes) -> dict:
 
 # The table of the contract, section 5: what each mode sets. It is the bring-up's own
 # expectation (a certificate does not take its limits from the code it tests); the test
-# compares it with the library's OPERATING_MODES and with the table of js/g6-studio-wire.js.
+# compares it with the library's OPERATING_MODES and with the table of js/g6/wire.js.
 MODE_CUSTOM = 0xFF
 PANEL_DISPLAY_NAMES = ["one-shot", "persistent", "triggered", "gated"]
 MODES = [
