@@ -3,7 +3,7 @@
 **Status: approved by Michael on 2027-01-01** ("plan is good, soak to python, yes use LAB-220"), after
 two interview rounds (28 answers, section 1.2). Tracked in Linear as LAB-220 (section 9).
 
-**Where it stands (2027-01-01, afternoon).**
+**Where it stands (2027-01-01, evening).**
 
 - Stage 0 is done: the G6 side tier is on `main`
   ([319](https://github.com/reiserlab/webDisplayTools/pull/319)), the branch `g6-studio` exists, pull
@@ -18,7 +18,10 @@ two interview rounds (28 answers, section 1.2). Tracked in Linear as LAB-220 (se
   stalls, Chrome's own serial connection, Qwiic sensors.
 - Stage 3 (the Console mock-up) is done: reviewed by Michael and merged ([323](https://github.com/reiserlab/webDisplayTools/pull/323)). His
   answers are in section 2.
-- Stages 2 and 4 to 9 are not started.
+- Stage 2 (Run and Edit) is in review: draft pull request
+  [324](https://github.com/reiserlab/webDisplayTools/pull/324) into `g6-studio`. Checked on the simulated
+  controller only; a demo protocol on the bench 10-10 v2 is still owed.
+- Stages 4 to 9 are not started.
 - This file is the copy for the repository. Paths on the planning computer were taken out; what is not
   in a repository yet is marked so.
 
