@@ -49,7 +49,8 @@
                     return null;
                 }
             })()) ||
-        global.ArenaWireG6;
+        global.ArenaWireG6 ||
+        global.G6Wire; // G6 Studio
 
     const hex2 = (a) => '0x' + (a & 0xff).toString(16).toUpperCase().padStart(2, '0');
     const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));

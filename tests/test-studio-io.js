@@ -505,6 +505,26 @@ const mk = (s, ext) => {
         ra.reset();
         eq('reset forgets a waiting request', ra.busy, false);
         st.waiting = false;
+        {
+            let seen;
+            let go;
+            const told = [];
+            const one = IO.createRigApply({
+                connected: () => true,
+                current: () => 'x',
+                apply: (n, token) => new Promise((r) => (go = r)).then(() => (seen = token)),
+                skipped: (n, why) => told.push(why)
+            });
+            const p = one.request('x');
+            one.reset('Stop was pressed');
+            go();
+            await p;
+            eq(
+                'reset with a reason ends the apply that is under way, and says it',
+                [seen.cancelled, seen.reason, told],
+                [true, 'Stop was pressed', ['Stop was pressed']]
+            );
+        }
 
         // an apply that throws does not lock the queue
         const bad = IO.createRigApply({

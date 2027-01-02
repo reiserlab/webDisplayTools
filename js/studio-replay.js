@@ -681,10 +681,11 @@
         const GH = global.StudioGitHub;
         const ViewerProtocol = global.ArenaReplayViewerProtocol;
         const UrlState = global.StudioUrlState;
-        const Runner = global.ArenaRunnerG6;
+        const Runner = global.ArenaRunnerG6 || global.G6Runner;
         const LED_OFF_MV = (Runner && Runner.LED_OFF_MV) || LED_OFF_MV_DEFAULT;
-        const VIEWER_PREF = 'studio_replay_viewer';
-        const SPEED_PREF = 'studio_replay_speed';
+        // G6 Studio has its own settings (keyPrefix) and its own 3D window (viewerWindow).
+        const VIEWER_PREF = (o.keyPrefix || 'studio_') + 'replay_viewer';
+        const SPEED_PREF = (o.keyPrefix || 'studio_') + 'replay_speed';
 
         const R = {
             active: false,
@@ -1090,7 +1091,8 @@
             '#fmLogRow',
             '#fmPollRow',
             '#sessionRigLock',
-            '.run-log-strip .acts'
+            '.run-log-strip .acts',
+            '#btnStopDock' // G6 Studio: its STOP is beside the strip's buttons
         ];
         function setFrozen(on) {
             if (on) {
@@ -1133,7 +1135,8 @@
             if (s && typeof s.setOutputInhibited !== 'function')
                 return 'Replay safety interlock unavailable — hard-refresh this page (stale cache).';
             if (Studio.importMode) return 'Finish or cancel the condition import first.';
-            return null;
+            // The page's own reason (G6 Studio: the display is on, or a run is being closed).
+            return (Studio.replayRefusal && Studio.replayRefusal()) || null;
         }
 
         function enterShell(label) {
@@ -1769,9 +1772,10 @@
             R.viewer = window.open(
                 url,
                 // tier-suffixed: Production and Next share one origin
-                typeof window !== 'undefined' && window.BuildChannel
-                    ? window.BuildChannel.windowName('arena-studio-replay-viewer')
-                    : 'arena-studio-replay-viewer',
+                o.viewerWindow ||
+                    (typeof window !== 'undefined' && window.BuildChannel
+                        ? window.BuildChannel.windowName('arena-studio-replay-viewer')
+                        : 'arena-studio-replay-viewer'),
                 'popup=yes,resizable=yes,' +
                     (place
                         ? 'width=' +

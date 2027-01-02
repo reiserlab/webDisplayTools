@@ -31,7 +31,8 @@
                     return null;
                 }
             })()) ||
-        global.ArenaWireG6;
+        global.ArenaWireG6 ||
+        global.G6Wire; // G6 Studio
 
     const PRESENT_STATUSES = new Set([2, 3, 4, 5, 6]);
     const FINGERPRINTED = new Set([3, 4, 5]);

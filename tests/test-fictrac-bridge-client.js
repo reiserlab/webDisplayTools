@@ -53,6 +53,15 @@ async function main() {
         check('recv counts every frame', s.recv, 3);
         check('applied counts only sent', s.applied, 2);
         check('drop = recv - applied', s.drop, 1);
+        client.handleFrame(4);
+        client.setApply(false);
+        let idle = false;
+        client.applyIdle().then(() => (idle = true));
+        await tick();
+        check('applyIdle waits for the frame that has no answer yet', idle, false);
+        gates[2]();
+        await tick();
+        check('… and settles with it', [idle, client.stats.applied], [true, 3]);
     }
 
     console.log('\n=== apply gate: setApply(false) does not drive ===');
@@ -774,14 +783,15 @@ async function main() {
             logging: false
         });
         check(
-            'hello_ack recorded (connectors null: a bridge without device connectors; remote false: no remote-control relay)',
+            'hello_ack recorded (connectors null: a bridge without device connectors; remote false: no remote-control relay; record null: it writes its own log)',
             client.bridgeInfo,
             {
                 version: '3.0 · behavior_v2',
                 levels: ['behavior_v2', 'behavior_v1', 'full'],
                 level: 'behavior_v2',
                 connectors: null,
-                remote: false
+                remote: false,
+                record: null
             }
         );
         check('bridgeSupportsLevel(v2) true', client.bridgeSupportsLevel('behavior_v2'), true);

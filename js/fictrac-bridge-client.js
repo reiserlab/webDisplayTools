@@ -57,6 +57,7 @@
  *                                            scope: {ms, fc, idx, ft, x, y, hd, t}
  *                                            (only when the bridge forwards them)
  *   'applied' (index:int)                  — a frame was applied to the arena
+ *   'applyfailed' ({index, error})         — the arena refused a frame, or did not answer
  *   'blocked' (reason:string)              — a frame could not be applied (canApply false)
  *   'apply'   (on:bool)                     — closed-loop apply was enabled/disabled
  *   'bias'    (bias:object|null)           — the bias waveform pushed to the bridge
@@ -95,6 +96,7 @@
         'frame',
         'sample',
         'applied',
+        'applyfailed',
         'blocked',
         'apply',
         'bias',
@@ -235,7 +237,7 @@
 
         // ---- state -----------------------------------------------------------
         get connected() {
-            return !!((this._ws && this._ws.readyState === 1) /* OPEN */);
+            return !!(this._ws && this._ws.readyState === 1 /* OPEN */);
         }
         /**
          * True while a frame index is coalesced and ABOUT TO BE SENT — apply is on,
@@ -960,7 +962,10 @@
                 // bridge that predates connectors (every ≤ 3.4 bridge).
                 connectors: Array.isArray(msg.connectors) ? msg.connectors.slice() : null,
                 // Remote-control relay (LAB-357): only the rig gateway says `remote: true`.
-                remote: msg.remote === true
+                remote: msg.remote === true,
+                // What the bridge records: 'mcap' = the rig gateway writes an MCAP bag; null =
+                // the bridge writes its JSON-lines log (LAB-309, section B0).
+                record: typeof msg.record === 'string' ? msg.record : null
             };
             // A reconnect while remote-control mode is on: attach again (the gateway forgot
             // this page when the old socket closed). A bridge without the relay cannot.
@@ -1179,7 +1184,12 @@
                 }
                 return;
             }
-            this._drain();
+            if (!this._inFlight) this._draining = this._drain();
+        }
+
+        /** Resolves when the frame that waits for the controller's answer, if any, has it. */
+        applyIdle() {
+            return this._draining || Promise.resolve();
         }
 
         async _drain() {
@@ -1210,6 +1220,7 @@
                         this._emit('stats', this.stats);
                     } catch (e) {
                         this._emit('log', 'bridge apply failed: ' + (e && (e.message || e)), 'err');
+                        this._emit('applyfailed', { index: i, error: e }); // before a fault ends the run
                         // Counted, not swallowed (fw #50): enough failures in the
                         // window latch a fault and stop the loop (apply → false).
                         this._recordApply(true, e, i);

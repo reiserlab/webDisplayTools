@@ -2416,6 +2416,7 @@ const G6Wire = (function () {
             pdOn: !!(flags & 0x20),
             pdState: p[2],
             pdStateName: PD_STATE_NAMES[p[2]] || 'unknown',
+            ccLine: p[3], // the CC line a source is seen on: 1 or 2, 0 = none
             supplyMa: u16(p, 8), // nominal conversion of the eFuse current monitor: not calibrated
             contractMv: u16(p, 10),
             contractMa: u16(p, 12),

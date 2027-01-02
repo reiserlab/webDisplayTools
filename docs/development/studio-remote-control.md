@@ -162,6 +162,10 @@ Command line (`cd rig`): `pixi run remote -- run protocol.yaml [--experiment --e
 `pixi run remote -- stop`, `pixi run remote -- status`; add `--ws [URL]` for the WebSocket.
 Exit code 0 only for `done`.
 
+Many runs in a row (G6 Studio has no soak of its own): `pixi run remote-loop -- protocol.yaml --runs 200`
+(`rig/nodes/studio_loop.py`; `--hours`, `--log FILE`, `--keep-going`, `--ws`). It ends at the first run that is not
+clean. A run with step errors has the state `done` and is not clean: `summary.errors` counts them.
+
 From another ROS node, with plain `rclpy` (no client library):
 
 ```python

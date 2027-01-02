@@ -6,10 +6,11 @@
  * and writes build.json at each tier root. This module reads that stamp — the identity
  * of the HTML actually running, not whatever the server holds now — and provides:
  *
- *   detect(doc, loc)          → { channel: 'production'|'next'|'ros'|'local', known, sha, candidate, … }
+ *   detect(doc, loc)          → { channel: 'production'|'next'|'ros'|'g6'|'local', known, sha, candidate, … }
  *                               (no stamp under /next/ → 'next' with known:false, NEVER 'local';
  *                                'ros' = the /ros/ side tier, "ROS Studio" — the LAB-303 ROS 2
- *                                bridge spike served for lab validation, never Production)
+ *                                bridge spike served for lab validation, never Production;
+ *                                'g6' = the /g6/ test path of G6 Studio)
  *   badgeModel(build)         → { text, title, cls } for the top-bar badge
  *   runMeta(build)            → { channel, build, candidate } for run_metadata
  *   windowName(base, build)   → tier-suffixed window name, so a Next link never
@@ -44,6 +45,10 @@
         return /(^|\/)next\//.test(String(pathname || ''));
     }
 
+    function inG6Path(pathname) {
+        return /(^|\/)g6\//.test(String(pathname || ''));
+    }
+
     function inRosPath(pathname) {
         return /(^|\/)ros\//.test(String(pathname || ''));
     }
@@ -59,10 +64,7 @@
         } catch (_) {
             meta = null;
         }
-        if (
-            meta &&
-            (meta.channel === 'production' || meta.channel === 'next' || meta.channel === 'ros')
-        ) {
+        if (meta && ['production', 'next', 'ros', 'g6'].includes(meta.channel)) {
             return Object.assign({ known: true }, meta);
         }
         if (l && inNextPath(l.pathname)) {
@@ -71,6 +73,9 @@
         }
         if (l && inRosPath(l.pathname)) {
             return { channel: 'ros', known: false, sha: null, candidate: null };
+        }
+        if (l && inG6Path(l.pathname)) {
+            return { channel: 'g6', known: false, sha: null, candidate: null };
         }
         return { channel: 'local', known: false, sha: null, candidate: null };
     }
@@ -125,6 +130,16 @@
                     '. Not Production: do not run routine experiments here.'
             };
         }
+        if (b.channel === 'g6') {
+            return {
+                cls: 'wdt-ch-next',
+                text: 'G6' + (b.sha ? ' · ' + short(b.sha) : ''),
+                title:
+                    'The G6 test page, served at /g6/' +
+                    (b.known ? '' : ' (build stamp missing)') +
+                    '. Not for routine experiments.'
+            };
+        }
         return {
             cls: 'wdt-ch-local',
             text: 'LOCAL',
@@ -141,15 +156,22 @@
         const b = build || detect();
         if (b.channel === 'next') return base + '@next';
         if (b.channel === 'ros') return base + '@ros';
+        if (b.channel === 'g6') return base + '@g6';
         return base;
     }
 
     /** True when another tab's pathname is on the same tier as this page. */
     function samePageTier(pathname, build) {
         const b = build || detect();
-        const tierOf = (next, ros) => (next ? 'next' : ros ? 'ros' : 'production');
-        const mine = b.channel === 'next' || b.channel === 'ros' ? b.channel : 'production';
-        return tierOf(inNextPath(pathname), inRosPath(pathname)) === mine;
+        const tier = inNextPath(pathname)
+            ? 'next'
+            : inRosPath(pathname)
+              ? 'ros'
+              : inG6Path(pathname)
+                ? 'g6'
+                : 'production';
+        const mine = ['next', 'ros', 'g6'].includes(b.channel) ? b.channel : 'production';
+        return tier === mine;
     }
 
     /**
@@ -201,7 +223,7 @@
         el.className = 'wdt-channel ' + m.cls;
         el.textContent = m.text;
         el.title = m.title;
-        if (b.channel === 'next' || b.channel === 'ros') {
+        if (['next', 'ros', 'g6'].includes(b.channel)) {
             // The page shows its own badge; the generic injected banner would overlap it.
             // The deploy injects that banner just before </body>, so a badge rendered from an
             // early script runs before it is parsed — remove it now AND once the DOM is done.
@@ -229,7 +251,8 @@
         markerCurrent,
         renderBadge,
         inNextPath,
-        inRosPath
+        inRosPath,
+        inG6Path
     };
 
     if (typeof module !== 'undefined' && module.exports) module.exports = BuildChannel;

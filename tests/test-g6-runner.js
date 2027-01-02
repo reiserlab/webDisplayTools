@@ -3547,6 +3547,71 @@ async function main() {
             check('outcome BRIDGE_LOST', RunLog.deriveOutcome(await p), 'BRIDGE_LOST');
         }
 
+        console.log('\n=== the protocol disconnects the bridge that writes its record ===');
+        for (const bridgeRequired of [true, false]) {
+            let closed = 0;
+            const bridge = lostBridge();
+            bridge.disconnect = () => closed++;
+            const runner = new Runner.ArenaRunner(makeFakeLink(), Wire, bridge);
+            const told = [];
+            const summary = await runner.runSequence({
+                steps: [step('end', 0)],
+                conditionsByName: new Map([
+                    [
+                        'end',
+                        {
+                            name: 'end',
+                            commands: [
+                                {
+                                    type: 'plugin',
+                                    plugin_name: 'fictrac',
+                                    command_name: 'disconnect'
+                                }
+                            ]
+                        }
+                    ]
+                ]),
+                resolvePatternId: () => 1,
+                fictracPluginNames: ft,
+                bridgeRequired,
+                onProgress: (s) => s.op === 'fictracDisconnect' && told.push(!!s.message)
+            });
+            checkDeep(
+                bridgeRequired ? 'a recorded run keeps it, and says so' : 'a test closes it',
+                [closed, told, summary.completed],
+                [bridgeRequired ? 0 : 1, [bridgeRequired], true]
+            );
+        }
+
+        console.log('\n=== beforeEnd: after the last Stop, before the terminal event ===');
+        {
+            const link = makeFakeLink();
+            const runner = new Runner.ArenaRunner(link, Wire, lostBridge());
+            const seen = [];
+            const args = {
+                steps: [step('open', 0)],
+                conditionsByName: conds,
+                resolvePatternId: () => 1,
+                sleep: () => Promise.resolve(),
+                onProgress: (s) => s.summary && seen.push([s.phase, s.summary.errors])
+            };
+            let at = null;
+            await runner.runSequence(
+                Object.assign({}, args, {
+                    beforeEnd: async (sm) => {
+                        at = [link.sent[link.sent.length - 1][1], sm.stopAcked, seen.length];
+                        sm.errors += 2;
+                    }
+                })
+            );
+            checkDeep('it runs behind the Stop', at, [0x30, true, 0]);
+            checkDeep('the event carries what it adds', seen, [['sequence-complete', 2]]);
+            const bad = await runner.runSequence(
+                Object.assign({}, args, { beforeEnd: () => Promise.reject(new Error('x')) })
+            );
+            checkDeep('one that fails is an error of the run', bad.errors, 1);
+        }
+
         console.log(
             '\n=== test run that needs nothing from the bridge → continues, event recorded ==='
         );
@@ -4230,6 +4295,11 @@ async function main() {
             const r = await run([ctlCmd('allOn')], refuse(0x30));
             check('the last Stop refused: counted', r.summary.errors, 1);
             check('and the summary says so', r.summary.stopAcked, false);
+            const e = r.events.find((x) => x.phase === 'error');
+            checkBool(
+                'the event holds the command and the reply',
+                e.op === 'stopDisplay' && !!e.response && e.response.ok === false
+            );
         }
         {
             const r = await run([ctlCmd('allOn')], (b) => {

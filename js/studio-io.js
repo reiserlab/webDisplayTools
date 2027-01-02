@@ -313,11 +313,12 @@
                 return drain();
             },
             kick: drain,
-            reset() {
+            /** Drops what waits and ends what is being applied. `why`: for the line of the log. */
+            reset(why) {
                 pending = null;
                 if (active) {
                     active.cancelled = true;
-                    active.reason = 'the connection ended';
+                    active.reason = why || 'the connection ended';
                 }
             },
             get busy() {

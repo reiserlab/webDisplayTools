@@ -127,6 +127,16 @@ check('same tier: ros page in ros', BC.samePageTier('/w/ros/pattern_editor.html'
 check('other tier: prod page from ros', BC.samePageTier('/w/pattern_editor.html', ROS), false);
 check('other tier: ros page from prod', BC.samePageTier('/w/ros/pattern_editor.html', PROD), false);
 check('other tier: ros page from next', BC.samePageTier('/w/ros/pattern_editor.html', NEXT), false);
+// ── the /g6/ test path of G6 Studio ─────────────────────────────────────────
+const G6 = { channel: 'g6', sha: 'aaaabbbbcc' };
+check('g6 stamp detected', BC.detect(fakeDoc(JSON.stringify(G6)), { pathname: '/w/g6/g6_studio.html' }).channel, 'g6');
+check('g6 path without a stamp is g6, never local', BC.detect(fakeDoc(null), { pathname: '/w/g6/g6_studio.html' }).channel, 'g6');
+check('a page named g6_… outside the path is not', BC.detect(fakeDoc(null), { pathname: '/w/g6_studio.html' }).channel, 'local');
+check('g6 badge names the build', BC.badgeModel(G6).text, 'G6 · aaaabbb');
+check('g6 window name suffixed', BC.windowName('g6-studio', G6), 'g6-studio@g6');
+check('same tier: g6 page in g6', BC.samePageTier('/w/g6/pattern_editor.html', G6), true);
+check('other tier: prod page from g6', BC.samePageTier('/w/pattern_editor.html', G6), false);
+check('other tier: g6 page from prod', BC.samePageTier('/w/g6/pattern_editor.html', PROD), false);
 check('runMeta ros', BC.runMeta(ROS), { channel: 'ros', build: 'fedcba9876', candidate: null });
 check('runMeta next', BC.runMeta(NEXT), {
     channel: 'next',
