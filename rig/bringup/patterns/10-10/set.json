@@ -1,0 +1,75 @@
+{
+  "board": "10-10",
+  "arena": "G6_4x10",
+  "arena_id": 6,
+  "rows": 4,
+  "cols": 10,
+  "levels": 16,
+  "range": 3,
+  "generator": "rig/bringup/patterns/make_patterns.js",
+  "files": [
+    {
+      "name": "bringup_01_bank0.pat",
+      "frames": 1,
+      "size": 8144,
+      "sha1": "a78145bb30bb5f0d879bcc90d1e4c29540bfff80",
+      "shows": "LED bank 0 of every panel at level 15. All other LEDs are off."
+    },
+    {
+      "name": "bringup_02_bank1.pat",
+      "frames": 1,
+      "size": 8144,
+      "sha1": "0a1ee9f14c39af152435026107748f33a705e027",
+      "shows": "LED bank 1 of every panel at level 15. All other LEDs are off."
+    },
+    {
+      "name": "bringup_03_bank2.pat",
+      "frames": 1,
+      "size": 8144,
+      "sha1": "1a1ec733795f67dea70e99d755b52d8a80b87a51",
+      "shows": "LED bank 2 of every panel at level 15. All other LEDs are off."
+    },
+    {
+      "name": "bringup_04_bank3.pat",
+      "frames": 1,
+      "size": 8144,
+      "sha1": "cf30e43a3cb383bf161b07e9087458cbbe459df5",
+      "shows": "LED bank 3 of every panel at level 15. All other LEDs are off."
+    },
+    {
+      "name": "bringup_05_all_banks.pat",
+      "frames": 1,
+      "size": 8144,
+      "sha1": "07666aae887f74b689881d31f77ce3164a2a8344",
+      "shows": "Every LED of every panel at level 15."
+    },
+    {
+      "name": "bringup_06_bank_cycle_4f.pat",
+      "frames": 4,
+      "size": 32522,
+      "sha1": "327b27fbcd1635cd9cc4a94db30ed9429f8d1f2f",
+      "shows": "Frame n (0 to 3) lights LED bank n of every panel at level 15."
+    },
+    {
+      "name": "bringup_07_levels_16f.pat",
+      "frames": 16,
+      "size": 130034,
+      "sha1": "2b8a2fe7c68eeb398cd5b1df02596fa62d4ac13f",
+      "shows": "Frame n (0 to 15) has every LED at level n. Frame 0 is dark."
+    },
+    {
+      "name": "bringup_08_ramp_move_20f.pat",
+      "frames": 20,
+      "size": 162538,
+      "sha1": "e221eb8624499272476959761f946b4c1c44cc72",
+      "shows": "Vertical stripes, 40 LEDs per period: a ramp of the 16 levels (2 LEDs per level), then 8 dark LEDs. Each frame moves it 2 LEDs toward higher columns (from panel 1 toward panel 2). The bright edge leads. 20 frames are one period."
+    },
+    {
+      "name": "bringup_09_panel_map.pat",
+      "frames": 1,
+      "size": 8144,
+      "sha1": "2f9d02d0185ab502d23b86709fc446cce11cf748",
+      "shows": "Every panel shows its position number (1 is the first panel of row 1) at level 15, and a square of 4 x 4 LEDs in its bottom left corner."
+    }
+  ]
+}
