@@ -216,7 +216,10 @@ async def strip(c):
     await p.size(1440, 900)
     await c.open(bridge=False)
     await click(p, '[data-mode=console]')
-    rep.check(await c.js("document.querySelectorAll('#consoleView .card, #consoleView section').length < 6"), 'the Console holds only the strip and the log')
+    AT_END = "(()=>{ const e = document.getElementById('cLog'); return e.childElementCount > 5 && e.scrollTop + e.clientHeight >= e.scrollHeight - 2; })()"
+    rep.check(await c.wait(AT_END, 5), 'the log shows its newest line, also of what came while the tab was hidden')
+    await c.js("document.getElementById('cLog').scrollTop = 0; true")
+    await asyncio.sleep(0.2)
     notice = "document.getElementById('stripNotice').textContent"
     await click(p, '#stripRange [data-range="3"]')
     await click(p, '#stripAllOn')
@@ -238,6 +241,7 @@ async def strip(c):
     rep.check(await c.wait(f"!{SIM}.displayActive && {notice} === 'Stopped.'"), 'STOP', await c.js(notice))
     log = await c.js("document.getElementById('cLog').innerText")
     rep.check('All on, range 3' in log and 'STOP' in log, 'the log names the commands')
+    rep.check(await c.js("document.getElementById('cLog').scrollTop") == 0, 'and it does not move for somebody who scrolled up')
 
     print('\n== a mode that is not read, a range that is refused, a replay ==')
     await click(p, '#stripRange [data-range="3"]')
@@ -888,7 +892,158 @@ async def repo(c):
     rep.check(not c.errors(), 'no console errors', c.errors())
 
 
-PARTS = {'races': races, 'loop': loop, 'page': page, 'power': power, 'strip': strip, 'runs': runs, 'refusals': refusals, 'repo': repo, 'remote': remote}
+async def patterns(c):
+    """The Patterns tool of the Console, and the rail that opens the tools."""
+    p, rep = c.p, c.rep
+    await p.size(1440, 820)
+    await c.open()
+    await click(p, '[data-mode=console]')
+    await c.js("""(() => { window.saved = []; Studio.saveFile = (d, name) => window.saved.push([name, d.length, d[0], d[1]]);
+        window.asked = []; window.answer = false; window.confirm = (t) => { window.asked.push(t); return window.answer; }; return true; })()""")
+    notice = "document.getElementById('stripNotice').textContent"
+    LIST = "[...document.querySelectorAll('#patList tr')].map((t) => t.innerText.replace(/\\s+/g, ' ').trim())"
+    SUB = "document.querySelector('[data-tool=patterns] .con-sub').textContent"
+    FACTS = "document.getElementById('patFacts').textContent"
+    WARN = "document.getElementById('patWarn').textContent"
+    LIT = ("(()=>{ const v = document.getElementById('patView'); const d = v.getContext('2d').getImageData(0, 0, v.width, v.height).data;"
+           " let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i] + d[i + 1] + d[i + 2] > 60; return n; })()")
+
+    def pick(i):
+        return click(p, f'#patList tr[data-index="{i}"] [data-act=pick]')
+
+    async def free():
+        await c.wait("!Studio.bench.blocked() && !document.getElementById('patZip').disabled")
+
+    print('\n== the list ==')
+    await free()
+    got = await c.js(LIST)
+    rep.check(len(got) == 4 and got[1].startswith('2 002_bar_4px.pat 16 GS16 ↓'), 'one row per file, with frames and levels', got)
+    rep.check([' old ' in r for r in got] == [False, False, True, False], 'the old file is marked', got)
+    rep.check(await c.js(SUB) == 'card · 4 files', 'the rail says how many', await c.js(SUB))
+    rep.check(await c.js("document.body.scrollWidth <= innerWidth && document.getElementById('consoleView').scrollHeight <= document.getElementById('consoleView').clientHeight"), 'the Console fits its window')
+
+    print('\n== the selected pattern ==')
+    await pick(2)
+    # A bar of 4 columns in every 64: 12 or 16 lit columns of 40 pixels, by the frame.
+    rep.check(await c.wait(f'[480, 640].includes({LIT})'), 'its preview is read from the card and drawn', [await c.js(LIT), await c.js(WARN)])
+    text = await c.js(FACTS)
+    rep.check('16 frames · GS16 · 2 × 10 panels' in text and 'stored range 2 (1/4)' in text, 'with what it holds', text)
+    await p.shot(f'{c.out}/patterns.jpg')
+    await pick(3)
+    rep.check(await c.wait(FACTS + ".includes('stores a duty (128) and no range')"), 'an old file says that it stores a duty', await c.js(FACTS))
+    await pick(4)
+    rep.check(await c.wait("document.getElementById('patView').height === 80") and 'Only panel rows 1 to 2' in await c.js(WARN), 'a taller one is drawn whole, and warned about', await c.js(WARN))
+    await click(p, '#stripAllOn')
+    await c.wait(f'{SIM}.displayActive')
+    await free()
+    await pick(1)
+    rep.check(await c.wait(WARN + ".includes('No preview while the display is on')") and await c.js(f'{SIM}.displayActive') and '20 frames' in await c.js(FACTS),
+              'while the display is on there is no preview, and it stays on', await c.js(WARN))
+    await click(p, '#stripAllOff')
+    await c.wait(f'!{SIM}.displayActive')
+    await free()
+    rep.check(await c.js(LIT) == 0, 'nothing is read by itself after All off')
+    await pick(1)
+    rep.check(await c.wait(LIT + ' > 3000') and await c.js(WARN) == '', 'the next click reads it', await c.js(WARN))
+
+    print('\n== download ==')
+    await click(p, '#stripAllOn')
+    await c.wait(f'{SIM}.displayActive')
+    await free()
+    await click(p, '#patList tr[data-index="2"] [data-act=save]')
+    size = await c.js('Studio.bench.state.infos.get(2).fileSize')
+    rep.check(await c.wait('window.saved.length === 1') and (await c.js('window.saved'))[0][:2] == ['002_bar_4px.pat', size], 'one pattern', await c.js('window.saved'))
+    rep.check(await c.js(f'!{SIM}.displayActive'), 'the display went dark for it')
+    await free()
+    await click(p, '#patZip')
+    rep.check(await c.wait('window.saved.length === 2') and (await c.js('window.saved'))[1][2:] == [0x50, 0x4b], 'the whole card as ZIP', await c.js('window.saved'))
+    rep.check(await c.wait(notice + ".startsWith('Read sd_card.zip')"), 'the strip says so', await c.js(notice))
+
+    print('\n== during a run ==')
+    await free()
+    await c.js("(()=>{ window.reads = 0; const r = Studio.session.readPatternFile.bind(Studio.session); Studio.session.readPatternFile = (...a) => { window.reads++; return r(...a); }; return true; })()")
+    await click(p, '[data-mode=run]')
+    await click(p, '#btnTestExp')
+    await c.wait('Studio.session.running')
+    await c.js("Studio.bench.state.mode.running = false; Studio.bench.state.allOn = false; document.querySelector('#patList tr[data-index=\"4\"] [data-act=pick]').click(); true")  # as between two trials
+    rep.check('A run is active' in await c.js(WARN) and await c.js('window.reads') == 0 and '8 frames' in await c.js(FACTS), 'no file is read for a preview, also not between two trials',
+              [await c.js(WARN), await c.js('window.reads')])
+    await c.ended('')
+    await click(p, '[data-mode=console]')
+    await free()
+    await pick(4)
+    rep.check(await c.wait(LIT + ' > 0') and await c.js('window.reads') == 1, 'after the run a click reads it', await c.js(WARN))
+
+    print('\n== delete ==')
+    await free()
+    DEL = "document.querySelector('#patList tr[data-index=\"2\"] [data-act=delete]')"
+    await c.js('Studio.advanced = false; Studio.applyModeGating(); true')
+    rep.check(await c.js(DEL + '.offsetWidth') == 0, 'locked: no × on the page')
+    await c.js(DEL + '.click(); true')
+    rep.check('unlock Advanced' in await c.js(notice) and await c.js('window.asked.length') == 0, 'nor does it work', await c.js(notice))
+    await c.js('Studio.advanced = true; Studio.applyModeGating(); true')
+    await pick(3)
+    await c.wait(LIT + ' > 0')
+    await free()
+    await click(p, '#patList tr[data-index="2"] [data-act=delete]')
+    rep.check('002_bar_4px.pat' in (await c.js('window.asked'))[0] and await c.js('Studio.bench.state.names.length') == 4, 'it asks first, and a No deletes nothing', await c.js('window.asked'))
+    await c.js('window.answer = true; true')
+    await click(p, '#patList tr[data-index="2"] [data-act=delete]')
+    rep.check(await c.wait("document.querySelectorAll('#patList tr').length === 3"), 'a Yes deletes it', await c.js(notice))
+    rep.check(await c.wait("document.querySelector('#patList tr.sel').innerText.includes('003_old_duty_file.pat')") and await c.js("document.querySelector('#patList tr.sel').dataset.index") == '2',
+              'the selection follows its file to the new number', await c.js(LIST))
+    rep.check(await c.wait(notice + ".startsWith('Deleted 002')"), 'the strip says so', await c.js(notice))
+    await free()
+    await c.js("window.G6SimController.handle(Uint8Array.from([3, 0x86, 1, 0])); true")  # the card changes behind the page
+    await c.js('window.saved = []; true')
+    await click(p, '#patList tr[data-index="2"] [data-act=save]')
+    rep.check(await c.wait(notice + ".includes('number 2 on the card is now')") and await c.js('window.saved.length') == 0, 'a file with another number by now is not downloaded under the old name', await c.js(notice))
+    await free()
+    await pick(1)
+    rep.check(await c.wait(WARN + ".includes('number 1 on the card is now')") and await c.js(LIT) == 0, 'nor shown', await c.js(WARN))
+    await free()
+    await click(p, '#patList tr[data-index="2"] [data-act=delete]')
+    rep.check(await c.wait(notice + ".includes('Not deleted: number 2')"), 'a file with another number by now is not deleted', await c.js(notice))
+    got = await c.js(LIST)
+    rep.check(len(got) == 2 and '003_old' in got[0] and '004_tall' in got[1], 'and the card is listed again', got)
+
+    print('\n== add ==')
+    await free()
+    await click(p, '#patAdd summary')
+    await p.shot(f'{c.out}/patterns-add.jpg')
+    await click(p, '#patAdd [data-from=library][data-what=file]')
+    rep.check('Sign in to GitHub' in await c.js(BANNER) and not await c.js("document.getElementById('patAdd').open"), 'the library asks for the sign-in', await c.js(BANNER))
+    made = os.path.join(c.logs, 'made.pat')
+    with open(made, 'wb') as f:
+        f.write(bytes(await c.js("Array.from(G6SimCard.patterns(PatEncoder, 2, 10)[1].bytes)")))
+    await click(p, '#patAdd summary')
+    await click(p, '#patAdd [data-from=local][data-what=file]')
+    doc = await p.send('DOM.getDocument', {})
+    node = await p.send('DOM.querySelector', {'nodeId': doc['root']['nodeId'], 'selector': '#upFiles'})
+    await p.send('DOM.setFileInputFiles', {'nodeId': node['nodeId'], 'files': [made]})
+    rep.check(await c.wait("document.querySelectorAll('#patList tr').length === 3") and any('made.pat 16 GS16' in r for r in await c.wait(LIST + ".every((r) => /GS/.test(r)) && " + LIST)),
+              'a local file is written to the card and listed', await c.js(LIST))
+
+    print('\n== the rail ==')
+    await free()
+    await click(p, '[data-panel=patterns] .con-x')
+    rep.check(await c.js("document.querySelector('[data-panel=patterns]').hidden && !document.getElementById('conEmpty').hidden"), 'a closed tool leaves room, and the page says what to do')
+    await c.open(bridge=False, protocol=None, connect=False)
+    await click(p, '[data-mode=console]')
+    rep.check(await c.js("document.querySelector('[data-panel=patterns]').hidden"), 'the page remembers it')
+    await click(p, '[data-tool=patterns]')
+    rep.check(await c.js("!document.querySelector('[data-panel=patterns]').hidden && document.querySelector('[data-tool=patterns]').getAttribute('aria-pressed') === 'true'"), 'the rail opens it again')
+    rep.check(await c.js(SUB) == '—' and await c.js("document.getElementById('patZip').disabled && document.getElementById('patAdd').inert"), 'without a controller its buttons are off')
+    await c.js("document.getElementById('conGrip').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' })); true")
+    rep.check(await c.js("document.getElementById('cLog').offsetHeight === 69 && localStorage.getItem('g6studio_console_log_h') === '69'"), 'the grip changes the height of the log',
+              await c.js("document.getElementById('cLog').offsetHeight"))
+    await p.size(390, 800)
+    rep.check(await c.js('document.documentElement.scrollWidth <= innerWidth'), 'nothing is cut off at phone width', await c.js('document.documentElement.scrollWidth'))
+    await p.shot(f'{c.out}/patterns-phone.jpg')
+    rep.check(not c.errors(), 'no console errors', c.errors())
+
+
+PARTS = {'patterns': patterns, 'races': races, 'loop': loop, 'page': page, 'power': power, 'strip': strip, 'runs': runs, 'refusals': refusals, 'repo': repo, 'remote': remote}
 
 
 async def run(args):
@@ -911,7 +1066,7 @@ async def run(args):
         try:
             await PARTS[args.part](Ctx(p, rep, f'http://127.0.0.1:{port}', out, ws, logs, udp))
         except BaseException:
-            print('  console:', c.errors()[:5])
+            print('  console:', p.errors[:5])
             await p.shot(f'{out}/{args.part}-failed.jpg')
             raise
     finally:

@@ -653,13 +653,26 @@ def frame_tests():
           'bytes of the old form, a frame of length 0 and one above 8125 bytes are no frame')
     refusals = []
     for name, data in (('a cut frame', STOP_W[:-1]), ('a wrong check sum', STOP_W[:-1] + bytes([STOP_W[-1] ^ 1])), ('a frame and a byte', STOP_W + b'\x00'),
-                       ('the old form', hw.STOP), ('a command above the command form', wire.build_frame(1, 0x89, bytes(300)))):
+                       ('the old form', hw.STOP), ('a command above the command form', wire.build_frame(1, 0xB1, bytes(300)))):
         try:
             wire.command_from_wire(data)
             refusals.append(name)
         except wire.BadFrame:
             pass
     check(not refusals, 'not taken as a command: a cut frame, a wrong check sum, more than one frame, the old form, a body the command form cannot hold', refusals)
+
+    bad = []
+    for size in [*range(4, 300), 4100]:
+        chunk_w = wire.build_frame(7, 0x89, bytes(size))
+        chunk = wire.command_from_wire(chunk_w)
+        if wire.opcode_of(chunk) != 0x89 or wire.command_to_wire(chunk, chunk.req_no) != chunk_w:
+            bad.append(size)
+    check(not bad, 'a part of an upload comes back as the same frame, with every length', bad)
+    try:
+        wire.command_to_wire(bytes([0x00, 0xB1]) + bytes(300), 1)
+        check(False, 'its form is refused for another command')
+    except ValueError:
+        check(True, 'its form is refused for another command')
 
     # ── the three reading rules ──
     T = wire.take_frame
