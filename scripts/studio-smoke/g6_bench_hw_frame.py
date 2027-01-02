@@ -33,6 +33,7 @@ Two forms are kept apart:
   form and do not change with the wire:
     command:        [n, opcode, arguments…]          n = number of bytes that follow
     streamed frame: [0x32, len_lo, len_hi, bytes…]
+    part of an upload: [0x00, 0x89, offset u32, bytes…]     its length is that of the bytes
     reply:          (status, opcode, payload)
 
   The WIRE FORM is the frame above. A command read from the wire is a `Command`: the bytes
@@ -210,6 +211,8 @@ def _fields(command):
                          'after its length byte, which the bytes do not tell apart. It is not sent on this wire form' % (c[0], c[0]))
     if is_stream(c):
         opcode, body = STREAM_FRAME, c[3:]
+    elif c[0] == 0 and c[1] == UPLOAD_CHUNK:
+        opcode, body = UPLOAD_CHUNK, c[2:]
     elif len(c) == 1 + c[0]:
         opcode, body = c[1], c[2:]
     else:
@@ -279,9 +282,10 @@ def command_from_frame(got):
     else:
         if got.opcode == BLOCK_READ and len(body) == 8 and body[7] == 0:
             body = body[:7]  # length u16 → u8, when it fits
-        if len(body) > MAX_N_COMMAND - 1:  # the length byte counts the opcode and the body
+        chunk = got.opcode == UPLOAD_CHUNK  # of any length: a length byte could read as an old form
+        if len(body) > MAX_N_COMMAND - 1 and not chunk:  # the length byte counts the opcode and the body
             raise BadFrame('a command of %d bytes has no command form' % len(body))
-        out = Command(bytes([1 + len(body), got.opcode]) + body)
+        out = Command(bytes([0 if chunk else 1 + len(body), got.opcode]) + body)
     if got.req_no == UNASKED:
         raise BadFrame('a command with the request number 0 (the controller does not run it)')
     try:

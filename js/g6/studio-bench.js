@@ -10,7 +10,7 @@
  *
  * What the rest of the page uses: Studio.bench (state and functions), Studio.clog,
  * Studio.quiesceDisplay, Studio.load, Studio.qwiic…, Studio.sdUploadFiles, Studio.sdRefresh,
- * Studio.refreshPanelInventory.
+ * Studio.refreshPanelInventory. The tools of the Console are modules of their own, in tools/.
  */
 (function () {
     'use strict';
@@ -83,6 +83,17 @@
     const DOM_LINES = 800;
     let queued = [];
     let flushing = false;
+    // The newest line stays in view until somebody scrolls up. Also for lines that come while
+    // the tab is hidden, and when the height changes.
+    let follow = true;
+    const toEnd = () => {
+        if (follow) $('cLog').scrollTop = $('cLog').scrollHeight;
+    };
+    $('cLog').addEventListener('scroll', () => {
+        const box = $('cLog');
+        if (box.clientHeight) follow = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    });
+    new ResizeObserver(toEnd).observe($('cLog'));
     // Lines are drawn in batches: one layout for many commands.
     function flush() {
         flushing = false;
@@ -92,7 +103,6 @@
         if (!box || !lines.length) return;
         const first = box.querySelector('.l-empty');
         if (first) first.remove();
-        const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
         const frag = document.createDocumentFragment();
         for (const line of lines) {
             const div = document.createElement('div');
@@ -113,7 +123,7 @@
         }
         box.append(frag);
         while (box.childElementCount > DOM_LINES) box.firstElementChild.remove();
-        if (atEnd) box.scrollTop = box.scrollHeight;
+        toEnd();
     }
     function clog(text, cls) {
         queued.push(log.add(LEVELS[cls] || 'info', text));
@@ -123,6 +133,16 @@
         setTimeout(flush, 50);
     }
     Studio.clog = clog;
+    /** Saves bytes or a text as a file of this computer. */
+    Studio.saveFile = function (data, name, type) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(
+            new Blob([data], { type: type || 'application/octet-stream' })
+        );
+        a.download = name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
     $('cLogCopy').addEventListener('click', async () => {
         try {
             await navigator.clipboard.writeText(log.text());
@@ -132,12 +152,8 @@
         }
     });
     $('cLogSave').addEventListener('click', () => {
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(new Blob([log.text()], { type: 'text/plain' }));
-        a.download =
-            'g6-studio-log-' + new Date().toISOString().slice(0, 19).replace(/:/g, '-') + '.txt';
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        const at = new Date().toISOString().slice(0, 19).replace(/:/g, '-');
+        Studio.saveFile(log.text(), 'g6-studio-log-' + at + '.txt', 'text/plain');
     });
     $('cLogClear').addEventListener('click', () => {
         log.clear();
@@ -659,6 +675,22 @@
 
     // ───────────────────────── the strip of the Console tab ─────────────────────────
 
+    // The tools of the Console draw themselves again when what they show can have changed.
+    const watchers = [];
+    let telling = false;
+    function changed() {
+        if (telling) return;
+        telling = true;
+        setTimeout(() => {
+            telling = false;
+            for (const fn of watchers)
+                try {
+                    fn();
+                } catch (e) {
+                    console.error(e); // the other tools still get it
+                }
+        }, 0);
+    }
     let said = { text: '', level: '' };
     let sayTimer = null;
     function say(text, level, ms) {
@@ -705,22 +737,22 @@
     /** → { say(text), release() } */
     function hold(text) {
         const h = { text };
-        const changed = () => {
+        const tell = () => {
             renderStrip();
             Studio.updateRunGate();
         };
         holds.push(h);
-        changed();
+        tell();
         return {
             say(t) {
                 h.text = t;
-                changed();
+                tell();
             },
             release() {
                 const at = holds.indexOf(h);
                 if (at < 0) return;
                 holds.splice(at, 1);
-                changed();
+                tell();
             }
         };
     }
@@ -925,6 +957,7 @@
         for (const id of ['stripAllOn', 'stripAllOff', 'btnAllOn', 'btnAllOff'])
             $(id).disabled = !!why || working;
         $('stripStop').disabled = !session.connected;
+        changed();
     }
 
     // Nothing may be displayed while the card is written or read as a whole.
@@ -960,6 +993,8 @@
             B.names = [];
             B.lookup = null;
             B.listed = false;
+            B.infos = new Map();
+            changed();
             clog('The SD card was not listed: ' + errText(e), 'err');
             if (Studio.onSdListing) Studio.onSdListing([]);
             return;
@@ -969,6 +1004,7 @@
         B.lookup = Core.patternLookup(names);
         B.listed = true;
         B.infos = new Map();
+        changed();
         const lost = names.filter((n) => !n).length;
         clog(
             'SD card: ' +
@@ -986,7 +1022,10 @@
         const gen = B.gen;
         const infos = B.infos;
         const info = Wire.decodePatternInfo(await (lane || ask)(Wire.encodeGetPatternInfo(index)));
-        if (live(gen) && info) infos.set(index, info);
+        if (live(gen) && info) {
+            infos.set(index, info);
+            changed();
+        }
         return info;
     }
 
@@ -1453,6 +1492,9 @@
         allOn: () => guarded('All on', () => allOn()),
         allOff: () => guarded('All off', allOff),
         stop,
+        guarded, // one command of the user at a time; its error goes to the strip
+        say, // a notice in the strip
+        onChange: (fn) => watchers.push(fn),
         blocked: () => blocked() || (working ? 'A command is being sent.' : ''),
         hold,
         get held() {

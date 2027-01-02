@@ -609,21 +609,10 @@
   .runlog-saved{margin-top:7px;font-size:11px;color:var(--accent);display:none}
   .runlog-saved.show{display:block}
   .runlog-saved.warn{color:var(--warn)}
-  /* ===== EDIT + CONSOLE views (ported in later phases) ===== */
+  /* ===== EDIT + CONSOLE views (the Console's own rules: css/g6-studio.css) ===== */
   .edit-view,.console-view{display:none;height:100%;flex-direction:column;overflow:auto}
   body.editmode .edit-view{display:flex}
   body.consolemode .console-view{display:flex}
-  /* ===== CONSOLE view (Phase 2) — scoped under .console-view ===== */
-  /* console menubar (restored Controller ▾ / Debug ▾) */
-  /* Debug ▾ is locked by default (kiosk-safe): SPI/refresh/reset stay disabled
-     until the instructor clicks Unlock, so students can't reset them by accident. */
-  /* batch ISP programmer report (inside the panel-firmware group) */
-  /* raw+log group grows to fill the page height the other groups leave free
-     (fieldset flex needs Chrome ≥83 — Web Serial needs ≥89, so always true).
-     flex-grow 1 / shrink 0: when content overflows, .console-view scrolls and
-     the log keeps its min-height instead of collapsing. */
-  /* flex-basis 0 (NOT auto): the log's CONTENT must never drive the page
-     height — it fills whatever space is free and scrolls internally. */
   footer{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:14px;padding:3px 14px;font-size:10px;color:var(--dim);background:var(--surface);border-top:1px solid var(--border)}
   .foot-version{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   /* Course-repo quick-links, at the left of the footer. */
@@ -1988,7 +1977,7 @@
         .ps-empty { color: var(--text-dim); font-style: italic; padding: 1rem; text-align: center; }
         .ps-blocked { padding: 2.5rem 1rem; text-align: center; color: var(--caution); line-height: 1.6; }
 </style>
-<link rel="stylesheet" href="css/g6-studio.css?v=20270101s" />
+<link rel="stylesheet" href="css/g6-studio.css?v=20270102a" />
 </head>
 <body>
 <!-- Night theme: maps pattern previews (images / static canvases) to red only
@@ -2583,7 +2572,7 @@
     </div>
   </div>
 
-  <!-- CONSOLE view: the strip and the log. Its tools come with the new Console. -->
+  <!-- CONSOLE view: the strip, the tools (js/g6/tools/, each with its own markup), the log. -->
   <div class="console-view" id="consoleView">
     <div class="con-strip" id="conStrip" role="region" aria-label="Arena">
       <div class="con-set"><span class="con-lbl">Mode</span>
@@ -2598,7 +2587,16 @@
         <button class="con-stop" id="stripStop" title="Display dark and every output off">■ STOP</button>
       </div>
     </div>
+    <div class="con-work">
+      <nav class="con-rail" id="conRail" aria-label="Tools"></nav>
+      <div class="con-stage" id="conStage">
+        <p class="con-empty" id="conEmpty" hidden>Choose a tool on the left.</p>
+        <div class="con-col" id="conLeft"></div>
+        <div class="con-col" id="conRight"></div>
+      </div>
+    </div>
     <div class="con-log">
+      <div class="con-grip" id="conGrip" role="separator" aria-orientation="horizontal" aria-label="Height of the log" tabindex="0" title="Drag to change the height of the log"></div>
       <div class="con-logh"><h3>Log</h3><span class="spacer"></span>
         <button class="pill" id="cLogCopy" title="Copy the whole log">Copy</button>
         <button class="pill" id="cLogSave" title="Save the whole log as a text file">Save…</button>
@@ -2630,17 +2628,17 @@
 <!-- ============================================================ -->
 <!-- The G6 stack. Order: frame, wire, link, runner, session, checks. All files of js/g6/ are
      one set: change the ?v= token of all of them together. -->
-<script src="js/g6/frame.js?v=20270101s"></script>
-<script src="js/g6/wire.js?v=20270101s"></script>
-<script src="js/g6/link.js?v=20270101s"></script>
-<script src="js/g6/runner.js?v=20270101s"></script>
-<script src="js/fictrac-bridge-client.js?v=20270101s"></script>
-<script src="js/g6/session.js?v=20270101s"></script>
-<script src="js/g6/checks.js?v=20270101s"></script>
-<script src="js/g6/run-record.js?v=20270101s"></script>
-<script src="js/g6/status-row.js?v=20270101s"></script>
-<script src="js/studio-panel-inventory.js?v=20270101s"></script>
-<script src="js/qwiic-drivers.js?v=20270101s"></script>
+<script src="js/g6/frame.js?v=20270102a"></script>
+<script src="js/g6/wire.js?v=20270102a"></script>
+<script src="js/g6/link.js?v=20270102a"></script>
+<script src="js/g6/runner.js?v=20270102a"></script>
+<script src="js/fictrac-bridge-client.js?v=20270102a"></script>
+<script src="js/g6/session.js?v=20270102a"></script>
+<script src="js/g6/checks.js?v=20270102a"></script>
+<script src="js/g6/run-record.js?v=20270102a"></script>
+<script src="js/g6/status-row.js?v=20270102a"></script>
+<script src="js/studio-panel-inventory.js?v=20270102a"></script>
+<script src="js/qwiic-drivers.js?v=20270102a"></script>
 <script src="js/studio-qwiic.js"></script>
 <script src="js/studio-load.js"></script>
 <script src="js/studio-io.js"></script>
@@ -5196,7 +5194,10 @@ if (window.G6StudioSim) {
 <!-- ============================================================ -->
 <!-- (2b) THE CONTROLLER: one reader at Connect, one poll chain, the strip, the status row -->
 <!-- ============================================================ -->
-<script src="js/g6/studio-bench.js?v=20270101s"></script>
+<script src="js/g6/studio-bench.js?v=20270102a"></script>
+<!-- The tools of the Console, in the order of its rail. -->
+<script src="js/g6/tools/rail.js?v=20270102a"></script>
+<script src="js/g6/tools/patterns.js?v=20270102a"></script>
 
 <!-- ============================================================ -->
 <!-- (2b) RUNTIME VARIABLES — Run view panel glue (v0.84). The Classic port of the Alt
@@ -6658,6 +6659,7 @@ Studio.webBytesForId = function (id) {
     }
     return null;
 };
+Studio.parsePat = (ab) => PatParser.parsePatFile(ab); // for the tools of the Console
 // Sample animation frames for a web pattern by logical name (fetch → parse →
 // render), cached. Returns { sampled, numFrames } or null when no bytes exist.
 Studio.webPreviewFramesForName = async function (name, arena, iconOpts) {
@@ -8976,18 +8978,23 @@ Studio.uploadFromSource = async function (source, mode, conn) {
     );
 };
 
+// Beside the upload button of the Run view, and in the strip of the Console.
+function upSay(text) {
+    $('upStatus').textContent = text;
+    Studio.bench.say(text);
+}
 async function onUploadProtocolPicked(sel, mode, srcLabel, token, conn) {
     let set;
     try {
-        $('upStatus').textContent = 'reading ' + srcLabel + ' pattern set…';
+        upSay('reading ' + srcLabel + ' pattern set…');
         set = await resolveUploadPatternSet(sel, token);
     } catch (e) {
-        $('upStatus').textContent = '';
+        upSay('');
         Studio.showBanner('Pattern-set read failed: ' + (e && e.message ? e.message : e));
         return;
     }
     if (!set.files.length) {
-        $('upStatus').textContent = '';
+        upSay('');
         Studio.showBanner('No patterns found — ' + set.dir + '/ is empty or missing.');
         return;
     }
@@ -8995,7 +9002,7 @@ async function onUploadProtocolPicked(sel, mode, srcLabel, token, conn) {
         // One more step: choose WHICH patterns of the set to write (all checked by
         // default). A colocated set can be dozens of files and the SD card can't
         // hold every protocol's set at once — so a subset picker, not a blind dump.
-        $('upStatus').textContent = '';
+        upSay('');
         const items = set.files.map((f) => ({
             label: f.name,
             sub: f.size != null ? (f.size / 1024).toFixed(1) + ' KB' : '',
@@ -9011,7 +9018,7 @@ async function onUploadProtocolPicked(sel, mode, srcLabel, token, conn) {
         return;
     }
     // single-pattern: a second picker over the .pat files in the set
-    $('upStatus').textContent = '';
+    upSay('');
     const items = set.files.map((f) => ({
         label: f.name,
         sub: f.size != null ? (f.size / 1024).toFixed(1) + ' KB' : '',
@@ -9027,21 +9034,24 @@ async function onUploadProtocolPicked(sel, mode, srcLabel, token, conn) {
 async function fetchAndUpload(entries, srcLabel, conn) {
     const files = [];
     for (let i = 0; i < entries.length; i++) {
-        $('upStatus').textContent = 'fetching ' + (i + 1) + '/' + entries.length + ' from ' + srcLabel + '…';
+        upSay('fetching ' + (i + 1) + '/' + entries.length + ' from ' + srcLabel + '…');
         try {
             files.push({ name: entries[i].name, bytes: await entries[i].fetchBytes() });
         } catch (e) {
             Studio.rawLog('upload: fetch failed for ' + entries[i].name + ' — ' + (e && e.message ? e.message : e), 'err');
         }
     }
-    if (!files.length) { $('upStatus').textContent = 'fetch failed — nothing to upload'; return; }
-    await uploadToCard(files, srcLabel, conn);
+    if (!files.length) { upSay('fetch failed — nothing to upload'); return; }
+    const r = await uploadToCard(files, srcLabel, conn);
+    const lost = entries.length - files.length;
+    if (lost) upSay('Uploaded ' + r.done + ' of ' + entries.length + ' patterns. ' + lost + ' could not be fetched' + (r.failed ? ', ' + r.failed + ' could not be written' : '') + '. See the log.');
 }
 // `conn`: the connection for which the files were chosen. Another controller does not get them.
 async function uploadToCard(files, from, conn) {
     $('upStatus').textContent = 'Uploading ' + Rec.plural(files.length, 'pattern') + '. The Console shows the progress.';
     const r = await Studio.sdUploadFiles(files, from, conn);
     $('upStatus').textContent = 'Uploaded ' + r.done + ' of ' + (r.done + r.failed) + ' patterns.' + (r.failed ? ' See the log in the Console.' : '');
+    return r;
 }
 // The patterns beside the open protocol, when it came from the library or a repository.
 async function protocolPatternSource() {
@@ -9055,17 +9065,27 @@ async function protocolPatternSource() {
     const entry = res.ok ? ((await res.json()).protocols || []).find((p) => p.key === doc.protocolKey) : null;
     return entry ? { owner: GH_OWNER, repo: GH_REPO, path: entry.path.replace(/^\.?\//, '') } : null;
 }
+// Where patterns come from: 'local', 'library' or 'repo'; one 'file' or a 'folder'. `asked`: the
+// connection for which the upload was asked for.
+Studio.addPatterns = function (source, what, asked) {
+    const why = Studio.bench.blocked();
+    if (why) { Studio.showBanner('Upload patterns: ' + why); return; }
+    const conn = asked || Studio.session.connectionCount;
+    if (source !== 'local') { Studio.uploadFromSource(source, what, conn); return; }
+    const input = $(what === 'folder' ? 'upFolder' : 'upFiles');
+    input.conn = conn;
+    input.click();
+};
 $('btnUploadPatterns').addEventListener('click', async () => {
     const why = Studio.bench.blocked();
     if (why) { Studio.showBanner('Upload patterns: ' + why); return; }
     const conn = Studio.session.connectionCount;
-    const pick = (id) => { $(id).conn = conn; $(id).click(); };
     const own = await protocolPatternSource().catch(() => null);
     const items = [
-        { label: 'Files on this computer', sub: 'one or more .pat files', value: () => pick('upFiles') },
-        { label: 'A folder on this computer', sub: 'every .pat file in it', value: () => pick('upFolder') },
-        { label: 'Library', sub: 'the patterns of a published protocol', value: () => Studio.uploadFromSource('library', 'folder', conn) },
-        { label: 'Course repository', sub: 'the patterns of a course protocol, or the shared ones', value: () => Studio.uploadFromSource('repo', 'folder', conn) }
+        { label: 'Files on this computer', sub: 'one or more .pat files', value: () => Studio.addPatterns('local', 'file', conn) },
+        { label: 'A folder on this computer', sub: 'every .pat file in it', value: () => Studio.addPatterns('local', 'folder', conn) },
+        { label: 'Library', sub: 'the patterns of a published protocol', value: () => Studio.addPatterns('library', 'folder', conn) },
+        { label: 'Course repository', sub: 'the patterns of a course protocol, or the shared ones', value: () => Studio.addPatterns('repo', 'folder', conn) }
     ];
     if (own) items.unshift({
         label: 'The patterns of this protocol',
@@ -14940,7 +14960,7 @@ initFromUrl();
     '#fileMenuBtn': 'Open and save protocols (this computer, the library, or your course repo), and replay recorded runs.',
     '#modeSeg [data-mode="run"]': 'Run view — open a protocol and run the whole experiment. ▶ Run experiment records a log; ▶ Test experiment does not.',
     '#modeSeg [data-mode="edit"]': 'Edit view — inspect or change the open protocol: its conditions, sequence and settings, or the YAML text itself.',
-    '#modeSeg [data-mode="console"]': 'Console: the mode, the range, All on, All off and STOP, and the log of everything sent to the controller.',
+    '#modeSeg [data-mode="console"]': 'Console: the mode, the range, All on, All off and STOP, the tools for the arena, and the log of everything sent to the controller.',
     /* #connectBtn: its help names the current bench rig, so syncRigContext() sets it. */
     '#otherToolsLink': 'All the other web tools (the index page). Opens in its own tab, so the Studio keeps its arena connection.',
     '#pdLink': 'Opens the Pattern Designer, to make or edit patterns. It uses its tab again when one is open.',
@@ -15003,7 +15023,7 @@ initFromUrl();
     '#libraryZone': 'The condition library. Click a condition to edit it in the Inspector; the W/C badge says whether its pattern is in the library (W) or on the card (C); dup copies it.',
     '#sequenceZone': 'The run order — what actually plays, top to bottom. Blocks repeat their trials; drag conditions in from the library.',
     '#inspectorZone': 'Edit the selected item here — durations, mode, pattern, gain. The 🔗 icon binds a field to a shared variable.',
-    /* Console rail — a checklist: tick a tool to show its panel, untick to hide it */
+    '#conRail': 'The tools of the Console. Click one to show or hide it. The page remembers which are open.',
     '#qwiicChip': 'The sensors on the Qwiic connector compared with this rig’s list. Red = a listed sensor is missing; amber = one is plugged in that is not listed.',
     '#pvPanels': 'How many panels answered when the arena connected, and their firmware. Saved with every run.',
     /* Remote control */
@@ -15079,7 +15099,7 @@ initFromUrl();
     '<a href="experiment_designer_v3_quickstart.html" target="_blank" rel="noopener" title="Step-by-step guide to the editor, in a new tab">Quick Start ↗</a>');
   helpCard('#consoleView',
     '<b>Bench basics:</b> choose the <b>mode</b> and the <b>range</b>, then <b>All on</b> to check the display. ' +
-    '<b>■ STOP</b> always stops it. The log shows every command that is sent and every answer that is not OK.');
+    '<b>■ STOP</b> always stops it. Open the tools on the left. The log shows every command that is sent and every answer that is not OK.');
   var helpBtn=document.getElementById('helpBtn');
   if(helpBtn) helpBtn.addEventListener('click', function(){
     var on=document.body.classList.toggle('helpmode');

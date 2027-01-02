@@ -13,6 +13,10 @@ const ROOT = path.join(__dirname, '..');
 const read = (f) => fs.readFileSync(path.join(ROOT, f), 'utf8');
 const page = read('g6_studio.html');
 const sheet = read('css/g6-studio.css');
+const tools = fs
+    .readdirSync(path.join(ROOT, 'js/g6/tools'))
+    .map((f) => read('js/g6/tools/' + f))
+    .join('\n');
 const styles = (page.match(/<style>[\s\S]*?<\/style>/g) || []).join('\n') + sheet;
 
 let total = 0;
@@ -35,7 +39,9 @@ for (const f of [
     'checks',
     'run-record',
     'status-row',
-    'studio-bench'
+    'studio-bench',
+    'tools/rail',
+    'tools/patterns'
 ])
     check('js/g6/' + f + '.js', scripts.includes('js/g6/' + f + '.js'));
 const missing = scripts.filter(
@@ -86,7 +92,7 @@ check(
 console.log('=== its own names in the browser ===');
 // Arena Studio and G6 Studio share one origin, and must not share settings or tabs.
 const keys = Array.from(
-    page.matchAll(/(?:local|session)Storage\.\w+Item\('([^']+)'/g),
+    (page + tools).matchAll(/(?:(?:local|session)Storage\.\w+Item\(|KEY = )'([^']+)'/g),
     (m) => m[1]
 );
 const foreign = [...new Set(keys)].filter((k) => !k.startsWith('g6studio_'));
@@ -111,7 +117,7 @@ for (const [what, re] of [
     ['the panel-mode commands', /encodeSetPanelMode|encodeSetPanelDisplay/],
     ['the duty of a trial', /encode\w*Duty/]
 ])
-    check(what, !re.test(page + read('js/g6/studio-bench.js')));
+    check(what, !re.test(page + read('js/g6/studio-bench.js') + tools));
 
 console.log('=== ids ===');
 const ids = Array.from(page.matchAll(/\bid="([\w-]+)"/g), (m) => m[1]);
@@ -132,7 +138,9 @@ const MADE = new Set(
 );
 const asked = new Set(
     Array.from(
-        (page + read('js/g6/studio-bench.js')).matchAll(/(?:\$|getElementById)\('([\w-]+)'\)/g),
+        (page + read('js/g6/studio-bench.js') + tools).matchAll(
+            /(?:\$|getElementById)\('([\w-]+)'\)/g
+        ),
         (m) => m[1]
     )
 );
