@@ -5,8 +5,9 @@ Run by `pixi run test` at the repository root (scripts/run-tests.py finds tests/
 Standalone, no pytest. Needs Node.js (the root environment has it): the simulated controller
 is the arena firmware itself, built as a WebAssembly program by the firmware repository
 (sim/), behind rig/bringup/sim_server.js. A test that needs a reply the firmware does not
-give changes it on the line (SimLink's line options, PatchLink); a test that needs what the
-simulator cannot do yet is skipped with the reason (skip()). NO SERIAL PORT IS OPENED.
+give changes it on the line (SimLink's line options, PatchLink): old firmware, another board,
+a crash record with a fault, a calibration that must be repeated. A test that cannot run
+where the tests run is skipped with the reason (skip()). NO SERIAL PORT IS OPENED.
 
 The checks wait on the real clock (a watch of a PWM output takes its seconds), and the whole
 file takes about 15 minutes. So it is in sections, and each section runs in a process of its own:
@@ -87,7 +88,14 @@ from link import SimLink as FirmwareSim  # noqa: E402
 #   framedLink  False: the command frame (feature bit 20) is not listed
 #   boardId     the board id in the operating mode record
 #   buildRows   how many rows the build can drive, in the record of the row setting
-LINE_OPTIONS = ("features", "framedLink", "boardId", "buildRows")
+#   crash       "fault": the crash record holds a HardFault at 0x6000ABCD (the firmware
+#               simulator cannot restart after a fault, so its own record is always empty)
+#   calRepeat   True: the calibration record says that Analog In 2 must be repeated (the
+#               firmware simulator cannot start with a stored calibration of that state)
+# A changed reply shows how the script reads that reply. It does not show that such a
+# controller works: the 10-14 of these tests (board id 3, no power input, no LED scan) is
+# the 10-10 v2 firmware in everything else (LAB-399 lists what the simulator lacks).
+LINE_OPTIONS = ("features", "framedLink", "boardId", "buildRows", "crash", "calRepeat")
 FRAME_BIT = 1 << 20
 
 
@@ -97,6 +105,10 @@ class SimLink(FirmwareSim):
     def __init__(self, options: dict | None = None, node: str | None = None) -> None:
         options = dict(options or {})
         self.line = {k: options.pop(k) for k in LINE_OPTIONS if k in options}
+        if self.line.get("crash", "fault") != "fault" or not isinstance(self.line.get("calRepeat", True), bool):
+            raise ValueError(f"line options: crash is 'fault' and calRepeat is True or False, not {self.line}")
+        if self.line.get("calRepeat") and options.get("cal") != "both":
+            raise ValueError("line option calRepeat: the flag is for stored points of Analog In 2 (give cal: both)")
         super().__init__(options, node)
 
     def _exchange(self, command: bytes, timeout: float, always: bool) -> bytes:
@@ -115,6 +127,15 @@ class SimLink(FirmwareSim):
             r[17] = self.line["boardId"]
         elif op == 0xD2 and "buildRows" in self.line and len(r) >= 6:
             r[3] = self.line["buildRows"]
+        elif op == 0xCC and self.line.get("crash") == "fault" and len(r) >= 30:
+            # The record is the processor library's fault record, which the firmware passes on as
+            # it is (Health.h): 32-bit words [length in words, fault number, ..., return address
+            # at byte 24, ...].
+            r[2:6] = (11).to_bytes(4, "little")
+            r[6:10] = (3).to_bytes(4, "little")  # HardFault
+            r[26:30] = (0x6000ABCD).to_bytes(4, "little")
+        elif op == 0xA7 and self.line.get("calRepeat") and len(r) >= 6:
+            r[2 + 3] |= 0x40  # the flags of the record: Analog In 2 must be repeated
         return bytes(r)
 
 
@@ -174,15 +195,22 @@ def check(name: str, ok: bool, info: str = "") -> None:
     print(f"  {'PASS' if ok else 'FAIL'}  {name}{'' if ok else ' -- ' + str(info)}")
 
 
-# What the firmware simulator cannot do yet. A test that needs it does not run on a model
-# written by hand: it is skipped, with the reason, and the run lists it (LAB-399). The two
-# other reasons are about where the tests run.
-NO_10_14 = "the firmware simulator is built for the 10-10 v2 only; a 10-14 build is not there yet"
-NO_CRASH = "the firmware simulator cannot restart after a fault, so it never holds a crash record"
-NO_STORED_CAL = "the firmware simulator cannot start with a stored calibration of a given state"
+# A test that cannot run where the tests run is skipped, with the reason, and the run lists it.
 NO_SIGSTOP = "this computer cannot hold a process up and let it go on (no SIGSTOP: Windows)"
 NO_COPY = "the repository's copy of the firmware simulator (sim/) is not on this branch yet"
 skipped: list[tuple[str, str]] = []
+# What the tests run on a changed reply only. Every whole run prints this list, so a run with
+# no failure does not read as proof of these on the firmware (LAB-399).
+LINE_ONLY = (
+    "a 10-14 build (its board id, and a feature list without the power input and the LED scan)",
+    "a crash record after a fault",
+    "a stored calibration that must be repeated",
+)
+
+
+def print_line_only() -> None:
+    print(f"\nOn a changed reply only, {len(LINE_ONLY)} (not yet run on the firmware itself, LAB-399):")
+    print("\n".join(f"  {what}" for what in LINE_ONLY))
 
 
 def skip(name: str, why: str) -> None:
@@ -251,7 +279,7 @@ def run_helper(node: str, sim_options: dict, steps: list[dict]) -> dict:
                 continue
             sim = sim or SimLink(sim_options)
             time.sleep(step.get("waitMs", 0) / 1000)
-            job.append({"raw": to_page(sim.request(step["command"])).hex(" "), "decoder": step.get("decoder")})
+            job.append({"raw": to_page(sim.request(step["command"])).hex(" "), "decoder": step.get("decoder"), "then": step.get("then")})
     finally:
         if sim:
             sim.close()
@@ -282,6 +310,23 @@ def run_bringup(args: list[str], rigs_dir: Path) -> tuple[int, str, Path | None]
 # The card of the simulated controller: the demo patterns of the repository and the nine test patterns.
 DEMO_FILES = len(list((ROOT / "patterns" / "g6_2x10" / "patterns").glob("*.pat")))
 CARD_FILES = 9 + DEMO_FILES
+
+
+# The 10-14, as far as the line can show it: its board id, and a feature list without the power
+# input and the LED scan (the firmware's constants.h: no supply current monitor on that board, so
+# no supply current reading).
+BOARD_10_14 = {
+    "uniform": True,
+    "boardId": 3,
+    "features": ~((1 << records.FEATURE["power_input"]) | (1 << records.FEATURE["led_scan"])) & 0xFFFFFFFF,
+}
+# The tester's answers on that board. A test names them itself: no helper changes an answer to
+# agree with the controller.
+# A whole run on that board against a whole run on the 10-10 v2: no power input, no test patterns
+# for the board yet (so no demo patterns and no read-back from the card). Its panels are all of
+# one version here (uniform), which the run of the 10-10 v2 does not have.
+WANT_10_14 = {"panels-same": "pass", "power-input": "not_run", "sd-demo-patterns": "not_run", "sd-readback": "not_run"}
+DISPLAY_ANSWERS_10_14 = {"board": "10-14", "rows": None, "panel_query": False, "display": True}
 
 
 def run_bringup_here(args: list[str], rigs_dir: Path) -> tuple[int, str, Path | None]:
@@ -1197,7 +1242,7 @@ def wire_and_records() -> None:
             if py["mv"] != js:
                 diffs.append(f"{py['mv']} != {js}")
         else:
-            # Python only: ch2_repeat (a flag bit the page does not name). The page calls the capacity capacityGB.
+            # Python only: ch2_repeat (the page's decoder gives the flags as a number; G6StudioWire.ai2CalRepeat reads the bit, see below). The page calls the capacity capacityGB.
             same({k: v for k, v in py.items() if k not in ("ch2_repeat", "capacity_gb")} if isinstance(py, dict) else py, js, "reply", diffs)
             if isinstance(py, dict) and "capacity_gb" in py and py["capacity_gb"] != js["capacityGB"]:
                 diffs.append(f"capacity {py['capacity_gb']} != {js['capacityGB']}")
@@ -1213,9 +1258,40 @@ def wire_and_records() -> None:
         cal_py and not cal_py["ch2_repeat"] and cal_py["sd_copy_written"] and [c["valid"] for c in cal_py["channels"]] == [True, True] and cal_py["channels"][0]["mv_b"] == 5000 and cal_py["channels"][0]["method"] == 3 and abs(cal_py["channels"][0]["raw_a"] - records.AI_NOMINAL_ZERO_COUNTS) < 1,
         str(cal_py),
     )
-    skip("the calibration record of a controller that says Analog In 2 must be repeated: the flag is read", NO_STORED_CAL)
     check("the crash record of a controller that did not stop on a fault: none present, and no fault named", crash_py and not crash_py["present"] and crash_py["fault_name"] is None and crash_py["len"] == 0, str(crash_py))
-    skip("the crash record of a controller that stopped on a fault: the fault and its address", NO_CRASH)
+    # The same two records, changed on the line: a flag set, a fault written in.
+    changed = SimLink({"uniform": True, "cal": "both", "calRepeat": True, "crash": "fault"})
+    try:
+        cal_raw, crash_raw = changed.request(cmd.get_analog_cal()), changed.request(cmd.get_crash_report())
+        changed.line.clear()  # the same controller, as the firmware gives the records
+        cal_as_is = changed.request(cmd.get_analog_cal())
+        cal_py, crash_as_is = records.decode_analog_cal(cal_as_is), records.decode_crash_report(changed.request(cmd.get_crash_report()))
+    finally:
+        changed.close()
+    cal_flag, crash_fault = records.decode_analog_cal(cal_raw), records.decode_crash_report(crash_raw)
+    check("that controller's own records: nothing to repeat, and no fault", cal_py and not cal_py["ch2_repeat"] and crash_as_is and not crash_as_is["present"], f"{cal_py} {crash_as_is}")
+    check(
+        "a calibration record with the flag 'Analog In 2 must be repeated' set on the line: the flag is read, and the rest is as the firmware stored it",
+        cal_flag and cal_flag["ch2_repeat"] and {k: v for k, v in cal_flag.items() if k != "ch2_repeat"} == {k: v for k, v in cal_py.items() if k != "ch2_repeat"},
+        str(cal_flag),
+    )
+    page_cal = run_helper(node, {}, [{"raw": to_page(raw).hex(" "), "decoder": "ArenaWireG6.decodeAnalogCal", "then": "G6StudioWire.ai2CalRepeat"} for raw in (cal_raw, cal_as_is)])["replies"]
+    check(
+        "the page decodes both records and reads the same flag from the same bytes: set on the changed record, not set on the firmware's",
+        all(isinstance(r["decoded"], dict) for r in page_cal) and [r["then"] for r in page_cal] == [True, False],
+        str([(type(r["decoded"]).__name__, r["then"]) for r in page_cal]),
+    )
+    crash_js = run_helper(node, {}, [{"raw": to_page(crash_raw).hex(" "), "decoder": "ArenaWireG6.decodeCrashReport"}])["replies"][0]["decoded"]
+    crash_diffs: list = []
+    if crash_fault is None or crash_js is None:
+        crash_diffs.append("a decoder gave nothing")
+    else:
+        same(crash_fault, crash_js, "reply", crash_diffs)
+    check(
+        "a crash record with a fault written in on the line: the fault and its address, and the page's decoder reads the same",
+        crash_fault and crash_fault["present"] and crash_fault["fault_name"] == "HardFault" and crash_fault["ret_addr"] == 0x6000ABCD and not crash_diffs,
+        f"{crash_fault} {crash_diffs[:4]}",
+    )
     check("the SD card record: mounted, type, size, file system, product name", sd_py and sd_py["mounted"] and sd_py["card_type_name"] == "SDHC/SDXC" and sd_py["capacity_gb"] == 17.18 and sd_py["fat_type_name"] == "FAT32" and sd_py["pnm"] == "MCARD", str(sd_py))
     check("a record of the wrong length decodes to nothing", records.decode_analog_cal(kit_replies[2][:-1]) is None and records.decode_dio_role(bytes([0xAD, 0, 1, 0])) is None and records.decode_dio34(bytes([0xAF, 0, 1, 0, 0])) is None)
     check("the reset cause is named by its bits", records.reset_cause_text(0x01) == "power-on" and records.reset_cause_text(0x11) == "power-on, watchdog" and "not named" in records.reset_cause_text(0))
@@ -1658,7 +1734,16 @@ def sim_runs() -> None:
 
         rc, out, run_dir = run_bringup(["--sim", "--board", "10-14"], tmp / "d")
         check("a build for another board than the one named fails", rc == 1 and statuses(run_dir).get("board") == "fail", out[-300:])
-        skip("a 10-14 build on a rig named 10-14 passes", NO_10_14)
+        rc, out, run_dir = run_bringup_here(["--sim", "--board", "10-14", "--sim-options", json.dumps(BOARD_10_14)], tmp / "e")
+        st = statuses(run_dir)
+        check(
+            "the 10-14 (its board id and feature list on the line) on a rig named 10-14: the board check passes, no check fails, and the power input check is not run",
+            rc == 0 and st.get("board") == "pass" and "fail" not in st.values() and st.get("power-input") == "not_run",
+            f"{rc} {({k: v for k, v in st.items() if v in ('fail', 'not_run')})} {out[-300:]}",
+        )
+        st.pop("firmware", None)
+        differs = {k: v for k, v in st.items() if want.get(k) != v}
+        check("that run differs from the run of the 10-10 v2 only in what the 10-14 lacks", differs == WANT_10_14, str(differs))
         rc, out, run_dir = run_bringup_here(["--sim", "--sim-options", '{"boardId": 1}'], tmp / "f")
         check("a board this bring-up does not support fails", statuses(run_dir).get("board") == "fail", out[-300:])
 
@@ -1693,8 +1778,23 @@ def the_server() -> None:
         rc, out, run_dir = run_bringup(["--sim", "--sim-options", '{"features": 16383}'], tmp / "a")
         check(
             "the command line with an option that asks for other firmware: the run fails at the connection, with the server's reason",
-            rc == 1 and statuses(run_dir).get("connect") == "fail" and "asks for other firmware or another board" in out,
+            rc == 1 and statuses(run_dir).get("connect") == "fail" and "asks for other firmware" in out,
             out[-400:],
+        )
+        wrong = {}
+        for bad_options in ({"crash": "hardfault"}, {"calRepeat": 1, "cal": "both"}, {"calRepeat": True}):
+            try:
+                SimLink(bad_options).close()
+                wrong[str(bad_options)] = "taken"
+            except ValueError:
+                pass
+        check("the test's own link refuses a crash it does not know, a calRepeat that is no True or False, and a calRepeat with no stored calibration", not wrong, str(wrong))
+        line_values = {"features": 16383, "framedLink": False, "boardId": 3, "buildRows": 2, "crash": "fault", "calRepeat": True}
+        refused = {k: start(json.dumps({k: line_values[k]})) for k in LINE_OPTIONS}
+        check(
+            "each option that is a change on the line is refused by the server, by name",
+            set(line_values) == set(LINE_OPTIONS) and all(rc != 0 and f'"{k}" asks for other firmware' in err for k, (rc, err) in refused.items()),
+            str({k: v for k, v in refused.items() if v[0] == 0 or f'"{k}" asks for other firmware' not in v[1]}),
         )
         rc, err = start('{"speed": 2}')
         check("an option the server does not have ends it, with the name", rc == 2 and '"speed" is no option' in err, err)
@@ -4806,7 +4906,8 @@ def review_cases_card() -> None:
     finally:
         checks.PATTERN_SET_OF_BOARD.clear()
         checks.PATTERN_SET_OF_BOARD.update(real_board_sets)
-    skip("a board with no test pattern set yet (the 10-14): NOT RUN, and it says so", NO_10_14)
+    res, _, _ = run_patched(tp_cat, sim_options=BOARD_10_14, answers={**ANSWERS, "board": "10-14"})
+    check("a board with no test pattern set yet (the 10-14, by its board id on the line): NOT RUN, and it says so", card(res).status == "not_run" and "no test patterns for this board yet" in card(res).summary, card(res).summary)
     real_sets = checks.PATTERN_SETS
     broken = Path(tempfile.mkdtemp(prefix="bringup-set-"))
     try:
@@ -5468,6 +5569,12 @@ def display_checks() -> None:
         all(res[k].status == "not_run" and "board check" in res[k].summary for k in DISPLAY_IDS) and not DISPLAY_OPS & set(ops(link)) and res["panel-replies"].status != "fail",
         str({k: res[k].summary[:60] for k in DISPLAY_IDS}),
     )
+    res, link, ctx = display_run(DISPLAY_IDS + ["panel-replies"], sim_options=BOARD_10_14)
+    check(
+        "a controller that says it is a 10-14 (on the line) and a tester who names the 10-10 v2: the board check fails and nothing is shown",
+        res["board"].status == "fail" and all(res[k].status == "not_run" and "board check" in res[k].summary for k in DISPLAY_IDS) and not DISPLAY_OPS & set(ops(link)),
+        f"{res['board'].status} {({k: res[k].summary[:60] for k in DISPLAY_IDS})} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
 
     def two_p(p):  # the mode record of 2P imaging
         p[1], p[2], p[3], p[7] = 1, 1, 2, p[7] | 2
@@ -5533,8 +5640,24 @@ def display_checks() -> None:
     check("a person who says yes is asked once, while all-on is shown, and the note about nobody looking is gone", res["all-on-off"].status == "pass" and len(asked) == 1 and "every panel lit" in asked[0] and not res["all-on-off"].notes, str(res["all-on-off"].notes))
     res, link, ctx = display_run(["all-on-off"], person=says(False))
     check("a person who saw a dark panel fails the check, whatever the current says", res["all-on-off"].status == "fail" and "stayed dark" in res["all-on-off"].summary, res["all-on-off"].summary)
-    skip("a board without a supply current reading (the 10-14), and nobody to look: all-on, all-off is for a person to check, and the range check shows nothing", NO_10_14)
-    skip("on that board a person's yes is the proof", NO_10_14)
+    res, link, ctx = display_run(["all-on-off", "range"], sim_options=BOARD_10_14, answers=DISPLAY_ANSWERS_10_14)
+    check(
+        "a board without a supply current reading (the 10-14, by its board id and feature list on the line), and nobody to look: all-on, all-off is for a person to check, and the range check shows nothing",
+        res["all-on-off"].status == "check" and "not confirmed" in res["all-on-off"].summary and res["range"].status == "not_run" and not {0x97, 0x9B, 0xDA, 0xDB} & set(ops(link)) and [o for o in ops(link) if o in DISPLAY_OPS - {0xD5}] == [0xFF, 0x00] and not ctx.state.get("own_display"),
+        f"{res['all-on-off'].summary} / {res['range'].summary} / {sorted({0x97, 0x9B, 0xDA, 0xDB} & set(ops(link)))} {[hex(o) for o in ops(link) if o in DISPLAY_OPS]}",
+    )
+    bits_10_14 = ctx.state["info"]["feature_bits"]
+    check(
+        "the feature list that run read: no power input (bit 16), no LED scan (bit 18); the PSRAM range (bit 5) and the command frame (bit 20) are listed",
+        not bits_10_14 & (1 << 16 | 1 << 18) and bits_10_14 & (1 << 5) and bits_10_14 & (1 << 20),
+        f"{bits_10_14:#x}",
+    )
+    asked.clear()
+    res, link, ctx = display_run(["all-on-off"], sim_options=BOARD_10_14, answers=DISPLAY_ANSWERS_10_14, person=says(True))
+    check("on that board a person's yes is the proof: the person is asked once", res["all-on-off"].status == "pass" and "You confirmed" in res["all-on-off"].summary and len(asked) == 1 and "every panel lit" in asked[0], f"{res['all-on-off'].summary} {asked}")
+    asked.clear()
+    res, link, ctx = display_run(["all-on-off"], sim_options=BOARD_10_14, answers=DISPLAY_ANSWERS_10_14, person=says(False))
+    check("on that board a person's no fails the check", res["all-on-off"].status == "fail" and len(asked) == 1, f"{res['all-on-off'].summary} {asked}")
 
     # the brightness ranges
     res, link, ctx = display_run(["range"])
@@ -5599,7 +5722,12 @@ def display_checks() -> None:
     check("two neighbor levels that draw the same current pass, with a note that names them", res["colors-gray"].status == "pass" and any("5/6" in n for n in res["colors-gray"].notes), str(res["colors-gray"].notes))
     res, link, ctx = display_run(["colors-gray"], raw={0x32: refuse("frame size")})
     check("a refused frame fails with the controller's reason, and Stop is sent", res["colors-gray"].status == "fail" and "frame size" in res["colors-gray"].summary and 0x30 in ops(link) and ops(link).count(0x32) == 1, res["colors-gray"].summary)
-    skip("a board with no test frames yet (the 10-14): the check is not run and shows nothing", NO_10_14)
+    res, link, ctx = display_run(["colors-gray"], sim_options=BOARD_10_14, answers=DISPLAY_ANSWERS_10_14)
+    check(
+        "a board with no test frames yet (the 10-14, by its board id and feature list on the line): the check is not run and shows nothing",
+        res["colors-gray"].status == "not_run" and "no test frames" in res["colors-gray"].summary and not DISPLAY_OPS & set(ops(link)),
+        f"{res['colors-gray'].summary} {sorted(DISPLAY_OPS & set(ops(link)))}",
+    )
     res, link, ctx = display_run(["colors-gray", "panel-map"], sim_options={"uniform": True, "rows": 4})
     check("a controller that drives 4 rows gets frames of 40 positions", res["colors-gray"].status == "pass" and all(len(f) == 1 + 4 + 40 * 203 for f in link.sent if f[0] == 0x32), res["colors-gray"].summary)
 
@@ -6728,10 +6856,29 @@ def test_kit() -> None:
 
     # the stored calibration (read only: needs no kit)
     res, link, ctx = display_run(["analog-cal-check"])
-    check("no calibration stored: CHECK, and it says what to do", res["analog-cal-check"].status == "check" and "Analog In 1 has no stored calibration" in res["analog-cal-check"].summary and "Calibrate in Arena Studio" in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
+    check("no calibration stored: CHECK, and it says what to do", res["analog-cal-check"].status == "check" and "Analog In 1 has no stored calibration" in res["analog-cal-check"].summary and "Calibrate in Arena Studio" in res["analog-cal-check"].summary and "Until then Analog In 1 and 2 read on the nominal scale of the board." in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
     res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both"})
     check("a calibration on the nominal scale passes", res["analog-cal-check"].status == "pass" and res["analog-cal-check"].table["rows"][0][-1] == "within the limits", f"{res['analog-cal-check'].summary} {res['analog-cal-check'].table}")
-    skip("a calibration of Analog In 2 that must be repeated: CHECK", NO_STORED_CAL)
+    res, link, ctx = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both", "calRepeat": True})
+    decode_cal = records.decode_analog_cal
+
+    def ch1_not_stored(reply):
+        rec = decode_cal(reply)
+        if rec:
+            rec["channels"][0]["valid"] = False
+        return rec
+
+    records.decode_analog_cal = ch1_not_stored
+    try:
+        res_one, _, _ = display_run(["analog-cal-check"], sim_options={"uniform": True, "cal": "both", "calRepeat": True})
+    finally:
+        records.decode_analog_cal = decode_cal
+    check(
+        "the same record read as if Analog In 1 had no stored calibration: CHECK, and only Analog In 1 is said to read on the nominal scale",
+        res_one["analog-cal-check"].status == "check" and "repeat its calibration" in res_one["analog-cal-check"].summary and "Until then Analog In 1 reads on the nominal scale of the board." in res_one["analog-cal-check"].summary,
+        res_one["analog-cal-check"].summary,
+    )
+    check("a calibration of Analog In 2 that must be repeated (the flag set on the line): CHECK", res["analog-cal-check"].status == "check" and "repeat its calibration" in res["analog-cal-check"].summary and "the stored calibration stays in force" in res["analog-cal-check"].summary and "nominal scale" not in res["analog-cal-check"].summary, res["analog-cal-check"].summary)
 
     def gain_off(p: bytearray) -> None:
         p[11:13] = (5600).to_bytes(2, "little")  # Analog In 1, point B: 5.6 V where 5 V was read
@@ -8406,7 +8553,8 @@ def health_and_card() -> None:
         res["health"].status == "pass" and ("Crash record", "none") in res["health"].details and 0xCC in ops(link),
         f"{res['health'].summary} {res['health'].details}",
     )
-    skip("a crash record fails, with the fault and its address", NO_CRASH)
+    res, link, ctx = display_run(["health"], sim_options={"uniform": True, "crash": "fault"})
+    check("a crash record with a fault (written in on the line) fails, with the fault and its address", res["health"].status == "fail" and "HardFault at 0x6000ABCD" in res["health"].summary, res["health"].summary)
     res, link, ctx = display_run(["health"], raw={0xCC: lambda reply: cut_to(reply, 40)})
     check(
         "a crash record that was cut fails the health check and stops the run: what it held is not read as none",
@@ -11004,6 +11152,8 @@ def run_here(names: list[str], result_file: str | None = None) -> int:
         Path(result_file).write_text(json.dumps({"checks": len(results), "failed": [[r[0], str(r[2])] for r in bad]}), encoding="utf-8")
     if skipped:
         print(f"\n{len(skipped)} skipped (each with its reason)")
+    if len(names) == len(SECTIONS):  # a whole run (--serial)
+        print_line_only()
     print(f"\n{len(results) - len(bad)} of {len(results)} checks pass")
     return 1 if bad or not results else 0
 
@@ -11209,6 +11359,7 @@ def run_side_by_side(names: list[str], jobs: int, run=run_section, gap: float = 
     if skips:
         print(f"\nSkipped, {len(skips)} (each with its reason; they are no checks):")
         print("\n".join(skips))
+    print_line_only()
     print(f"\n{len(names)} sections, {jobs} at a time, {time.monotonic() - t0:.0f} s")
     print(f"\n{total - len(failures)} of {total} checks pass")
     return 1 if failures else 0

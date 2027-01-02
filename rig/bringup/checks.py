@@ -5157,7 +5157,11 @@ def check_analog_cal(ctx: Context) -> Result:
         return Result(cid, FAIL, f"The stored calibration does not fit the board: {'; '.join(bad)}. Repeat the calibration in Arena Studio.", details, table=table)
     if todo:
         text = "; ".join(todo)
-        return Result(cid, CHECK, f"{text[0].upper()}{text[1:]}. Calibrate in Arena Studio (the extended run of this script will do it with an AD3). Until then the readings are on the nominal scale of the board.", details, table=table)
+        # Stored points stay in force, also the points the firmware marks "to be repeated".
+        # Only an input with no stored calibration reads on the nominal scale.
+        none = [str(i) for i, ch in enumerate(rec["channels"], start=1) if not ch["valid"]]
+        until = f"Analog In {' and '.join(none)} read{'s' if len(none) == 1 else ''} on the nominal scale of the board" if none else "the stored calibration stays in force"
+        return Result(cid, CHECK, f"{text[0].upper()}{text[1:]}. Calibrate in Arena Studio (the extended run of this script will do it with an AD3). Until then {until}.", details, table=table)
     return Result(cid, PASS, "A calibration is stored for both inputs, and each is within the limits of the nominal scale.", details, table=table)
 
 

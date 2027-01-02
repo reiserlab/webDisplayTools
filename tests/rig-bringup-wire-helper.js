@@ -50,7 +50,16 @@ process.stdin.on('end', () => {
             }
             decoded = modules[mod][fn](reply);
         }
-        replies.push({ hex: toHex(reply), decoded });
+        // "then": a function of the page that reads the decoded record (its answer is `then`).
+        let then;
+        if (step.then) {
+            const [mod, fn] = step.then.split('.');
+            if (!modules[mod] || typeof modules[mod][fn] !== 'function') {
+                throw new Error('no such function: ' + step.then);
+            }
+            then = modules[mod][fn](decoded);
+        }
+        replies.push({ hex: toHex(reply), decoded, then });
     }
     const encoders = {
         controller_info: toHex(ArenaWireG6.encodeGetControllerInfo()),

@@ -691,7 +691,8 @@ stored change will ask first.
 | A kit check fails: "did not get every port to a safe state" | A port did not read back as an input, or Analog Out did not read back as 0 V. Nothing was driven. Restart the controller and run again. Report it with the `bringup.json` if it stays. |
 | **ANALOG OUT OR A DIGITAL IO PORT MAY STILL BE DRIVEN** | The script could not confirm that its outputs are off. Switch the arena's power off and on before you connect anything else to these connectors. Then check the USB cable and run again. |
 | Analog Out fails: "slope" or "do not lie on a line" | Analog In 1 does not follow Analog Out as it should. Check the cable. If Analog Out reads back right, the input stage or the output stage is at fault: report it with the `bringup.json`. |
-| Analog In calibration check is CHECK: "has no stored calibration" | The inputs read on the nominal scale of the board. Calibrate in Arena Studio when you need readings in volts. |
+| Analog In calibration check is CHECK: "has no stored calibration" | The input that is named reads on the nominal scale of the board. Calibrate in Arena Studio when you need readings in volts. |
+| Analog In calibration check is CHECK: "repeat its calibration" | The stored points of Analog In 2 were taken on the other converter. They stay in force and are a few millivolts off. Repeat the calibration of Analog In 2 in Arena Studio. |
 | Stop fails | Stop left an output or the display on. This is a firmware fault: report it with the `bringup.json`. One case is not a firmware fault: the row "Stop with PWM" says that the reads were "too few or too far apart to show that the lines stayed low". Then this computer was too slow in three watches. Close other programs and run again. |
 | Mode rules fails: "could not confirm that Standard is selected again" | Select Standard in Arena Studio, or restart the controller. |
 | Controller health fails: "up-time did not grow" | The health record gives the same up-time through the whole run. Send the report to the firmware's authors. |
@@ -863,9 +864,14 @@ Rules:
   firmware repository's simulator; the repository's copy is in `sim/`). Nothing here changes
   it, and `sim_server.js` refuses an option that asks for other firmware or another board. A
   test that needs a reply the firmware does not give changes that reply on the line, in its
-  own link (`SimLink` and `PatchLink` in the test file). A test that needs what the
-  simulator cannot do yet (a 10-14 build, a crash record, a stored calibration of a given
-  state) is skipped with the reason, and the run lists it. The processor load is a setting of
+  own link (`SimLink` and `PatchLink` in the test file). That holds for what the simulator
+  cannot do yet too: a crash record with a fault, a calibration that must be repeated, and the
+  10-14 (its board id, and a feature list without the power input and the LED scan). Such a
+  test shows how the script reads that reply. It does not show that such a controller works:
+  the 10-14 of the tests is the 10-10 v2 firmware in everything else. Not yet tested on the
+  firmware itself (LAB-399): a 10-14 build, a crash record after a fault, a stored calibration
+  that must be repeated. A test that cannot run where the tests
+  run is skipped with the reason, and the run lists it. The processor load is a setting of
   the simulator (`load`), not a measurement.
 - A check that shows light runs its body through `_shown` (`checks.py`, section C). `_show` marks
   the display as the script's own before the command is sent, and the mark is cleared only when

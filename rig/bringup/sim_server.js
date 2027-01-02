@@ -55,9 +55,11 @@
  *                            always has been up for 15 s: the panel checks after a start are over)
  *
  * NOT OPTIONS: anything that asks for other firmware or another board (a feature bit taken
- * away, another board id, no crash record, no SD card record, a build of fewer rows). The
- * simulator is the firmware of today. A test that needs such a reply changes the reply on the
- * line, in its own link. This server ends with a message when it is asked for one.
+ * away, another board id, no crash record, no SD card record, a build of fewer rows), or for
+ * a state this simulator cannot be in (a crash record with a fault, a calibration that must
+ * be repeated). The simulator is the firmware of today. A test that needs such a reply
+ * changes the reply on the line, in its own link. This server ends with a message when it is
+ * asked for one.
  *
  * A restart of the controller (the command 0x01, or its watchdog in a newer build) is not
  * simulated: the firmware stays silent after it. This server then ends with a message, so
@@ -115,11 +117,11 @@ const OPTIONS = [
     'aoMode', 'pwmPeriodUs', 'upMs'
 ];
 // prettier-ignore
-const OTHER_FIRMWARE = ['features', 'boardId', 'buildRows', 'crash', 'sdCard', 'framedLink', 'cols', 'allOnRange', 'calFlags'];
+const OTHER_FIRMWARE = ['features', 'boardId', 'buildRows', 'crash', 'sdCard', 'framedLink', 'cols', 'allOnRange', 'calFlags', 'calRepeat'];
 for (const k of Object.keys(o)) {
     if (OTHER_FIRMWARE.includes(k)) {
         die(
-            `"${k}" asks for other firmware or another board. The simulated controller is the firmware itself. ` +
+            `"${k}" asks for other firmware, another board, or a state the simulator cannot be in. The simulated controller is the firmware itself. ` +
                 'Change the reply on the line, in the test.'
         );
     }
