@@ -1015,6 +1015,8 @@
             h.release();
         }
     }
+    const CARD_MAX = 256; // files that the controller lists (`pattern_max_count` of the firmware)
+    const CARD_FULL = 'the controller lists at most ' + CARD_MAX + ' files. Delete some first';
     async function uploadHeld(list, tag, conn) {
         const done = [];
         clog('Upload: ' + Rec.plural(list.length, 'file') + tag);
@@ -1033,7 +1035,9 @@
         for (let i = 0; i < list.length; i++) {
             const f = list[i];
             const at = i + 1 + ' of ' + list.length + ', ' + f.name;
+            let full = !!known && known.count + done.length >= CARD_MAX;
             try {
+                if (full) throw new Error(CARD_FULL);
                 const chk = PS.checkSdFilename(f.name);
                 if (chk && chk.level === 'error')
                     throw new Error('bad name: ' + chk.problems.join('; '));
@@ -1055,16 +1059,21 @@
                     silent: true,
                     quiet: true
                 });
-                if (Wire.decodeSetPatternFilenameResponse(named) === null)
+                const index = Wire.decodeSetPatternFilenameResponse(named);
+                if (index === null)
                     throw new Error(
                         'it was written, but not named: ' +
                             (Wire.refusalText(named) || 'no usable reply')
                     );
+                // Number 0: the file has its name, and there was no room for it in the list.
+                full = index === 0;
+                if (full) throw new Error('it is on the card, but not in the list: ' + CARD_FULL);
                 done.push(f);
                 clog('Uploaded ' + at + ' (' + Math.round(f.bytes.length / 1024) + ' KB)');
             } catch (e) {
                 clog('Upload of ' + at + ' failed: ' + errText(e), 'err');
             }
+            if (full) break; // the rest has no room either
             if (!session.connected || session.connectionCount !== conn) break; // another card
         }
         const failed = list.length - done.length;

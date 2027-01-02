@@ -289,6 +289,14 @@ async def strip(c):
     })()""")
     rep.check(r == {'done': 1, 'failed': 0} and await c.js('Studio.bench.state.names.length') == before + 1,
               'a pattern is uploaded, and the card is listed again', r)
+    two = "const two = [1, 2].map((n) => ({ name: 'full_' + n + '.pat', bytes: new Uint8Array(100) }));"
+    r = await c.js("(async () => { " + two + " const B = Studio.bench.state; const n = B.names.length; B.lookup = { byName: new Map(), ambiguous: new Set(), count: 256 };"
+                   " const r = await Studio.sdUploadFiles(two, 'check'); return [r, B.names.length - n]; })()")
+    rep.check(r == [{'done': 0, 'failed': 2}, 0] and 'at most 256 files' in await c.js('Studio.bench.log.text()'), 'nothing is written to a card whose list is full', r)
+    r = await c.js("(async () => { " + two + " const s = Studio.session; const N = G6Wire.encodeSetPatternFilename(0, 'x').opcode; let n = 0; const was = s.send;"
+                   " s.send = async function (q, o) { const a = await was.call(this, q, o); return q.opcode === N && ++n ? { status: 0, ok: true, opcode: N, payload: new Uint8Array(2) } : a; };"
+                   " try { return [await Studio.sdUploadFiles(two, 'check'), n]; } finally { s.send = was; } })()")
+    rep.check(r == [{'done': 0, 'failed': 2}, 1] and 'not in the list' in await c.js('Studio.bench.log.text()'), 'a file that the controller did not list is not uploaded, and the rest is not tried', r)
     rep.check(not c.errors(), 'no console errors', c.errors())
 
 
