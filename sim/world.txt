@@ -1,0 +1,49 @@
+# What is connected to the simulated controller. One setting a line; "#" starts a comment.
+# This example is the bench 10-10 arena with its loopback cables.
+#
+#   arena-sim --world world.txt        the same file for Python programs, tests and web pages
+#
+# The lines also work while the controller runs (see README.md), except `rows`, `card` and `power no-chip`;
+# `host-pause` and `busy` work only then.
+
+rows 2                        # rows the controller drives (as SET_ACTIVE_ROWS stores it)
+
+# panel LIST present | absent | firmware CRC | windows A,B,C,D (ns) | temp C
+panel 1-20 present
+panel 1-10 firmware 0b0b0005 windows 7700,9900,16100,11300
+panel 11-20 firmware 0a11ce04 windows 3200,4500,10200,29900
+panel 1-20 temp 32.5
+reference 0b0b0005            # CRC of the panel firmware file on the card (leave out: no file)
+# card patterns/bar.pat       # a pattern on the card; the path is relative to this file
+# card none                   # no card in the slot
+
+cable ao ai1                  # Analog Out to Analog In 1; "cable ao ai1 150 1.046": offset mV, gain
+cable dio1 dio3
+cable dio2 dio4
+# cable ao dio1               # Analog Out on a Digital IO port by mistake; "cable dio1 dio2": two lines joined
+# dio-high 3500               # mV from which such a port reads Analog Out as high (2000 if not set)
+input ai2 40                  # a steady level in mV; "input dio1 high" for a Digital IO port
+noise 3                       # mV on the analog inputs, at most
+
+# Supply current in mA: the controller alone, added while panels show frames, added by each
+# panel with every LED at full level and range 0.
+supply 180 60 210
+led 2                         # mA of one LED held on (LED scan, 0xC2 bit "led scan"); leave out: panels without that command
+
+# What the USB-C supply does. The firmware finds out by itself, which takes up to 2 s; 0x9B reports it.
+power contract 5000           # it offers this many mA at 5 V (and 9, 12, 15 V), and answers
+# power no-contract           # it ends the contract and answers no more: 2 s of waiting for an offer, then PD state 5
+# power off                   # 5 V, PD off: a supply that knows no PD; in a run as after the command 0x9A 0 A5
+# power no-source             # 5 V, PD off, and no source on either CC line
+# power no-answer             # the power controller chip (FUSB302) stops to answer; before the start: right after it
+# power no-chip               # a board without that chip
+load 5 1                      # CPU load in percent, and the part in interrupts: always this, whatever the controller
+                              # does (an example, not a measurement); leave out: no load is reported
+
+# fault LIST no-table [N]     # the panel gives no valid answer to a table read (the next N)
+# fault LIST keeps-table [N]  # the panel confirms a new table and does not take it
+# fault LIST none
+# host-pause MS              # only while it runs: from now on the host takes no reply for this long; after 1 s they are dropped
+# busy MS                    # only while it runs: the main loop stands still for this long. No command is taken and
+                              # no reply is made; after 4096 bytes a write of the host waits
+# stop-fault SKIP REFUSE      # let SKIP Stops pass, then refuse REFUSE of them (status 1); a display goes on

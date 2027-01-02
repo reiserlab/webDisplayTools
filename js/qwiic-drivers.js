@@ -59,8 +59,9 @@
     // ── errors ──────────────────────────────────────────────────────────────
 
     class I2CError extends Error {
-        constructor(status, addr, msg) {
-            const text = (Wire && Wire.I2C_STATUS_TEXT[status]) || 'status ' + status;
+        constructor(status, addr, msg, wire) {
+            const W = wire || Wire;
+            const text = (W && W.I2C_STATUS_TEXT[status]) || 'status ' + status;
             super('I2C ' + hex2(addr) + ': ' + text + (msg ? ' (' + msg + ')' : ''));
             this.name = 'I2CError';
             this.status = status;
@@ -80,10 +81,12 @@
 
     /**
      * @param {(bytes:Uint8Array, opts:object)=>Promise<Uint8Array>} send
-     * @param {{sleep?, now?, timeoutMs?, scanTimeoutMs?, sendOpts?}} [opts]
+     * @param {{sleep?, now?, timeoutMs?, scanTimeoutMs?, sendOpts?, Wire?}} [opts] Wire: the
+     *   wire module that `send` speaks (default: js/arena-wire-g6.js)
      */
     function createBus(send, opts) {
         const o = opts || {};
+        const W = o.Wire || Wire;
         const sleep = o.sleep || defaultSleep;
         const now = o.now || defaultNow;
         const timeoutMs = o.timeoutMs || 1000;
@@ -106,9 +109,9 @@
         }
 
         async function scan() {
-            const d = Wire.decodeI2cScan(
+            const d = W.decodeI2cScan(
                 await send(
-                    Wire.encodeGetI2cScan(),
+                    W.encodeGetI2cScan(),
                     Object.assign({}, sendOpts, { timeoutMs: scanTimeoutMs })
                 )
             );
@@ -126,17 +129,17 @@
         /** Write `wbytes` then read `rlen` bytes (repeated start). Throws I2CError. */
         async function xfer(addr, wbytes, rlen) {
             const n = rlen || 0;
-            const d = Wire.decodeI2cTransfer(
+            const d = W.decodeI2cTransfer(
                 await send(
-                    Wire.encodeI2cTransfer(addr, wbytes || [], n),
+                    W.encodeI2cTransfer(addr, wbytes || [], n),
                     Object.assign({}, sendOpts, { timeoutMs })
                 )
             );
             if (!d) throw new Error('I2C_TRANSFER ' + hex2(addr) + ': no or malformed reply');
             if (d.noJack) throw new NoQwiicJack(d.message);
-            if (!d.ok) throw new I2CError(d.status, addr, d.message);
+            if (!d.ok) throw new I2CError(d.status, addr, d.message, W);
             if (d.data.length !== n)
-                throw new I2CError(5, addr, 'got ' + d.data.length + ' of ' + n + ' bytes');
+                throw new I2CError(5, addr, 'got ' + d.data.length + ' of ' + n + ' bytes', W);
             return d.data;
         }
 

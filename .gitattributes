@@ -1,0 +1,4 @@
+# The simulated controller: byte-for-byte copies from the firmware repository (sim/firmware.json)
+sim/arena-sim-page.js -text linguist-vendored
+sim/arena-sim-wasm.js -text -diff linguist-generated
+sim/world.txt -text

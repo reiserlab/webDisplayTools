@@ -1,77 +1,45 @@
 /**
- * g6-studio-core.js: the pure logic of G6 Studio (g6_studio.html). The page holds the
- * DOM and the session calls; every decision that can be tested without a browser or a
- * controller is here.
+ * checks.js: the decisions of the G6 pages that need no browser and no controller: what a
+ * controller can do, whether a protocol can run on it, and the texts for what it reports.
+ * A page holds the DOM and the session calls.
+ *
+ * It speaks for G6 1.0 firmware only. Every build of it has the same commands, apart from
+ * what its board has (the Qwiic jack, the supply monitor, the LED scan): see gates().
  *
  * Specification: docs/development/g6-studio-feature-table.md (row numbers in comments).
  *
- * Classic dual-export (window.G6StudioCore + CommonJS). No DOM, no I/O.
+ * Classic dual-export (window.G6Checks + CommonJS). No DOM, no I/O.
  */
 (function (root) {
     'use strict';
 
     const GW =
-        (root && root.G6StudioWire) ||
-        (typeof require === 'function' ? require('./g6-studio-wire.js') : null);
+        (root && root.G6Wire) || (typeof require === 'function' ? require('./wire.js') : null);
 
     const PANEL_PX = 20;
 
     // ───────────────────────── feature gates ─────────────────────────
 
     /**
-     * What this controller can do, from its 0xC2 reply (`info`) and its 0xCB reply (`fw`).
-     * The page sends a command only when its gate is true.
+     * What differs between two G6 controllers, from the feature bits of the 0xC2 reply: the
+     * parts a board has or has not. All other commands are in every build that speaks the
+     * framed link, and the session connects to no other build.
      */
-    function gates(info, fw) {
-        const F = GW.FEATURE;
+    function gates(info) {
         const has = (bit) => GW.hasFeature(info, bit);
-        const cap = (name) =>
-            !!info && Array.isArray(info.capabilities) && info.capabilities.indexOf(name) >= 0;
         return {
-            health: cap('health'),
-            ioExt: cap('io_ext'),
-            inventory: has(F.PANEL_INVENTORY),
-            qwiic: has(F.QWIIC),
-            replyCheck: has(F.PANEL_REPLY_CHECK),
-            tail: has(F.PANEL_TAIL),
-            pwm: has(F.DIO34_PWM),
-            windows: has(F.PANEL_WINDOWS),
-            identity: has(F.PANEL_IDENTITY),
-            range: has(F.RANGE),
-            modes: has(F.MODES),
-            power: has(F.POWER_INPUT),
-            largerPattern: has(F.LARGER_PATTERN),
-            // GET_LINK_COUNTERS 0x9C: part of the wire format this page speaks (version 2).
-            linkCounters: has(F.FRAMED_LINK),
-            // GET_PATTERN_BLOCK 0x8C: the only way this page reads a pattern file.
-            blockRead: has(F.PATTERN_BLOCK_READ),
-            // Named only: the page has no control for either (contract section 11).
-            ledScan: has(F.LED_SCAN),
-            panelRaw: has(F.PANEL_RAW),
-            dio34: !!(fw && fw.dio34),
-            // GET_ANALOG_CAL 0xA7 (the calibration record): capability `ai_cal`.
-            aiCal: cap('ai_cal'),
-            // GET_ACTIVE_ROWS 0xD2: the version record says whether the firmware has it.
-            rows: !!(fw && fw.rowsSetting)
+            qwiic: has(GW.FEATURE.QWIIC_I2C),
+            power: has(GW.FEATURE.POWER_INPUT),
+            // Named only: no page has a control for either.
+            ledScan: has(GW.FEATURE.LED_SCAN),
+            panelRaw: has(GW.FEATURE.PANEL_RAW)
         };
     }
 
     // Why a control is disabled, in the words the page shows. '' = not disabled.
     const GATE_REASONS = {
-        range: 'This controller firmware has no brightness range (feature 14).',
-        modes: 'This controller firmware has no operating modes (feature 15).',
-        modeSelect: 'This controller firmware has no operating modes (feature 15).',
-        power: 'This board or firmware does not report its supply (feature 16).',
-        qwiic: 'This board has no Qwiic jack, or its firmware does not report one.',
-        pwm: 'This controller firmware has no PWM on Digital IO 3 and 4.',
-        dio34: 'This controller firmware does not drive Digital IO 3 and 4.',
-        windows: 'This controller firmware cannot read or set panel window tables (feature 10).',
-        identity: 'This controller firmware cannot read panel identity (feature 11).',
-        tail: 'This controller firmware does not report panel temperature.',
-        replyCheck: 'This controller firmware does not check panel replies.',
-        health: 'This controller firmware does not report its load.',
-        ioExt: 'This controller firmware has no input and output commands.',
-        inventory: 'This controller firmware has no panel inventory.'
+        power: 'This board does not report its supply.',
+        qwiic: 'This board has no Qwiic jack.'
     };
 
     function gateReason(g, name) {
@@ -84,10 +52,10 @@
     // ───────────────────────── status line (rows 2 to 5, 25) ─────────────────────────
 
     // Row 2. The board id is byte 15 of the 0x1E record (firmware with feature 15): the
-    // board the firmware was built for. 0, or firmware without the record: "not reported".
+    // board the firmware was built for. 0: "not reported".
     // The rows and columns the controller drives. `rowsState` is the reply of
-    // GET_ACTIVE_ROWS 0xD2 (Wire.decodeActiveRows) or null: firmware without the setting
-    // drives every row of its build, and its version record gives that count.
+    // GET_ACTIVE_ROWS 0xD2 (Wire.decodeActiveRows), or null while it is not read: then
+    // the rows of the build, from the version record.
     function displayGeom(fw, rowsState) {
         if (rowsState) {
             return { rows: rowsState.rows, cols: rowsState.cols, buildRows: rowsState.buildRows };
@@ -170,10 +138,8 @@
     }
 
     // How a pattern on the card fits the rows and columns the controller drives.
-    // 'larger' = the same columns and more rows. `by` says who leaves out the other rows:
-    // the controller when its firmware plays such a pattern (feature bit 17, contract
-    // section 10), else the page, which sends the driven rows itself as streamed frames.
-    function patternFit(info, geom, controllerPlays) {
+    // 'larger' = the same columns and more rows: the controller leaves out the other rows.
+    function patternFit(info, geom) {
         if (!info || !geom || !(info.rows > 0) || !(info.cols > 0))
             return { fit: 'unknown', text: '' };
         if (info.rows === geom.rows && info.cols === geom.cols) return { fit: 'exact', text: '' };
@@ -188,21 +154,15 @@
             geom.cols +
             '.';
         if (info.cols === geom.cols && info.rows > geom.rows) {
-            const shown =
-                ' Only panel row' +
-                (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') +
-                ' of ' +
-                info.rows +
-                ' reach the arena.';
             return {
                 fit: 'larger',
-                by: controllerPlays ? 'controller' : 'browser',
                 text:
                     sizes +
-                    shown +
-                    (controllerPlays
-                        ? ' The controller leaves out the other rows.'
-                        : " The page sends them from the browser, frame by frame: the frame timing is the browser's, not the controller's.")
+                    ' Only panel row' +
+                    (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') +
+                    ' of ' +
+                    info.rows +
+                    ' reach the arena. The controller leaves out the other rows.'
             };
         }
         return { fit: 'other', text: sizes + ' The controller refuses a pattern of another size.' };
@@ -902,7 +862,7 @@
     }
 
     /**
-     * Which sample to ask for next, and what a reply means (contract section 7).
+     * Which sample to ask for next, and what a reply means.
      * The first request asks for the latest samples; each later one asks for the
      * sample after the last one received. A reply that starts later than asked means
      * the samples between were overwritten: they are counted as lost.
@@ -954,7 +914,7 @@
     }
 
     /**
-     * Read every sample the controller has that the page has not (contract section 7).
+     * Read every sample the controller has that the page has not.
      * One reply holds at most 26 samples and the controller makes 1000 a second, so a
      * reader that asks once per tick falls behind as soon as a tick is late. This asks
      * again at once while a reply comes back full, so one call catches up with any
@@ -1058,7 +1018,7 @@
     /**
      * Row 20. Are the things that must agree across an arena the same on every panel?
      * @param {Array} panels  [{panel, present, fwCrc?, fwStartBytes?, identity?}] with
-     *        identity = G6StudioWire.decodePanelIdentity() or null when it was not read, and
+     *        identity = G6Wire.decodePanelIdentity() or null when it was not read, and
      *        fwStartBytes = firmwareStartBytes() of the panel list the sums came from
      * @returns {{allSame, noDifference, checked,
      *            lines:[{key,label,same,read,startOnly,startBytes,groups:[{value,panels}]}]}}
@@ -1392,11 +1352,21 @@
         return { index: null, why: key ? key + ' is not on the card' : 'no pattern named' };
     }
 
+    // A random order (Fisher-Yates), in place. For the trials of a randomized block.
+    function shuffle(list, random) {
+        const rnd = random || Math.random;
+        for (let i = list.length - 1; i > 0; i--) {
+            const k = Math.floor(rnd() * (i + 1));
+            [list[i], list[k]] = [list[k], list[i]];
+        }
+        return list;
+    }
+
     function isTrialParams(cmd) {
         return !!cmd && cmd.type === 'controller' && cmd.command_name === 'trialParams';
     }
 
-    // The `range` key of a trialParams command. The v3 parser keeps keys it does not
+    // The `range` key of a trialParams or allOn command. The v3 parser keeps keys it does not
     // know in `_unknownKeys`.
     function commandRange(cmd) {
         if (cmd.range !== undefined) return cmd.range;
@@ -1408,11 +1378,11 @@
     // a level for a port that is a trigger input or the frame-start output (a port that is
     // off becomes an output with its first level), and the runner does not start a run
     // that sets a level on such a port. Which ports those are is the RUNNER's rule
-    // (ArenaRunnerG6.sequenceDigitalOutPorts + digitalOutBlocked: one place for it); this
+    // (G6Runner.sequenceDigitalOutPorts + digitalOutBlocked: one place for it); this
     // is the page's text for them. The page says so when the protocol is opened and
     // refuses the run itself; it does not change the role (the port may be cabled to a
     // signal source).
-    // `blocked`: ArenaRunnerG6.digitalOutBlocked() = [{ port, role }].
+    // `blocked`: G6Runner.digitalOutBlocked() = [{ port, role }].
     const DIO_ROLE_NOW = { in_trigger: 'an input', out_debug_framescan: 'the frame-start output' };
     function digitalOutBlockers(blocked) {
         const out = [];
@@ -1439,9 +1409,8 @@
      * build what the runner needs.
      * @param {object} exp   parseV3Protocol() result
      * @param {object} o
-     * @param {Array}  o.steps        ArenaRunnerG6.flattenStructure(exp).steps
+     * @param {Array}  o.steps        G6Runner.flattenStructure(exp).steps
      * @param {object} o.lookup       patternLookup() of the card
-     * @param {boolean} o.rangeFirmware  the controller has the brightness range (bit 14)
      * @param {number|null} o.refreshHz  refresh rate in force, null = not known
      * @param {function(number):(number|undefined)} [o.frameCount]  frames of the pattern
      *        with this card index, when the page has read them (a pattern of one frame is
@@ -1449,8 +1418,7 @@
      * @returns {{blockers:string[], warnings:string[], notes:string[], conditionsByName:Map, patterns:[{name,index,by}],
      *            trials:number, seconds:number, resolvePatternId:function}}
      *   A run starts only with no blockers. `conditionsByName` holds copies of the
-     *   conditions with each trial's range written where the runner sends it (`duty`,
-     *   the 12th trial parameter: 0 = the byte stored in the pattern, range + 1 otherwise).
+     *   conditions with each trial's and all-on's range where the runner reads it (`range`).
      */
     function protocolPlan(exp, o) {
         const opt = o || {};
@@ -1473,8 +1441,19 @@
             conditionsByName.set(cond.name, copy);
             if (!used.has(cond.name)) continue;
             for (const cmd of copy.commands) {
-                if (!isTrialParams(cmd)) continue;
                 const where = 'Condition ' + cond.name;
+                const allOn = cmd.type === 'controller' && cmd.command_name === 'allOn';
+                if (!allOn && !isTrialParams(cmd)) continue;
+                const range = commandRange(cmd);
+                if (range !== undefined) {
+                    if (GW.isRange(range)) cmd.range = range;
+                    else {
+                        blockers.push(
+                            where + ': `range` must be a whole number 0 to ' + GW.RANGE_MAX + '.'
+                        );
+                    }
+                }
+                if (allOn) continue;
                 // Pattern.
                 const res = resolvePattern(cmd, opt.lookup);
                 const label = cmd.pattern ? sdLogicalName(cmd.pattern) : '#' + cmd.pattern_ID;
@@ -1494,33 +1473,13 @@
                         );
                     }
                 }
-                // Range (duty is retired).
-                const range = commandRange(cmd);
-                const duty = cmd.duty === undefined || cmd.duty === '' ? 0 : Number(cmd.duty);
-                if (opt.rangeFirmware) {
-                    if (duty) {
-                        blockers.push(
-                            where +
-                                ': `duty` is retired. Write `range` (0 to ' +
-                                GW.RANGE_MAX +
-                                ') in its place.'
-                        );
-                    }
-                    if (range !== undefined) {
-                        if (!GW.isRange(range)) {
-                            blockers.push(
-                                where +
-                                    ': `range` must be a whole number 0 to ' +
-                                    GW.RANGE_MAX +
-                                    '.'
-                            );
-                        } else {
-                            cmd.duty = GW.trialRangeParam(range);
-                        }
-                    }
-                } else if (range !== undefined) {
+                // Duty is retired.
+                if (cmd.duty !== undefined && cmd.duty !== '') {
                     blockers.push(
-                        where + ': `range` needs controller firmware with the brightness range.'
+                        where +
+                            ': `duty` is retired. Write `range` (0 to ' +
+                            GW.RANGE_MAX +
+                            ') in its place.'
                     );
                 }
                 // Rate.
@@ -1637,6 +1596,14 @@
         return s.toUpperCase() + (bytes.length > n ? ' ...' : '');
     }
 
+    // A command as the log shows it: its opcode and its body.
+    function commandHex(cmd, max) {
+        const bytes = new Uint8Array(1 + cmd.body.length);
+        bytes[0] = cmd.opcode;
+        bytes.set(cmd.body, 1);
+        return hexBytes(bytes, max);
+    }
+
     const api = {
         PANEL_PX,
         gates,
@@ -1702,15 +1669,17 @@
         sdLogicalName,
         patternLookup,
         resolvePattern,
+        shuffle,
         isTrialParams,
         commandRange,
         protocolPlan,
         digitalOutBlockers,
         formatSeconds,
         createLog,
-        hexBytes
+        hexBytes,
+        commandHex
     };
 
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
-    if (root) root.G6StudioCore = api;
+    if (root) root.G6Checks = api;
 })(typeof window !== 'undefined' ? window : typeof globalThis !== 'undefined' ? globalThis : null);

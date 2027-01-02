@@ -3,11 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>G6 Studio</title>
+<title>G6 Bench</title>
 <!--
-  G6 Studio (prototype). One page for a G6 arena: connect, pick the operating mode and
-  the brightness range, drive every output and see every input by hand, look at the
-  panels, run a protocol. Feature table: docs/development/g6-studio-feature-table.md.
+  G6 Bench: the test page of the G6 controller stack (js/g6/). One page for a G6 arena:
+  connect, pick the operating mode and the brightness range, drive every output and see
+  every input by hand, look at the panels, run a protocol. It was the G6 Studio prototype
+  (g6_studio.html until 2027-01-01) and goes when the new G6 Studio has its parts.
+  Feature table: docs/development/g6-studio-feature-table.md.
 
   Not linked from index.html and in no release candidate.
 
@@ -134,7 +136,7 @@ footer a { color: var(--dim); }
 <body>
 
 <header class="top">
-    <h1>G6 STUDIO<small>prototype</small></h1>
+    <h1>G6 BENCH</h1>
     <button id="btnConnect" class="primary" title="Connect to the controller over USB. While connected: disconnect.">Connect</button>
     <div class="status" id="status">
         <span class="chip" id="stConn" title="Connection to the controller">not connected</span>
@@ -150,7 +152,7 @@ footer a { color: var(--dim); }
     <button id="btnStop" class="stop" title="Stop: the display goes dark and every output goes off (Analog Out 0 V, digital outputs low, PWM off)" disabled>STOP</button>
 </header>
 
-<div id="simBanner" class="notice info" hidden>Simulated controller: this page is not using a serial port. Every reply comes from js/g6-studio-sim.js.</div>
+<div id="simBanner" class="notice info" hidden>Simulated controller: this page is not using a serial port. Every reply comes from the controller firmware, built for the browser (sim/).</div>
 <div id="notice" class="notice" hidden></div>
 
 <main>
@@ -164,7 +166,7 @@ footer a { color: var(--dim); }
         </div>
         <div class="row">
             <label for="rangeSel">Range</label>
-            <select id="rangeSel" data-gate="range" title="Brightness range: 0 = full, each step halves the light, 6 = 1/64. With triggered panels (2P imaging) ranges 5 and 6 are marked *: they are dimmer, but not exactly 1/32 and 1/64. Used for all-on, the test frame and a played pattern."></select>
+            <select id="rangeSel" data-conn title="Brightness range: 0 = full, each step halves the light, 6 = 1/64. With triggered panels (2P imaging) ranges 5 and 6 are marked *: they are dimmer, but not exactly 1/32 and 1/64. Used for all-on, the test frame and a played pattern."></select>
             <span class="note" id="rangeNote"></span>
         </div>
         <div class="row">
@@ -221,38 +223,38 @@ footer a { color: var(--dim); }
         </div>
         <div class="row">
             <label for="d1Role">Digital IO 1</label>
-            <select id="d1Role" data-gate="ioExt" data-norun title="What Digital IO 1 (5V) does: off, input, output set by hand, or a pulse at each frame start"></select>
-            <button id="btnD1Low" data-gate="ioExt" data-norun title="Drive Digital IO 1 low (0 V). Needs the Output role.">Low</button>
-            <button id="btnD1High" data-gate="ioExt" data-norun title="Drive Digital IO 1 high (5 V). Needs the Output role.">High</button>
+            <select id="d1Role" data-conn data-norun title="What Digital IO 1 (5V) does: off, input, output set by hand, or a pulse at each frame start"></select>
+            <button id="btnD1Low" data-conn data-norun title="Drive Digital IO 1 low (0 V). Needs the Output role.">Low</button>
+            <button id="btnD1High" data-conn data-norun title="Drive Digital IO 1 high (5 V). Needs the Output role.">High</button>
             <span class="now" id="d1Now" title="Role and level of Digital IO 1 the controller reports"></span>
         </div>
         <div class="row">
             <label for="d2Role">Digital IO 2</label>
-            <select id="d2Role" data-gate="ioExt" data-norun title="What Digital IO 2 (5V) does: off, input, output set by hand, or a pulse at each frame start"></select>
-            <button id="btnD2Low" data-gate="ioExt" data-norun title="Drive Digital IO 2 low (0 V). Needs the Output role.">Low</button>
-            <button id="btnD2High" data-gate="ioExt" data-norun title="Drive Digital IO 2 high (5 V). Needs the Output role.">High</button>
+            <select id="d2Role" data-conn data-norun title="What Digital IO 2 (5V) does: off, input, output set by hand, or a pulse at each frame start"></select>
+            <button id="btnD2Low" data-conn data-norun title="Drive Digital IO 2 low (0 V). Needs the Output role.">Low</button>
+            <button id="btnD2High" data-conn data-norun title="Drive Digital IO 2 high (5 V). Needs the Output role.">High</button>
             <span class="now" id="d2Now" title="Role and level of Digital IO 2 the controller reports"></span>
         </div>
         <div class="row">
             <label for="d34Mode">Digital IO 3 / 4</label>
-            <select id="d34Mode" data-gate="dio34" data-norun title="Digital IO 3 and 4 share one direction: both inputs or both outputs"></select>
+            <select id="d34Mode" data-conn data-norun title="Digital IO 3 and 4 share one direction: both inputs or both outputs"></select>
             <span class="note">3</span>
-            <button id="btnD3Low" data-gate="dio34" data-norun title="Drive Digital IO 3 low (0 V). Needs the pair as outputs.">Low</button>
-            <button id="btnD3High" data-gate="dio34" data-norun title="Drive Digital IO 3 high (5 V). Needs the pair as outputs.">High</button>
+            <button id="btnD3Low" data-conn data-norun title="Drive Digital IO 3 low (0 V). Needs the pair as outputs.">Low</button>
+            <button id="btnD3High" data-conn data-norun title="Drive Digital IO 3 high (5 V). Needs the pair as outputs.">High</button>
             <span class="note">4</span>
-            <button id="btnD4Low" data-gate="dio34" data-norun title="Drive Digital IO 4 low (0 V). Needs the pair as outputs.">Low</button>
-            <button id="btnD4High" data-gate="dio34" data-norun title="Drive Digital IO 4 high (5 V). Needs the pair as outputs.">High</button>
+            <button id="btnD4Low" data-conn data-norun title="Drive Digital IO 4 low (0 V). Needs the pair as outputs.">Low</button>
+            <button id="btnD4High" data-conn data-norun title="Drive Digital IO 4 high (5 V). Needs the pair as outputs.">High</button>
             <span class="now" id="d34Now" title="Direction and levels of Digital IO 3 and 4 the controller reports"></span>
         </div>
         <div class="row">
             <label for="pwmPort">PWM on 3 / 4</label>
-            <select id="pwmPort" data-gate="pwm" data-norun title="Which port switches: Digital IO 3 or Digital IO 4"></select>
-            <input id="pwmDuty" type="number" min="0" max="100" step="0.1" value="25" data-gate="pwm" data-norun title="Duty: 0 to 100 % (0 = low, 100 = high)">
+            <select id="pwmPort" data-conn data-norun title="Which port switches: Digital IO 3 or Digital IO 4"></select>
+            <input id="pwmDuty" type="number" min="0" max="100" step="0.1" value="25" data-conn data-norun title="Duty: 0 to 100 % (0 = low, 100 = high)">
             <span class="note">%</span>
-            <input id="pwmHz" type="number" min="1" max="10000" step="1" value="1000" data-gate="pwm" data-norun title="PWM frequency: 1 to 10000 Hz. Both ports share it.">
+            <input id="pwmHz" type="number" min="1" max="10000" step="1" value="1000" data-conn data-norun title="PWM frequency: 1 to 10000 Hz. Both ports share it.">
             <span class="note">Hz</span>
-            <button id="btnPwmSet" data-gate="pwm" data-norun title="Set this duty and frequency on the port. The page keeps it going while it is connected.">Set</button>
-            <button id="btnPwmOff" data-gate="pwm" data-norun title="Set the duty of both ports to 0 %">Off</button>
+            <button id="btnPwmSet" data-conn data-norun title="Set this duty and frequency on the port. The page keeps it going while it is connected.">Set</button>
+            <button id="btnPwmOff" data-conn data-norun title="Set the duty of both ports to 0 %">Off</button>
             <span class="now" id="pwmNow" title="What Digital IO 3 and 4 do now, as the controller reports"></span>
         </div>
 
@@ -297,20 +299,20 @@ footer a { color: var(--dim); }
         <h3>Window-table test (this session only)</h3>
         <div class="row">
             <label for="winPanels">Panels</label>
-            <input id="winPanels" type="text" value="" placeholder="all" data-gate="windows" data-norun title="Panels to change, for example 1-10 or 3, 7. Empty = all panels.">
+            <input id="winPanels" type="text" value="" placeholder="all" data-conn data-norun title="Panels to change, for example 1-10 or 3, 7. Empty = all panels.">
             <label class="short" for="winMode">scan</label>
-            <select id="winMode" data-gate="windows" data-norun title="Which scan the table is for: bank windows (four color banks) or the legacy scan"></select>
+            <select id="winMode" data-conn data-norun title="Which scan the table is for: bank windows (four color banks) or the legacy scan"></select>
         </div>
         <div class="row">
             <span class="lbl">On-times (ns)</span>
-            <input id="win0" type="number" min="0" max="45000" step="100" value="7700" data-gate="windows" data-norun title="On-time of bank 1 (violet): 0 to 45000 ns">
-            <input id="win1" type="number" min="0" max="45000" step="100" value="9900" data-gate="windows" data-norun title="On-time of bank 2 (blue): 0 to 45000 ns">
-            <input id="win2" type="number" min="0" max="45000" step="100" value="16100" data-gate="windows" data-norun title="On-time of bank 3 (green): 0 to 45000 ns">
-            <input id="win3" type="number" min="0" max="45000" step="100" value="11300" data-gate="windows" data-norun title="On-time of bank 4 (yellow-orange): 0 to 45000 ns">
+            <input id="win0" type="number" min="0" max="45000" step="100" value="7700" data-conn data-norun title="On-time of bank 1 (violet): 0 to 45000 ns">
+            <input id="win1" type="number" min="0" max="45000" step="100" value="9900" data-conn data-norun title="On-time of bank 2 (blue): 0 to 45000 ns">
+            <input id="win2" type="number" min="0" max="45000" step="100" value="16100" data-conn data-norun title="On-time of bank 3 (green): 0 to 45000 ns">
+            <input id="win3" type="number" min="0" max="45000" step="100" value="11300" data-conn data-norun title="On-time of bank 4 (yellow-orange): 0 to 45000 ns">
         </div>
         <div class="row">
-            <button id="btnWinApply" data-gate="windows" data-norun title="Stop the display and apply this table to the panels until they restart. Nothing is stored on a panel. A panel whose table in use cannot be read is left as it is.">Apply</button>
-            <button id="btnWinRevert" data-gate="windows" data-norun title="Put back the tables the panels had before the first Apply. They stay kept through Disconnect and Connect to the same controller, until the page is loaded again.">Revert</button>
+            <button id="btnWinApply" data-conn data-norun title="Stop the display and apply this table to the panels until they restart. Nothing is stored on a panel. A panel whose table in use cannot be read is left as it is.">Apply</button>
+            <button id="btnWinRevert" data-conn data-norun title="Put back the tables the panels had before the first Apply. They stay kept through Disconnect and Connect to the same controller, until the page is loaded again.">Revert</button>
             <span class="note" id="winNote"></span>
         </div>
     </section>
@@ -341,18 +343,17 @@ footer a { color: var(--dim); }
     <div id="log" title="Commands sent, what the controller answered, warnings and errors"></div>
 </section>
 
-<footer>G6 Studio v0.1 | 2026-12-21 14:54 ET · <a href="https://github.com/reiserlab/webDisplayTools" title="Source on GitHub">GitHub</a></footer>
+<footer>G6 Bench v0.2 | 2027-01-01 11:52 ET · <a href="https://github.com/reiserlab/webDisplayTools" title="Source on GitHub">GitHub</a></footer>
 
-<!-- Layer 1: classic modules. Order: wire, link, runner, session (the session's own rule).
-     The link is G6 Studio's own (js/g6-studio-link.js, made from js/arena-link.js by
-     scripts/make-g6-studio-link.js). It speaks the command frame of the new boards and nothing
-     else (wire format version 2: marker, request number, check sum; js/g6-studio-frame.js).
-     The page does not load js/arena-link.js (decision of 2026-12-31). -->
-<script src="js/arena-wire-g6.js"></script>
-<script src="js/g6-studio-frame.js?v=20270101c"></script>
-<script src="js/g6-studio-link.js?v=20270101c"></script>
-<script src="js/arena-runner-g6.js"></script>
-<script src="js/arena-session.js"></script>
+<!-- Layer 1: classic modules. Order: frame, wire, link, runner, session. All files of js/g6/
+     are one set: change the ?v= token of all of them together (a cached older one would stop
+     the page). -->
+<script src="js/g6/frame.js?v=20270101a"></script>
+<script src="js/g6/wire.js?v=20270101a"></script>
+<script src="js/g6/link.js?v=20270101a"></script>
+<script src="js/g6/runner.js?v=20270101a"></script>
+<script src="js/g6/session.js?v=20270101a"></script>
+<script src="js/g6/checks.js?v=20270101a"></script>
 <script src="js/pat-encoder.js"></script>
 <script src="js/studio-load.js"></script>
 <script src="js/studio-analog-in.js"></script>
@@ -360,15 +361,10 @@ footer a { color: var(--dim); }
 <script src="js/studio-io.js"></script>
 <script src="js/qwiic-drivers.js"></script>
 <script src="js/studio-qwiic.js"></script>
-<!-- The page and its five own modules (frame and link above, these two, the simulated controller)
-     are one set: change the ?v= token of all five whenever the page uses something new of them
-     (a cached older module would stop the page). -->
-<script src="js/g6-studio-wire.js?v=20270101c"></script>
-<script src="js/g6-studio-core.js?v=20270101c"></script>
 <script>
 // The simulated controller is loaded only when the address asks for it (?sim=1).
 if (new URLSearchParams(location.search).get('sim') === '1') {
-    document.write('<script src="js/g6-studio-sim.js?v=20270101c"><\/script>');
+    for (const f of ['arena-sim-wasm.js', 'arena-sim-page.js', 'card.js']) document.write('<script src="sim/' + f + '"><\/script>');
 }
 </script>
 
@@ -377,9 +373,8 @@ if (new URLSearchParams(location.search).get('sim') === '1') {
 (function () {
 'use strict';
 const $ = (id) => document.getElementById(id);
-const Wire = window.ArenaWireG6;
-const GW = window.G6StudioWire;
-const Core = window.G6StudioCore;
+const Wire = window.G6Wire;
+const Core = window.G6Checks;
 const IO = window.StudioIo;
 const D34 = window.StudioDio34;
 const AI = window.StudioAnalogIn;
@@ -387,54 +382,35 @@ const Load = window.StudioLoad;
 const Q = window.QwiicDrivers;
 const SQ = window.StudioQwiic;
 const PatEncoder = window.PatEncoder;
-const Runner = window.ArenaRunnerG6;
+const Runner = window.G6Runner;
 
-const LEGACY_DUTY = 128; // last byte of a display block on firmware without the range
 const PREVIEW_MAX_BYTES = 1048576; // larger pattern files are not read for a preview
-// 1 kHz samples (contract section 7): one reply holds 26, so 40 reads a second only just keep
+// 1 kHz samples (0x97): one reply holds 26, so 40 reads a second only just keep
 // up. The page reads 50 times a second (the shared poller's fastest tick) and, in each read,
 // asks again at once while a reply comes back full (Core.drainSamples), so a late tick or a
 // hidden window loses nothing as long as the controller's 4 s store is not overrun.
 const SAMPLE_POLL_MS = 20;
 
 // ───────────── simulated controller (?sim=1) ─────────────
-const sim = !!window.G6StudioSim;
+const query = new URLSearchParams(location.search);
+const sim = query.get('sim') === '1';
 if (sim) {
+    const rows = Number(query.get('rows')) === 4 ? 4 : 2;
     const ctl = window.G6StudioSim.createController({
-        patterns: window.G6StudioSim.defaultPatterns(PatEncoder, 2, 10),
+        patterns: window.G6SimCard.patterns(PatEncoder, rows, 10),
         // ?sim=1&absent=none: every panel answers (default: panel 8 does not)
-        absent: new URLSearchParams(location.search).get('absent') === 'none' ? [] : [8],
+        absent: query.get('absent') === 'none' ? [] : [8],
         // ?sim=1&rows=4: a controller that drives 4 rows (40 panels: a panel list of two pages)
-        // (the simulated controller takes whole numbers from 1 to 8 only)
-        rows: Number(new URLSearchParams(location.search).get('rows')) || undefined,
-        // ?sim=1&build=4: a build with 4 rows that is set to drive 2
-        buildRows: Number(new URLSearchParams(location.search).get('build')) || undefined,
-        // ?sim=1&bit17=0: firmware that refuses a pattern with more rows than it drives
-        // ?sim=1&bit11=0: firmware without the panel identity read
-        features: [17, 11].reduce((f, bit) => new URLSearchParams(location.search).get('bit' + bit) === '0' ? (f & ~(1 << bit)) >>> 0 : f, window.G6StudioSim.DEFAULT_FEATURES),
-        // ?sim=1&scan=0: a controller that has not checked which panels answer (as after a change of its panel rows)
-        scanned: new URLSearchParams(location.search).get('scan') !== '0',
-        // ?sim=1&image=0: a card without a panel firmware image (the panel list compares the first 64 KB only)
-        noImage: new URLSearchParams(location.search).get('image') === '0',
+        rows,
         // ?sim=1&uniform=1: every panel has the same firmware and tables
-        uniform: new URLSearchParams(location.search).get('uniform') === '1',
-        // ?sim=1&cal=64: a calibration record whose Analog In 2 points are from the other converter.
-        // cal=none: firmware without the calibration commands; cal=refused, cal=v3: a record the page cannot read
-        calFlags: Number(new URLSearchParams(location.search).get('cal')) || 0,
-        cal: new URLSearchParams(location.search).get('cal') || undefined
+        uniform: query.get('uniform') === '1'
     });
-    // The link counters of the simulated port (0x9C), for a test that wants one to rise.
-    const simPort = window.G6StudioSim.installFakeSerial(ctl);
-    window.G6SimLinkCounters = simPort.linkCounters;
-    // Test switches of the simulated port: replies that are lost (faults.dropReplyOps).
-    window.G6SimPort = simPort;
-    window.G6SimController = ctl;
+    window.G6StudioSim.installFakeSerial(ctl);
+    window.G6SimController = ctl; // for the test scripts
     $('simBanner').hidden = false;
 }
 
-// The session is the shared one; its link is G6 Studio's own copy (js/g6-studio-link.js).
-const session = window.ArenaSession.shared({ LinkClass: window.G6StudioLink });
-session.enableBootGate();
+const session = window.G6Session.shared();
 
 // The supply current that is shown and plotted: a mean of the 1 ms samples.
 const supMean = Core.createSupplyMean();
@@ -446,8 +422,8 @@ function supplyNow() {
 }
 // What the calibration record says about Analog In 2 (Core.calNote).
 function calRecordState() {
-    if (GW.ai2CalRepeat(st.cal)) return 'repeat';
-    return st.g && st.g.aiCal && !st.cal ? 'unread' : '';
+    if (Wire.ai2CalRepeat(st.cal)) return 'repeat';
+    return st.g && !st.cal ? 'unread' : '';
 }
 const st = {
     gen: 0, // connection number: a reply of an older connection is dropped
@@ -457,21 +433,19 @@ const st = {
     mode: null, met: null, metBase: null, power: null, health: null,
     dio: null, d34: null, pwm: null, ao: null,
     range: 0,
-    showing: null, // 'allon' | 'frame' | 'pattern' | 'hold' | 'stream' | null
+    showing: null, // 'allon' | 'frame' | 'pattern' | 'hold' | null
     patterns: [], lookup: null, pat: null, patToken: 0,
     patBusy: 0, // the token of the pattern read that is under way (busy while it equals patToken)
     patNoPreview: false, // the file was not read because a display or a protocol ran
-    heldFrom: null, // 'card' | 'browser': where the frames of a held pattern come from
     heldFrame: 0, // the frame of the held pattern that was sent last
     holdAt: null, // { conn, n }: the connection and the count of display requests right after the hold's last request
     patSel: null, // card index of the pattern whose record was read last (the frame slider restarts for another one)
-    patBytes: null, // { index, bytes }: the file of the selected pattern, as read for the preview
     panels: [], panelSel: null, winBefore: new Map(), winMac: null, winGen: -1, winUnsure: '', stopOwed: '', tableOpen: null, busyOwner: null,
     exp: null, protoName: '', plan: null, runStart: 0,
     busy: '', // a multi-step operation that owns the controls
     qw: [], qwScanned: false, qwBus: null, qwBusy: false
 };
-window.G6Studio = { session, st }; // for the test scripts; nothing on the page reads it
+window.G6Bench = { session, st }; // for the test scripts; nothing on the page reads it
 
 // ───────────── log (row 24) ─────────────
 const log = Core.createLog({ max: 3000 });
@@ -507,16 +481,16 @@ function notice(text, kind, ms) {
 // ───────────── sending ─────────────
 // A read the page makes on its own: not logged, behind every command of the user.
 const QUIET = { silent: true, quiet: true, background: true };
-const poll = (bytes, opts) => session.send(bytes, Object.assign({}, QUIET, opts));
-const ask = (bytes, opts) => session.send(bytes, Object.assign({ silent: true }, opts));
+const poll = (cmd, opts) => session.send(cmd, Object.assign({}, QUIET, opts));
+const ask = (cmd, opts) => session.send(cmd, Object.assign({ silent: true }, opts));
 // A command of the user: logged with its bytes, and a refusal is an error with the
 // controller's own words.
-async function command(what, bytes, opts) {
-    say('cmd', what + '   [' + Core.hexBytes(bytes, 14) + ']');
+async function command(what, cmd, opts) {
+    say('cmd', what + '   [' + Core.commandHex(cmd, 14) + ']');
     let resp;
     let answered = false;
     try {
-        resp = await session.send(bytes, opts);
+        resp = await session.send(cmd, opts);
         answered = !!resp;
         IO.checkReply(Wire, resp, what);
     } catch (e) {
@@ -527,10 +501,12 @@ async function command(what, bytes, opts) {
     return resp;
 }
 // A click handler: one at a time per button, errors end in the log and the notice.
-function on(id, ev, fn) {
+// `always`: a click counts also while the one before it is still being worked on (STOP, and
+// Cancel during a Connect).
+function on(id, ev, fn, always) {
     const el = $(id);
     el.addEventListener(ev, async (e) => {
-        if (el.dataset.working) return;
+        if (el.dataset.working && !always) return;
         el.dataset.working = '1';
         try {
             await fn(e);
@@ -562,9 +538,9 @@ const displayMark = () => ({ conn: session.connectionCount, n: session.displayCo
 const markStands = (m) => !!m && session.connected && session.connectionCount === m.conn && session.displayCommandCount === m.n;
 const holdLive = () => st.showing === 'hold' && markStands(st.holdAt);
 // A request of the hold itself: checked, queued and counted in one step (no await between).
-function holdSend(bytes, opts, what) {
+function holdSend(cmd, opts, what) {
     if (!holdLive()) throw new Error(what + ': not sent. The held pattern is no longer in force (the display was changed or stopped). Press Show frame again.');
-    const sent = session.send(bytes, opts);
+    const sent = session.send(cmd, opts);
     st.holdAt = displayMark();
     return sent;
 }
@@ -572,10 +548,11 @@ function refuseIfRunning(what) {
     if (session.running) throw new Error(what + ': a protocol is running. Stop it first.');
     if (st.busy) throw new Error(what + ': wait for "' + st.busy + '" to finish.');
 }
-// '' or why the controller's mode record is not what this page's table says (contract,
-// section 5). No display is started then: the same value could be another mode.
+// '' or why the controller's mode record is not what this page's table says. No display is
+// started then: the same value could be another mode. And none before the mode and the
+// range were read after Connect: the page would send range 0, which is full light.
 function modeBad() {
-    return st.g && st.g.modes ? GW.modeProblem(st.mode) : '';
+    return st.g ? Wire.modeProblem(st.mode) : 'the controller has not been read yet';
 }
 function refuseIfModeBad(what) {
     const bad = modeBad();
@@ -594,8 +571,8 @@ function applyGates() {
     if (st.g) {
         // The mode select needs a mode record whose version this page knows (its values
         // mean something else in another version).
-        st.g.modeSelect = !!(st.g.modes && st.mode && st.mode.versionKnown);
-        st.g.why = st.g.modes && !st.g.modeSelect ? { modeSelect: 'Modes are off: ' + GW.modeProblem(st.mode) + '.' } : null;
+        st.g.modeSelect = !!(st.mode && st.mode.versionKnown);
+        st.g.why = !st.g.modeSelect ? { modeSelect: 'Modes are off: ' + Wire.modeProblem(st.mode) + '.' } : null;
     }
     const running = session.running || !!st.busy;
     document.querySelectorAll('[data-conn],[data-gate]').forEach((el) => {
@@ -629,13 +606,9 @@ function applyGates() {
             }
         });
     });
-    if (st.g && !st.g.pwm) { /* reason already in the tooltip */ } else if (!out) {
-        ['btnPwmSet'].forEach((id) => {
-            if (!$(id).disabled) {
-                $(id).disabled = true;
-                $(id).title = $(id).dataset.title + '\nNot available: Digital IO 3 and 4 are inputs.';
-            }
-        });
+    if (!out && !$('btnPwmSet').disabled) {
+        $('btnPwmSet').disabled = true;
+        $('btnPwmSet').title = $('btnPwmSet').dataset.title + '\nNot available: Digital IO 3 and 4 are inputs.';
     }
     const needModule = !window.G6Parsers;
     if (needModule) {
@@ -681,21 +654,19 @@ function renderStatus() {
     else if (pc && pc.missing.length) $('stPanels').title = panelsTitle + '\nNo answer from panel ' + Core.rangesText(pc.missing) + (emptyRows ? '\n' + emptyRows : '');
     else if (!pc && st.invWhy) $('stPanels').title = panelsTitle + '\nThe panel list was not read in full: ' + st.invWhy + '.';
     else $('stPanels').title = panelsTitle;
-    if (st.g && st.g.modes) {
-        const ms = Core.modeStatus(st.mode);
-        chip('stMode', 'mode', ms ? ms.text : 'not read', ms && ms.level === 'warn' ? 'warn' : 'ok');
-    } else chip('stMode', 'mode', st.g ? 'not on this firmware' : null);
+    const ms = Core.modeStatus(st.mode);
+    chip('stMode', 'mode', st.g ? ms.text : null, ms.level === 'warn' ? 'warn' : 'ok');
     // A single 1 ms value depends on the frame phase: the chip shows the mean of the samples.
     const sup = supplyNow();
     chip('stPower', 'supply', st.g && st.g.power ? Core.powerText(st.power, sup && sup.fromSamples ? sup.ma : undefined) : null, st.power && !st.power.powerGood ? 'warn' : '');
     if (st.power) $('stPower').title = $('stPower').title.split('\n')[0] + '\n' + Core.powerDetail(st.power) + ' · ' + Core.supplyValueNote(!!(sup && sup.fromSamples));
     const ls = st.health ? Load.formatLive(Load.sampleFromHealth(st.health)) : null;
-    chip('stLoad', 'load', ls ? ls.main + ' · ' + ls.peak : st.g && st.g.health ? 'not read' : null, ls && ls.level === 'warn' ? 'warn' : '');
-    if (st.g && st.g.modes && st.met) {
+    chip('stLoad', 'load', ls ? ls.main + ' · ' + ls.peak : st.g ? 'not read' : null, ls && ls.level === 'warn' ? 'warn' : '');
+    if (st.g && st.met) {
         const m = Core.metronomeSince(st.metBase, st.met);
         chip('stTiming', 'frames', Core.metronomeText(m, refreshHz()), m.clean ? '' : 'warn');
     } else chip('stTiming', '', null);
-    if (st.g && st.g.linkCounters) {
+    if (st.g) {
         const ld = Core.linkSince(st.linkBase, st.link);
         chip('stLink', 'link', Core.linkText(ld), ld && ld.faults ? 'warn' : '');
         // A read that failed shows "not read", not the counts of the read before it.
@@ -713,10 +684,17 @@ function linkWatch() {
 }
 
 // ───────────── connect, disconnect, stop (rows 1, 6) ─────────────
-async function connectClick() {
+let lettingGo = false;
+async function connectClick(e) {
+    if (lettingGo || (e && e.detail > 1)) return; // the 2nd click of a double click is no Cancel
     if (session.connected || session.starting) {
-        await letGo();
-        await session.disconnect();
+        lettingGo = true;
+        try {
+            await letGo();
+            await session.disconnect();
+        } finally {
+            lettingGo = false;
+        }
         return;
     }
     notice('');
@@ -735,7 +713,7 @@ async function connectClick() {
 // Before the page lets go of the link: no port keeps switching.
 async function letGo() {
     stopPollers();
-    if (session.connected && st.pwm && st.pwm.present && st.g && st.g.pwm) {
+    if (session.connected && st.pwm && st.pwm.present) {
         for (const port of [3, 4]) {
             const duty = port === 3 ? st.pwm.duty3 : st.pwm.duty4;
             if (duty > 0 && duty < 1000) {
@@ -745,12 +723,10 @@ async function letGo() {
     }
 }
 async function stopAll(why) {
-    await endStream(); // no frame of the browser's may follow the STOP
-    say('cmd', 'STOP' + (why ? ' (' + why + ')' : '') + '   [01 30]');
+    say('cmd', 'STOP' + (why ? ' (' + why + ')' : '') + '   [30]');
     try {
         const r = await session.stop();
-        const d = r instanceof Uint8Array ? Wire.decodeResponse(r) : null;
-        if (d && !d.ok) throw new Error('the controller refused Stop (status ' + d.status + ')');
+        if (r && !r.ok) throw new Error('the controller refused Stop (status ' + r.status + ')');
         st.stopOwed = '';
     } catch (e) {
         say('error', 'STOP: ' + errText(e));
@@ -779,6 +755,7 @@ session.on('state', () => {
     renderStatus();
 });
 session.on('bootwait', (b) => {
+    applyGates(); // the button says Cancel
     renderStatus();
     if (b && b.phase === 'waiting') notice('The controller is starting up' + (b.status ? ': ' + b.status : '') + '. Nothing can be sent until it is ready.', 'info');
     if (b && b.phase === 'done') notice('');
@@ -794,9 +771,9 @@ session.on('disconnect', (d) => {
 
 function teardown() {
     stopPollers();
-    stopStream();
     st.info = st.fw = st.g = st.inv = st.rows = st.mode = st.met = st.metBase = st.power = st.health = st.cal = null;
     st.invWhy = '';
+    st.rangeRead = false;
     st.link = st.linkBase = st.linkLast = null;
     st.linkFrom = 'connect';
     st.linkSaid = 0;
@@ -806,10 +783,8 @@ function teardown() {
     st.patterns = [];
     st.lookup = null;
     st.pat = null;
-    st.patBytes = null;
     st.patSel = null;
     st.held = null;
-    st.heldFrom = null;
     st.holdAt = null;
     st.patToken++;
     st.busy = '';
@@ -819,8 +794,8 @@ function teardown() {
     st.qwScanned = false;
     st.qwBus = null;
     // The tables kept for Revert stay: after a table request that got no answer the page
-    // asks for a new connection, and the panels still have the test table then. They are
-    // dropped at Connect when another controller answers (initController).
+    // asks for a new connection, and the panels still have the test table then. They stay
+    // also when another controller answers (initController).
     // What was read from the panels belongs to the connection that read it.
     st.panels = [];
     st.replySum = null;
@@ -833,6 +808,17 @@ function teardown() {
     $('runProgress').hidden = true;
 }
 
+// The mode record. The first one of a connection also gives the page its range, in the same
+// step: a display can be started as soon as the mode is known.
+function takeMode(mode) {
+    if (mode && !st.rangeRead) {
+        st.range = mode.allOnRange <= Wire.RANGE_MAX ? mode.allOnRange : 0;
+        st.rangeRead = true;
+        $('rangeSel').value = String(st.range);
+    }
+    st.mode = mode;
+}
+
 async function initController(gen) {
     try {
         st.info = Wire.decodeControllerInfo(await ask(Wire.encodeGetControllerInfo()));
@@ -843,59 +829,49 @@ async function initController(gen) {
             say('warn', 'Window tables of ' + st.winBefore.size + ' panel(s) are still kept for Revert (they were changed before this connection).' + (keptHere() ? '' : ' ' + keptElsewhere()));
             winCheck();
         }
-        const caps = (st.info && st.info.capabilities) || [];
-        // The version command is sent only to firmware that has it (an unknown
-        // command draws an error on the arena).
-        st.fw = caps.indexOf('health') >= 0 ? Wire.decodeFirmwareVersion(await ask(Wire.encodeGetFirmwareVersion())) : null;
+        st.fw = Wire.decodeFirmwareVersion(await ask(Wire.encodeGetFirmwareVersion()));
         if (!live(gen)) return;
-        st.g = Core.gates(st.info, st.fw);
-        const missing = ['range', 'modes', 'power', 'identity', 'windows'].filter((k) => !st.g[k]);
-        say('info', 'Controller ' + ((st.info && st.info.mac) || '') + ': firmware ' + Core.firmwareText(st.fw) + (missing.length ? '. Not on this firmware: ' + missing.join(', ') + '.' : '.'));
-        if (st.g.rows) {
-            st.rows = Wire.decodeActiveRows(await ask(Wire.encodeGetActiveRows()));
-            if (st.rows && st.rows.rows < st.rows.buildRows) say('info', 'The controller drives ' + st.rows.rows + ' of its ' + st.rows.buildRows + ' panel rows.');
-            const bad = Core.rowsProblem(st.rows);
-            if (bad) say('warn', bad);
-        }
-        if (st.g.inventory) {
-            st.inv = await readInventory();
-            const empty = Core.emptyRowsText(st.inv, Core.displayGeom(st.fw, st.rows));
-            if (empty) say('warn', empty);
-            if (st.inv && !Core.panelsScanned(st.inv)) say('warn', Core.NOT_SCANNED_TEXT);
-        }
-        if (st.g.modes) {
-            st.mode = GW.decodeOperatingMode(await ask(GW.encodeGetOperatingMode()));
-            st.met = GW.decodeMetronome(await ask(GW.encodeGetMetronome()));
-            if (st.mode) st.range = st.mode.allOnRange <= GW.RANGE_MAX ? st.mode.allOnRange : 0;
-            const build = st.mode ? Core.buildText(st.mode.boardId, st.info) : '';
-            if (build) say('info', build);
-        }
-        if (st.g.power) st.power = GW.decodePowerInput(await ask(GW.encodeGetPowerInput()));
-        if (st.g.dio34) st.d34 = Wire.decodeDio34(await ask(Wire.encodeGetDio34()));
-        if (st.g.pwm) st.pwm = Wire.decodeDio34Pwm(await ask(Wire.encodeGetDio34Pwm()));
+        st.g = Core.gates(st.info);
+        const missing = ['power', 'qwiic'].filter((k) => !st.g[k]);
+        say('info', 'Controller ' + ((st.info && st.info.mac) || '') + ': firmware ' + Core.firmwareText(st.fw) + (missing.length ? '. Not on this board: ' + missing.join(', ') + '.' : '.'));
+        st.rows = Wire.decodeActiveRows(await ask(Wire.encodeGetActiveRows()));
+        if (st.rows && st.rows.rows < st.rows.buildRows) say('info', 'The controller drives ' + st.rows.rows + ' of its ' + st.rows.buildRows + ' panel rows.');
+        const bad = Core.rowsProblem(st.rows);
+        if (bad) say('warn', bad);
+        st.inv = await readInventory();
+        const empty = Core.emptyRowsText(st.inv, Core.displayGeom(st.fw, st.rows));
+        if (empty) say('warn', empty);
+        if (st.inv && !Core.panelsScanned(st.inv)) say('warn', Core.NOT_SCANNED_TEXT);
+        takeMode(Wire.decodeOperatingMode(await ask(Wire.encodeGetOperatingMode())));
+        st.met = Wire.decodeMetronome(await ask(Wire.encodeGetMetronome()));
+        const build = st.mode ? Core.buildText(st.mode.boardId, st.info) : '';
+        if (build) say('info', build);
+        if (st.g.power) st.power = Wire.decodePowerInput(await ask(Wire.encodeGetPowerInput()));
+        st.d34 = Wire.decodeDio34(await ask(Wire.encodeGetDio34()));
+        st.pwm = Wire.decodeDio34Pwm(await ask(Wire.encodeGetDio34Pwm()));
         await refreshOutputs(gen);
         // The controller counts since its restart: the first read is where this connection starts.
-        if (st.g.linkCounters) st.link = st.linkBase = st.linkLast = GW.decodeLinkCounters(await ask(GW.encodeGetLinkCounters()));
+        st.link = st.linkBase = st.linkLast = Wire.decodeLinkCounters(await ask(Wire.encodeGetLinkCounters()));
     } catch (e) {
         say('error', 'Reading the controller: ' + errText(e));
     }
     // The calibration record: only it says that the Analog In 2 points are from the other
     // converter (the samples and 0xA4 show such an input as calibrated). Read last and on its
     // own: a record that cannot be read leaves the page as it is without the mark.
-    if (live(gen) && st.g && st.g.aiCal) {
+    if (live(gen) && st.g) {
         let cal = null;
         let why = '';
         try {
             const resp = await ask(Wire.encodeGetAnalogCal());
             cal = Wire.decodeAnalogCal(resp);
-            if (!cal) why = GW.refusalText(resp) || 'the record is not one this page can read';
+            if (!cal) why = Wire.refusalText(resp) || 'the record is not one this page can read';
         } catch (e) {
             why = errText(e);
         }
         if (!live(gen)) return; // the answer of a connection that has ended
         st.cal = cal;
         if (!cal) say('warn', 'The Analog In calibration record could not be read (' + why + '): whether the calibration of Analog In 2 must be repeated is not known.');
-        else if (GW.ai2CalRepeat(cal)) say('warn', 'Analog In 2: calibrated, repeat the calibration (its points were taken on the other converter).');
+        else if (Wire.ai2CalRepeat(cal)) say('warn', 'Analog In 2: calibrated, repeat the calibration (its points were taken on the other converter).');
     }
     if (!live(gen)) return;
     fillSelects();
@@ -938,12 +914,10 @@ async function refreshOutputs(gen) {
     if (!live(gen) || !st.g) return;
     const was = dioRolesKey();
     try {
-        if (st.g.ioExt) {
-            st.ao = Wire.decodeAoVoltage(await poll(Wire.encodeGetAoVoltage()));
-            st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
-        }
-        if (st.g.dio34) st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
-        if (st.g.pwm) st.pwm = Wire.decodeDio34Pwm(await poll(Wire.encodeGetDio34Pwm()));
+        st.ao = Wire.decodeAoVoltage(await poll(Wire.encodeGetAoVoltage()));
+        st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
+        st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
+        st.pwm = Wire.decodeDio34Pwm(await poll(Wire.encodeGetDio34Pwm()));
     } catch (e) {
         say('warn', 'Reading the outputs: ' + errText(e));
     }
@@ -983,40 +957,34 @@ function startPollers(gen) {
         canPoll,
         read: async () => {
           try {
-            if (st.g.health) st.health = Wire.decodeHealth(await poll(Wire.encodeGetHealth()));
-            if (st.g.modes) {
-                st.mode = GW.decodeOperatingMode(await poll(GW.encodeGetOperatingMode()));
-                st.met = GW.decodeMetronome(await poll(GW.encodeGetMetronome()));
+            st.health = Wire.decodeHealth(await poll(Wire.encodeGetHealth()));
+            takeMode(Wire.decodeOperatingMode(await poll(Wire.encodeGetOperatingMode())));
+            st.met = Wire.decodeMetronome(await poll(Wire.encodeGetMetronome()));
+            if (st.g.power) st.power = Wire.decodePowerInput(await poll(Wire.encodeGetPowerInput()));
+            const was = dioRolesKey();
+            st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
+            // A role that is another one now: the open protocol's lines follow it.
+            if (dioRolesKey() !== was) recheckProtocol();
+            if (st.d34 && st.d34.present) st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
+            // A read that is refused or not understood is "not read": the sample
+            // before it is not shown as the state now. Counts that went back (the
+            // controller's counts started again) move the base for good.
+            const lc = Wire.decodeLinkCounters(await poll(Wire.encodeGetLinkCounters()));
+            const rb = Core.linkRebase(st.linkBase, st.link || st.linkLast, lc);
+            st.linkBase = rb.base;
+            if (rb.restarted) {
+                st.linkFrom = 'restart';
+                st.linkSaid = 0;
+                say('warn', 'USB link: the controller\'s counts went back (its counts were cleared or ran over, or it restarted). They are shown from there.');
             }
-            if (st.g.power) st.power = GW.decodePowerInput(await poll(GW.encodeGetPowerInput()));
-            if (st.g.ioExt) {
-                const was = dioRolesKey();
-                st.dio = Wire.decodeDioRole(await poll(Wire.encodeGetDioRole()));
-                // A role that is another one now: the open protocol's lines follow it.
-                if (dioRolesKey() !== was) recheckProtocol();
-            }
-            if (st.g.dio34 && st.d34 && st.d34.present) st.d34 = Wire.decodeDio34(await poll(Wire.encodeGetDio34()));
-            if (st.g.linkCounters) {
-                // A read that is refused or not understood is "not read": the sample
-                // before it is not shown as the state now. Counts that went back (the
-                // controller's counts started again) move the base for good.
-                const lc = GW.decodeLinkCounters(await poll(GW.encodeGetLinkCounters()));
-                const rb = Core.linkRebase(st.linkBase, st.link || st.linkLast, lc);
-                st.linkBase = rb.base;
-                if (rb.restarted) {
-                    st.linkFrom = 'restart';
-                    st.linkSaid = 0;
-                    say('warn', 'USB link: the controller\'s counts went back (its counts were cleared or ran over, or it restarted). They are shown from there.');
-                }
-                if (lc) st.linkLast = lc;
-                st.link = lc;
-            }
+            if (lc) st.linkLast = lc;
+            st.link = lc;
             return st.health;
           } catch (e) {
             // A status read that failed (a request with no reply) read no counts: the
             // sample before it is not the state now. The chip shows "not read", and a
             // click on it has nothing to start from, until a read works again.
-            if (live(gen) && st.g && st.g.linkCounters && st.link) {
+            if (live(gen) && st.g && st.link) {
                 st.link = null;
                 renderStatus();
             }
@@ -1036,76 +1004,62 @@ function startPollers(gen) {
     });
     statusPoller.start();
 
-    const fast = st.g.modes; // 1 kHz samples (feature 15); else the single reading, 10 a second
-    if (fast || st.g.ioExt) {
-        samplePoller = AI.createPoller({
-            canPoll,
-            read: async () => {
-                if (fast) {
-                    let asked = 0;
-                    return Core.drainSamples(cursor, async (first) => {
-                        if (asked++ && !canPoll().ok) return null; // a run or a disconnect: the rest waits
-                        return GW.decodeAnalogSamples(await poll(GW.encodeGetAnalogSamples(first, GW.SAMPLES_MAX), { timeoutMs: 1000 }));
-                    });
-                }
-                const a = Wire.decodeAnalogIn(await poll(Wire.encodeGetAnalogIn(), { timeoutMs: 1000 }));
-                if (!a) throw new Error('the Analog In reply could not be read');
-                return { single: a };
-            },
-            onSample: (d) => {
-                if (!live(gen)) return;
-                if (d.single) {
-                    traces.ai1.push(d.single.ain1Mv);
-                    traces.ai2.push(d.single.ain2Mv);
-                    latest = { ai1Mv: d.single.ain1Mv, ai2Mv: d.single.ain2Mv, cal1: d.single.cal1, cal2: d.single.cal2 };
-                    return;
-                }
-                // d = every sample since the last read (Core.drainSamples), d.last = the last reply
-                const info = d.last;
-                if (!info) return;
-                // Samples are missing before these indexes: the traces get a gap there and
-                // the mean starts again (it is over samples that follow each other).
-                const gaps = new Set(d.gaps || (d.lost ? [0] : []));
-                if (!info.supplyPresent || d.restarted) supMean.clear();
-                // The newest sample here is `behind` ms old when the controller has more
-                // that this read did not reach: a backlog is history, not the present value.
-                const t = performance.now() - (d.behind || 0);
-                d.samples.forEach((s, i) => {
-                    if (gaps.has(i)) {
-                        traces.ai1.push(NaN);
-                        traces.ai2.push(NaN);
-                        traces.sup.push(NaN);
-                        supMean.clear();
-                    }
-                    traces.ai1.push(s.ai1Mv);
-                    traces.ai2.push(s.ai2Mv);
-                    if (info.supplyPresent) {
-                        const m = supMean.add(s, t);
-                        traces.sup.push(m === null ? NaN : m);
-                    }
-                });
-                if (d.samples.length) {
-                    const s = d.samples[d.samples.length - 1];
-                    latest = { ai1Mv: s.ai1Mv, ai2Mv: s.ai2Mv, cal1: info.ai1Calibrated, cal2: info.ai2Calibrated,
-                        end1: d.samples.some((x) => x.ai1AtEnd), end2: d.samples.some((x) => x.ai2AtEnd) };
-                }
-                // A later read of this pass failed: its samples above are kept, and the failure is said.
-                if (d.error) {
+    samplePoller = AI.createPoller({
+        canPoll,
+        read: async () => {
+            let asked = 0;
+            return Core.drainSamples(cursor, async (first) => {
+                if (asked++ && !canPoll().ok) return null; // a run or a disconnect: the rest waits
+                return Wire.decodeAnalogSamples(await poll(Wire.encodeGetAnalogSamples(first, Wire.SAMPLES_MAX), { timeoutMs: 1000 }));
+            });
+        },
+        onSample: (d) => {
+            if (!live(gen)) return;
+            // d = every sample since the last read (Core.drainSamples), d.last = the last reply
+            const info = d.last;
+            if (!info) return;
+            // Samples are missing before these indexes: the traces get a gap there and
+            // the mean starts again (it is over samples that follow each other).
+            const gaps = new Set(d.gaps || (d.lost ? [0] : []));
+            if (!info.supplyPresent || d.restarted) supMean.clear();
+            // The newest sample here is `behind` ms old when the controller has more
+            // that this read did not reach: a backlog is history, not the present value.
+            const t = performance.now() - (d.behind || 0);
+            d.samples.forEach((s, i) => {
+                if (gaps.has(i)) {
+                    traces.ai1.push(NaN);
+                    traces.ai2.push(NaN);
+                    traces.sup.push(NaN);
                     supMean.clear();
-                    const now = performance.now();
-                    if (now - sampleErrAt > 5000) say('warn', 'Analog In read failed part of the way: ' + d.error);
-                    sampleErrAt = now;
                 }
-            },
-            onState: (s, r) => {
-                if (s !== 'error' || !live(gen)) return;
-                supMean.clear(); // no samples: the page goes back to the status record's value
-                say('warn', 'Analog In read failed: ' + r);
+                traces.ai1.push(s.ai1Mv);
+                traces.ai2.push(s.ai2Mv);
+                if (info.supplyPresent) {
+                    const m = supMean.add(s, t);
+                    traces.sup.push(m === null ? NaN : m);
+                }
+            });
+            if (d.samples.length) {
+                const s = d.samples[d.samples.length - 1];
+                latest = { ai1Mv: s.ai1Mv, ai2Mv: s.ai2Mv, cal1: info.ai1Calibrated, cal2: info.ai2Calibrated,
+                    end1: d.samples.some((x) => x.ai1AtEnd), end2: d.samples.some((x) => x.ai2AtEnd) };
             }
-        });
-        samplePoller.start(fast ? SAMPLE_POLL_MS : 100);
-    }
-    drawTimer = setInterval(() => { if (!document.hidden) drawInputs(fast); }, 100);
+            // A later read of this pass failed: its samples above are kept, and the failure is said.
+            if (d.error) {
+                supMean.clear();
+                const now = performance.now();
+                if (now - sampleErrAt > 5000) say('warn', 'Analog In read failed part of the way: ' + d.error);
+                sampleErrAt = now;
+            }
+        },
+        onState: (s, r) => {
+            if (s !== 'error' || !live(gen)) return;
+            supMean.clear(); // no samples: the page goes back to the status record's value
+            say('warn', 'Analog In read failed: ' + r);
+        }
+    });
+    samplePoller.start(SAMPLE_POLL_MS);
+    drawTimer = setInterval(() => { if (!document.hidden) drawInputs(); }, 100);
     pwmTimer = setInterval(() => { pwmKeep.tick(); }, 500);
 }
 function stopPollers() {
@@ -1120,7 +1074,7 @@ function stopPollers() {
 
 // The controller drops a PWM duty when it hears nothing for its timeout: read while one is set.
 const pwmKeep = D34.createPwmKeepAlive({
-    needed: () => session.connected && !!st.g && st.g.pwm && D34.pwmNeedsKeepAlive(st.pwm),
+    needed: () => session.connected && !!st.g && D34.pwmNeedsKeepAlive(st.pwm),
     intervalMs: () => D34.pwmKeepAliveMs(st.pwm),
     blocked: () => !session.connected,
     read: async () => {
@@ -1187,14 +1141,14 @@ function drawChart(canvas, series, o) {
     if (o.span) ctx.fillText(o.span, w - ctx.measureText(o.span).width - 4, h - 4);
 }
 const volts = (mv) => (mv / 1000).toFixed(3) + ' V';
-function drawInputs(fast) {
-    const secs = (t) => (fast ? t.size / 1000 : t.size / 10);
+function drawInputs() {
+    const secs = (t) => t.size / 1000; // 1000 samples a second
     drawChart($('aiChart'), [{ trace: traces.ai1, color: '--accent' }, { trace: traces.ai2, color: '--trace2' }], {
         minSpan: 200, fmt: volts, span: 'last ' + secs(traces.ai1).toFixed(1) + ' s', empty: 'no samples yet'
     });
     drawChart($('supChart'), [{ trace: traces.sup, color: '--accent' }], {
         minSpan: 100, floor: 0, fmt: (v) => Math.round(v) + ' mA', span: 'last ' + secs(traces.sup).toFixed(1) + ' s',
-        empty: st.g && st.g.power ? 'no samples yet' : 'this board or firmware does not report its supply'
+        empty: st.g && st.g.power ? 'no samples yet' : 'this board does not report its supply'
     });
     if (latest) {
         $('ai1Val').textContent = volts(latest.ai1Mv);
@@ -1203,7 +1157,7 @@ function drawInputs(fast) {
         const cal = Core.calNote(latest, record);
         const lost = cursor.lost;
         const ends = (latest.end1 ? 'Analog In 1 is at the end of its range. ' : '') + (latest.end2 ? 'Analog In 2 is at the end of its range. ' : '');
-        $('aiNote').textContent = (fast ? '1000 samples a second from the controller. ' : 'One reading every 100 ms (this firmware has no 1 kHz samples). ') + cal + ends + (lost ? lost + ' samples lost since connect.' : '');
+        $('aiNote').textContent = '1000 samples a second from the controller. ' + cal + ends + (lost ? lost + ' samples lost since connect.' : '');
         $('aiNote').className = 'note' + (lost || ends || (record && latest.cal2) ? ' warn' : '');
         if (lost > lostShown) {
             say('warn', 'Analog In: ' + (lost - lostShown) + ' samples were overwritten before the page read them.');
@@ -1234,14 +1188,14 @@ function fillSelects() {
         }
         if (keep && was !== '') el.value = was;
     };
-    fill('modeSel', GW.MODES.map((m) => [String(m.value), m.label + ' (' + GW.PANEL_DISPLAY_NAMES[m.panelDisplay] + ', ' + m.refreshHz + ' per second)']).concat([['custom', 'custom']]));
+    fill('modeSel', Wire.MODES.map((m) => [String(m.value), m.label + ' (' + Wire.PANEL_DISPLAY_NAMES[m.panelDisplay] + ', ' + m.refreshHz + ' per second)']).concat([['custom', 'custom']]));
     $('modeSel').querySelector('option[value="custom"]').disabled = true;
     const ranges = [];
-    for (let r = 0; r <= GW.RANGE_MAX; r++) ranges.push([String(r), r + ' · ' + GW.rangeLabel(r)]);
+    for (let r = 0; r <= Wire.RANGE_MAX; r++) ranges.push([String(r), r + ' · ' + Wire.rangeLabel(r)]);
     fill('rangeSel', ranges);
     $('rangeSel').value = String(st.range);
     fill('testSel', Core.TEST_FRAMES.map((t) => [t.key, t.label]), true);
-    fill('testBank', GW.WINDOW_BANKS.map((b, i) => [String(i), i + 1 + ' ' + b]), true);
+    fill('testBank', Wire.WINDOW_BANKS.map((b, i) => [String(i), i + 1 + ' ' + b]), true);
     const roles = [['off', 'Off'], ['in_trigger', 'Input'], ['out_programmable', 'Output'], ['out_debug_framescan', 'Frame start']];
     fill('d1Role', roles);
     fill('d2Role', roles);
@@ -1269,7 +1223,6 @@ function renderMode() {
     if (document.activeElement !== sel && st.mode) sel.value = st.mode.custom ? 'custom' : String(st.mode.mode);
     const note = $('modeNote');
     if (!st.g) { note.textContent = ''; return; }
-    if (!st.g.modes) { note.textContent = Core.gateReason(st.g, 'modes'); note.className = 'note'; return; }
     if (!st.mode || note.dataset.keep === '1') return; // a refusal stays readable for a few seconds
     const bad = modeBad();
     if (bad) {
@@ -1291,8 +1244,8 @@ function renderDisplayNotes() {
         if (o.textContent !== t) o.textContent = t;
     }
     if (!st.g) { rn.textContent = ''; return; }
-    const limit = st.g.range ? Core.rangeLimitNote(st.mode, st.range) : '';
-    rn.textContent = st.g.range ? 'light: ' + Core.rangeText(st.mode, st.range) + (st.showing === 'pattern' ? ' · press Play again to use it' : '') + (limit ? ' · ' + limit : '') : Core.gateReason(st.g, 'range');
+    const limit = Core.rangeLimitNote(st.mode, st.range);
+    rn.textContent = 'light: ' + Core.rangeText(st.mode, st.range) + (st.showing === 'pattern' ? ' · press Play again to use it' : '') + (limit ? ' · ' + limit : '');
     rn.className = 'note' + (limit ? ' warn' : '');
 }
 function displayStarted(kind) {
@@ -1309,19 +1262,18 @@ on('modeSel', 'change', async () => {
         refuseIfRunning('Mode');
         // The controller changes the mode only while the display is stopped. All off
         // darkens the display and leaves the outputs as they are.
-        await endStream();
         if ((st.mode && st.mode.running) || st.showing) {
             await command('All off (before the mode change)', Wire.encodeAllOff());
             st.showing = null;
             $('patNote').textContent = '';
             renderDisplayNotes();
         }
-        const resp = await command('Mode: ' + GW.modeLabel(v), GW.encodeSetOperatingMode(v));
-        st.mode = GW.decodeOperatingMode(resp) || st.mode;
+        const resp = await command('Mode: ' + Wire.modeLabel(v), Wire.encodeSetOperatingMode(v));
+        st.mode = Wire.decodeOperatingMode(resp) || st.mode;
         // The record the controller returns is checked against this page's table: firmware
         // with another table would run another mode under the same value.
-        const bad = GW.modeProblem(st.mode, v);
-        if (bad) throw new Error('Mode ' + GW.modeLabel(v) + ' is not in force: ' + bad + '.');
+        const bad = Wire.modeProblem(st.mode, v);
+        if (bad) throw new Error('Mode ' + Wire.modeLabel(v) + ' is not in force: ' + bad + '.');
         say('info', 'Mode in force: ' + Core.modeStatus(st.mode).text + '.');
         renderDisplayNotes();
     } catch (e) {
@@ -1341,21 +1293,16 @@ on('rangeSel', 'change', async () => {
     if (session.running || st.busy) return;
     if (st.showing === 'allon') await allOn();
     else if (st.showing === 'frame') await showFrame();
-    else if (stream.held && holdLive()) await sendStreamFrame(stream.held, st.heldFrame, false, true);
-    // a pattern the browser is playing takes the new range with its next frame
 });
 async function allOn() {
     refuseIfRunning('All on');
     refuseIfModeBad('All on');
-    await endStream();
-    if (st.g.range) await command('All on at range ' + st.range, GW.encodeAllOnRange(st.range));
-    else await command('All on', Wire.encodeAllOn());
+    await command('All on at range ' + st.range, Wire.encodeAllOn(st.range));
     displayStarted('allon');
 }
 on('btnAllOn', 'click', allOn);
 on('btnAllOff', 'click', async () => {
     refuseIfRunning('All off');
-    await endStream();
     await command('All off', Wire.encodeAllOff());
     st.showing = null;
     knownDark();
@@ -1375,12 +1322,11 @@ async function showFrame() {
     const buf = PatEncoder.encode({
         generation: 'G6', gs_val: 16, numFrames: 1, rowCount: geom.rows, colCount: geom.cols,
         pixelRows: geom.rows * Core.PANEL_PX, pixelCols: geom.cols * Core.PANEL_PX,
-        frames: [grid], stretchValues: [st.g.range ? st.range : LEGACY_DUTY]
+        frames: [grid], stretchValues: [st.range]
     });
     const payload = new Uint8Array(buf).subarray(PatEncoder.G6_HEADER_SIZE, PatEncoder.G6_HEADER_SIZE + Wire.streamFrameBytes(panels, 16));
     const label = Core.TEST_FRAMES.find((t) => t.key === key).label;
-    await endStream();
-    await command('Test frame: ' + label + (st.g.range ? ' at range ' + st.range : ''), Wire.encodeStreamFrame(payload, { panels }), { expectedCmd: 0x32, timeoutMs: 1500 });
+    await command('Test frame: ' + label + ' at range ' + st.range, Wire.encodeStreamFrame(payload, { panels }), { timeoutMs: 1500 });
     displayStarted('frame');
 }
 on('btnShowFrame', 'click', showFrame);
@@ -1421,13 +1367,11 @@ function renderPatternList() {
     renderPatWarn(null);
     drawPattern();
 }
-// How the selected pattern fits the rows the controller drives. A pattern with more
-// rows is not refused: the controller leaves out the other rows when its firmware can
-// (feature bit 17), else the page sends the driven rows itself. Either way it says so.
+// How the selected pattern fits the rows the controller drives. One with more rows is not
+// refused: the controller leaves out the other rows, and the page says so.
 function patternFit(p) {
-    return Core.patternFit(p && p.info, st.g ? Core.displayGeom(st.fw, st.rows) : null, !!(st.g && st.g.largerPattern));
+    return Core.patternFit(p && p.info, st.g ? Core.displayGeom(st.fw, st.rows) : null);
 }
-const fromBrowser = (fit) => fit.fit === 'larger' && fit.by === 'browser';
 function renderPatWarn(p) {
     const fit = patternFit(p);
     const el = $('patWarn');
@@ -1449,13 +1393,11 @@ $('patList').addEventListener('change', () => {
 // The page then shows the pattern's record and says so. It does not stop the display and
 // it does not read the file when the display stops: a click on the pattern is the request
 // (a click on the option that is already selected fires no `change`).
-// What the page knows: its own display, the mode record, or (firmware without modes) the
-// health record.
-const displayOn = () => !!(st.showing || (st.mode ? st.mode.running : st.health && st.health.displayActive));
+// What the page knows: its own display, or the mode record.
+const displayOn = () => !!(st.showing || (st.mode && st.mode.running));
 // After a Stop or All off that the controller acknowledged; the status poll reads the records again.
 function knownDark() {
     if (st.mode) st.mode.running = false;
-    if (st.health) st.health.displayActive = false;
 }
 const NEEDS_DARK = ' No preview while the display is on: the controller reads a pattern file only with the display stopped. Press All off, then click the pattern again (or press Enter in the list).';
 const NO_ANSWER = 'The controller does not answer. Its firmware may be older than this program, or another program may be using it.';
@@ -1485,7 +1427,6 @@ async function readSelected(token) {
     const onAtStart = displayOn();
     const runAtStart = session.running;
     st.pat = null;
-    st.patBytes = null;
     st.patNoPreview = false;
     renderPatWarn(null);
     drawPattern();
@@ -1494,12 +1435,11 @@ async function readSelected(token) {
     const resp = await poll(Wire.encodeGetPatternInfo(p.index));
     if (token !== st.patToken || !live(gen)) return;
     const info = Wire.decodePatternInfo(resp);
-    const fl = GW.decodePatternInfoFlags(resp);
     if (!info) { $('patInfo').textContent = 'The controller could not read ' + p.name + '.'; return; }
     p.info = info;
     renderPatWarn(p);
-    p.oldFile = !!(st.g.range && fl && fl.oldFile); // without ranges every file stores a duty
-    const stored = p.oldFile ? 'an old file: it stores a duty (' + info.dutyCycle + '), not a range' : st.g.range ? 'stored range ' + info.dutyCycle : 'stored duty ' + info.dutyCycle;
+    p.oldFile = info.oldFile;
+    const stored = p.oldFile ? 'an old file: it stores a duty (' + info.storedByte + '), not a range' : 'stored range ' + info.storedByte;
     const head = info.frameCount + ' frame' + (info.frameCount === 1 ? '' : 's') + ', ' + Core.patternLevels(info) + ' levels, ' + info.rows + ' x ' + info.cols + ' panels, ' + stored + '.';
     $('patInfo').textContent = head;
     $('patFrame').max = String(Math.max(0, info.frameCount - 1));
@@ -1511,20 +1451,13 @@ async function readSelected(token) {
     st.patSel = p.index;
     if (!window.G6Parsers) { $('patInfo').textContent = head + ' No preview: the pattern reader did not load.'; return; }
     if (info.fileSize > PREVIEW_MAX_BYTES) { $('patInfo').textContent = head + ' No preview: the file is larger than 1 MiB.'; return; }
-    // The block read is asked for only when the controller says it has it (feature bit 13).
-    if (!st.g.blockRead) { $('patInfo').textContent = head + ' No preview: this firmware does not read a pattern file in blocks.'; return; }
     if (session.running || runAtStart) { st.patNoPreview = true; $('patInfo').textContent = head + NEEDS_RUN_END; return; }
     if (onAtStart || displayOn()) { st.patNoPreview = true; $('patInfo').textContent = head + NEEDS_DARK; return; }
     try {
-        // The file is read in blocks, on every host: this controller link has no raw
-        // download (js/g6-studio-link.js). The reader is G6 Studio's own (GW.readFileBlocks:
-        // blocks of GW.BLOCK_BYTES, structured replies). A read that is no longer wanted
-        // (another file picked, the connection gone) ends between two blocks, and a file
-        // the controller reports as larger than the limit is not read at all.
-        const lane = { structured: true, background: true, silent: true, quiet: true };
-        const file = await GW.readFileBlocks((cmd, o) => session.send(cmd, o), p.index, {
-            what: 'pattern read',
-            send: lane,
+        // A read that is no longer wanted (another file picked, the connection gone) ends
+        // between two blocks.
+        const u8 = await session.readPatternFile(p.index, {
+            background: true,
             maxBytes: PREVIEW_MAX_BYTES,
             timeoutMs: 60000,
             cancelled: () => token !== st.patToken || !live(gen),
@@ -1533,16 +1466,14 @@ async function readSelected(token) {
             }
         });
         if (token !== st.patToken || !live(gen)) return;
-        const u8 = file.bytes;
-        st.patRead = { index: p.index, bytes: u8.length, blocks: file.blocks, blockBytes: GW.BLOCK_BYTES };
-        st.patBytes = { index: p.index, bytes: u8 };
+        st.patRead = { index: p.index, bytes: u8.length }; // for the test scripts
         st.pat = window.G6Parsers.parsePat(u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength));
         $('patInfo').textContent = head;
         drawPattern();
     } catch (e) {
-        if (token !== st.patToken || (e && e.code === GW.READ_CANCELLED)) return;
+        if (token !== st.patToken || (e && e.code === Wire.READ_CANCELLED)) return;
         // A display the page did not start (another program, or one that began meanwhile).
-        const dark = /stop (the )?display first|status[ =]10\b/i.test(errText(e)); // block read: the firmware's words; stream read: "status=10"
+        const dark = e.status === 10; // the controller refuses: a display runs
         st.patNoPreview = dark;
         $('patInfo').textContent = head + (!dark ? ' No preview: ' + errText(e) : session.running ? NEEDS_RUN_END : NEEDS_DARK);
     }
@@ -1582,91 +1513,6 @@ function drawPattern() {
     }
     ctx.putImageData(img, 0, 0);
 }
-// ───────────── a pattern with more panel rows than the controller drives ─────────────
-// Firmware without feature bit 17 plays a pattern from the card only when it is exactly
-// the rows it drives. The page has the file (read for the preview), so it sends the
-// driven rows itself as streamed frames. One player at a time; `token` ends it.
-const stream = { token: 0, done: Promise.resolve(), held: null };
-function stopStream() {
-    stream.token++;
-    stream.held = null;
-}
-// Ends the player and waits for its last frame, so that nothing of it follows the next command.
-async function endStream() {
-    stopStream();
-    await stream.done;
-}
-function streamSource(p, what) {
-    if (!st.patBytes || st.patBytes.index !== p.index) {
-        throw new Error(what + ': ' + p.name + ' has more panel rows than the controller drives, and the page has not read the file (' + (st.patNoPreview ? 'the display was on or a protocol ran when it was selected: press All off and click the pattern again' : 'it reads files up to 1 MiB') + '): it cannot send it.');
-    }
-    const geom = frameGeom();
-    return { name: p.name, index: p.index, geom, panels: geom.rows * geom.cols, bytes: st.patBytes.bytes, layout: Core.patternLayout(st.patBytes.bytes, p.info) };
-}
-// `quiet`: the frames of a playing pattern are not written to the log one by one.
-// `hold`: a frame of the held pattern, sent only while the hold is in force.
-async function sendStreamFrame(src, f, quiet, hold) {
-    const payload = Core.streamPayload(src.bytes, src.layout, f, src.panels, st.g && st.g.range ? st.range : null);
-    const bytes = Wire.encodeStreamFrame(payload, { panels: src.panels });
-    const opts = { silent: true, quiet: !!quiet, expectedCmd: 0x32, timeoutMs: 1500 };
-    const sent = hold ? holdSend(bytes, opts, src.name + ' frame ' + f) : session.send(bytes, opts);
-    if (hold) st.heldFrame = f;
-    IO.checkReply(Wire, await sent, src.name + ' frame ' + f);
-}
-const streamSleep = (ms) => new Promise((res) => {
-    const t = Runner.sleepTimer ? Runner.sleepTimer() : null; // a Worker timer: not slowed in a hidden window
-    if (t) t.set(ms, res);
-    else setTimeout(res, ms);
-});
-async function playStream(p, rate) {
-    const src = streamSource(p, 'Play');
-    const n = src.layout.frameCount;
-    const start = Math.min(n - 1, Number($('patFrame').value) || 0);
-    const my = ++stream.token;
-    say('cmd', 'Play ' + p.name + ' from the browser (panel rows 1 to ' + src.geom.rows + ' of ' + p.info.rows + ') at ' + rate + ' frames/s' + (st.g.range ? ', range ' + st.range : ''));
-    say('warn', patternFit(p).text);
-    await sendStreamFrame(src, start);
-    displayStarted('stream');
-    const note = $('patNote');
-    note.className = 'note warn';
-    note.textContent = 'Sent from the browser.';
-    if (!rate || n < 2) return;
-    const t0 = performance.now();
-    stream.done = (async () => {
-        let last = start;
-        let sent = 1;
-        let shown = t0;
-        try {
-            while (my === stream.token && session.connected && !session.running) {
-                const now = performance.now();
-                const f = Core.streamFrameAt(now - t0, rate, start, n);
-                if (f !== last) {
-                    await sendStreamFrame(src, f, true);
-                    last = f;
-                    sent++;
-                    if (now - shown >= 1000 && my === stream.token) {
-                        shown = now;
-                        note.textContent = 'Sent from the browser: ' + Math.round((sent * 1000) / (now - t0)) + ' of ' + Math.abs(rate) + ' frames/s.';
-                    }
-                } else {
-                    const next = t0 + ((Math.floor(((now - t0) * Math.abs(rate)) / 1000) + 1) * 1000) / Math.abs(rate);
-                    await streamSleep(Math.max(1, next - performance.now()));
-                }
-            }
-        } catch (e) {
-            if (my === stream.token) {
-                say('error', 'Play from the browser stopped: ' + errText(e));
-                notice('Play from the browser stopped: ' + errText(e), 'err', 8000);
-            }
-        }
-        const secs = (performance.now() - t0) / 1000;
-        say('info', p.name + ' from the browser: ' + sent + ' frames in ' + Core.formatSeconds(secs) + (secs > 0.5 ? ', ' + Math.round(sent / secs) + ' of ' + Math.abs(rate) + ' frames/s.' : '.'));
-    })();
-}
-function patternRange(p) {
-    // The page always names its range for a pattern it plays (param 12: range + 1).
-    return st.g.range ? GW.trialRangeParam(st.range) : 0;
-}
 function rateCheck(rate, frameCount) {
     const why = Core.rateProblem(rate, refreshHz());
     // A rate that does not divide the refresh rate has intervals of two lengths: said, not warned.
@@ -1684,17 +1530,14 @@ on('btnPlay', 'click', async () => {
     const rate = Number($('patRate').value);
     if (!Number.isFinite(rate) || Math.abs(rate) > 1000) throw new Error('Play: the rate is -1000 to 1000 frames per second.');
     if (!p.info) throw new Error('Play: the record of ' + p.name + ' is not read yet. Click the pattern again.');
-    if (fromBrowser(patternFit(p))) streamSource(p, 'Play'); // refuses here, before the display in place is touched
     const stillWanted = displayGuard('Play');
-    await endStream();
     stillWanted();
     if (selectedPattern() !== p) throw new Error('Play: the pattern list changed meanwhile.');
     const fit = patternFit(p);
-    if (fromBrowser(fit)) { await playStream(p, rate); return; }
     rateCheck(rate, p.info ? p.info.frameCount : undefined);
     if (fit.fit === 'larger') say('warn', fit.text);
-    await command('Play ' + p.name + ' at ' + rate + ' frames/s' + (st.g.range ? ', range ' + st.range : ''),
-        Wire.encodeTrialParams({ mode: 2, patternId: p.index, frameRate: rate, duty: patternRange(p) }));
+    await command('Play ' + p.name + ' at ' + rate + ' frames/s' + ', range ' + st.range,
+        Wire.encodeTrialParams({ mode: 2, patternId: p.index, frameRate: rate, range: st.range }));
     displayStarted('pattern');
 });
 on('btnShowOne', 'click', async () => {
@@ -1704,31 +1547,12 @@ on('btnShowOne', 'click', async () => {
     if (!p) throw new Error('Show frame: select a pattern first.');
     if (!p.info) throw new Error('Show frame: the record of ' + p.name + ' is not read yet. Click the pattern again.');
     const f = Number($('patFrame').value) || 0;
-    if (fromBrowser(patternFit(p))) streamSource(p, 'Show frame'); // refuses here, before the hold in place is touched
     const stillWanted = displayGuard('Show frame');
-    await endStream();
     stillWanted(); // a Stop or another connection during the wait: nothing is sent
     if (selectedPattern() !== p) throw new Error('Show frame: the pattern list changed meanwhile.');
     const changed = 'Show frame: not held, the display was changed or stopped meanwhile.';
-    // The route and the source as they are now, after the wait.
-    if (fromBrowser(patternFit(p))) {
-        const src = streamSource(p, 'Show frame');
-        say('cmd', 'Hold ' + p.name + ' from the browser (panel rows 1 to ' + src.geom.rows + ' of ' + p.info.rows + ')' + (st.g.range ? ', range ' + st.range : ''));
-        const sent = sendStreamFrame(src, f);
-        const mark = displayMark(); // right after the frame is queued
-        await sent;
-        if (!markStands(mark)) throw new Error(changed);
-        stream.held = src;
-        st.held = p.index;
-        st.heldFrom = 'browser';
-        st.heldFrame = f;
-        st.holdAt = mark;
-        displayStarted('hold');
-        return;
-    }
-    stream.held = null;
-    const trial = command('Hold ' + p.name + (st.g.range ? ', range ' + st.range : ''),
-        Wire.encodeTrialParams({ mode: 3, patternId: p.index, frameRate: 0, duty: patternRange(p) }));
+    const trial = command('Hold ' + p.name + ', range ' + st.range,
+        Wire.encodeTrialParams({ mode: 3, patternId: p.index, frameRate: 0, range: st.range }));
     let mark = displayMark(); // right after the trial is queued
     await trial;
     // Anything that changed the display since then ended the trial: no frame position after it.
@@ -1738,7 +1562,6 @@ on('btnShowOne', 'click', async () => {
     await pos;
     if (!markStands(mark)) throw new Error(changed);
     st.held = p.index;
-    st.heldFrom = 'card';
     st.heldFrame = f;
     st.holdAt = mark;
     displayStarted('hold');
@@ -1760,21 +1583,17 @@ $('patFrame').addEventListener('input', () => {
             while (stepWant !== null && holdLive()) {
                 const want = stepWant;
                 stepWant = null;
-                if (st.heldFrom !== 'card') {
-                    // The controller holds no pattern of the card: a frame position would show
-                    // the pattern it opened last, at the range stored in that file.
-                    if (!stream.held) throw new Error('Frame ' + want + ': the held frame was sent from the browser and its source is gone. Press Show frame again.');
-                    await sendStreamFrame(stream.held, want, false, true);
-                    $('patFrameNote').textContent = want + ' · sent from the browser';
-                    continue;
-                }
                 IO.checkReply(Wire, await holdSend(Wire.encodeSetFramePosition(want), { silent: true }, 'Frame ' + want), 'Frame ' + want);
                 st.heldFrame = want;
                 const pos = Wire.decodeFramePosition(await poll(Wire.encodeGetFramePosition()));
                 if (pos) $('patFrameNote').textContent = want + ' · arena: frame ' + pos.index + ' of ' + pos.frameCount;
             }
         } catch (e) {
-            say('error', errText(e));
+            // A refused position ends the trial on the controller, and after a lost reply
+            // nobody knows: the next one could show the file at its own range. Show frame
+            // starts the hold again.
+            st.holdAt = null;
+            say('error', errText(e) + ' The pattern is no longer held: press Show frame again.');
         } finally {
             stepBusy = false;
             stepWant = null; // a position that was waiting when the hold ended is not sent later
@@ -1813,7 +1632,7 @@ function renderIoNow() {
     if (d && d.present) {
         nowText($('d34Now'), 'now:', d.mode + ' · 3 ' + (d.level3 ? 'HIGH' : 'LOW') + ' · 4 ' + (d.level4 ? 'HIGH' : 'LOW'));
         if (document.activeElement !== $('d34Mode')) $('d34Mode').value = d.mode;
-    } else nowText($('d34Now'), '', st.g && st.g.dio34 ? 'this board has no Digital IO 3 and 4' : null);
+    } else nowText($('d34Now'), '', st.g ? 'this board has no Digital IO 3 and 4' : null);
     const p = st.pwm;
     if (p && p.present) {
         nowText($('pwmNow'), 'now:', '3 ' + D34.pwmPortText(p, 3) + ' · 4 ' + D34.pwmPortText(p, 4) + (p.timedOut ? ' · the controller dropped a duty (no command for ' + p.timeoutS + ' s)' : ''));
@@ -1827,8 +1646,7 @@ async function setAo(mv) {
     refuseIfRunning('Analog Out');
     if (!Number.isInteger(mv) || mv < 0 || mv > 5000) throw new Error('Analog Out: 0 to 5000 mV, a whole number.');
     await command('Analog Out ' + mv + ' mV', Wire.encodeSetAoVoltage(mv));
-    if (st.g.ioExt) st.ao = Wire.decodeAoVoltage(await poll(Wire.encodeGetAoVoltage()));
-    else st.ao = mv;
+    st.ao = Wire.decodeAoVoltage(await poll(Wire.encodeGetAoVoltage()));
     renderIoNow();
 }
 on('btnAoSet', 'click', () => setAo(Number($('aoMv').value)));
@@ -1895,7 +1713,7 @@ on('btnPwmOff', 'click', async () => {
 // ───────────── Qwiic sensors (row 18) ─────────────
 function qwBus() {
     // No log line per transfer: one reading of a sensor is many transfers, twice a second.
-    if (!st.qwBus) st.qwBus = Q.createBus((b, o) => session.send(b, o), { sendOpts: { silent: true, quiet: true } });
+    if (!st.qwBus) st.qwBus = Q.createBus((c, o) => session.send(c, o), { Wire, sendOpts: { silent: true, quiet: true } });
     return st.qwBus;
 }
 on('btnQwScan', 'click', async () => {
@@ -2008,72 +1826,46 @@ on('btnReadPanels', 'click', () => busy('Read panels', async () => {
     st.panels = [];
     renderPanels();
     note.textContent = 'Reading the panel list …';
-    // The controller checks which panels answer before the list is read: the identity read
-    // (0xD0 action 2) starts with that check; firmware without it is asked for the check
-    // when its list has none ("not scanned").
-    if (st.g.identity) {
-        await command('Read the identity of every panel', GW.encodeStartIdentitySweep(), { timeoutMs: 5000 });
-    } else if (st.g.inventory) {
-        st.inv = await readInventory();
-        if (st.inv && !Core.panelsScanned(st.inv)) {
-            note.textContent = 'The controller checks which panels answer …';
-            await command('Check which panels answer', Wire.encodePanelInventoryScan(0), { timeoutMs: 8000 });
-        }
-    }
+    // The identity read (0xD0 action 2) starts with a check of which panels answer, so the
+    // list is read after it.
+    await command('Read the identity of every panel', Wire.encodeStartIdentitySweep(), { timeoutMs: 5000 });
     if (!live(gen)) return;
-    if (st.g.inventory) {
-        st.inv = await readInventory();
-        if (!st.inv && st.invWhy) {
-            // Without the whole list the page does not know which positions have a panel.
-            renderStatus();
-            note.textContent = 'Not read: the panel list was not read in full.';
-            throw new Error('Read panels: the panel list was not read in full (' + st.invWhy + '). Nothing was read from the panels.');
-        }
+    st.inv = await readInventory();
+    if (!st.inv) {
+        // Without the whole list the page does not know which positions have a panel.
+        renderStatus();
+        note.textContent = 'Not read: the panel list was not read in full.';
+        throw new Error('Read panels: the panel list was not read in full (' + st.invWhy + '). Nothing was read from the panels.');
     }
-    const geom = frameGeom();
-    const total = st.inv ? st.inv.entries.length : geom.rows * geom.cols;
+    const total = st.inv.entries.length;
     const recs = [];
     for (let p = 1; p <= total; p++) {
-        const e = st.inv ? st.inv.entries[p - 1] : null;
-        recs.push({ panel: p, present: e ? e.status >= 2 : true, statusName: e ? e.statusName : 'not scanned', fwCrc: e ? e.crc32 : undefined, fwStartBytes: Core.firmwareStartBytes(st.inv), identity: null, tempC: null, tempAgeS: null, flagNames: [], bad: null });
+        const e = st.inv.entries[p - 1];
+        recs.push({ panel: p, present: e.status >= 2, statusName: e.statusName, fwCrc: e.crc32, fwStartBytes: Core.firmwareStartBytes(st.inv), identity: null, tempC: null, tempAgeS: null, flagNames: [], bad: null });
     }
     const present = recs.filter((r) => r.present);
-    if (st.g.identity) {
-        const t0 = Date.now();
-        for (;;) {
-            await sleep(200);
-            if (!live(gen)) return;
-            const s = GW.decodeIdentitySummary(await ask(GW.encodeGetPanelIdentity()));
-            if (s) note.textContent = 'Reading panel identity: ' + s.panelsRead + ' of ' + present.length + ' …';
-            if (s && s.completed && !s.running) break;
-            if (Date.now() - t0 > 30000) throw new Error('Read panels: the identity read did not finish in 30 s.');
-        }
-        for (const r of present) {
-            r.identity = GW.decodePanelIdentity(await ask(GW.encodeGetPanelIdentity(r.panel)));
-        }
-    } else if (st.g.windows) {
-        if (st.tableOpen) say('warn', 'Read panels: the window tables are not read. ' + tablesOff());
-        else for (const r of present) {
-            note.textContent = 'Reading window tables: panel ' + r.panel + ' …';
-            const w = await readPanelTable(r.panel, 'Read panels', gen);
-            r.identity = w ? { scan: w, trig: null, id: null } : null;
-        }
+    const t0 = Date.now();
+    for (;;) {
+        await sleep(200);
+        if (!live(gen)) return;
+        const s = Wire.decodeIdentitySummary(await ask(Wire.encodeGetPanelIdentity()));
+        if (s) note.textContent = 'Reading panel identity: ' + s.panelsRead + ' of ' + present.length + ' …';
+        if (s && s.completed && !s.running) break;
+        if (Date.now() - t0 > 30000) throw new Error('Read panels: the identity read did not finish in 30 s.');
     }
-    if (st.g.tail) {
-        const tail = Wire.decodePanelTailTable(await ask(Wire.encodeGetPanelTail()));
-        if (tail) tail.rows.forEach((row) => {
-            const r = recs[row.panel - 1];
-            if (r) { r.tempC = row.tempC; r.tempAgeS = row.tempAgeS; r.flagNames = row.flagNames || []; }
-        });
+    for (const r of present) {
+        r.identity = Wire.decodePanelIdentity(await ask(Wire.encodeGetPanelIdentity(r.panel)));
     }
-    let replySum = null;
-    if (st.g.replyCheck) {
-        const sum = Wire.decodePanelReplySummary(await ask(Wire.encodeGetPanelReplyStats()));
-        if (sum && sum.badPerPanel) sum.badPerPanel.forEach((n, i) => { if (recs[i]) recs[i].bad = n; });
-        // Whether the controller checks replies at all, and how many it has checked:
-        // "no bad reply" means something only with both.
-        if (sum) replySum = { checkOn: sum.checkOn, checked: sum.checked };
-    }
+    const tail = Wire.decodePanelTailTable(await ask(Wire.encodeGetPanelTail()));
+    if (tail) tail.rows.forEach((row) => {
+        const r = recs[row.panel - 1];
+        if (r) { r.tempC = row.tempC; r.tempAgeS = row.tempAgeS; r.flagNames = row.flagNames || []; }
+    });
+    const sum = Wire.decodePanelReplySummary(await ask(Wire.encodeGetPanelReplyStats()));
+    if (sum && sum.badPerPanel) sum.badPerPanel.forEach((n, i) => { if (recs[i]) recs[i].bad = n; });
+    // Whether the controller checks replies at all, and how many it has checked:
+    // "no bad reply" means something only with both.
+    const replySum = sum ? { checkOn: sum.checkOn, checked: sum.checked } : null;
     if (!live(gen)) return;
     st.panels = recs;
     st.replySum = replySum;
@@ -2176,9 +1968,9 @@ function winInputs() {
 }
 function winCheck() {
     const w = winInputs();
-    const why = GW.windowsProblem(w);
+    const why = Wire.windowsProblem(w);
     const sum = w.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
-    $('winNote').textContent = why || 'Sum ' + sum + ' ns of ' + GW.WINDOW_SUM_MAX_NS + '.' + (st.winBefore.size ? ' Tables of ' + st.winBefore.size + ' panel(s) are kept for Revert.' : '') + (st.winUnsure ? ' No display starts until Revert has put them back.' : '');
+    $('winNote').textContent = why || 'Sum ' + sum + ' ns of ' + Wire.WINDOW_SUM_MAX_NS + '.' + (st.winBefore.size ? ' Tables of ' + st.winBefore.size + ' panel(s) are kept for Revert.' : '') + (st.winUnsure ? ' No display starts until Revert has put them back.' : '');
     $('winNote').className = 'note' + (why ? ' err' : '');
     return why;
 }
@@ -2223,10 +2015,10 @@ function refuseIfTablesOff(what) {
 async function readPanelTable(p, what, gen) {
     mustBeLive(gen, what);
     refuseIfTablesOff(what);
-    const bytes = GW.encodeGetPanelWindows(p); // a panel number that is none ends here: nothing was sent
+    const bytes = Wire.encodeGetPanelWindows(p); // a panel number that is none ends here: nothing was sent
     let w;
     try {
-        w = GW.decodePanelWindows(await ask(bytes, { timeoutMs: 2000 }));
+        w = Wire.decodePanelWindows(await ask(bytes, { timeoutMs: 2000 }));
     } catch (e) {
         // A request that was never written leaves no answer on its way.
         if (!live(gen) || (e && e.code === 'ARENA_NOT_SENT')) throw e;
@@ -2268,8 +2060,8 @@ async function applyWindows(ranges, mode, windows, what, gen, hooks) {
         st.winUnsure = what + ' ' + name;
         let res;
         try {
-            res = GW.decodeSetPanelWindows(await command(what + ' ' + name + ': ' + windows.join(', ') + ' ns',
-                GW.encodeApplyPanelWindows(r.first, r.last, mode, windows), { timeoutMs: 8000 }));
+            res = Wire.decodeSetPanelWindows(await command(what + ' ' + name + ': ' + windows.join(', ') + ' ns',
+                Wire.encodeApplyPanelWindows(r.first, r.last, mode, windows), { timeoutMs: 8000 }));
             // The reply names its panels: one for other panels, or one that contradicts
             // itself, is not the answer to this request (which then has none).
             if (!res || res.first !== r.first || res.last !== r.last) throw new Error(what + ': the reply could not be read as the answer for ' + name + '.');
@@ -2322,7 +2114,7 @@ on('btnWinApply', 'click', () => busy('Window-table test', async () => {
     const read = new Map();
     for (const p of list.panels) {
         if (st.winBefore.has(p)) continue;
-        const w = GW.revertibleTable(await readPanelTable(p, 'Window-table test', gen));
+        const w = Wire.revertibleTable(await readPanelTable(p, 'Window-table test', gen));
         if (w) read.set(p, { panel: p, mode: w.mode, windows: w.windows });
     }
     const t = Core.windowTargets(list.panels, { has: (p) => st.winBefore.has(p) || read.has(p) });
@@ -2403,28 +2195,27 @@ function openProtocol(text, name) {
     checkProtocol();
     showProtocolSizes();
 }
-window.G6Studio.openProtocol = openProtocol;
+window.G6Bench.openProtocol = openProtocol;
 // Read-only hooks for the test scripts: what the page shows, as numbers.
-window.G6Studio.supplyNow = supplyNow;
+window.G6Bench.supplyNow = supplyNow;
 // NOT read-only: one panel's table through the page's own guarded read (a read that fails
 // switches table requests off; "no valid reply" is followed by Stop). → the reply or null.
 // It is an operation of the page like Apply: one at a time, not during a run.
-window.G6Studio.readPanelTable = (panel) => busy('Table read', () => readPanelTable(panel, 'Table read', st.gen));
+window.G6Bench.readPanelTable = (panel) => busy('Table read', () => readPanelTable(panel, 'Table read', st.gen));
 // The log by counted lines (the box on the page shows only the last 800 of them).
-window.G6Studio.logMark = () => log.total;
-window.G6Studio.logSince = (n) => log.since(n).map((l) => l.t.slice(11, 23) + ' ' + l.text).join('\n');
+window.G6Bench.logMark = () => log.total;
+window.G6Bench.logSince = (n) => log.since(n).map((l) => l.t.slice(11, 23) + ' ' + l.text).join('\n');
 // `seq` counts the samples this hook has seen: a test can tell a new sample from the
 // same one read again (samples that have stopped look like a steady level).
 const seenSamples = new WeakMap();
 let seenCount = 0;
-window.G6Studio.inputsNow = () => {
+window.G6Bench.inputsNow = () => {
     if (!latest) return null;
     if (!seenSamples.has(latest)) seenSamples.set(latest, ++seenCount);
     return Object.assign({ seq: seenSamples.get(latest) }, latest);
 };
 // A run plays patterns from the card. A pattern with more rows than the controller drives
-// is played in part (firmware with feature bit 17) or refused; one of any other size is
-// refused. The page does not block the run: it says so, before the run starts.
+// is played in part; one of any other size is refused. The page does not block the run: it says so, before the run starts.
 async function protocolSizeWarnings(plan) {
     const geom = st.g ? Core.displayGeom(st.fw, st.rows) : null;
     const out = [];
@@ -2436,9 +2227,9 @@ async function protocolSizeWarnings(plan) {
         const fit = Core.patternFit(p.info, geom).fit;
         if (fit !== 'larger' && fit !== 'other') continue;
         const sizes = p.name + ' is ' + p.info.rows + ' x ' + p.info.cols + ' panels and the controller drives ' + geom.rows + ' x ' + geom.cols + '.';
-        if (fit === 'larger' && st.g.largerPattern) out.push(sizes + ' Only panel row' + (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') + ' of ' + p.info.rows + ' reach the arena: the controller leaves out the other rows.');
-        else out.push(sizes + ' In a run the controller plays the pattern itself and refuses one of another size.' +
-            (fit === 'larger' ? ' "Play" under Patterns on the card shows its first ' + geom.rows + (geom.rows === 1 ? ' row.' : ' rows.') : ''));
+        out.push(sizes + (fit === 'larger'
+            ? ' Only panel row' + (geom.rows > 1 ? 's 1 to ' + geom.rows : ' 1') + ' of ' + p.info.rows + ' reach the arena: the controller leaves out the other rows.'
+            : ' The controller refuses a pattern of another size.'));
     }
     return out;
 }
@@ -2473,14 +2264,13 @@ function checkProtocol() {
     if (needs && needs.length) blockers.push('The protocol needs ' + needs.join(', ') + ', which this page cannot run.');
     let steps = [];
     try {
-        steps = Runner.flattenStructure(st.exp, { shuffle: true }).steps;
+        steps = Runner.flattenStructure(st.exp, { shuffle: Core.shuffle }).steps;
     } catch (e) {
         blockers.push('The trial order could not be built: ' + errText(e));
     }
     const plan = Core.protocolPlan(st.exp, {
         steps,
         lookup: st.lookup || Core.patternLookup([]),
-        rangeFirmware: !!(st.g && st.g.range),
         refreshHz: refreshHz(),
         // Known once the page has read the pattern's header (it does after a protocol is opened).
         frameCount: (index) => {
@@ -2505,9 +2295,9 @@ function checkProtocol() {
 on('btnRun', 'click', async () => {
     refuseIfRunning('Run');
     refuseIfModeBad('Run');
-    if (!st.exp) throw new Error('Run: open a protocol first.');
+    const exp = st.exp;
+    if (!exp) throw new Error('Run: open a protocol first.');
     const stillWanted = displayGuard('Run');
-    await endStream();
     const plan = checkProtocol();
     if (plan.blockers.length) {
         plan.blockers.forEach((b) => say('error', 'Run refused: ' + b));
@@ -2518,6 +2308,7 @@ on('btnRun', 'click', async () => {
     plan.notes.forEach((n) => say('info', n));
     const sizes = await protocolSizeWarnings(plan);
     stillWanted(); // Stop pressed while the patterns were read: no run
+    if (st.exp !== exp) throw new Error('Run: not started, another protocol was opened meanwhile. Press Run again.');
     sizes.forEach((w) => say('warn', w));
     if (sizes.length) notice(sizes[0], '', 15000);
     const modeText = st.mode ? Core.modeStatus(st.mode).text : 'the controller\'s settings';
@@ -2570,7 +2361,7 @@ function runProgress(s) {
     } else if (s.phase === 'warn') say('warn', 'Run: ' + (s.reason || 'warning'));
     else if (s.phase === 'error') {
         let why = '';
-        try { why = s.response ? GW.refusalText(s.response) : ''; } catch (_) { why = ''; }
+        try { why = s.response ? Wire.refusalText(s.response) : ''; } catch (_) { why = ''; }
         say('error', 'Run: ' + errText(s.error || s.reason || 'error') + (why ? ' (the controller says: ' + why + ')' : ''));
     }
     else if (s.phase === 'skip') say('warn', 'Run: skipped ' + (s.op || s.reason || 'a step'));
@@ -2580,9 +2371,9 @@ session.on('runstatus', applyGates);
 
 // ───────────── top bar and log buttons ─────────────
 on('stTiming', 'click', async () => {
-    if (!st.g || !st.g.modes) return;
-    const resp = await command('Clear the frame-timing counts', GW.encodeClearMetronome());
-    st.met = GW.decodeMetronome(resp) || st.met;
+    if (!st.g) return;
+    const resp = await command('Clear the frame-timing counts', Wire.encodeClearMetronome());
+    st.met = Wire.decodeMetronome(resp) || st.met;
     st.metBase = null;
     renderStatus();
 });
@@ -2590,7 +2381,7 @@ on('stLink', 'click', () => {
     // The counts start from the last read (one status poll old at most); with no read to
     // start from, nothing is changed and the page says so.
     if (!st.link) {
-        if (st.g && st.g.linkCounters) say('warn', 'USB link: the counts were not read, so they cannot be started from now.');
+        if (st.g) say('warn', 'USB link: the counts were not read, so they cannot be started from now.');
         return;
     }
     st.linkBase = st.link;
@@ -2599,13 +2390,13 @@ on('stLink', 'click', () => {
     renderStatus();
     say('info', 'USB link: the counts start from now.');
 });
-on('btnConnect', 'click', connectClick);
-on('btnStop', 'click', () => stopAll(''));
+on('btnConnect', 'click', connectClick, true);
+on('btnStop', 'click', () => stopAll(''), true);
 on('btnSaveLog', 'click', async () => {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([log.text() + '\n'], { type: 'text/plain' }));
-    a.download = 'g6-studio-log-' + stamp + '.txt';
+    a.download = 'g6-bench-log-' + stamp + '.txt';
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 });
@@ -2620,7 +2411,7 @@ winCheck();
 renderPatternList();
 applyGates();
 renderStatus();
-say('info', 'G6 Studio prototype' + (sim ? ' with a simulated controller.' : '.') + ' Press Connect.');
+say('info', 'G6 Bench' + (sim ? ' with a simulated controller.' : '.') + ' Press Connect.');
 })();
 </script>
 
